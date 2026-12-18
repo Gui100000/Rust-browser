@@ -30,14 +30,15 @@ use thiserror::Error;
 use web_engine::WebEngineBackend;
 
 use crate::governance_core::CDP_PROTOCOL_VERSION;
+pub use crate::http_transport::OrchestratorHost;
 use crate::http_transport::{
     HttpReadError, HttpRequest, read_http_request_with_timeout, validate_loopback_host_header,
     validate_loopback_origin_for_port, write_http_response,
 };
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::{
-    CdpBridge, CdpCommand, DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INVALID_PARAMS,
-    JSONRPC_PARSE_ERROR, JsonRpcError, redact_json_value,
+    CdpCommand, DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INVALID_PARAMS, JSONRPC_PARSE_ERROR,
+    JsonRpcError, redact_json_value,
 };
 use crate::wasi_runtime::decode_base64_bounded;
 
@@ -240,6 +241,20 @@ impl CdpServer {
         orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
         config: CdpServerConfig,
     ) -> Result<CdpServerHandle, CdpServerError> {
+        Self::bind_host(orchestrator, config)
+    }
+
+    /// Binds and starts the loopback CDP server against an arbitrary [`OrchestratorHost`]
+    /// (such as a shared `BrowserApp` session wrapper).
+    ///
+    /// # Errors
+    /// - Returns [`CdpServerError::NonLoopbackBindDenied`] if `config.bind_addr` is not
+    ///   loopback (`127.0.0.1` or `[::1]`).
+    /// - Returns [`CdpServerError::Io`] if binding or spawning the accept thread fails.
+    pub fn bind_host(
+        host: Arc<dyn OrchestratorHost>,
+        config: CdpServerConfig,
+    ) -> Result<CdpServerHandle, CdpServerError> {
         if !config.bind_addr.ip().is_loopback() {
             return Err(CdpServerError::NonLoopbackBindDenied(config.bind_addr));
         }
@@ -277,7 +292,7 @@ impl CdpServer {
                                 close_http_gracefully(&mut stream);
                                 continue;
                             }
-                            let orch = Arc::clone(&orchestrator);
+                            let orch = Arc::clone(&host);
                             let stop = Arc::clone(&accept_shutdown);
                             let conns = Arc::clone(&active_connections);
                             let cfg = config.clone();
@@ -317,10 +332,10 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
+fn handle_cdp_connection(
     mut stream: TcpStream,
     local_addr: SocketAddr,
-    orchestrator: Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: Arc<dyn OrchestratorHost>,
     shutdown: Arc<AtomicBool>,
     config: CdpServerConfig,
 ) {
@@ -406,25 +421,20 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
             close_http_gracefully(&mut stream);
         }
         "/json/list" | "/json" => {
-            handle_json_list(&mut stream, local_addr, &orchestrator);
+            handle_json_list(&mut stream, local_addr, host.as_ref());
             close_http_gracefully(&mut stream);
         }
         "/devtools/browser" => {
-            handle_ws_upgrade(&mut stream, &req, None, &orchestrator, &shutdown, &config);
+            handle_ws_upgrade(&mut stream, &req, None, host.as_ref(), &shutdown, &config);
         }
         other => {
             if let Some(raw_tab_id) = other.strip_prefix("/devtools/page/") {
                 match raw_tab_id.parse::<u64>() {
                     Ok(id) => {
                         let tab_id = TabId(id);
-                        let tab_exists = orchestrator
-                            .lock()
-                            .map(|orch| {
-                                orch.tab_targets_snapshot()
-                                    .iter()
-                                    .any(|t| t.tab_id == tab_id)
-                            })
-                            .unwrap_or(false);
+                        let tab_exists = host
+                            .tab_targets_snapshot()
+                            .is_some_and(|tabs| tabs.iter().any(|t| t.tab_id == tab_id));
                         if !tab_exists {
                             let _ = write_http_response(
                                 &mut stream,
@@ -441,7 +451,7 @@ fn handle_cdp_connection<E: WebEngineBackend + Send + 'static>(
                             &mut stream,
                             &req,
                             Some(tab_id),
-                            &orchestrator,
+                            host.as_ref(),
                             &shutdown,
                             &config,
                         );
@@ -508,24 +518,17 @@ fn handle_json_version(stream: &mut TcpStream, local_addr: SocketAddr) {
     );
 }
 
-fn handle_json_list<E: WebEngineBackend>(
-    stream: &mut TcpStream,
-    local_addr: SocketAddr,
-    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
-) {
-    let targets = match orchestrator.lock() {
-        Ok(orch) => orch.tab_targets_snapshot(),
-        Err(_) => {
-            let _ = write_http_response(
-                stream,
-                500,
-                "Internal Server Error",
-                &[],
-                "application/json",
-                br#"{"error":"orchestrator state unavailable"}"#,
-            );
-            return;
-        }
+fn handle_json_list(stream: &mut TcpStream, local_addr: SocketAddr, host: &dyn OrchestratorHost) {
+    let Some(targets) = host.tab_targets_snapshot() else {
+        let _ = write_http_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &[],
+            "application/json",
+            br#"{"error":"orchestrator state unavailable"}"#,
+        );
+        return;
     };
 
     let list: Vec<Value> = targets
@@ -559,11 +562,11 @@ fn is_valid_rfc6455_websocket_key(key: &str) -> bool {
         && decode_base64_bounded(key, 16).is_ok_and(|decoded| decoded.len() == 16)
 }
 
-fn handle_ws_upgrade<E: WebEngineBackend>(
+fn handle_ws_upgrade(
     stream: &mut TcpStream,
     req: &HttpRequest,
     target_tab: Option<TabId>,
-    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: &dyn OrchestratorHost,
     shutdown: &Arc<AtomicBool>,
     config: &CdpServerConfig,
 ) {
@@ -656,8 +659,7 @@ fn handle_ws_upgrade<E: WebEngineBackend>(
                             close_ws_gracefully(stream, 1007);
                             break;
                         };
-                        let reply =
-                            dispatch_cdp_text_frame(text, target_tab, max_trust, orchestrator);
+                        let reply = dispatch_cdp_text_frame(text, target_tab, max_trust, host);
                         if write_server_text(stream, &reply).is_err() {
                             break;
                         }
@@ -721,11 +723,11 @@ fn close_ws_gracefully(stream: &mut TcpStream, status_code: u16) {
     let _ = stream.read(&mut drain_buf);
 }
 
-fn dispatch_cdp_text_frame<E: WebEngineBackend>(
+fn dispatch_cdp_text_frame(
     text: &str,
     target_tab: Option<TabId>,
     max_trust: TrustLevel,
-    orchestrator: &Arc<Mutex<SharedStateOrchestrator<E>>>,
+    host: &dyn OrchestratorHost,
 ) -> String {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
@@ -783,11 +785,8 @@ fn dispatch_cdp_text_frame<E: WebEngineBackend>(
         correlation_id: None,
     };
 
-    let result = match orchestrator.lock() {
-        Ok(mut orch) => orch.dispatch_cdp(command),
-        Err(_) => {
-            return encode_cdp_error(cmd_id, -32603, "orchestrator state unavailable", None);
-        }
+    let Some(result) = host.dispatch_cdp(command) else {
+        return encode_cdp_error(cmd_id, -32603, "orchestrator state unavailable", None);
     };
 
     match result {

@@ -101,28 +101,46 @@ impl BrowserApp {
         }
     }
 
-    /// Drives `self.orchestrator.engine_mut().navigate(url)` when `url` is non-empty, returns
-    /// the post-redirect `current_url()` on success, and maps engine failures to typed
+    /// Drives [`agent_mcp::SharedStateOrchestrator::navigate_human`] for `tab_id` when `url` is
+    /// non-empty, returns the post-redirect `current_url()` on success, and maps failures to typed
     /// [`CoreError::NavigationBlocked`] (policy/SSRF/downgrade/adblock) or
     /// [`CoreError::NavigationFailed`] (transport/render) errors.
     ///
     /// On non-policy navigation failures, renders a clean, HTML-escaped plain-language error page
     /// in the viewport without spoofing the failed origin. Policy denials leave the viewport
     /// untouched.
-    pub(crate) fn sync_engine_to_url(&mut self, url: &str) -> Result<String, CoreError> {
+    pub(crate) fn sync_engine_to_url_for_tab(
+        &mut self,
+        tab_id: Option<TabId>,
+        url: &str,
+    ) -> Result<String, CoreError> {
         if url.trim().is_empty() {
             return Ok(String::new());
         }
-        match self.orchestrator.engine_mut().navigate(url) {
-            Ok(()) => {
-                let final_url = self.orchestrator.engine().current_url().to_owned();
+        match self.orchestrator.navigate_human(url, tab_id) {
+            Ok(final_url) => {
                 self.sync_viewport_accessibility_if_needed();
                 Ok(final_url)
             }
-            Err(engine_err) => {
-                let core_err = map_engine_error(&engine_err);
+            Err(agent_err) => {
+                let (core_err, raw_reason) = match &agent_err {
+                    agent_mcp::AgentError::Engine(engine_err) => {
+                        (map_engine_error(engine_err), engine_err.to_string())
+                    }
+                    agent_mcp::AgentError::Core(core_err) => {
+                        (core_err.clone(), core_err.to_string())
+                    }
+                    agent_mcp::AgentError::NavigationBlocked(reason) => (
+                        CoreError::NavigationBlocked(redact_sensitive_text(reason)),
+                        reason.clone(),
+                    ),
+                    other => (
+                        CoreError::NavigationFailed(redact_sensitive_text(&other.to_string())),
+                        other.to_string(),
+                    ),
+                };
                 if matches!(core_err, CoreError::NavigationFailed(_)) {
-                    let error_html = build_navigation_error_html(url, &engine_err.to_string());
+                    let error_html = build_navigation_error_html(url, &raw_reason);
                     self.orchestrator
                         .engine_mut()
                         .load_html("about:error", &error_html);
@@ -131,6 +149,12 @@ impl BrowserApp {
                 Err(core_err)
             }
         }
+    }
+
+    /// Drives [`Self::sync_engine_to_url_for_tab`] for the currently active tab.
+    pub(crate) fn sync_engine_to_url(&mut self, url: &str) -> Result<String, CoreError> {
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+        self.sync_engine_to_url_for_tab(active_tab_id, url)
     }
 
     /// Validates `url` against the active [`browser_core::NavigationPolicy`], updates the
@@ -188,13 +212,29 @@ impl BrowserApp {
     pub fn open_tab(&mut self, url: impl Into<String>) -> Result<TabId, CoreError> {
         let raw_url = url.into();
         let validated = self.config.navigation.validate_url(&raw_url)?.into_inner();
-        let final_url = self.sync_engine_to_url(&validated)?;
-        let committed = if final_url.is_empty() {
-            validated
-        } else {
-            final_url
+        let previous_active = self.tabs.active_tab().map(|tab| tab.id);
+        let tab_id = self.open_tab_without_engine_sync(&validated)?;
+        let final_url = match self.sync_engine_to_url_for_tab(Some(tab_id), &validated) {
+            Ok(final_url) => final_url,
+            Err(err) => {
+                let _ = self.tabs.close_tab(tab_id);
+                let _ = self.orchestrator.close_tab(tab_id);
+                if let Some(prev) = previous_active {
+                    let _ = self.tabs.activate_tab(prev);
+                    let _ = self.orchestrator.set_active_tab(prev);
+                }
+                self.ui.sync_tabs(&self.tabs.list_tabs());
+                self.sync_active_tab_navigation_state();
+                self.sync_active_tab_context_panel();
+                return Err(err);
+            }
         };
-        let tab_id = self.open_tab_without_engine_sync(committed)?;
+        if !final_url.is_empty() && final_url != validated {
+            let _ = self.tabs.update_tab_url(tab_id, &final_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
         self.sync_viewport_accessibility_if_needed();
         Ok(tab_id)
     }
@@ -214,15 +254,28 @@ impl BrowserApp {
         }
         let raw_url = url.into();
         let validated = self.config.navigation.validate_url(&raw_url)?.into_inner();
-        let final_url = self.sync_engine_to_url(&validated)?;
-        let committed = if final_url.is_empty() {
-            validated
-        } else {
-            final_url
-        };
-        let tab_id = self.tabs.create_child_tab(parent_id, committed)?;
+        let previous_active = self.tabs.active_tab().map(|tab| tab.id);
+        let tab_id = self.tabs.create_child_tab(parent_id, &validated)?;
         self.orchestrator.register_tab(tab_id);
         let _ = self.orchestrator.set_active_tab(tab_id);
+        let final_url = match self.sync_engine_to_url_for_tab(Some(tab_id), &validated) {
+            Ok(final_url) => final_url,
+            Err(err) => {
+                let _ = self.tabs.close_tab(tab_id);
+                let _ = self.orchestrator.close_tab(tab_id);
+                if let Some(prev) = previous_active {
+                    let _ = self.tabs.activate_tab(prev);
+                    let _ = self.orchestrator.set_active_tab(prev);
+                }
+                self.ui.sync_tabs(&self.tabs.list_tabs());
+                self.sync_active_tab_navigation_state();
+                self.sync_active_tab_context_panel();
+                return Err(err);
+            }
+        };
+        if !final_url.is_empty() && final_url != validated {
+            let _ = self.tabs.update_tab_url(tab_id, &final_url);
+        }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
@@ -241,7 +294,7 @@ impl BrowserApp {
             .map(|tab| tab.url.clone())
             .ok_or(CoreError::TabNotFound(id))?;
         let _ = self.tabs.set_tab_loading(id, true);
-        let nav_result = self.sync_engine_to_url(&url);
+        let nav_result = self.sync_engine_to_url_for_tab(Some(id), &url);
         let _ = self.tabs.set_tab_loading(id, false);
         let final_url = match nav_result {
             Ok(final_url) => final_url,
@@ -359,7 +412,7 @@ impl BrowserApp {
     /// closing the previously active tab, updating the tab URL on redirect and refreshing the
     /// viewport accessibility tree and UI shell state.
     pub(crate) fn sync_closed_tab_fallback_locally(&mut self, active_id: TabId, url: &str) {
-        if let Ok(final_url) = self.sync_engine_to_url(url)
+        if let Ok(final_url) = self.sync_engine_to_url_for_tab(Some(active_id), url)
             && !final_url.is_empty()
             && final_url != url
         {
@@ -973,5 +1026,86 @@ mod tests {
             "unexpected transport failure",
         );
         assert!(fallback_html.contains("The page could not be reached right now."));
+    }
+
+    #[test]
+    fn tab_operations_update_orchestrator_governance_urls_via_navigate_human() {
+        use browser_core::ExecutionMode;
+
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://alpha.example/home",
+            "https://alpha.example/home",
+            "<html><head><title>Alpha</title></head><body><h1>Alpha</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://beta.example/child",
+            "https://beta.example/child",
+            "<html><head><title>Beta</title></head><body><h1>Beta</h1></body></html>",
+        );
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let alpha_id = app
+            .open_tab("https://alpha.example/home")
+            .expect("open alpha tab");
+        let alpha_snap = app
+            .orchestrator()
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == alpha_id)
+            .expect("alpha tab registered in orchestrator");
+        assert_eq!(alpha_snap.url, "https://alpha.example/home");
+        assert_eq!(
+            app.ui().viewport_accessibility().map(|v| v.url.as_str()),
+            Some("https://alpha.example/home")
+        );
+
+        let beta_id = app
+            .open_child_tab(alpha_id, "https://beta.example/child")
+            .expect("open beta child tab");
+        let beta_snap = app
+            .orchestrator()
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == beta_id)
+            .expect("beta tab registered in orchestrator");
+        assert_eq!(beta_snap.url, "https://beta.example/child");
+        assert_eq!(
+            app.ui().viewport_accessibility().map(|v| v.url.as_str()),
+            Some("https://beta.example/child")
+        );
+
+        app.activate_tab(alpha_id).expect("activate alpha tab");
+        let alpha_active = app
+            .orchestrator()
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == alpha_id)
+            .expect("alpha tab present");
+        assert!(alpha_active.active);
+        assert_eq!(alpha_active.url, "https://alpha.example/home");
+        assert_eq!(
+            app.ui().viewport_accessibility().map(|v| v.url.as_str()),
+            Some("https://alpha.example/home")
+        );
+
+        app.close_tab(alpha_id).expect("close alpha tab");
+        let after_close = app.orchestrator().tab_targets_snapshot();
+        assert!(!after_close.iter().any(|t| t.tab_id == alpha_id));
+        let active_after = after_close
+            .iter()
+            .find(|t| t.active)
+            .expect("fallback tab active in orchestrator");
+        assert_eq!(app.web_engine().current_url(), active_after.url);
     }
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, CoreError,
-    DeviceFormFactor, TabManager, TaintDecision, TaintFirewall, TrustLevel, VaultKeyHandle,
+    DeviceFormFactor, TabManager, TaintDecision, TrustLevel, VaultKeyHandle,
 };
 use browser_ui::{UiShell, ViewportOrientation as UiViewportOrientation};
 use file_normalizer::NormalizerError;
@@ -249,7 +249,7 @@ impl BrowserApp {
     ///
     /// Wraps the live provider in [`FallbackPageTranslator`] so callers can choose fail-closed
     /// error propagation (`fallback_to_dictionary = false`) or local dictionary fallback
-    /// (`fallback_to_dictionary = true`). Enforces fail-closed [`TaintFirewall`] verification on
+    /// (`fallback_to_dictionary = true`). Enforces fail-closed [`browser_core::TaintFirewall`] verification on
     /// `trust` before wiring credentials and records a redacted [`AuditRecord`].
     ///
     /// # Errors
@@ -264,8 +264,7 @@ impl BrowserApp {
     ) -> Result<(), CoreError> {
         match self
             .byok_vault
-            .firewall()
-            .evaluate(trust, ActionSensitivity::CredentialAccess)
+            .evaluate_taint(trust, ActionSensitivity::CredentialAccess)
         {
             TaintDecision::Allow => {}
             TaintDecision::RequireHumanApproval { reason } | TaintDecision::Deny { reason } => {
@@ -322,7 +321,7 @@ impl BrowserApp {
     /// [`crate::BrowserApp::byok_vault`] credential callback.
     ///
     /// Wraps the live provider in [`FallbackPageTranslator`] and records a redacted
-    /// [`AuditRecord`]. When `key_handle` is `Some(_)`, enforces fail-closed [`TaintFirewall`]
+    /// [`AuditRecord`]. When `key_handle` is `Some(_)`, enforces fail-closed [`browser_core::TaintFirewall`]
     /// verification on `trust` before wiring credentials.
     ///
     /// # Errors
@@ -340,8 +339,7 @@ impl BrowserApp {
         let handle_label = if let Some(handle) = key_handle {
             match self
                 .byok_vault
-                .firewall()
-                .evaluate(trust, ActionSensitivity::CredentialAccess)
+                .evaluate_taint(trust, ActionSensitivity::CredentialAccess)
             {
                 TaintDecision::Allow => {}
                 TaintDecision::RequireHumanApproval { reason } | TaintDecision::Deny { reason } => {

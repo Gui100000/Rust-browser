@@ -964,9 +964,10 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
         shell.set_system_prefers_dark(app.ui().system_prefers_dark());
     }
 
-    // 4. Emergency stop & safety prompt
-    if !app.ui().emergency_stop_triggered() && shell.emergency_stop_triggered() {
-        shell.reset_emergency_stop();
+    // 4. Emergency stop, safety prompt, active drawer, tab sidebar, and focus state
+    let app_emergency_stop = app.ui().emergency_stop_triggered();
+    if shell.emergency_stop_triggered() != app_emergency_stop {
+        shell.set_emergency_stop_triggered(app_emergency_stop);
     }
     match app.ui().active_safety_prompt().cloned() {
         Some(prompt) => {
@@ -979,6 +980,18 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
                 shell.dismiss_safety_prompt();
             }
         }
+    }
+    if shell.is_tab_sidebar_collapsed() != app.ui().is_tab_sidebar_collapsed() {
+        shell.set_tab_sidebar_collapsed(app.ui().is_tab_sidebar_collapsed());
+    }
+    if let Some(drawer) = app.ui().active_drawer()
+        && shell.active_drawer() != Some(drawer)
+    {
+        shell.open_drawer(drawer);
+    }
+    let app_focus_target = app.ui().focus_state().active_target;
+    if shell.focus_state().active_target != app_focus_target {
+        shell.set_focus(app_focus_target);
     }
 
     // 5. Browsing drawers: Bookmarks, History, Downloads (preserve active filter queries)

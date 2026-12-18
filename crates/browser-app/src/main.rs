@@ -29,7 +29,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(feature = "persistence")]
 use std::thread;
+#[cfg(feature = "persistence")]
 use std::time::Duration;
 
 use agent_mcp::JsonRpcFraming;
@@ -43,7 +45,6 @@ use browser_app::{
 use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
 use browser_ui::LayoutMode;
 use updater::CliUpdateChannel;
-use web_engine::WebEngineBackend;
 
 const CLI_USAGE: &str = "\
 Usage: browser-app [OPTIONS]
@@ -485,16 +486,22 @@ fn configure_http_fetcher(app: BrowserApp, offline: bool) -> BrowserApp {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "desktop-keyring",
+        feature = "persistence",
+        feature = "desktop-profiles"
+    )),
+    allow(unused_mut)
+)]
 fn configure_desktop_subsystems(
     mut app: BrowserApp,
     config: &BrowserConfig,
     profile_dir: Option<&Path>,
     explicit_profile_dir: bool,
 ) -> Result<BrowserApp, String> {
-    // Propagate adblock policy from BrowserConfig to the web engine.
-    app.orchestrator_mut()
-        .engine_mut()
-        .set_adblock_enabled(config.privacy.adblock_enabled);
+    #[cfg(not(feature = "persistence"))]
+    let _ = config;
 
     #[cfg(feature = "desktop-keyring")]
     {
@@ -621,15 +628,7 @@ fn attach_redb_stores_with_retry(
     for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
             Ok(manager) => {
-                drop(manager);
-                app = app
-                    .with_redb_tab_manager(tabs_path, "desktop-profile")
-                    .map_err(|err| {
-                        format!(
-                            "failed to attach profile tab store '{}': {err}",
-                            tabs_path.display()
-                        )
-                    })?;
+                app = app.with_attached_redb_tab_manager(manager);
                 return Ok((app, true));
             }
             Err(err) if is_redb_lock_contention(&err) => {
@@ -995,7 +994,7 @@ fn run_with_options(
             None => None,
         };
 
-        let _handles = match app.start_live_transports(mcp_cfg, cdp_cfg) {
+        let handles = match app.start_live_transports(mcp_cfg, cdp_cfg) {
             Ok(handles) => {
                 if let Some(mcp_handle) = handles.mcp_http() {
                     println!(
@@ -1020,9 +1019,10 @@ fn run_with_options(
         #[cfg(feature = "updater")]
         complete_healthy_startup(current_exe.as_deref(), pending_upgrade_exe.as_deref());
 
-        loop {
-            thread::sleep(Duration::from_secs(60));
-        }
+        handles.wait_until_shutdown();
+        handles.shutdown();
+        drop(handles);
+        return ExitCode::SUCCESS;
     }
 
     println!(

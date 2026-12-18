@@ -9,15 +9,20 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use agent_mcp::{
     CdpServer, CdpServerConfig, CdpServerError, CdpServerHandle, HttpTransportError,
-    SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpHandle, StreamableHttpServer,
+    OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpHandle,
+    StreamableHttpServer,
 };
 use web_engine::PureRustWebEngine;
 
 use crate::BrowserApp;
+use crate::live_session::BrowserAppSession;
 
 /// Parses a loopback-only socket address (for example `127.0.0.1:8787` or `[::1]:8787`) for
 /// `--mcp-http`.
@@ -140,21 +145,29 @@ impl From<CdpServerError> for LiveTransportError {
     }
 }
 
-/// Running loopback transport handles sharing a single live
-/// [`SharedStateOrchestrator<PureRustWebEngine>`].
+/// Running loopback transport handles sharing a single live [`BrowserAppSession`].
 ///
-/// Dropping this handle cleanly signals shutdown and joins both background accept threads.
+/// Retains the full [`BrowserApp`] (including `RedbTabManager`, vaults, bookmarks, history, and
+/// [`browser_ui::HeadlessUiShell`]) for the lifetime of the servers. Dropping this handle cleanly
+/// signals shutdown and joins both background accept threads.
 pub struct LiveTransportHandles {
-    orchestrator: Arc<Mutex<SharedStateOrchestrator<PureRustWebEngine>>>,
+    session: Arc<BrowserAppSession>,
+    shutdown: Arc<AtomicBool>,
     mcp_http: Option<StreamableHttpHandle>,
     cdp: Option<CdpServerHandle>,
 }
 
 impl LiveTransportHandles {
-    /// Returns the shared live orchestrator backing the active transport server(s).
+    /// Returns the shared live [`BrowserApp`] handle backing the active transport server(s).
     #[must_use]
-    pub const fn orchestrator(&self) -> &Arc<Mutex<SharedStateOrchestrator<PureRustWebEngine>>> {
-        &self.orchestrator
+    pub fn app(&self) -> &Arc<Mutex<BrowserApp>> {
+        self.session.app()
+    }
+
+    /// Returns the shared [`BrowserAppSession`] implementing [`OrchestratorHost`].
+    #[must_use]
+    pub const fn session(&self) -> &Arc<BrowserAppSession> {
+        &self.session
     }
 
     /// Returns a reference to the running Streamable-HTTP MCP handle, if enabled.
@@ -169,8 +182,23 @@ impl LiveTransportHandles {
         self.cdp.as_ref()
     }
 
-    /// Signals all active background transport listeners to shut down cleanly.
+    /// Returns a cloned shutdown flag that can be triggered from another thread to stop
+    /// [`Self::wait_until_shutdown`] cleanly.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Returns `true` if shutdown has been requested on these transport handles.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Signals all active background transport listeners and [`Self::wait_until_shutdown`] to shut
+    /// down cleanly.
     pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         if let Some(ref handle) = self.mcp_http {
             handle.shutdown();
         }
@@ -178,12 +206,23 @@ impl LiveTransportHandles {
             handle.shutdown();
         }
     }
+
+    /// Blocks in bounded 50 ms increments until [`Self::shutdown`] (or [`Self::shutdown_flag`])
+    /// is signaled, then ensures all active listeners are signaled to stop cleanly.
+    pub fn wait_until_shutdown(&self) {
+        while !self.is_shutdown() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.shutdown();
+    }
 }
 
 impl BrowserApp {
     /// Consumes this [`BrowserApp`] and returns its live
-    /// [`SharedStateOrchestrator<PureRustWebEngine>`] wrapped in `Arc<Mutex<_>>` for sharing
-    /// across background loopback transport listeners.
+    /// [`SharedStateOrchestrator<PureRustWebEngine>`] wrapped in `Arc<Mutex<_>>`.
+    ///
+    /// Prefer [`Self::into_live_session`] when serving live transports so `RedbTabManager`,
+    /// vaults, bookmarks, history, and UI state remain alive and synchronized.
     #[must_use]
     pub fn into_shared_orchestrator(
         self,
@@ -192,7 +231,8 @@ impl BrowserApp {
     }
 
     /// Binds and starts a loopback-only Pure-Rust Streamable-HTTP MCP `2026-07-28` server
-    /// (`POST`/`GET` SSE/`DELETE /mcp`) backed by this application's live orchestrator.
+    /// (`POST`/`GET` SSE/`DELETE /mcp`) backed by a shared [`BrowserAppSession`] retaining the
+    /// full [`BrowserApp`].
     ///
     /// Preserves fail-closed loopback binding, `TrustLevel` clamping, `TaintFirewall`, and
     /// secret redaction.
@@ -204,13 +244,13 @@ impl BrowserApp {
         self,
         config: StreamableHttpConfig,
     ) -> Result<StreamableHttpHandle, HttpTransportError> {
-        let orchestrator = self.into_shared_orchestrator();
-        StreamableHttpServer::bind(orchestrator, config)
+        let host: Arc<dyn OrchestratorHost> = self.into_live_session();
+        StreamableHttpServer::bind_host(host, config)
     }
 
     /// Binds and starts a loopback-only Pure-Rust CDP HTTP discovery and RFC 6455 WebSocket
-    /// server (`/json/version`, `/json/list`, `/devtools/page/{tab_id}`) backed by this
-    /// application's live orchestrator.
+    /// server (`/json/version`, `/json/list`, `/devtools/page/{tab_id}`) backed by a shared
+    /// [`BrowserAppSession`] retaining the full [`BrowserApp`].
     ///
     /// Preserves fail-closed loopback binding, `TrustLevel` clamping, `TaintFirewall`, and
     /// secret redaction.
@@ -219,12 +259,13 @@ impl BrowserApp {
     /// Returns [`CdpServerError::NonLoopbackBindDenied`] if `config.bind_addr` is not loopback,
     /// or [`CdpServerError::Io`] if binding or thread spawning fails.
     pub fn serve_cdp(self, config: CdpServerConfig) -> Result<CdpServerHandle, CdpServerError> {
-        let orchestrator = self.into_shared_orchestrator();
-        CdpServer::bind(orchestrator, config)
+        let host: Arc<dyn OrchestratorHost> = self.into_live_session();
+        CdpServer::bind_host(host, config)
     }
 
     /// Binds and starts any combination of loopback Streamable-HTTP MCP and loopback CDP servers
-    /// sharing the exact same live [`SharedStateOrchestrator<PureRustWebEngine>`].
+    /// sharing a single live [`BrowserAppSession`] (retaining `RedbTabManager`, vaults, bookmarks,
+    /// history, and UI state).
     ///
     /// If binding the second listener fails, the first listener is dropped and shut down cleanly.
     ///
@@ -236,17 +277,26 @@ impl BrowserApp {
         mcp_http: Option<StreamableHttpConfig>,
         cdp: Option<CdpServerConfig>,
     ) -> Result<LiveTransportHandles, LiveTransportError> {
-        let orchestrator = self.into_shared_orchestrator();
+        let session = self.into_live_session();
         let mcp_handle = match mcp_http {
-            Some(cfg) => Some(StreamableHttpServer::bind(Arc::clone(&orchestrator), cfg)?),
+            Some(cfg) => {
+                let cloned = Arc::clone(&session);
+                let host: Arc<dyn OrchestratorHost> = cloned;
+                Some(StreamableHttpServer::bind_host(host, cfg)?)
+            }
             None => None,
         };
         let cdp_handle = match cdp {
-            Some(cfg) => Some(CdpServer::bind(Arc::clone(&orchestrator), cfg)?),
+            Some(cfg) => {
+                let cloned = Arc::clone(&session);
+                let host: Arc<dyn OrchestratorHost> = cloned;
+                Some(CdpServer::bind_host(host, cfg)?)
+            }
             None => None,
         };
         Ok(LiveTransportHandles {
-            orchestrator,
+            session,
+            shutdown: Arc::new(AtomicBool::new(false)),
             mcp_http: mcp_handle,
             cdp: cdp_handle,
         })

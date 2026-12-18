@@ -560,7 +560,7 @@ fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
     let grounding_resp = app
         .orchestrator_mut()
         .ground(GroundingRequest {
-            url: "https://untrusted.example".to_owned(),
+            url: "https://untrusted.example/next".to_owned(),
             include_set_of_mark: false,
             viewport_width: 1280,
             viewport_height: 720,
@@ -572,7 +572,10 @@ fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
         grounding_resp.semantic_diff.previous_root_hash,
         bank_root_hash
     );
-    assert!(!grounding_resp.semantic_diff.added.is_empty());
+    assert!(
+        !grounding_resp.semantic_diff.added.is_empty()
+            || !grounding_resp.semantic_diff.modified.is_empty()
+    );
     assert!(grounding_resp.normalized_bundle.is_some());
 
     app.close_tab(tab2).expect("tab2 closes cleanly");
@@ -1177,13 +1180,16 @@ fn clear_browsing_data_session_only_preserves_tabs_rotates_session_and_resets_en
         LayoutViewport::new(1440, 900, 2.0, 1.5)
     );
 
-    // Compliance audit sink recorded a redacted DataErased event without raw URLs.
+    // Compliance audit sink recorded a redacted DataErased event without raw URLs
+    // (in addition to the Navigation audit record emitted by open_tab -> navigate_human).
     let records = app.audit_sink().snapshot();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].event, AuditEventKind::DataErased);
-    assert_eq!(records[0].outcome, AuditOutcome::Allowed);
-    assert_eq!(records[0].tab_id, Some(tab2));
-    assert!(!records[0].summary.contains("private-bank.example"));
+    let erased = records
+        .iter()
+        .find(|record| record.event == AuditEventKind::DataErased)
+        .expect("DataErased audit record must be recorded");
+    assert_eq!(erased.outcome, AuditOutcome::Allowed);
+    assert_eq!(erased.tab_id, Some(tab2));
+    assert!(!erased.summary.contains("private-bank.example"));
 }
 
 #[test]

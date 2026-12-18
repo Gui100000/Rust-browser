@@ -16,6 +16,7 @@
 mod client;
 mod codec;
 mod cookies;
+mod pool;
 #[cfg(feature = "net")]
 mod tls;
 mod url_util;

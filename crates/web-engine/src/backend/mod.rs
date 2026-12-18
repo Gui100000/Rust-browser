@@ -9,6 +9,7 @@ mod mock;
 pub(crate) mod policy;
 mod pure_rust;
 mod pure_rust_viewport;
+mod robots_cache;
 
 #[cfg(test)]
 mod tests;

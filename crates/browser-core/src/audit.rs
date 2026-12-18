@@ -8,7 +8,6 @@
 //! debug formatting, or JSONL export so raw tokens, passwords, cookies, and URL credentials
 //! are never leaked.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
@@ -19,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::tab::TabId;
 use crate::taint::TrustLevel;
+
+mod redaction;
+
+pub use self::redaction::{redact_sensitive_text, redact_sensitive_text_cow};
 
 /// Current supported schema version for persisted [`AuditRecord`] payloads.
 pub const AUDIT_RECORD_SCHEMA_VERSION: u32 = 1;
@@ -84,6 +87,21 @@ impl ActorIdentity {
             Self::AutonomousAgent { .. } => "autonomous_agent",
             Self::HeadlessGrounding { .. } => "headless_grounding",
             Self::AnonymousUntrusted => "anonymous_untrusted",
+        }
+    }
+
+    /// Returns a copy of this actor identity with sensitive values redacted from identifiers.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::Human => Self::Human,
+            Self::AutonomousAgent { agent_id } => Self::AutonomousAgent {
+                agent_id: redact_sensitive_text(agent_id),
+            },
+            Self::HeadlessGrounding { client_id } => Self::HeadlessGrounding {
+                client_id: redact_sensitive_text(client_id),
+            },
+            Self::AnonymousUntrusted => Self::AnonymousUntrusted,
         }
     }
 }
@@ -294,306 +312,6 @@ fn checked_utc_timestamp_ms_from_system_time(now: SystemTime) -> Result<u64, Cor
     })
 }
 
-/// Redacts sensitive credential values (tokens, passwords, cookies, authorization headers,
-/// and URL userinfo credentials) from free-form audit text without allocating when the
-/// input contains no secrets.
-///
-/// Returns [`Cow::Borrowed`] when `input` requires no redaction, and [`Cow::Owned`] when
-/// one or more sensitive values were scrubbed.
-///
-/// # Examples
-///
-/// ```
-/// use std::borrow::Cow;
-/// use browser_core::audit::redact_sensitive_text_cow;
-///
-/// assert!(matches!(redact_sensitive_text_cow("plain text"), Cow::Borrowed("plain text")));
-/// let safe = redact_sensitive_text_cow("GET https://alice:s3cr3t@example.com?token=abc123&page=1");
-/// assert!(matches!(safe, Cow::Owned(_)));
-/// assert!(!safe.contains("s3cr3t"));
-/// assert!(!safe.contains("abc123"));
-/// assert!(safe.contains("[REDACTED]"));
-/// assert!(safe.contains("page=1"));
-/// ```
-#[must_use]
-pub fn redact_sensitive_text_cow(input: &str) -> Cow<'_, str> {
-    match redact_url_userinfo_cow(input) {
-        Cow::Borrowed(s) => redact_sensitive_assignments_cow(s),
-        Cow::Owned(url_redacted) => match redact_sensitive_assignments_cow(&url_redacted) {
-            Cow::Borrowed(_) => Cow::Owned(url_redacted),
-            Cow::Owned(both_redacted) => Cow::Owned(both_redacted),
-        },
-    }
-}
-
-/// Redacts sensitive credential values (tokens, passwords, cookies, authorization headers,
-/// and URL userinfo credentials) from free-form audit text.
-///
-/// # Examples
-///
-/// ```
-/// use browser_core::redact_sensitive_text;
-///
-/// let safe = redact_sensitive_text("GET https://alice:s3cr3t@example.com?token=abc123&page=1");
-/// assert!(!safe.contains("s3cr3t"));
-/// assert!(!safe.contains("abc123"));
-/// assert!(safe.contains("[REDACTED]"));
-/// assert!(safe.contains("page=1"));
-/// ```
-#[must_use]
-pub fn redact_sensitive_text(input: &str) -> String {
-    redact_sensitive_text_cow(input).into_owned()
-}
-
-fn redact_url_userinfo_cow(input: &str) -> Cow<'_, str> {
-    let mut output: Option<String> = None;
-    let mut copied_up_to = 0;
-    let mut cursor = 0;
-
-    while let Some(rel_scheme) = input[cursor..].find("://") {
-        let authority_start = cursor + rel_scheme + 3;
-        let remainder = &input[authority_start..];
-        let authority_end_rel = remainder
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\''))
-            .unwrap_or(remainder.len());
-        let authority = &remainder[..authority_end_rel];
-
-        if let Some(at_pos) = authority.rfind('@')
-            && &authority[..at_pos] != "[REDACTED]"
-        {
-            let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-            out.push_str(&input[copied_up_to..authority_start]);
-            out.push_str("[REDACTED]@");
-            copied_up_to = authority_start + at_pos + 1;
-        }
-        cursor = authority_start + authority_end_rel;
-    }
-
-    match output {
-        None => Cow::Borrowed(input),
-        Some(mut out) => {
-            out.push_str(&input[copied_up_to..]);
-            Cow::Owned(out)
-        }
-    }
-}
-
-fn redact_sensitive_assignments_cow(input: &str) -> Cow<'_, str> {
-    const SENSITIVE_KEYS: &[&str] = &[
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "auth_token",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "client_secret",
-        "set-cookie",
-        "cookie",
-        "authorization",
-        "session_token",
-        "token",
-    ];
-    const BEARER_PREFIXES: &[&str] = &["bearer ", "basic "];
-
-    let bytes = input.as_bytes();
-    let mut output: Option<String> = None;
-    let mut copied_up_to = 0;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let rest = &input[i..];
-        let at_word_boundary = i == 0 || !is_key_char(bytes[i - 1]);
-
-        if at_word_boundary
-            && let Some((prefix_len, value_end)) = match_bearer_secret(rest, BEARER_PREFIXES)
-                .or_else(|| match_sensitive_key_value(rest, SENSITIVE_KEYS))
-        {
-            if &rest[prefix_len..value_end] != "[REDACTED]" {
-                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                out.push_str(&input[copied_up_to..i + prefix_len]);
-                out.push_str("[REDACTED]");
-                copied_up_to = i + value_end;
-            }
-            i += value_end;
-            continue;
-        }
-
-        let ch = rest.chars().next().unwrap_or('\0');
-        i += ch.len_utf8();
-    }
-
-    match output {
-        None => Cow::Borrowed(input),
-        Some(mut out) => {
-            out.push_str(&input[copied_up_to..]);
-            Cow::Owned(out)
-        }
-    }
-}
-
-fn is_key_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-}
-
-fn starts_with_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .get(..needle.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
-}
-
-fn match_bearer_secret(rest: &str, prefixes: &[&str]) -> Option<(usize, usize)> {
-    for prefix in prefixes {
-        if starts_with_ascii_ignore_case(rest, prefix) {
-            let after_prefix = &rest[prefix.len()..];
-            let trimmed_ws = after_prefix.len() - after_prefix.trim_start_matches(' ').len();
-            let value_start = prefix.len() + trimmed_ws;
-            let value_slice = &rest[value_start..];
-            if value_slice.is_empty() {
-                return None;
-            }
-            let value_len = find_token_value_end(value_slice, false);
-            if value_len > 0 {
-                return Some((value_start, value_start + value_len));
-            }
-        }
-    }
-    None
-}
-
-fn match_sensitive_key_value(rest: &str, keys: &[&str]) -> Option<(usize, usize)> {
-    for key in keys {
-        if !starts_with_ascii_ignore_case(rest, key) {
-            continue;
-        }
-        let after_key = &rest[key.len()..];
-        let mut sep_len = 0;
-        for ch in after_key.chars() {
-            if ch == ' ' || ch == '\t' {
-                sep_len += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let after_ws = &after_key[sep_len..];
-        let sep = after_ws.chars().next()?;
-        if sep != '=' && sep != ':' {
-            continue;
-        }
-        let mut value_start = key.len() + sep_len + sep.len_utf8();
-        while let Some(ch) = rest[value_start..].chars().next() {
-            if ch == ' ' || ch == '\t' {
-                value_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-
-        let is_header_line =
-            matches!(*key, "cookie" | "set-cookie" | "authorization") && sep == ':';
-        let value_slice = &rest[value_start..];
-        let value_len = find_token_value_end(value_slice, is_header_line);
-        if value_len == 0 {
-            return None;
-        }
-        return Some((value_start, value_start + value_len));
-    }
-    None
-}
-
-fn is_token_delimiter(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}')
-}
-
-pub(crate) fn find_token_value_end(slice: &str, until_line_end: bool) -> usize {
-    if until_line_end {
-        return slice.find(['\r', '\n']).unwrap_or(slice.len());
-    }
-
-    if let Some(first) = slice.chars().next()
-        && (first == '"' || first == '\'')
-    {
-        let mut idx = first.len_utf8();
-        let mut escaped = false;
-        for ch in slice[idx..].chars() {
-            idx += ch.len_utf8();
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == first {
-                break;
-            }
-        }
-        return idx;
-    }
-
-    if let Some(quote_byte) = match slice.as_bytes() {
-        [b'\\', b'"', ..] => Some(b'"'),
-        [b'\\', b'\'', ..] => Some(b'\''),
-        _ => None,
-    } {
-        let bytes = slice.as_bytes();
-        let mut idx = 2;
-        while idx < bytes.len() {
-            if bytes[idx] == b'\\' {
-                let mut bs_count = 0;
-                while bytes.get(idx + bs_count) == Some(&b'\\') {
-                    bs_count += 1;
-                }
-                if bytes.get(idx + bs_count) == Some(&quote_byte) {
-                    if bs_count % 2 == 0 {
-                        // Even backslashes escape each other; the following quote is an
-                        // unescaped outer delimiter and must not be consumed.
-                        idx += bs_count;
-                        break;
-                    }
-                    idx += bs_count + 1;
-                    if bs_count % 4 == 1 {
-                        // Closing escaped quote (`\"`, `\\\\\"`, ...).
-                        break;
-                    }
-                    // Inner escaped quote (`\\\"`, ...); keep scanning.
-                    continue;
-                }
-                idx += bs_count;
-                continue;
-            }
-            if bytes[idx] == quote_byte || bytes[idx] == b'\r' || bytes[idx] == b'\n' {
-                break;
-            }
-            let ch = slice[idx..].chars().next().unwrap_or('\0');
-            idx += ch.len_utf8();
-        }
-        return idx;
-    }
-
-    if let Some(rest_after_marker) = slice.strip_prefix("[REDACTED]") {
-        let marker_len = "[REDACTED]".len();
-        if rest_after_marker.is_empty()
-            || rest_after_marker
-                .chars()
-                .next()
-                .is_some_and(is_token_delimiter)
-        {
-            return marker_len;
-        }
-        return marker_len
-            + rest_after_marker
-                .find(is_token_delimiter)
-                .unwrap_or(rest_after_marker.len());
-    }
-
-    slice.find(is_token_delimiter).unwrap_or(slice.len())
-}
-
 fn truncate_for_debug(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
@@ -656,7 +374,7 @@ impl Default for AuditRecord {
 
 impl AuditRecord {
     /// Constructs a new [`AuditRecord`] stamped with the current UTC millisecond timestamp
-    /// and with sensitive values redacted from `summary` and `outcome`.
+    /// and with sensitive values redacted from `actor`, `summary`, and `outcome`.
     #[must_use]
     pub fn new(
         actor: ActorIdentity,
@@ -669,7 +387,7 @@ impl AuditRecord {
             schema_version: AUDIT_RECORD_SCHEMA_VERSION,
             sequence: 0,
             timestamp_utc_ms: current_utc_timestamp_ms(),
-            actor,
+            actor: actor.redacted(),
             trust,
             correlation_id: None,
             tab_id: None,
@@ -679,10 +397,10 @@ impl AuditRecord {
         }
     }
 
-    /// Attaches an optional correlation identifier to this record.
+    /// Attaches an optional correlation identifier to this record with sensitive values redacted.
     #[must_use]
     pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
-        self.correlation_id = Some(correlation_id.into());
+        self.correlation_id = Some(redact_sensitive_text(&correlation_id.into()));
         self
     }
 
@@ -693,9 +411,12 @@ impl AuditRecord {
         self
     }
 
-    /// Returns a copy of this record with sensitive values redacted from `summary` and `outcome`.
+    /// Returns a copy of this record with sensitive values redacted from `actor`,
+    /// `correlation_id`, `summary`, and `outcome`.
     #[must_use]
     pub fn redacted(mut self) -> Self {
+        self.actor = self.actor.redacted();
+        self.correlation_id = self.correlation_id.as_deref().map(redact_sensitive_text);
         self.summary = redact_sensitive_text(&self.summary);
         self.outcome = self.outcome.redacted();
         self
@@ -704,7 +425,11 @@ impl AuditRecord {
     /// Serializes this record into a single-line RFC 8259 JSON object with sensitive values redacted.
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        let safe_summary = redact_sensitive_text(&self.summary);
+        let safe_correlation_id = self
+            .correlation_id
+            .as_deref()
+            .map(redact_sensitive_text_cow);
+        let safe_summary = redact_sensitive_text_cow(&self.summary);
         let safe_outcome = self.outcome.redacted();
 
         let mut out = String::with_capacity(256);
@@ -726,7 +451,7 @@ impl AuditRecord {
         push_json_string(&mut out, trust_level_str(self.trust));
 
         out.push_str(",\"correlation_id\":");
-        match &self.correlation_id {
+        match safe_correlation_id.as_deref() {
             Some(id) => push_json_string(&mut out, id),
             None => out.push_str("null"),
         }
@@ -753,17 +478,22 @@ impl AuditRecord {
 
 impl fmt::Debug for AuditRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_actor = self.actor.redacted();
+        let safe_correlation_id = self
+            .correlation_id
+            .as_deref()
+            .map(redact_sensitive_text_cow);
         let safe_summary = truncate_for_debug(
-            &redact_sensitive_text(&self.summary),
+            &redact_sensitive_text_cow(&self.summary),
             MAX_DEBUG_SUMMARY_CHARS,
         );
         let safe_outcome = self.outcome.redacted();
         f.debug_struct("AuditRecord")
             .field("sequence", &self.sequence)
             .field("timestamp_utc_ms", &self.timestamp_utc_ms)
-            .field("actor", &self.actor)
+            .field("actor", &safe_actor)
             .field("trust", &self.trust)
-            .field("correlation_id", &self.correlation_id)
+            .field("correlation_id", &safe_correlation_id)
             .field("tab_id", &self.tab_id)
             .field("event", &self.event)
             .field("outcome", &safe_outcome)
@@ -787,12 +517,14 @@ fn push_actor_json(out: &mut String, actor: &ActorIdentity) {
     match actor {
         ActorIdentity::Human | ActorIdentity::AnonymousUntrusted => {}
         ActorIdentity::AutonomousAgent { agent_id } => {
+            let safe_id = redact_sensitive_text_cow(agent_id);
             out.push_str(",\"agent_id\":");
-            push_json_string(out, agent_id);
+            push_json_string(out, &safe_id);
         }
         ActorIdentity::HeadlessGrounding { client_id } => {
+            let safe_id = redact_sensitive_text_cow(client_id);
             out.push_str(",\"client_id\":");
-            push_json_string(out, client_id);
+            push_json_string(out, &safe_id);
         }
     }
     out.push('}');
@@ -997,6 +729,8 @@ impl AuditSink for InMemoryAuditSink {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
 
     #[test]
@@ -1321,6 +1055,117 @@ mod tests {
                 "prefixed marker must not bypass redaction"
             );
             assert!(redacted.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn audit_record_redacts_prefixes_jwts_and_oauth_keys_across_all_string_fields() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sigValue999";
+        let sk_key = "sk-live1234567890";
+        let sk_ant = "sk-ant-secret1234567890";
+        let sk_proj = "sk-proj-secret1234567890";
+        let ghp_key = "ghp_abcdef1234567890";
+        let gh_pat = "github_pat_abcdef1234567890";
+        let xoxb_key = "xoxb-1234567890-abcdef";
+        let aiza_key = "AIzaSyD1234567890abcdef";
+        let oauth_val = "ot_secret_987";
+        let aws_val = "wJalrXUtnFEMI_secret";
+        let sess_val = "php_sess_12345";
+
+        // Verify constructor + with_correlation_id redaction for AutonomousAgent.
+        let constructed = AuditRecord::new(
+            ActorIdentity::AutonomousAgent {
+                agent_id: format!("agent {sk_key} oauth_token={oauth_val}"),
+            },
+            TrustLevel::ExternalToolOutput,
+            AuditEventKind::McpToolCall,
+            AuditOutcome::Denied {
+                reason: format!("denied {ghp_key} aws_secret_access_key={aws_val}"),
+            },
+            format!("summary {xoxb_key} {sk_ant} {sk_proj} {gh_pat} {jwt}"),
+        )
+        .with_correlation_id(format!("corr {aiza_key} phpsessid={sess_val}"));
+
+        let constructed_json = constructed.to_json_line();
+        let constructed_dbg = format!("{constructed:?}");
+        for secret in [
+            jwt,
+            "eyJhbGciOiJIUzI1NiJ9",
+            sk_key,
+            sk_ant,
+            sk_proj,
+            ghp_key,
+            gh_pat,
+            xoxb_key,
+            aiza_key,
+            oauth_val,
+            aws_val,
+            sess_val,
+        ] {
+            assert!(
+                !constructed_json.contains(secret),
+                "to_json_line leaked `{secret}` in `{constructed_json}`"
+            );
+            assert!(
+                !constructed_dbg.contains(secret),
+                "Debug leaked `{secret}` in `{constructed_dbg}`"
+            );
+        }
+
+        // Verify post-construction mutation is still scrubbed by redacted(), to_json_line(), and Debug
+        // for both AutonomousAgent and HeadlessGrounding.
+        let mut mutated_grounding = AuditRecord::new(
+            ActorIdentity::HeadlessGrounding {
+                client_id: "clean-client".to_owned(),
+            },
+            TrustLevel::ExternalToolOutput,
+            AuditEventKind::GroundingRequest,
+            AuditOutcome::Error {
+                message: "clean".to_owned(),
+            },
+            "clean",
+        );
+        mutated_grounding.actor = ActorIdentity::HeadlessGrounding {
+            client_id: format!("client {aiza_key} x-api-key={oauth_val}"),
+        };
+        mutated_grounding.correlation_id = Some(format!("req {jwt} jsessionid={sess_val}"));
+        mutated_grounding.summary = format!("late {sk_key} {ghp_key} {xoxb_key}");
+        mutated_grounding.outcome = AuditOutcome::Error {
+            message: format!("err oauth_secret={oauth_val} csrf_token={aws_val}"),
+        };
+
+        let raw_json = mutated_grounding.to_json_line();
+        let raw_dbg = format!("{mutated_grounding:?}");
+        let scrubbed = mutated_grounding.redacted();
+        let scrubbed_json = scrubbed.to_json_line();
+
+        for output in [&raw_json, &raw_dbg, &scrubbed_json] {
+            for secret in [
+                jwt, sk_key, ghp_key, xoxb_key, aiza_key, oauth_val, aws_val, sess_val,
+            ] {
+                assert!(
+                    !output.contains(secret),
+                    "mutated record leaked `{secret}` in `{output}`"
+                );
+            }
+            assert!(output.contains("[REDACTED]"));
+        }
+
+        // Verify idempotency and zero-allocation Cow::Borrowed on second pass for new secret classes.
+        for sample in [
+            format!("api {sk_key}"),
+            format!("gh {ghp_key}"),
+            format!("slack {xoxb_key}"),
+            format!("gcp {aiza_key}"),
+            format!("jwt {jwt}"),
+            format!("oauth_token={oauth_val}&keep=1"),
+        ] {
+            let first = redact_sensitive_text(&sample);
+            let second = redact_sensitive_text_cow(&first);
+            assert!(
+                matches!(second, Cow::Borrowed(_)),
+                "second pass on `{first}` must borrow without allocating"
+            );
         }
     }
 }

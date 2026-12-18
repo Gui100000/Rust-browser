@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_merged_pr": 294,
-  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #293 (c0e88c92, including PR #284-#294: PR #283 repo-state/changelog sync (#284), updater Ed25519 basepoint removal & strict manifest verification (#292), FFI/Android navigated tab URL persistence across tab switches (#289), web-engine fail-closed redirect hardening & RFC 6265bis cookie isolation (#291), browser-app-ffi feature forwarding & packaging workflow alignment (#294), and Linux X11 display detection alignment & Wayland-only guidance (#293)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
+  "latest_merged_pr": 386,
+  "milestone_phase": "Phases 1-2 implemented; Phases 3-5 core foundations merged through PR #386 (2ac0fcdd, including PR #290 & #295-#386: ADR 0006 (#290), HTTPS downgrade/origin integrity & updater rollback (#295-#299, #364), cargo-deny native install (#300), default redb & config persistence (#302, #354), isolated JS worker & desktop SubprocessJsRuntime (#315, #383), CI Required Gate & SHA-pinned Actions (#316, #337), Pure-Rust stage-wiki & audit-workflows (#326, #360), secure_fs & compliance doc sync (#344, #346), live adblock toggle (#352), cancellable desktop navigation (#358, #377), taffy 0.17 (#362), unified light/dark themes + OS sync (#365), CI deadlock/timeout hardening & io_cancel_lint (#366-#367), Desktop/Android/FFI E2E harnesses & Priority #3 Wave 1 real-device fixes (#368-#370, #374-#380), and Wave 2 post-merge orchestrator, pre-serialize MCP redaction, DevContainer rust-src, audit.toml alignment & workflow gating (#381-#386)); anyrender_vello/blitz-dom GPU web viewport rendering, rmcp transport, iOS host shell wrapper, and Phase 6 ML planned",
   "workspace_crates": [
     "browser-core",
     "web-engine",

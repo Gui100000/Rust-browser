@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #414 (`4dd7439c`, covering PRs #284–#414); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #428 (`fec3a549`, covering PRs #284–#428); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced CSS, language-detection, and OCR stubs with Pure-Rust crates (`muskitty-css-parser`, `whatlang`, `ocrs`) across `web-engine` and `media-describer` (PR #214), and added HTTP POST, cookie jar handling, multi-gzip decoding, and live translation providers in `web-engine` (PR #220).
   - Added opt-in Pure-Rust `vello_cpu` + `parley` `vector-render` rasterizer with bundled Liberation Sans font and headless SoM screenshot coverage in `web-engine` (PR #226), and extended it to paint real CSS visual styling (`dom/values.rs`, `dom/style.rs`, `render/vector.rs`) (PR #236).
   - Added Pure-Rust Brotli (`brotli-decompressor`) decompression and `encoding_rs` charset-aware HTML decoding under `web-engine/net` (PR #229).
-  - Added isolated Pure-Rust JS worker process (`SubprocessJsRuntime`) across `web-engine` and `browser-app` (PR #315), later wired on desktop with lazy `reset()` and host limit checks (PR #383).
+  - Added isolated Pure-Rust JS worker process (`SubprocessJsRuntime`) across `web-engine` and `browser-app` (PR #315), later wired on desktop with lazy `reset()` and host limit checks (PR #383), and added a bounded Pure-Rust subresource loader with load-time script execution across `web-engine` and `browser-app` (PR #419).
 - **4-Channel Document Normalization & Media Converter (`file-normalizer`, `media-describer`):**
   - Implemented two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` `Bm25ChunkIndex`) preserving 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors.
   - Added `exact_copy.rs` in `file-normalizer` for exact copy/selection extraction with 100% indentation preservation, explicit non-rendering character markers (`annotate_non_rendering_chars`), and automatic untruncated artifact export above 10,000 characters (`MAX_INLINE_AGENT_COPY_CHARS`, `AgentCopyPayload`; PR #163).
@@ -82,6 +82,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added Priority #2 real end-to-end test harnesses across Android UI/screenshots (`androidTest`; PR #368), live HTTP/layout/hit-test & C-ABI/FFI (PR #369), and Windows/Linux desktop (`desktop_e2e_harness`; PR #370), wired into `workspace-matrix` and `android-tests` CI (PR #375).
   - Enforced a FIFO audit ring buffer with unified secret redaction in `browser-core` (PR #395), added a per-origin `robots.txt` TTL cache and SSRF-safe HTTP/1.1 keep-alive pool in `web-engine` (PR #397), added GitHub issue-form & crate dropdown parity validation in `tools/repo-tool` (PR #398), and added automated active milestone assignment on PRs with merged-PR backfill mode in CI (PR #399).
   - Added 3x DPR and Tablet/Phone logical CSS pixel regression tests in `web-engine` (PR #406), added the Android Shell guide to the wiki manifest reusing `stage-wiki` (PR #410), unified SBOM, license, and `NOTICE` bundle across release, prerelease, and Android APK builds (PR #413), and unified the binary magic sniffer while aligning `PostCaptureMediaEditor` formats across `file-normalizer` and `browser-app` (PR #414).
+  - Wired shared `AdblockContentBlocker` with UI availability indicators across `web-engine`, `browser-ui`, `browser-app`, and release/artifact workflows (PR #420), automated merged-PR branch deletion with a stale branch sweeper (`.github/workflows/branch-cleanup.yml`; PR #416), added issue triage duplicate-similarity hints, `needs-info`/`in-progress` labels, and PR issue-linkage automation (PR #421), and added DevContainer CLI smoke tests, a labeler rule, and Dependabot updates (PR #422).
 
 ### Changed
 
@@ -107,6 +108,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #386 and enforced commit-lag freshness checks in `tools/repo-tool` (PR #392).
 - Optimized `web-engine` and `agent-mcp` hot paths: offloaded viewport rendering and contended `SyncToAsyncEngine` reads (PR #389), precomputed O(1) CSS sibling lookup (PR #391), optimized CSS cascade, 7-field inheritance, and cached layout sizing (PR #396), and cached `stability_root_hash` with pre-lock hash handoff (PR #400).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
+- Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 
 ### Fixed
 
@@ -129,7 +131,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed Priority #3 Wave 1 real-device bugs across Android, FFI, and desktop: viewport touch hit-testing, link activation, and mobile phantom-chrome isolation (PR #376), desktop Headless window persistence, omnibox search, Google default startup, and AI Agent mode visual differentiation (PR #379), and Android real-device fixes plus omnibox search parity, tap URL sync, and tab-close zoom bringing Android E2E to 54/54 with 0 `@Ignore` (PR #374, #380).
 - Bounded Markdown heading bytes with cached heading tokenization in `file-normalizer` (PR #390), and bounded bookmark extraction memory while eliminating quadratic HTML scans in `browser-migrator` (PR #393).
 - Fixed `web-engine` and `browser-app` navigation & HTTP ergonomics: added blanket `Arc`/`Box` `HttpFetcher` impls forwarding `fetch_cancellable` (PR #401), replaced detached navigation threads with a bounded worker pool and shared TCP connect deadline (PR #403), and offloaded desktop `CloseTab` fallback and viewport link navigations (PR #411).
-- Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), and fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412).
+- Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412), and fixed scroll-aware captures, modal scroll gating, and CPU RGBA caps across `web-engine` and `browser-ui` (PR #418).
 
 ### Security
 
@@ -151,3 +153,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Enforced HTTPS downgrade policy and `NavigationPolicy` (PR #295), HTTP/CDP deadlines, SSE/WS liveness, bound-port `Origin`, and CSPRNG sessions (PR #307), `RedbTabManager` URL/error secret redaction and audit fallback/row caps (PR #308, #349), fail-closed navigation/skill config validation (PR #312), and owner-only Unix permissions on profile data (PR #320).
 - Hardened updater Ed25519 manifest policy and HTTPS-only redirects (PR #319), restricted local HTTP translation endpoints to loopback hosts (PR #322), added stateful RFC 6455 CDP WebSocket validation (PR #323), rejected trailing-dot TLD and HTTP Secure cookie shadowing (PR #324), unified fail-closed path validation and audit FD holding (PR #327), stripped/zeroized sensitive redirect headers (PR #330), and redacted MCP JSON payloads pre-serialize with hardened audit scanner (PR #382).
 - Migrated `file-normalizer` exact-copy export to `secure_fs` helpers (PR #387), validated and redacted URLs in outbound `browser-migrator` exports (PR #388), capped `Content-Encoding` decompression layers in `web-engine` (PR #391), and capped retained HTML5 parse errors and byte budgets in `ArenaTreeSink` (PR #394).
+- Hardened release, CI, and PR automation workflows and added policy audit checks in `tools/repo-tool` (PR #427).

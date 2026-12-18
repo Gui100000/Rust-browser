@@ -9,6 +9,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::normalizer::{FenceDelimiter, NormalizerError, is_closing_fence, parse_opening_fence};
+use crate::slicer::{
+    MAX_MARKDOWN_HEADING_BYTES, bound_markdown_heading, cumulative_heading_byte_budget,
+    take_bounded_heading,
+};
 
 /// Token-bounded slice of a normalized Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,29 +55,32 @@ pub fn slice_markdown_into_chunks(
     let max_tokens = max_tokens_per_chunk.max(16);
     let mut chunks = Vec::new();
     let mut current_heading: Option<String> = None;
+    let mut remaining_heading_budget = cumulative_heading_byte_budget(markdown.len());
     let mut prose_buf = String::new();
     let mut code_buf = String::new();
     let mut open_fence: Option<FenceDelimiter> = None;
 
-    let flush_prose =
-        |chunks: &mut Vec<DocumentChunk>, prose_buf: &mut String, heading: &Option<String>| {
-            let trimmed = prose_buf.trim();
-            if trimmed.is_empty() {
-                prose_buf.clear();
-                return;
-            }
-            let tokens = trimmed.len().div_ceil(4);
-            let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
-            chunks.push(DocumentChunk {
-                chunk_id,
-                source_uri: source_uri.to_owned(),
-                heading: heading.clone(),
-                content: trimmed.to_owned(),
-                is_code: false,
-                estimated_tokens: tokens,
-            });
+    let flush_prose = |chunks: &mut Vec<DocumentChunk>,
+                       prose_buf: &mut String,
+                       heading: &Option<String>,
+                       remaining_budget: &mut usize| {
+        let trimmed = prose_buf.trim();
+        if trimmed.is_empty() {
             prose_buf.clear();
-        };
+            return;
+        }
+        let tokens = trimmed.len().div_ceil(4);
+        let chunk_id = format!("{source_uri}#chunk_{}", chunks.len() + 1);
+        chunks.push(DocumentChunk {
+            chunk_id,
+            source_uri: source_uri.to_owned(),
+            heading: take_bounded_heading(heading, remaining_budget),
+            content: trimmed.to_owned(),
+            is_code: false,
+            estimated_tokens: tokens,
+        });
+        prose_buf.clear();
+    };
 
     for line in markdown.split('\n') {
         if let Some(fence) = open_fence {
@@ -84,7 +91,7 @@ pub fn slice_markdown_into_chunks(
                 chunks.push(DocumentChunk {
                     chunk_id,
                     source_uri: source_uri.to_owned(),
-                    heading: current_heading.clone(),
+                    heading: take_bounded_heading(&current_heading, &mut remaining_heading_budget),
                     content: std::mem::take(&mut code_buf),
                     is_code: true,
                     estimated_tokens: tokens,
@@ -98,7 +105,12 @@ pub fn slice_markdown_into_chunks(
         }
 
         if let Some((fence, _)) = parse_opening_fence(line) {
-            flush_prose(&mut chunks, &mut prose_buf, &current_heading);
+            flush_prose(
+                &mut chunks,
+                &mut prose_buf,
+                &current_heading,
+                &mut remaining_heading_budget,
+            );
             code_buf.push_str(line);
             code_buf.push('\n');
             open_fence = Some(fence);
@@ -106,13 +118,24 @@ pub fn slice_markdown_into_chunks(
         }
 
         if line.starts_with('#') {
-            flush_prose(&mut chunks, &mut prose_buf, &current_heading);
-            current_heading = Some(line.trim_start_matches('#').trim().to_owned());
+            flush_prose(
+                &mut chunks,
+                &mut prose_buf,
+                &current_heading,
+                &mut remaining_heading_budget,
+            );
+            let heading_text = line.trim_start_matches('#');
+            current_heading = bound_markdown_heading(heading_text, MAX_MARKDOWN_HEADING_BYTES);
         }
 
         let projected_tokens = (prose_buf.len() + line.len() + 1).div_ceil(4);
         if projected_tokens > max_tokens && !prose_buf.trim().is_empty() {
-            flush_prose(&mut chunks, &mut prose_buf, &current_heading);
+            flush_prose(
+                &mut chunks,
+                &mut prose_buf,
+                &current_heading,
+                &mut remaining_heading_budget,
+            );
         }
         prose_buf.push_str(line);
         prose_buf.push('\n');
@@ -124,13 +147,18 @@ pub fn slice_markdown_into_chunks(
         chunks.push(DocumentChunk {
             chunk_id,
             source_uri: source_uri.to_owned(),
-            heading: current_heading.clone(),
+            heading: take_bounded_heading(&current_heading, &mut remaining_heading_budget),
             content: code_buf,
             is_code: true,
             estimated_tokens: tokens,
         });
     } else {
-        flush_prose(&mut chunks, &mut prose_buf, &current_heading);
+        flush_prose(
+            &mut chunks,
+            &mut prose_buf,
+            &current_heading,
+            &mut remaining_heading_budget,
+        );
     }
 
     chunks
@@ -383,9 +411,19 @@ fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> 
         matched: Vec<(usize, u32)>,
     }
 
+    struct CachedHeadingScan<'a> {
+        heading: &'a str,
+        dl: usize,
+        matched: Vec<(usize, u32)>,
+    }
+
     let num_terms = query_term_weights.len();
     let mut df = vec![0usize; num_terms];
     let mut tf_scratch = vec![0u32; num_terms];
+    let mut touched: Vec<usize> = Vec::with_capacity(num_terms);
+    let mut heading_tf_scratch = vec![0u32; num_terms];
+    let mut heading_touched: Vec<usize> = Vec::with_capacity(num_terms);
+    let mut cached_heading: Option<CachedHeadingScan<'_>> = None;
     let mut candidates: Vec<CandidateChunk> = Vec::new();
     let mut total_dl = 0usize;
 
@@ -406,26 +444,56 @@ fn fallback_bm25_search(chunks: &[DocumentChunk], query: &str, limit: usize) -> 
             }
         };
 
-    // Single linear pass O(C * L): lowercase and tokenize each chunk (and its heading) once,
-    // tallying per-chunk term frequencies, document length, and corpus DF.
+    // Single linear pass O(C * L): lowercase and tokenize each chunk once while caching
+    // consecutive identical headings so shared headings are never re-scanned per chunk.
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut dl = 0usize;
-        let mut touched: Vec<usize> = Vec::new();
 
         scan_text(&chunk.content, &mut dl, &mut tf_scratch, &mut touched);
-        if let Some(heading) = &chunk.heading {
-            scan_text(heading, &mut dl, &mut tf_scratch, &mut touched);
+        if let Some(heading) = chunk.heading.as_deref() {
+            if cached_heading.as_ref().is_none_or(|c| c.heading != heading) {
+                let mut heading_dl = 0usize;
+                scan_text(
+                    heading,
+                    &mut heading_dl,
+                    &mut heading_tf_scratch,
+                    &mut heading_touched,
+                );
+                let mut heading_matched = Vec::with_capacity(heading_touched.len());
+                for &term_idx in &heading_touched {
+                    let tf = heading_tf_scratch[term_idx];
+                    heading_tf_scratch[term_idx] = 0;
+                    heading_matched.push((term_idx, tf));
+                }
+                heading_touched.clear();
+                cached_heading = Some(CachedHeadingScan {
+                    heading,
+                    dl: heading_dl,
+                    matched: heading_matched,
+                });
+            }
+            if let Some(cached) = cached_heading.as_ref() {
+                dl += cached.dl;
+                for &(term_idx, tf) in &cached.matched {
+                    if tf_scratch[term_idx] == 0 {
+                        touched.push(term_idx);
+                    }
+                    tf_scratch[term_idx] += tf;
+                }
+            }
         }
         total_dl += dl;
 
         if !touched.is_empty() {
+            touched.sort_unstable();
             let mut matched = Vec::with_capacity(touched.len());
-            for term_idx in touched {
+            for &term_idx in &touched {
                 let tf = tf_scratch[term_idx];
                 tf_scratch[term_idx] = 0;
                 df[term_idx] += 1;
                 matched.push((term_idx, tf));
             }
+            touched.clear();
             candidates.push(CandidateChunk {
                 chunk_idx,
                 dl,
@@ -681,5 +749,226 @@ General prose about layout engines.
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].chunk_id, "doc#code");
         assert!(hits[0].content.contains("let x = 42;"));
+    }
+
+    #[test]
+    fn adversarial_oversized_heading_in_slice_markdown_bounds_memory_and_search() {
+        let mut md = String::with_capacity(50_000);
+        md.push_str("# ");
+        for _ in 0..4_095 {
+            md.push_str("heading ");
+        }
+        md.push_str("tail\n");
+        for i in 0..2_000 {
+            md.push_str(&format!("line_{i} payload_token\n"));
+        }
+
+        let chunks = slice_markdown_into_chunks("https://docs.test/adversarial", &md, 16);
+        assert!(chunks.len() > 200);
+
+        let mut total_heading_bytes = 0usize;
+        let mut saw_none_heading = false;
+        for chunk in &chunks {
+            if let Some(h) = &chunk.heading {
+                assert!(
+                    h.len() <= MAX_MARKDOWN_HEADING_BYTES,
+                    "heading length {} exceeded cap {}",
+                    h.len(),
+                    MAX_MARKDOWN_HEADING_BYTES
+                );
+                total_heading_bytes += h.len();
+            } else {
+                saw_none_heading = true;
+            }
+            assert!(!chunk.content.is_empty());
+        }
+
+        assert!(
+            total_heading_bytes <= cumulative_heading_byte_budget(md.len()),
+            "cumulative heading bytes {total_heading_bytes} exceeded budget {}",
+            cumulative_heading_byte_budget(md.len())
+        );
+        assert!(total_heading_bytes < md.len().saturating_mul(2));
+        assert!(saw_none_heading);
+        assert!(
+            chunks
+                .last()
+                .expect("last chunk")
+                .content
+                .contains("line_1999")
+        );
+
+        let mut index = Bm25ChunkIndex::new().expect("bm25 index should initialize");
+        index.index_chunks(&chunks).expect("chunks should index");
+        let hits = index
+            .search("line_1999 payload_token", 5)
+            .expect("search should succeed");
+        assert!(!hits.is_empty());
+        assert!(hits[0].content.contains("line_1999"));
+    }
+
+    #[test]
+    fn slice_markdown_truncates_multibyte_utf8_headings_and_preserves_code_indentation() {
+        let raw_heading = format!("x{}", "🚀".repeat(80));
+        let md = format!(
+            "# {raw_heading}\n\nIntro paragraph.\n\n```rust\nfn keep() {{\n    \tlet v = 1;\n}}\n```\n"
+        );
+        let chunks = slice_markdown_into_chunks("https://docs.test/utf8", &md, 32);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            if let Some(heading) = chunk.heading.as_deref() {
+                assert!(heading.len() <= MAX_MARKDOWN_HEADING_BYTES);
+                assert!(raw_heading.starts_with(heading));
+            }
+        }
+        let code_chunk = chunks
+            .iter()
+            .find(|c| c.is_code)
+            .expect("expected code chunk");
+        assert!(code_chunk.content.contains("    \tlet v = 1;"));
+    }
+
+    #[cfg(not(feature = "search"))]
+    #[test]
+    fn fallback_bm25_cached_heading_matches_uncached_reference_exactly() {
+        use std::collections::HashMap;
+
+        fn uncached_reference_fallback(
+            chunks: &[DocumentChunk],
+            query: &str,
+            limit: usize,
+        ) -> Vec<SearchHit> {
+            let mut term_to_idx: HashMap<String, usize> = HashMap::new();
+            let mut weights: Vec<f32> = Vec::new();
+            for raw in query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                let term = raw.to_ascii_lowercase();
+                if let Some(&idx) = term_to_idx.get(&term) {
+                    weights[idx] += 1.0;
+                } else {
+                    let idx = weights.len();
+                    term_to_idx.insert(term, idx);
+                    weights.push(1.0);
+                }
+            }
+            let num_terms = weights.len();
+            let mut df = vec![0usize; num_terms];
+            let mut per_chunk: Vec<(usize, Vec<(usize, u32)>)> = Vec::with_capacity(chunks.len());
+            let mut total_dl = 0usize;
+            for chunk in chunks {
+                let mut dl = 0usize;
+                let mut tf = vec![0u32; num_terms];
+                for text in std::iter::once(chunk.content.as_str()).chain(chunk.heading.as_deref())
+                {
+                    let lower = text.to_ascii_lowercase();
+                    for tok in lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|s| !s.is_empty())
+                    {
+                        dl += 1;
+                        if let Some(&idx) = term_to_idx.get(tok) {
+                            tf[idx] += 1;
+                        }
+                    }
+                }
+                total_dl += dl;
+                let mut matched = Vec::new();
+                for (idx, &count) in tf.iter().enumerate() {
+                    if count > 0 {
+                        df[idx] += 1;
+                        matched.push((idx, count));
+                    }
+                }
+                per_chunk.push((dl, matched));
+            }
+
+            let n = chunks.len() as f32;
+            let avg_dl = (total_dl as f32 / n.max(1.0)).max(1.0);
+            let k1 = 1.2_f32;
+            let b = 0.75_f32;
+            let idfs: Vec<f32> = df
+                .iter()
+                .map(|&d| ((n - d as f32 + 0.5) / (d as f32 + 0.5) + 1.0).ln())
+                .collect();
+
+            let mut scored: Vec<SearchHit> = per_chunk
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (dl, matched))| {
+                    let dl_f = dl as f32;
+                    let mut score = 0.0_f32;
+                    for (idx, count) in matched {
+                        let tf_f = count as f32;
+                        score += weights[idx] * idfs[idx] * (tf_f * (k1 + 1.0))
+                            / (tf_f + k1 * (1.0 - b + b * dl_f / avg_dl));
+                    }
+                    (score > 0.0).then(|| SearchHit {
+                        chunk_id: chunks[i].chunk_id.clone(),
+                        source_uri: chunks[i].source_uri.clone(),
+                        score,
+                        content: chunks[i].content.clone(),
+                    })
+                })
+                .collect();
+            scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+            scored.truncate(limit);
+            scored
+        }
+
+        let mut chunks = Vec::new();
+        for i in 0..30 {
+            chunks.push(DocumentChunk {
+                chunk_id: format!("doc#a_{i}"),
+                source_uri: "https://docs.test/cache".to_owned(),
+                heading: Some("Shared Security Firewall Heading".to_owned()),
+                content: format!("Chunk {i} discusses firewall taint rules and alpha_{i}."),
+                is_code: false,
+                estimated_tokens: 16,
+            });
+        }
+        for i in 0..30 {
+            chunks.push(DocumentChunk {
+                chunk_id: format!("doc#b_{i}"),
+                source_uri: "https://docs.test/cache".to_owned(),
+                heading: Some("Shared Layout Engine Heading".to_owned()),
+                content: format!("Chunk {i} discusses layout taffy rules and beta_{i}."),
+                is_code: false,
+                estimated_tokens: 16,
+            });
+        }
+        chunks.push(DocumentChunk {
+            chunk_id: "doc#none".to_owned(),
+            source_uri: "https://docs.test/cache".to_owned(),
+            heading: None,
+            content: "Standalone firewall note without heading.".to_owned(),
+            is_code: false,
+            estimated_tokens: 8,
+        });
+
+        for query in [
+            "shared firewall rules",
+            "layout engine beta_12",
+            "heading alpha_5",
+            "firewall firewall shared",
+        ] {
+            let actual = fallback_bm25_search(&chunks, query, 20);
+            let expected = uncached_reference_fallback(&chunks, query, 20);
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "length mismatch for '{query}'"
+            );
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.chunk_id, e.chunk_id);
+                assert_eq!(
+                    a.score.to_bits(),
+                    e.score.to_bits(),
+                    "cached vs uncached fallback BM25 score mismatch for '{query}' on {}",
+                    a.chunk_id
+                );
+            }
+        }
     }
 }

@@ -13,6 +13,60 @@ use crate::normalizer::{
     FenceDelimiter, is_closing_fence, parse_opening_fence, sanitize_fence_lang,
 };
 
+/// Maximum byte length retained for any single Markdown heading attached to emitted chunks.
+pub const MAX_MARKDOWN_HEADING_BYTES: usize = 256;
+
+/// Hard ceiling on cumulative heading bytes cloned across all chunks of a single document.
+pub const MAX_CUMULATIVE_HEADING_BYTES: usize = 256 * 1024;
+
+/// Truncates a Markdown heading to at most `max_bytes` on a valid UTF-8 character boundary
+/// using [`str::floor_char_boundary`], returning `None` if the resulting heading is empty.
+#[must_use]
+pub(crate) fn bound_markdown_heading(raw_heading: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw_heading.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let bounded = if trimmed.len() <= max_bytes {
+        trimmed
+    } else {
+        let end = trimmed.floor_char_boundary(max_bytes);
+        trimmed[..end].trim_end()
+    };
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded.to_owned())
+    }
+}
+
+/// Computes the cumulative heading byte budget for a Markdown document of `markdown_bytes`.
+///
+/// Bounded by both the input length (keeping heading allocation amplification `<= 1x`) and
+/// [`MAX_CUMULATIVE_HEADING_BYTES`].
+#[must_use]
+pub(crate) fn cumulative_heading_byte_budget(markdown_bytes: usize) -> usize {
+    markdown_bytes.min(MAX_CUMULATIVE_HEADING_BYTES)
+}
+
+/// Clones `current_heading` if its byte length fits in `remaining_budget`, decrementing the
+/// budget. Once exhausted, latches `remaining_budget` to `0` and returns `None` for all
+/// remaining chunks while leaving chunk `content` intact.
+#[must_use]
+pub(crate) fn take_bounded_heading(
+    current_heading: &Option<String>,
+    remaining_budget: &mut usize,
+) -> Option<String> {
+    let heading = current_heading.as_deref()?;
+    if heading.len() <= *remaining_budget {
+        *remaining_budget -= heading.len();
+        Some(heading.to_owned())
+    } else {
+        *remaining_budget = 0;
+        None
+    }
+}
+
 /// A structural Markdown chunk produced and ranked by [`Bm25Slicer`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlicedChunk {
@@ -106,6 +160,7 @@ impl Bm25Slicer {
     pub fn split_chunks(&self, markdown: &str) -> Vec<SlicedChunk> {
         let mut chunks = Vec::new();
         let mut current_heading: Option<String> = None;
+        let mut remaining_heading_budget = cumulative_heading_byte_budget(markdown.len());
 
         let mut para_buf = String::new();
         let mut para_start = 0usize;
@@ -119,7 +174,8 @@ impl Bm25Slicer {
         let flush_prose = |chunks: &mut Vec<SlicedChunk>,
                            para_buf: &mut String,
                            para_start: usize,
-                           heading: &Option<String>| {
+                           heading: &Option<String>,
+                           remaining_budget: &mut usize| {
             if para_buf.trim().is_empty() {
                 para_buf.clear();
                 return;
@@ -129,7 +185,7 @@ impl Bm25Slicer {
             let index = chunks.len();
             chunks.push(SlicedChunk {
                 index,
-                heading: heading.clone(),
+                heading: take_bounded_heading(heading, remaining_budget),
                 content,
                 byte_start: para_start,
                 byte_len,
@@ -163,7 +219,10 @@ impl Bm25Slicer {
                     let index = chunks.len();
                     chunks.push(SlicedChunk {
                         index,
-                        heading: current_heading.clone(),
+                        heading: take_bounded_heading(
+                            &current_heading,
+                            &mut remaining_heading_budget,
+                        ),
                         content,
                         byte_start: fence_start,
                         byte_len,
@@ -186,7 +245,13 @@ impl Bm25Slicer {
             }
 
             if let Some((fence, info)) = parse_opening_fence(line) {
-                flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
+                flush_prose(
+                    &mut chunks,
+                    &mut para_buf,
+                    para_start,
+                    &current_heading,
+                    &mut remaining_heading_budget,
+                );
                 let lang = sanitize_fence_lang(info);
                 fence_lang = if lang.is_empty() { None } else { Some(lang) };
                 fence_start = line_start;
@@ -200,20 +265,28 @@ impl Bm25Slicer {
             let trimmed_start = line.trim_start();
 
             if is_markdown_heading(trimmed_start) {
-                flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
-                let heading_text = trimmed_start.trim_start_matches('#').trim();
-                current_heading = if heading_text.is_empty() {
-                    None
-                } else {
-                    Some(heading_text.to_owned())
-                };
+                flush_prose(
+                    &mut chunks,
+                    &mut para_buf,
+                    para_start,
+                    &current_heading,
+                    &mut remaining_heading_budget,
+                );
+                let heading_text = trimmed_start.trim_start_matches('#');
+                current_heading = bound_markdown_heading(heading_text, MAX_MARKDOWN_HEADING_BYTES);
                 para_start = line_start;
                 para_buf.push_str(line);
                 continue;
             }
 
             if line.trim().is_empty() {
-                flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
+                flush_prose(
+                    &mut chunks,
+                    &mut para_buf,
+                    para_start,
+                    &current_heading,
+                    &mut remaining_heading_budget,
+                );
                 continue;
             }
 
@@ -232,7 +305,7 @@ impl Bm25Slicer {
             let index = chunks.len();
             chunks.push(SlicedChunk {
                 index,
-                heading: current_heading.clone(),
+                heading: take_bounded_heading(&current_heading, &mut remaining_heading_budget),
                 content,
                 byte_start: fence_start,
                 byte_len,
@@ -245,7 +318,13 @@ impl Bm25Slicer {
                 score: 0.0,
             });
         } else {
-            flush_prose(&mut chunks, &mut para_buf, para_start, &current_heading);
+            flush_prose(
+                &mut chunks,
+                &mut para_buf,
+                para_start,
+                &current_heading,
+                &mut remaining_heading_budget,
+            );
         }
 
         chunks
@@ -298,9 +377,18 @@ impl Bm25Slicer {
             term_to_idx.insert(term, idx);
         }
 
+        struct CachedHeadingScan<'a> {
+            heading: &'a str,
+            dl: usize,
+            matched: Vec<(usize, usize)>,
+        }
+
         let mut df = vec![0usize; num_terms];
         let mut tf_scratch = vec![0usize; num_terms];
         let mut touched: Vec<usize> = Vec::with_capacity(num_terms);
+        let mut heading_tf_scratch = vec![0usize; num_terms];
+        let mut heading_touched: Vec<usize> = Vec::with_capacity(num_terms);
+        let mut cached_heading: Option<CachedHeadingScan<'_>> = None;
         let mut candidates: Vec<CandidateChunk> = Vec::new();
         let mut total_len = 0usize;
         let mut token_buf = String::with_capacity(max_query_len);
@@ -317,17 +405,41 @@ impl Bm25Slicer {
                 &mut touched,
                 &mut dl,
             );
-            if let Some(heading) = &chunk.heading {
-                scan_chunk_tokens(
-                    heading,
-                    &term_to_idx,
-                    min_query_len,
-                    max_query_len,
-                    &mut token_buf,
-                    &mut tf_scratch,
-                    &mut touched,
-                    &mut dl,
-                );
+            if let Some(heading) = chunk.heading.as_deref() {
+                if cached_heading.as_ref().is_none_or(|c| c.heading != heading) {
+                    let mut heading_dl = 0usize;
+                    scan_chunk_tokens(
+                        heading,
+                        &term_to_idx,
+                        min_query_len,
+                        max_query_len,
+                        &mut token_buf,
+                        &mut heading_tf_scratch,
+                        &mut heading_touched,
+                        &mut heading_dl,
+                    );
+                    let mut heading_matched = Vec::with_capacity(heading_touched.len());
+                    for &term_idx in &heading_touched {
+                        let tf = heading_tf_scratch[term_idx];
+                        heading_tf_scratch[term_idx] = 0;
+                        heading_matched.push((term_idx, tf));
+                    }
+                    heading_touched.clear();
+                    cached_heading = Some(CachedHeadingScan {
+                        heading,
+                        dl: heading_dl,
+                        matched: heading_matched,
+                    });
+                }
+                if let Some(cached) = cached_heading.as_ref() {
+                    dl += cached.dl;
+                    for &(term_idx, tf) in &cached.matched {
+                        if tf_scratch[term_idx] == 0 {
+                            touched.push(term_idx);
+                        }
+                        tf_scratch[term_idx] += tf;
+                    }
+                }
             }
             total_len += dl;
 
@@ -818,5 +930,182 @@ def beta():
         assert!(second_block.content.contains("\treturn \"tilde4\""));
         assert!(second_block.content.contains("~~~"));
         assert!(second_block.content.contains("~~~~still-inside"));
+    }
+
+    #[test]
+    fn adversarial_oversized_heading_bounds_memory_and_latency() {
+        let mut md = String::with_capacity(40_000);
+        md.push_str("# ");
+        for _ in 0..4_095 {
+            md.push_str("heading ");
+        }
+        md.push_str("tail");
+        for i in 0..2_000 {
+            md.push_str("\n\np");
+            md.push_str(&i.to_string());
+        }
+
+        let slicer = Bm25Slicer::new();
+        let chunks = slicer.split_chunks(&md);
+        assert_eq!(chunks.len(), 2_001);
+
+        let mut total_heading_bytes = 0usize;
+        let mut saw_none_heading = false;
+        for chunk in &chunks {
+            if let Some(h) = &chunk.heading {
+                assert!(
+                    h.len() <= MAX_MARKDOWN_HEADING_BYTES,
+                    "heading length {} exceeded cap {}",
+                    h.len(),
+                    MAX_MARKDOWN_HEADING_BYTES
+                );
+                total_heading_bytes += h.len();
+            } else {
+                saw_none_heading = true;
+            }
+            assert!(!chunk.content.is_empty());
+        }
+
+        assert!(
+            total_heading_bytes <= cumulative_heading_byte_budget(md.len()),
+            "cumulative heading bytes {total_heading_bytes} exceeded budget {}",
+            cumulative_heading_byte_budget(md.len())
+        );
+        assert!(
+            total_heading_bytes < md.len().saturating_mul(2),
+            "heading allocation amplification must remain strictly below 2x input size"
+        );
+        assert!(
+            saw_none_heading,
+            "expected cumulative budget exhaustion to emit heading: None on trailing chunks"
+        );
+        // Verify trailing chunk content remains completely intact after budget exhaustion.
+        assert_eq!(chunks.last().expect("last chunk").content, "p1999");
+
+        let started = std::time::Instant::now();
+        let sliced = slicer.slice(&md, "heading p1999", 4096);
+        let elapsed = started.elapsed();
+        assert!(!sliced.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "Bm25Slicer::slice took unexpectedly long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn truncates_multibyte_utf8_headings_on_valid_char_boundaries_without_panic() {
+        // 1 ASCII byte + 70 4-byte emoji (281 bytes total): byte 256 falls inside a 4-byte char.
+        let emoji_heading = format!("a{}", "🦀".repeat(70));
+        let cjk_heading = format!("bb{}", "漢".repeat(100));
+        let accent_heading = format!("c{}", "é".repeat(150));
+
+        for (raw, expected_len) in [
+            (&emoji_heading, 253usize),
+            (&cjk_heading, 254usize),
+            (&accent_heading, 255usize),
+        ] {
+            let md = format!("# {raw}\n\n{}\n", "Body paragraph text. ".repeat(20));
+            let slicer = Bm25Slicer::new();
+            let chunks = slicer.split_chunks(&md);
+            assert_eq!(chunks.len(), 2);
+            for chunk in &chunks {
+                let heading = chunk
+                    .heading
+                    .as_deref()
+                    .expect("expected truncated heading");
+                assert_eq!(heading.len(), expected_len);
+                assert!(heading.len() <= MAX_MARKDOWN_HEADING_BYTES);
+                assert!(raw.starts_with(heading));
+            }
+        }
+
+        // Edge case: max_bytes smaller than a single 4-byte char returns None cleanly.
+        assert_eq!(bound_markdown_heading("🦀🦀", 2), None);
+        assert_eq!(
+            bound_markdown_heading("   ", MAX_MARKDOWN_HEADING_BYTES),
+            None
+        );
+    }
+
+    #[test]
+    fn cumulative_heading_budget_exhaustion_preserves_content_and_code_indentation() {
+        let heading = "S".repeat(200);
+        let mut md = format!("# {heading}\n");
+        for i in 0..40 {
+            md.push_str(&format!("\nitem_{i}\n"));
+        }
+        md.push_str("\n```python\ndef indented():\n    return\t1\n```\n");
+
+        let slicer = Bm25Slicer::new();
+        let chunks = slicer.split_chunks(&md);
+        let total_heading_bytes: usize = chunks
+            .iter()
+            .filter_map(|c| c.heading.as_deref())
+            .map(str::len)
+            .sum();
+        assert!(total_heading_bytes <= cumulative_heading_byte_budget(md.len()));
+
+        // Once heading becomes None due to budget exhaustion, all subsequent chunks stay None.
+        let first_none = chunks
+            .iter()
+            .position(|c| c.heading.is_none())
+            .expect("expected budget exhaustion");
+        assert!(
+            chunks[first_none..].iter().all(|c| c.heading.is_none()),
+            "headings must remain None once cumulative budget is exhausted"
+        );
+
+        // Atomic fenced code block at the end must retain exact indentation even with heading: None.
+        let code_chunk = chunks
+            .iter()
+            .find(|c| c.code_block.is_some())
+            .expect("expected fenced code chunk");
+        assert!(code_chunk.heading.is_none());
+        let code_block = code_chunk.code_block.as_ref().expect("code block");
+        assert_eq!(code_block.content, "def indented():\n    return\t1");
+        assert!(code_block.indentation_preserved);
+    }
+
+    #[test]
+    fn cached_consecutive_heading_bm25_matches_uncached_reference_exactly() {
+        let mut md = String::from("# Shared Alpha Firewall\n\n");
+        for i in 0..25 {
+            md.push_str(&format!(
+                "Paragraph {i} discussing firewall rules and alpha tokens.\n\n"
+            ));
+        }
+        md.push_str("# Shared Beta Renderer\n\n");
+        for i in 0..25 {
+            md.push_str(&format!(
+                "Paragraph {i} discussing beta pipeline and alpha checks.\n\n"
+            ));
+        }
+
+        let slicer = Bm25Slicer::new();
+        for query in [
+            "shared alpha firewall",
+            "beta pipeline",
+            "shared beta",
+            "paragraph 12 alpha",
+        ] {
+            let actual = slicer.slice(&md, query, 8192);
+            let expected = reference_bm25_slice(&slicer, &md, query, 8192);
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "length mismatch for '{query}'"
+            );
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.index, e.index);
+                assert_eq!(
+                    a.score.to_bits(),
+                    e.score.to_bits(),
+                    "cached vs uncached BM25 score mismatch for '{query}' chunk {}",
+                    a.index
+                );
+                assert_eq!(a.heading, e.heading);
+                assert_eq!(a.content, e.content);
+            }
+        }
     }
 }

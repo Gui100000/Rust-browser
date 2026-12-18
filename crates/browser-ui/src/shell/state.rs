@@ -114,6 +114,7 @@ impl HeadlessUiShell {
             url_bar,
             focus_state: FocusState::new(initial_focus),
             active_safety_prompt: None,
+            pre_auth_grants: Vec::new(),
             compatibility_notices: Vec::new(),
             viewport_subtree: None,
             accessibility_attached: config.execution_mode == ExecutionMode::Gui,

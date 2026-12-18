@@ -376,6 +376,21 @@ impl DownloadsDrawerModel {
     }
 }
 
+/// Display-safe summary of an active human pre-authorization grant surfaced in Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreAuthGrantSummary {
+    /// Unique identifier for this grant used when revoking it.
+    pub grant_id: String,
+    /// Normalized target origin or domain covered by this grant.
+    pub origin: String,
+    /// Action kind permitted by this grant (exact match or `"*"`).
+    pub action_kind: String,
+    /// Human-readable lifetime/budget summary (e.g., `"Once"`, `"3 remaining"`, `"Session"`, `"Permanent"`).
+    pub duration_label: String,
+    /// Human-readable maximum risk ceiling (e.g., `"Low"`, `"Medium"`, `"High"`, `"Critical"`).
+    pub max_risk_label: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

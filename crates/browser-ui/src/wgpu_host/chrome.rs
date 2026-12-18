@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::{ControlMode, TabId};
+use browser_core::{ClearBrowsingDataScope, ControlMode, TabId};
 
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
 use crate::browsing::BrowserDrawerKind;
@@ -57,14 +57,24 @@ pub enum ChromeRenderAction {
     DismissSafetyPrompt,
     /// Operator updated one or more controls in the Settings drawer.
     UpdateSettings(Box<GranularSettingsModel>),
+    /// Operator toggled the bookmark state for the currently active tab.
+    ToggleActiveTabBookmark,
     /// Operator removed a bookmark entry by ID in the Bookmarks drawer.
     RemoveBookmark(u64),
     /// Operator removed a browsing history entry by ID in the History drawer.
     RemoveHistoryEntry(u64),
     /// Operator cleared browsing history in the History drawer.
     ClearHistory,
+    /// Operator cancelled an in-progress or paused download item by ID in the Downloads drawer.
+    CancelDownload(u64),
     /// Operator removed a download item by ID in the Downloads drawer.
     RemoveDownload(u64),
+    /// Operator revoked an active pre-authorization grant by ID in the Settings drawer.
+    RevokePreAuthorization(String),
+    /// Operator requested clearing selected browsing data categories in the Settings drawer.
+    ClearBrowsingData(ClearBrowsingDataScope),
+    /// Operator explicitly requested detaching the desktop window into background mode.
+    DetachToBackground,
     /// Operator selected a recently inspected file in the File Metadata Inspector drawer.
     SelectRecentInspectedFile(usize),
     /// Operator scrolled the central web content viewport (in logical points; negative `delta_y` scrolls down).
@@ -400,7 +410,7 @@ fn render_top_nav_bar(
         );
 
         let mut url_draft = shell.url_bar().value.clone();
-        let address_width = (ui.available_width() - 820.0).max(160.0);
+        let address_width = (ui.available_width() - 852.0).max(160.0);
         let url_resp = ui.add_sized(
             [address_width, 28.0],
             egui::TextEdit::singleline(&mut url_draft)
@@ -422,6 +432,32 @@ fn render_top_nav_bar(
         }
         if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let _ = shell.submit_url_bar();
+        }
+        let is_bookmarked = shell
+            .bookmarks()
+            .entries
+            .iter()
+            .any(|b| b.url == shell.url_bar().value);
+        if ui
+            .add(
+                egui::Button::new(selectable_button_text(
+                    if is_bookmarked { "★" } else { "☆" },
+                    is_bookmarked,
+                    palette,
+                ))
+                .selected(is_bookmarked)
+                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+            )
+            .on_hover_text(if is_bookmarked {
+                "Remove bookmark for this page"
+            } else {
+                "Bookmark this page"
+            })
+            .clicked()
+        {
+            result
+                .actions
+                .push(ChromeRenderAction::ToggleActiveTabBookmark);
         }
 
         // Right-aligned Handoff Switch, Crimson Emergency Stop, Drawers, and Settings

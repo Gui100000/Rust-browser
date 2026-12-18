@@ -315,7 +315,46 @@ pub fn translate_accesskit_action_request(
     })
 }
 
+/// Formats the native OS desktop window title from the active tab title (`<Tab Title> - Rust-browser`,
+/// or `Rust-browser` when the active tab title is absent or blank).
+#[must_use]
+pub fn format_desktop_window_title(active_tab_title: Option<&str>) -> String {
+    match active_tab_title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => format!("{title} - Rust-browser"),
+        None => "Rust-browser".to_owned(),
+    }
+}
+
 impl WgpuEguiUiHost {
+    /// Returns the most recently applied native OS window title cached on this host.
+    #[must_use]
+    pub fn last_window_title(&self) -> &str {
+        &self.last_window_title
+    }
+
+    /// Synchronizes the native OS window title with `shell`'s active tab title, caching the last
+    /// applied title to avoid redundant `winit::window::Window::set_title` calls.
+    ///
+    /// Returns `Some(new_title)` when the title changed and was applied, or `None` when unchanged.
+    pub fn sync_window_title_for_shell(&mut self, shell: &HeadlessUiShell) -> Option<String> {
+        let active_title = shell
+            .tab_tree()
+            .nodes
+            .iter()
+            .find(|node| node.active)
+            .map(|node| node.title.as_str());
+        let next_title = format_desktop_window_title(active_title);
+        if next_title == self.last_window_title {
+            return None;
+        }
+        self.last_window_title.clone_from(&next_title);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(gpu) = &self.gpu_surface {
+            gpu.window.set_title(&next_title);
+        }
+        Some(next_title)
+    }
+
     /// Translates an incoming [`accesskit::ActionRequest`] into [`InputEvent::AccessibilityAction`],
     /// dispatches it through `shell`, queues any resulting core [`crate::UiCommand`] onto
     /// `shell`'s pending command queue, and flushes pending AccessKit tree updates.
@@ -614,6 +653,7 @@ where
                     DesktopLoopCallbackEvent::BackgroundWakeup,
                     &self.host_proxy,
                 );
+                let _ = self.host.sync_window_title_for_shell(self.shell);
                 let _ = self.host.accesskit_adapter.flush_pending();
                 if let Some(gpu) = &self.host.gpu_surface {
                     gpu.window.request_redraw();
@@ -692,16 +732,17 @@ where
                 }
             }
             winit::event::WindowEvent::RedrawRequested => {
-                if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell)
-                    && self.host.dispatch_post_frame_actions(
+                if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell) {
+                    let dispatched = self.host.dispatch_post_frame_actions(
                         self.shell,
                         &frame_result,
                         &self.host_proxy,
                         &mut *self.on_event,
-                    )
-                    && let Some(gpu) = &self.host.gpu_surface
-                {
-                    gpu.window.request_redraw();
+                    );
+                    let _ = self.host.sync_window_title_for_shell(self.shell);
+                    if dispatched && let Some(gpu) = &self.host.gpu_surface {
+                        gpu.window.request_redraw();
+                    }
                 }
             }
             _ => {}

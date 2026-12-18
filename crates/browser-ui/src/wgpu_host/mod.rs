@@ -20,12 +20,16 @@ pub mod chrome;
 pub mod drawers;
 /// Desktop `egui` keyboard shortcut, Tab/Shift+Tab focus cycle, and Escape dismissal router.
 pub(crate) mod keyboard;
+/// Strictly loopback (`127.0.0.1`) Pure-Rust control bridge for optional detached background mode.
+pub mod loopback_bridge;
 /// Right-hand collapsible Post-Capture Media Editor and File Metadata Inspector drawers.
 pub(crate) mod media_and_metadata;
 /// Mode-aware visual differentiation for Human, AI Agent, and Headless Grounding chrome states.
 pub(crate) mod mode_chrome;
 /// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
 pub mod runner;
+/// Settings drawer sections for pre-authorization grants, clear browsing data, and background detach.
+pub(crate) mod settings_privacy;
 /// Right-hand collapsible Dual/Secondary Per-Tab Context controls drawer.
 pub(crate) mod tab_context;
 /// Semantic light, dark, and high-contrast desktop chrome palettes with WCAG 2.2 AA contrast.
@@ -59,10 +63,11 @@ pub use self::chrome::{
     ChromeRenderAction, ChromeRenderResult, apply_desktop_theme, render_desktop_chrome,
 };
 pub use self::drawers::ChromeDrawerInputState;
+pub use self::loopback_bridge::LoopbackControlBridge;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) use self::runner::should_dispatch_frame_actions;
 pub use self::runner::{
-    CpuRgbaFramePayload, DesktopLoopCallbackEvent, WgpuHostProxy,
+    CpuRgbaFramePayload, DesktopLoopCallbackEvent, WgpuHostProxy, format_desktop_window_title,
     translate_accesskit_action_request,
 };
 pub use self::theme::{ChromePalette, relative_luminance, wcag_contrast_ratio};
@@ -328,6 +333,7 @@ pub struct WgpuEguiUiHost {
     pub(super) accesskit_adapter: DesktopAccessKitAdapter,
     drawer_state: ChromeDrawerInputState,
     recorded_events: VecDeque<UiHostEvent>,
+    pub(super) last_window_title: String,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(super) gpu_surface: Option<DesktopGpuSurface>,
     _main_thread_marker: PhantomData<Rc<()>>,
@@ -363,6 +369,7 @@ impl WgpuEguiUiHost {
     /// [`Self::run_desktop_event_loop`] attaches a live surface.
     #[must_use]
     pub fn new(config: WgpuHostConfig) -> Self {
+        let initial_title = config.window_title.clone();
         Self {
             config,
             attachment: SurfaceAttachmentState::Detached,
@@ -377,6 +384,7 @@ impl WgpuEguiUiHost {
             accesskit_adapter: DesktopAccessKitAdapter::new(),
             drawer_state: ChromeDrawerInputState::default(),
             recorded_events: VecDeque::new(),
+            last_window_title: initial_title,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             gpu_surface: None,
             _main_thread_marker: PhantomData,
@@ -743,6 +751,7 @@ impl WgpuEguiUiHost {
             egui_renderer,
             egui_state,
         });
+        let _ = self.sync_window_title_for_shell(shell);
 
         let _ = self.attach_surface(ViewportSize::new(
             viewport.width,
@@ -918,6 +927,7 @@ impl UiHost for WgpuEguiUiHost {
         }
         self.attachment = SurfaceAttachmentState::Detached;
         self.viewport_textures.clear_on_detach();
+        self.last_window_title.clone_from(&self.config.window_title);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             self.gpu_surface = None;

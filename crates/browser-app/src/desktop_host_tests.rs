@@ -3819,3 +3819,223 @@ mod background_navigation_tests {
         );
     }
 }
+
+#[test]
+fn format_display_preflight_error_provides_wayland_and_headless_guidance() {
+    use crate::desktop_host::{DesktopDisplayStatus, format_display_preflight_error};
+
+    assert!(format_display_preflight_error(DesktopDisplayStatus::Available).is_none());
+
+    let wayland_msg = format_display_preflight_error(DesktopDisplayStatus::WaylandOnlyUnsupported)
+        .expect("WaylandOnlyUnsupported must return an error message");
+    assert!(wayland_msg.contains("WAYLAND_DISPLAY"));
+    assert!(wayland_msg.contains("XWayland"));
+    assert!(wayland_msg.contains("--headless"));
+    assert!(wayland_msg.contains("--mcp-http"));
+    assert!(wayland_msg.contains("--remote-debugging-port"));
+
+    let unavailable_msg = format_display_preflight_error(DesktopDisplayStatus::Unavailable)
+        .expect("Unavailable must return an error message");
+    assert!(unavailable_msg.contains("DISPLAY"));
+    assert!(unavailable_msg.contains("--headless"));
+    assert!(unavailable_msg.contains("--mcp-http"));
+    assert!(unavailable_msg.contains("--remote-debugging-port"));
+}
+
+#[test]
+fn desktop_chrome_toggle_bookmark_and_cancel_download_route_end_to_end() {
+    use browser_ui::DownloadStatus;
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let _ = app.open_tab("https://docs.rs").expect("open tab");
+    sync_shell_from_app(&app, &mut live_shell);
+    assert!(live_shell.bookmarks().entries.is_empty());
+
+    // 1. ToggleActiveTabBookmark adds a bookmark and syncs it into live_shell.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ToggleActiveTabBookmark],
+        None,
+    );
+    assert_eq!(live_shell.bookmarks().entries.len(), 1);
+    assert_eq!(live_shell.bookmarks().entries[0].url, "https://docs.rs");
+
+    // Second toggle removes the bookmark cleanly.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ToggleActiveTabBookmark],
+        None,
+    );
+    assert!(live_shell.bookmarks().entries.is_empty());
+
+    // 2. CancelDownload cancels an active download and syncs Cancelled status.
+    let item = app
+        .register_download(
+            "https://example.org/file.bin",
+            "file.bin",
+            Some("application/octet-stream".to_owned()),
+        )
+        .expect("register download");
+    sync_shell_from_app(&app, &mut live_shell);
+    assert_eq!(live_shell.downloads().active_count(), 1);
+
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::CancelDownload(item.id.0)],
+        None,
+    );
+    assert_eq!(live_shell.downloads().active_count(), 0);
+    assert_eq!(
+        live_shell.downloads().items[0].status,
+        DownloadStatus::Cancelled
+    );
+
+    // Cancelling an unknown download ID records a redacted desktop error without panicking.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::CancelDownload(999_999)],
+        None,
+    );
+    assert!(
+        app.action_log_store()
+            .snapshot()
+            .iter()
+            .any(|e| e.action_kind == "desktop.cancel_download" && e.severity == ActionSeverity::Error)
+    );
+}
+
+#[test]
+fn desktop_chrome_syncs_and_revokes_pre_auth_grants_and_clears_browsing_data() {
+    use browser_core::{
+        ActionRiskLevel, ClearBrowsingDataScope, GrantDuration, PreAuthorizationScope, TrustLevel,
+    };
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let _ = app.open_tab("https://example.org").expect("open tab");
+
+    // 1. Mint a pre-authorization grant and verify sync_shell_from_app surfaces it.
+    let scope =
+        PreAuthorizationScope::new("https://api.example.org", "form_submit", None).expect("scope");
+    let grant = app
+        .orchestrator()
+        .pre_authorization_store()
+        .grant(
+            TrustLevel::UserDirect,
+            scope,
+            GrantDuration::AllowPermanently,
+            ActionRiskLevel::Medium,
+            "approved for test",
+        )
+        .expect("grant");
+    sync_shell_from_app(&app, &mut live_shell);
+    assert_eq!(live_shell.pre_auth_grants().len(), 1);
+    assert_eq!(live_shell.pre_auth_grants()[0].grant_id, grant.grant_id);
+    assert_eq!(live_shell.pre_auth_grants()[0].origin, "https://api.example.org");
+    assert_eq!(live_shell.pre_auth_grants()[0].duration_label, "Permanent");
+
+    // 2. RevokePreAuthorization revokes the grant and clears it from live_shell.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RevokePreAuthorization(
+            grant.grant_id.clone(),
+        )],
+        None,
+    );
+    assert!(live_shell.pre_auth_grants().is_empty());
+    assert!(
+        !app.orchestrator()
+            .pre_authorization_store()
+            .is_grant_active(&grant.grant_id)
+            .expect("is_grant_active")
+    );
+
+    // Revoking a non-existent grant records a redacted error without leaking raw grant ID.
+    let fake_secret_grant = "secret-grant-token-xyz-999";
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RevokePreAuthorization(
+            fake_secret_grant.to_owned(),
+        )],
+        None,
+    );
+    let err_entry = app
+        .action_log_store()
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|e| e.action_kind == "desktop.revoke_pre_authorization")
+        .expect("expected revoke error entry");
+    assert!(!err_entry.summary.contains(fake_secret_grant));
+
+    // 3. ClearBrowsingData clears selected scope (history + cookies, preserving tabs when open_tabs=false).
+    let _ = app
+        .navigate_active_tab("about:blank")
+        .expect("navigate about:blank");
+    sync_shell_from_app(&app, &mut live_shell);
+    assert!(!app.tabs().list_tabs().is_empty());
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ClearBrowsingData(
+            ClearBrowsingDataScope::session_only(),
+        )],
+        None,
+    );
+    assert!(live_shell.history().entries.is_empty());
+    assert!(
+        !app.tabs().list_tabs().is_empty(),
+        "session_only scope must preserve open tabs"
+    );
+}
+
+#[test]
+fn desktop_chrome_detach_to_background_emits_detach_surface_while_preserving_in_window_headless() {
+    use browser_core::{ControlMode, HandoffState};
+    use browser_ui::{UiHostCommand, WgpuHostProxy};
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let proxy = WgpuHostProxy::recording();
+
+    // PR #379 invariant: top-bar Headless button keeps the window open (no DetachSurface).
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::RequestControlMode(
+            ControlMode::HeadlessGrounding,
+        )],
+        Some(&proxy),
+    );
+    assert_eq!(
+        app.orchestrator().handoff().state(),
+        HandoffState::Active {
+            mode: ControlMode::HeadlessGrounding,
+        }
+    );
+    assert!(
+        !proxy
+            .drain_recorded_commands()
+            .contains(&UiHostCommand::DetachSurface),
+        "PR #379 in-window Headless mode must not emit DetachSurface"
+    );
+
+    // Explicit Settings DetachToBackground emits UiHostCommand::DetachSurface via WgpuHostProxy.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::DetachToBackground],
+        Some(&proxy),
+    );
+    assert!(
+        proxy
+            .drain_recorded_commands()
+            .contains(&UiHostCommand::DetachSurface),
+        "explicit DetachToBackground must emit UiHostCommand::DetachSurface"
+    );
+}
+

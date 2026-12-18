@@ -10,14 +10,18 @@
 //! leaking raw URLs or titles in error messages. Outbound exporters also scrub
 //! sensitive query and fragment parameters with `browser_core::redact_url_query_secrets`.
 
+use std::collections::{HashMap, HashSet};
+
 use browser_core::config::validate_safe_url;
 use browser_core::redact_url_query_secrets;
 
+use crate::bookmark_budget::ExtractedBookmarkBudget;
 use crate::portable::{
     MAX_PORTABLE_BUNDLE_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
 };
 
 const MAX_HTML_FOLDER_DEPTH: usize = 64;
+const MAX_HTML_ENTITY_BYTES: usize = 12;
 
 /// Exports bookmarks to the standard Netscape Bookmark HTML format
 /// (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`).
@@ -61,27 +65,32 @@ pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, M
     out.push_str("<H1>Bookmarks</H1>\n");
     out.push_str("<DL><p>\n");
 
-    // Preserve encounter order of folders while grouping entries cleanly.
+    // Preserve encounter order of folders while grouping entries in O(B) time.
     let mut folder_order: Vec<&str> = Vec::new();
-    for bm in bookmarks {
-        if let Some(folder) = bm.folder.as_deref()
-            && !folder.is_empty()
-            && !folder_order.contains(&folder)
-        {
-            folder_order.push(folder);
+    let mut seen_folders: HashSet<&str> = HashSet::new();
+    let mut root_indices: Vec<usize> = Vec::new();
+    let mut by_folder: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, bm) in bookmarks.iter().enumerate() {
+        match bm.folder.as_deref() {
+            Some(folder) if !folder.is_empty() => {
+                if seen_folders.insert(folder) {
+                    folder_order.push(folder);
+                }
+                by_folder.entry(folder).or_default().push(index);
+            }
+            _ => root_indices.push(index),
         }
     }
 
     // Emit root-level bookmarks first.
-    for (index, bm) in bookmarks.iter().enumerate() {
-        let is_root = bm.folder.as_deref().is_none_or(str::is_empty);
-        if is_root {
-            out.push_str("    <DT><A HREF=\"");
-            push_html_escaped(&mut out, &sanitized_urls[index]);
-            out.push_str("\">");
-            push_html_escaped(&mut out, &bm.title);
-            out.push_str("</A>\n");
-        }
+    for index in root_indices {
+        let bm = &bookmarks[index];
+        out.push_str("    <DT><A HREF=\"");
+        push_html_escaped(&mut out, &sanitized_urls[index]);
+        out.push_str("\">");
+        push_html_escaped(&mut out, &bm.title);
+        out.push_str("</A>\n");
+        check_html_export_len(&out)?;
     }
 
     // Emit each folder group.
@@ -90,26 +99,24 @@ pub fn export_bookmarks_html(bookmarks: &[PortableBookmark]) -> Result<String, M
         push_html_escaped(&mut out, folder);
         out.push_str("</H3>\n");
         out.push_str("    <DL><p>\n");
-        for (index, bm) in bookmarks.iter().enumerate() {
-            if bm.folder.as_deref() == Some(folder) {
+        check_html_export_len(&out)?;
+        if let Some(indices) = by_folder.get(folder) {
+            for &index in indices {
+                let bm = &bookmarks[index];
                 out.push_str("        <DT><A HREF=\"");
                 push_html_escaped(&mut out, &sanitized_urls[index]);
                 out.push_str("\">");
                 push_html_escaped(&mut out, &bm.title);
                 out.push_str("</A>\n");
+                check_html_export_len(&out)?;
             }
         }
         out.push_str("    </DL><p>\n");
+        check_html_export_len(&out)?;
     }
 
     out.push_str("</DL><p>\n");
-
-    if out.len() > MAX_PORTABLE_BUNDLE_BYTES {
-        return Err(MigrationError::PayloadTooLarge {
-            actual_bytes: out.len(),
-            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
-        });
-    }
+    check_html_export_len(&out)?;
 
     Ok(out)
 }
@@ -128,8 +135,11 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
     }
 
     let mut bookmarks = Vec::new();
+    let mut budget = ExtractedBookmarkBudget::new();
     let mut folder_stack: Vec<Option<String>> = Vec::new();
     let mut pending_folder: Option<String> = None;
+    let mut no_closing_h3 = false;
+    let mut no_closing_a = false;
 
     let bytes = html.as_bytes();
     let mut pos = 0usize;
@@ -169,24 +179,32 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
             }
             folder_stack.push(pending_folder.take());
         } else if tag_name.eq_ignore_ascii_case("h3") {
-            if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "h3") {
-                let decoded = unescape_html_entities(text.trim());
-                pending_folder = if decoded.is_empty() {
-                    None
+            if !no_closing_h3 {
+                if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "h3") {
+                    let decoded = unescape_html_entities(text.trim());
+                    budget.check_folder_len("HTML bookmarks", decoded.len())?;
+                    pending_folder = if decoded.is_empty() {
+                        None
+                    } else {
+                        Some(decoded)
+                    };
+                    pos = next_pos;
                 } else {
-                    Some(decoded)
-                };
-                pos = next_pos;
+                    no_closing_h3 = true;
+                }
             }
         } else if tag_name.eq_ignore_ascii_case("a") {
             let Some(raw_href) = extract_html_attr(attr_str, "href") else {
                 continue;
             };
             let url = unescape_html_entities(raw_href.trim());
-            let title = if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "a") {
+            let title = if no_closing_a {
+                String::new()
+            } else if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "a") {
                 pos = next_pos;
                 unescape_html_entities(text.trim())
             } else {
+                no_closing_a = true;
                 String::new()
             };
 
@@ -197,15 +215,38 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
                 ))
             })?;
 
-            let folder_parts: Vec<&str> = folder_stack
+            let mut folder_len = 0usize;
+            let mut folder_parts_count = 0usize;
+            for part in folder_stack
                 .iter()
                 .filter_map(|opt| opt.as_deref())
                 .filter(|s| !s.is_empty())
-                .collect();
-            let folder = if folder_parts.is_empty() {
+            {
+                if folder_parts_count > 0 {
+                    folder_len = folder_len.saturating_add(1);
+                }
+                folder_len = folder_len.saturating_add(part.len());
+                folder_parts_count += 1;
+            }
+
+            budget.reserve("HTML bookmarks", title.len(), url.len(), folder_len)?;
+
+            let folder = if folder_parts_count == 0 {
                 None
             } else {
-                Some(folder_parts.join("/"))
+                let mut joined = String::with_capacity(folder_len);
+                for (part_idx, part) in folder_stack
+                    .iter()
+                    .filter_map(|opt| opt.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .enumerate()
+                {
+                    if part_idx > 0 {
+                        joined.push('/');
+                    }
+                    joined.push_str(part);
+                }
+                Some(joined)
             };
 
             bookmarks.push(PortableBookmark { title, url, folder });
@@ -409,6 +450,16 @@ pub fn import_history_csv(csv: &str) -> Result<Vec<PortableHistoryEntry>, Migrat
     Ok(history)
 }
 
+fn check_html_export_len(out: &str) -> Result<(), MigrationError> {
+    if out.len() > MAX_PORTABLE_BUNDLE_BYTES {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes: out.len(),
+            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+        });
+    }
+    Ok(())
+}
+
 fn push_html_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
@@ -429,7 +480,11 @@ fn unescape_html_entities(input: &str) -> String {
     while let Some(amp_idx) = rest.find('&') {
         out.push_str(&rest[..amp_idx]);
         let after_amp = &rest[amp_idx + 1..];
-        if let Some(semi_idx) = after_amp.find(';') {
+        let lookahead_len = after_amp.len().min(MAX_HTML_ENTITY_BYTES);
+        if let Some(semi_idx) = after_amp.as_bytes()[..lookahead_len]
+            .iter()
+            .position(|&b| b == b';')
+        {
             let entity = &after_amp[..semi_idx];
             if let Some(decoded) = decode_html_entity(entity) {
                 out.push(decoded);
@@ -845,5 +900,109 @@ mod tests {
             assert!(!csv_hist_msg.contains(forbidden_substr));
             assert!(!csv_hist_msg.contains("tok_leak_94"));
         }
+    }
+
+    #[test]
+    fn import_html_handles_unclosed_h3_and_a_tags_in_linear_time() {
+        let mut html = String::from("<DL><p>\n");
+        for _ in 0..4_000 {
+            html.push_str("<DT><H3>UnclosedFolder");
+        }
+        for _ in 0..1_000 {
+            html.push_str("<DT><A HREF=\"https://example.org/\">UnclosedLink");
+        }
+        html.push_str("</DL><p>\n");
+
+        let start = std::time::Instant::now();
+        let parsed = import_bookmarks_html(&html).expect("unclosed tags should parse cleanly");
+        let elapsed = start.elapsed();
+
+        assert_eq!(parsed.len(), 1_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected linear-time parse for 4,000 unclosed <H3> tags, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unescape_html_entities_handles_unmatched_ampersands_and_multibyte_utf8_in_linear_time() {
+        let mut raw = "&".repeat(40_000);
+        raw.push_str("&éééééééé;&amp;&#x1F600;");
+
+        let start = std::time::Instant::now();
+        let decoded = unescape_html_entities(&raw);
+        let elapsed = start.elapsed();
+
+        assert!(decoded.starts_with(&"&".repeat(40_000)));
+        assert!(decoded.ends_with("&éééééééé;&😀"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected linear-time entity decode for 40,000 ampersands, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn import_html_rejects_folder_stack_and_cumulative_byte_amplification() {
+        use crate::bookmark_budget::{MAX_EXTRACTED_BOOKMARK_BYTES, MAX_FOLDER_NAME_BYTES};
+
+        // 1. Single folder name exceeding MAX_FOLDER_NAME_BYTES is rejected immediately.
+        let oversized_folder = "F".repeat(MAX_FOLDER_NAME_BYTES + 64);
+        let oversized_html = format!(
+            "<DL><p><DT><H3>{oversized_folder}</H3><DL><p><DT><A HREF=\"https://example.org/\">A</A></DL></DL>"
+        );
+        let err = import_bookmarks_html(&oversized_html)
+            .expect_err("oversized HTML folder name must be rejected");
+        assert!(matches!(err, MigrationError::Validation(_)));
+        assert!(!err.to_string().contains("FFFFFFFF"));
+
+        // 2. Folder amplification within per-folder limit that exceeds MAX_EXTRACTED_BOOKMARK_BYTES
+        // fails fast with PayloadTooLarge before allocating 64+ MiB.
+        let folder = "A".repeat(MAX_FOLDER_NAME_BYTES);
+        let bookmarks_needed = (MAX_EXTRACTED_BOOKMARK_BYTES / MAX_FOLDER_NAME_BYTES) + 50;
+        let mut amp_html = format!("<DL><p><DT><H3>{folder}</H3><DL><p>\n");
+        for _ in 0..bookmarks_needed {
+            amp_html.push_str("<DT><A HREF=\"https://e.co/\">t</A>\n");
+        }
+        amp_html.push_str("</DL><p></DL><p>\n");
+
+        let amp_err = import_bookmarks_html(&amp_html)
+            .expect_err("amplified HTML folder copies must fail fast");
+        assert!(matches!(amp_err, MigrationError::PayloadTooLarge { .. }));
+    }
+
+    #[test]
+    fn export_html_handles_many_distinct_folders_in_linear_time_and_caps_size() {
+        let bookmarks: Vec<PortableBookmark> = (0..5_000)
+            .map(|i| PortableBookmark {
+                title: format!("Item {i}"),
+                url: format!("https://example.org/{i}"),
+                folder: Some(format!("Folder-{i}")),
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let html = export_bookmarks_html(&bookmarks).expect("5,000 folders export should succeed");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected O(B) HTML export for 5,000 distinct folders, took {elapsed:?}"
+        );
+        let first_idx = html.find("Folder-0").expect("Folder-0 present");
+        let last_idx = html.find("Folder-4999").expect("Folder-4999 present");
+        assert!(first_idx < last_idx, "encounter order must be preserved");
+
+        // Oversized export fails fast with PayloadTooLarge.
+        let big_title = "T".repeat(16 * 1024);
+        let oversized: Vec<PortableBookmark> = (0..800)
+            .map(|i| PortableBookmark {
+                title: big_title.clone(),
+                url: format!("https://example.org/{i}"),
+                folder: Some("Big".to_owned()),
+            })
+            .collect();
+        assert!(matches!(
+            export_bookmarks_html(&oversized),
+            Err(MigrationError::PayloadTooLarge { .. })
+        ));
     }
 }

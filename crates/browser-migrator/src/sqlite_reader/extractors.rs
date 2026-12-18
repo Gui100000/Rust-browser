@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use browser_core::config::validate_safe_url;
 use browser_core::redact_url_query_secrets;
@@ -6,6 +7,7 @@ use sqlparser::ast::Statement;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
+use crate::bookmark_budget::ExtractedBookmarkBudget;
 use crate::portable::{MigrationError, PortableBookmark, PortableHistoryEntry};
 
 use super::SqliteReader;
@@ -168,6 +170,8 @@ impl<'a> SqliteReader<'a> {
 
         // Second pass: resolve bookmark entries (type == 1) against moz_places.
         let mut bookmarks = Vec::new();
+        let mut budget = ExtractedBookmarkBudget::new();
+        let mut redacted_urls: HashMap<i64, String> = HashMap::new();
         for (index, row) in bm_rows.iter().enumerate() {
             let item_type = row
                 .values
@@ -184,30 +188,42 @@ impl<'a> SqliteReader<'a> {
                 continue;
             };
 
-            validate_safe_url(url).map_err(|err| {
-                MigrationError::Validation(format!(
-                    "disallowed Gecko bookmark URL at row {index}: {err}"
-                ))
-            })?;
+            let safe_url = match redacted_urls.entry(fk) {
+                Entry::Occupied(entry) => entry.into_mut().as_str(),
+                Entry::Vacant(entry) => {
+                    validate_safe_url(url).map_err(|err| {
+                        MigrationError::Validation(format!(
+                            "disallowed Gecko bookmark URL at row {index}: {err}"
+                        ))
+                    })?;
+                    entry.insert(redact_url_query_secrets(url)).as_str()
+                }
+            };
 
-            let title = row
+            let title_str = row
                 .values
                 .get(bm_title_idx)
                 .and_then(SqliteValue::as_text)
                 .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| place_title.clone());
+                .unwrap_or(place_title.as_str());
 
-            let folder = row
+            let folder_str = row
                 .values
                 .get(bm_parent_idx)
                 .and_then(SqliteValue::as_int)
-                .and_then(|parent_id| folders.get(&parent_id).cloned());
+                .and_then(|parent_id| folders.get(&parent_id).map(String::as_str));
+
+            budget.reserve(
+                "Gecko bookmarks",
+                title_str.len(),
+                safe_url.len(),
+                folder_str.map_or(0, str::len),
+            )?;
 
             bookmarks.push(PortableBookmark {
-                title,
-                url: redact_url_query_secrets(url),
-                folder,
+                title: title_str.to_owned(),
+                url: safe_url.to_owned(),
+                folder: folder_str.map(str::to_owned),
             });
         }
 

@@ -164,11 +164,23 @@ pub(crate) fn render_settings_drawer(
     ui.add_space(8.0);
     ui.separator();
     ui.label("Privacy & Safety");
-    if ui
-        .checkbox(&mut settings.adblock_enabled, "Ad & Tracker Blocker")
-        .changed()
-    {
-        changed = true;
+    if shell.adblock_available() {
+        if ui
+            .checkbox(&mut settings.adblock_enabled, "Ad & Tracker Blocker")
+            .changed()
+        {
+            changed = true;
+        }
+    } else {
+        let mut adblock_unavailable = false;
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(&mut adblock_unavailable, "Ad & Tracker Blocker"),
+        )
+        .on_disabled_hover_text(
+            "Ad & Tracker Blocker is unavailable in this build because the optional adblock engine is not included.",
+        );
+        ui.small("Ad & Tracker Blocker is unavailable in this build.");
     }
     let mut strict_taint_firewall = true;
     ui.add_enabled(

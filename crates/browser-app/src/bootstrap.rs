@@ -93,6 +93,13 @@ pub(crate) fn build_web_engine(
         .with_adblock(config.privacy.adblock_enabled)
         .with_navigation_policy(to_engine_navigation_policy(&config.navigation));
 
+    #[cfg(feature = "adblock")]
+    {
+        engine = engine.with_content_blocker(Box::new(
+            web_engine::AdblockContentBlocker::shared_baseline(),
+        ));
+    }
+
     #[cfg(feature = "js")]
     if host_target == AppHostTarget::Desktop {
         let worker_exe = js_worker_executable
@@ -276,6 +283,7 @@ impl BrowserApp {
 
         let mut ui =
             HeadlessUiShell::from_config(viewport, orchestrator.handoff().state(), &config);
+        ui.set_adblock_available(cfg!(feature = "adblock"));
         ui.sync_tabs(&tabs.list_tabs());
 
         if let Some(record) = startup_audit {

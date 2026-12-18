@@ -321,15 +321,6 @@ impl SharedNavigationQueue {
         self.cv.notify_all();
         drained
     }
-
-    #[cfg(test)]
-    fn pending_len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .len()
-    }
 }
 
 fn run_background_navigation_worker(
@@ -400,28 +391,10 @@ impl BackgroundNavigationCoordinator {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_zero_workers_for_test(queue_capacity: usize) -> Self {
-        let (_result_tx, result_rx) = mpsc::channel();
-        Self {
-            queue: Arc::new(SharedNavigationQueue::new(queue_capacity)),
-            result_rx,
-            workers: Vec::new(),
-            next_request_id: 1,
-            selection_generation: 0,
-            in_flight: BTreeMap::new(),
-        }
-    }
-
     /// Returns the number of live worker threads owned by this coordinator.
     #[must_use]
     pub fn worker_count(&self) -> usize {
         self.workers.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn queued_len(&self) -> usize {
-        self.queue.pending_len()
     }
 
     /// Cancels any active background navigation for `tab_id`, returning `true` if a request was
@@ -2050,6 +2023,36 @@ pub fn run_desktop_gui(
             eprintln!("{}", format_desktop_host_startup_error(&err));
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+impl SharedNavigationQueue {
+    fn pending_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .len()
+    }
+}
+
+#[cfg(test)]
+impl BackgroundNavigationCoordinator {
+    pub(crate) fn with_zero_workers_for_test(queue_capacity: usize) -> Self {
+        let (_result_tx, result_rx) = mpsc::channel();
+        Self {
+            queue: Arc::new(SharedNavigationQueue::new(queue_capacity)),
+            result_rx,
+            workers: Vec::new(),
+            next_request_id: 1,
+            selection_generation: 0,
+            in_flight: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queue.pending_len()
     }
 }
 

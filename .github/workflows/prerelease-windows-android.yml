@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.event.pull_request.number) || 'prerelease-lifecycle-main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -51,12 +51,28 @@ env:
   MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
+  ensure-prerelease-cleanup:
+    name: Ensure Prerelease Cleanup & Renumbering Complete
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    permissions:
+      contents: write
+    uses: ./.github/workflows/prerelease-cleanup-renumber.yml
+
   validate-manifest:
     name: Validate Prerelease Manifest
+    needs:
+      - ensure-prerelease-cleanup
     if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      always() &&
+      (needs.ensure-prerelease-cleanup.result == 'success' ||
+       needs.ensure-prerelease-cleanup.result == 'skipped') &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

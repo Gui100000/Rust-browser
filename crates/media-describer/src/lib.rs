@@ -1,7 +1,36 @@
 //! Pure-Rust async `MediaDescriber` trait and metadata/alt-text description scaffolding.
 //!
-//! Designed so Phase 2+ OCR (`ocrs`) and Phase 6 multimodal ML (`candle` + `symphonia`)
-//! backends can plug in cleanly behind [`MediaDescriber`].
+//! Designed so OCR (`ocrs`) and local multimodal ML (`candle-core`)
+//! backends plug in cleanly behind [`MediaDescriber`].
+//!
+//! # Example
+//!
+//! ```rust
+//! use std::task::{Context, Poll, Waker};
+//!
+//! use media_describer::{
+//!     MediaDescriber, MediaKind, MediaMetadata, MetadataFallbackDescriber,
+//! };
+//!
+//! let describer = MetadataFallbackDescriber;
+//! let metadata = MediaMetadata {
+//!     uri: "https://example.org/logo.png".to_owned(),
+//!     kind: MediaKind::Image,
+//!     mime_type: "image/png".to_owned(),
+//!     width: Some(256),
+//!     height: Some(256),
+//!     duration_ms: None,
+//!     alt_text: Some("Rust Browser Logo".to_owned()),
+//! };
+//!
+//! let mut fut = describer.describe(&metadata);
+//! let mut cx = Context::from_waker(Waker::noop());
+//! let description = match fut.as_mut().poll(&mut cx) {
+//!     Poll::Ready(res) => res.expect("metadata fallback should succeed"),
+//!     Poll::Pending => panic!("metadata fallback future resolves immediately"),
+//! };
+//! assert_eq!(description.summary, "Rust Browser Logo");
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(rustdoc::broken_intra_doc_links)]

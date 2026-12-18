@@ -1,8 +1,35 @@
 //! Core domain types and policies for the Pure Rust AI Hybrid Browser.
 //!
-//! `browser-core` is intentionally free of concrete GUI toolkits (`iced`, `egui`),
-//! concrete web engines (`blitz`, `boa_engine`), and desktop-only filesystem or
-//! process assumptions so it can run identically on Desktop, Tablet, and Phone targets.
+//! `browser-core` is intentionally free of concrete GUI toolkits (`egui`, `wgpu`, `winit`)
+//! and concrete web engines (`html5ever`, `boa_engine`) so it runs identically on Desktop,
+//! Tablet, and Phone targets.
+//!
+//! # Example
+//!
+//! ```rust
+//! use browser_core::{
+//!     ControlMode, DeviceFormFactor, HandoffController, HandoffReason, HandoffState,
+//!     InMemoryTabManager, TabManager, ViewportSize,
+//! };
+//!
+//! let mut tabs = InMemoryTabManager::new("doc-session");
+//! let tab_id = tabs
+//!     .create_tab("https://www.rust-lang.org")
+//!     .expect("public https URL should open");
+//! assert_eq!(tabs.list_tabs().len(), 1);
+//! assert_eq!(tabs.active_tab().map(|t| t.id), Some(tab_id));
+//!
+//! let mut handoff = HandoffController::new(ControlMode::AutonomousAgent, true);
+//! assert!(handoff.can_emit_agent_updates());
+//! handoff.request_human_intervention(HandoffReason::UserRequested);
+//! assert!(matches!(handoff.state(), HandoffState::WaitingForHuman { .. }));
+//! assert!(!handoff.can_emit_agent_updates());
+//!
+//! assert_eq!(
+//!     DeviceFormFactor::from_logical_width(ViewportSize::new(390, 844, 3.0).width),
+//!     DeviceFormFactor::Phone
+//! );
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(rustdoc::broken_intra_doc_links)]

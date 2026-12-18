@@ -1,9 +1,12 @@
-//! Shared-state orchestration interfaces for MCP (`rmcp`-ready), CDP, and headless
+//! Shared-state orchestration layer for MCP (`2026-07-28`), CDP, and headless
 //! LLM web grounding endpoints.
 //!
-//! Concrete `rmcp` transport wiring is introduced in Phase 3; Phase 1 defines the
-//! protocol traits, Zero-Token Sleep enforcement, taint-firewall gating, and
-//! 3-action anti-loop circuit-breaker orchestration.
+//! Provides synchronous and asynchronous orchestrators alongside loopback
+//! [`http_transport`] (Streamable-HTTP MCP), [`cdp_server`] (CDP HTTP discovery and
+//! WebSocket), [`stdio_transport`] (JSON-RPC 2.0 stdio), [`wasi_runtime`] (WASI
+//! sandboxing), [`multi_agent_bridge`], [`rollback`], and [`session_handoff`], while
+//! enforcing Zero-Token Sleep, taint-firewall gating, and 3-action anti-loop circuit
+//! breaking.
 //!
 //! # Example
 //!

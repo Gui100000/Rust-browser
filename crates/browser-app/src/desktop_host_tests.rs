@@ -3265,4 +3265,557 @@ mod background_navigation_tests {
             "zero-worker failure must surface plain-language status announcement"
         );
     }
+
+    #[test]
+    fn desktop_close_active_tab_offloads_fallback_fetch_and_supports_stop_cancellation() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_fallback = Gate::new();
+        let gate_cancel = Gate::new();
+        fetcher.add_route(
+            "https://fallback.example/slow",
+            "<html><head><title>Fallback Page</title></head><body><h1>Fallback Loaded</h1></body></html>",
+            Some(Arc::clone(&gate_fallback)),
+        );
+        fetcher.add_route(
+            "https://fallback.example/cancel",
+            "<html><head><title>Cancel Page</title></head><body><h1>Should Cancel</h1></body></html>",
+            Some(Arc::clone(&gate_cancel)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        // Open a fallback remote tab (without blocking engine sync) and an active blank tab.
+        let fallback_tab_id = app
+            .open_tab_without_engine_sync("https://fallback.example/slow")
+            .expect("open fallback tab");
+        let active_tab_id = app
+            .open_tab_without_engine_sync("about:blank")
+            .expect("open active blank tab");
+        // Close the initial default tab so only fallback_tab_id and active_tab_id remain.
+        let initial_tab_id = app.tabs().list_tabs()[0].id;
+        app.close_tab(initial_tab_id).expect("close initial tab");
+        app.tabs
+            .activate_tab(active_tab_id)
+            .expect("activate blank tab");
+        sync_shell_from_app(&app, &mut live_shell);
+        let _ = proxy.drain_recorded_frames();
+        let _ = proxy.take_recorded_wakeups();
+
+        // Closing active_tab_id must return immediately without waiting for gate_fallback.
+        let _ = live_shell.close_tab(active_tab_id);
+        let close_start = Instant::now();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            close_start.elapsed() < Duration::from_secs(2),
+            "CloseTab must not block GUI thread while fallback tab fetches over HTTP"
+        );
+        assert_eq!(app.tabs().list_tabs().len(), 1);
+        assert_eq!(live_shell.tab_tree().nodes.len(), 1);
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(fallback_tab_id));
+        assert_eq!(
+            app.tabs().get_tab(fallback_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Loading)
+        );
+        assert!(live_shell.navigation_state().is_loading);
+        assert!(coordinator.has_in_flight(fallback_tab_id));
+        fetcher.wait_until_started("https://fallback.example/slow");
+
+        // Release the gate and drain results on BackgroundWakeup -> page commits & frame refreshes.
+        gate_fallback.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(
+            app.web_engine().current_url(),
+            "https://fallback.example/slow"
+        );
+        assert_eq!(
+            app.tabs().get_tab(fallback_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        assert!(!coordinator.has_any_in_flight());
+        assert!(
+            !proxy.drain_recorded_frames().is_empty(),
+            "completed fallback fetch must present an updated viewport frame"
+        );
+        let subtree = live_shell
+            .viewport_accessibility()
+            .expect("viewport accessibility subtree");
+        assert!(
+            subtree
+                .nodes
+                .values()
+                .any(|node| node.name.contains("Fallback Loaded")),
+            "viewport accessibility subtree must reflect completed fallback page"
+        );
+
+        // Verify StopLoading cancels a CloseTab-initiated fallback fetch cleanly.
+        let cancel_fallback_id = app
+            .open_tab_without_engine_sync("https://fallback.example/cancel")
+            .expect("open cancel fallback tab");
+        let top_tab_id = app
+            .open_tab_without_engine_sync("about:blank")
+            .expect("open top tab");
+        // Close fallback_tab_id first so closing top_tab_id falls back to cancel_fallback_id.
+        let _ = live_shell.close_tab(fallback_tab_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(top_tab_id));
+        let _ = proxy.take_recorded_wakeups();
+
+        let _ = live_shell.close_tab(top_tab_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://fallback.example/cancel");
+        assert!(coordinator.has_in_flight(cancel_fallback_id));
+
+        let _ = live_shell.stop_loading();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://fallback.example/cancel")
+                .expect("cancel token")
+                .is_cancelled()
+        );
+        assert_eq!(
+            app.tabs()
+                .get_tab(cancel_fallback_id)
+                .map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(!live_shell.navigation_state().is_loading);
+        gate_cancel.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_ne!(
+            app.web_engine().current_url(),
+            "https://fallback.example/cancel",
+            "cancelled CloseTab fallback fetch must not commit after StopLoading"
+        );
+    }
+
+    #[test]
+    fn desktop_close_inactive_background_tab_does_not_refetch_active_tab() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_active = Gate::new();
+        fetcher.add_route(
+            "https://active.example/page",
+            "<html><head><title>Active</title></head><body><h1>Active Page</h1></body></html>",
+            Some(Arc::clone(&gate_active)),
+        );
+        fetcher.add_route(
+            "https://bg.example/other",
+            "<html><head><title>Background</title></head><body><h1>BG</h1></body></html>",
+            None,
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+
+        // Set up an active remote tab (without fetching) and an inactive background tab.
+        let active_tab_id = app
+            .open_tab_without_engine_sync("https://active.example/page")
+            .expect("active tab");
+        let bg_tab_id = app
+            .open_tab_without_engine_sync("https://bg.example/other")
+            .expect("bg tab");
+        app.tabs
+            .activate_tab(active_tab_id)
+            .expect("activate active_tab");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // Close the inactive background tab while gate_active is still closed.
+        let _ = live_shell.close_tab(bg_tab_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+
+        assert!(app.tabs().get_tab(bg_tab_id).is_none());
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(active_tab_id));
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(
+            !coordinator.has_any_in_flight(),
+            "closing an inactive background tab must not enqueue a fetch for the active tab"
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://active.example/page")
+                .is_none(),
+            "active tab URL must never be redundantly fetched when closing an inactive tab"
+        );
+        gate_active.release();
+    }
+
+    #[test]
+    fn desktop_viewport_link_activation_offloads_http_redacts_policy_blocks_and_cancels_cleanly() {
+        use browser_ui::{
+            AccessKitBridge, AccessibilityActionKind, HeadlessUiShell, InputEvent, InputOutcome,
+            SafetyPromptActionKind, ShellActionCommand, UiCommand, ViewportNodeRole,
+        };
+
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate_async = Gate::new();
+        let gate_a11y = Gate::new();
+        fetcher.add_route(
+            "https://target.example/async-link",
+            "<html><head><title>Async Destination</title></head><body><h1>Async Destination</h1></body></html>",
+            Some(Arc::clone(&gate_async)),
+        );
+        fetcher.add_route(
+            "https://a11y.example/click-link",
+            "<html><head><title>A11y Destination</title></head><body><h1>A11y Destination</h1></body></html>",
+            Some(Arc::clone(&gate_a11y)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::new();
+        let mut boot_cb = None;
+
+        let initial_html = r#"<html><head><title>Start</title></head><body>
+            <a href="https://target.example/async-link">Async Link</a>
+            <a href="https://a11y.example/click-link">A11y Link</a>
+            <a href="http://127.0.0.1/admin?token=rawcred99">Blocked Link</a>
+            <input type="checkbox" aria-label="Accept Terms" />
+            <a href="about:blank">Local Blank</a>
+        </body></html>"#;
+        app.orchestrator_mut()
+            .engine_mut()
+            .load_html("https://start.example/", initial_html);
+        let active_tab_id = app.tabs().active_tab().expect("active tab").id;
+        app.tabs
+            .update_tab_url(active_tab_id, "https://start.example/")
+            .expect("set initial url");
+        app.sync_viewport_accessibility();
+        sync_shell_from_app(&app, &mut live_shell);
+
+        let subtree = app
+            .ui()
+            .viewport_accessibility()
+            .expect("viewport accessibility subtree");
+        let async_link_id = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Link && n.name == "Async Link")
+            .expect("Async Link node")
+            .id;
+        let a11y_link_id = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Link && n.name == "A11y Link")
+            .expect("A11y Link node")
+            .id;
+        let blocked_link_id = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Link && n.name == "Blocked Link")
+            .expect("Blocked Link node")
+            .id;
+        let checkbox_id = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::CheckBox && n.name == "Accept Terms")
+            .expect("Accept Terms checkbox node")
+            .id;
+        let about_link_id = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Link && n.name == "Local Blank")
+            .expect("Local Blank link node")
+            .id;
+
+        let queue_viewport_click = |shell: &mut HeadlessUiShell, local_id: u64| {
+            let outcome = shell.handle_input_command(InputEvent::AccessibilityAction {
+                target_node_id: AccessKitBridge::VIEWPORT_NODE_ID_BASE + local_id,
+                action: AccessibilityActionKind::Click,
+            });
+            match outcome {
+                InputOutcome::Command(cmd) => {
+                    shell.push_shell_command(ShellActionCommand::Core(cmd));
+                }
+                other => panic!("expected viewport Click command, got {other:?}"),
+            }
+        };
+
+        // 1. Policy-blocked link (loopback SSRF with query credential) fails closed with redaction
+        //    and never dispatches to the background worker pool.
+        queue_viewport_click(&mut live_shell, blocked_link_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            !coordinator.has_any_in_flight(),
+            "policy-blocked link must never enqueue a background fetch"
+        );
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        let announcement = live_shell.latest_announcement().message.clone();
+        assert!(
+            announcement.contains("desktop.viewport_link"),
+            "policy block must announce viewport link error, got: {announcement}"
+        );
+        assert!(
+            !announcement.contains("rawcred99"),
+            "sensitive query credential must be redacted from status announcement"
+        );
+
+        // 2. Non-link checkbox control executes synchronously, updates accessibility, and repaints.
+        let _ = proxy.drain_recorded_frames();
+        queue_viewport_click(&mut live_shell, checkbox_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(!coordinator.has_any_in_flight());
+        assert_eq!(
+            live_shell
+                .viewport_accessibility()
+                .and_then(|s| s.nodes.get(&checkbox_id))
+                .and_then(|n| n.checked),
+            Some(true),
+            "checkbox activation must toggle aria-checked synchronously"
+        );
+        assert!(
+            !proxy.drain_recorded_frames().is_empty(),
+            "local DOM mutation must refresh the viewport frame"
+        );
+
+        // 3. PerformViewportAccessibilityAction(Click) on an HTTPS link offloads asynchronously
+        //    and cancels cleanly on StopLoading.
+        let _ = proxy.take_recorded_wakeups();
+        live_shell.push_shell_command(ShellActionCommand::Core(
+            UiCommand::PerformViewportAccessibilityAction {
+                node_id: a11y_link_id,
+                action: AccessibilityActionKind::Click,
+            },
+        ));
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(coordinator.has_in_flight(active_tab_id));
+        assert!(live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Loading)
+        );
+        fetcher.wait_until_started("https://a11y.example/click-link");
+
+        let _ = live_shell.stop_loading();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://a11y.example/click-link")
+                .expect("a11y link cancellation")
+                .is_cancelled()
+        );
+        assert!(!coordinator.has_any_in_flight());
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        gate_a11y.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(app.web_engine().current_url(), "https://start.example/");
+
+        // 4. ActivateViewportNode on an HTTPS link offloads asynchronously, cancels on
+        //    EmergencyStop, and when allowed to complete commits history, accessibility, and frame.
+        let _ = proxy.take_recorded_wakeups();
+        queue_viewport_click(&mut live_shell, async_link_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(coordinator.has_in_flight(active_tab_id));
+        assert!(live_shell.navigation_state().is_loading);
+        fetcher.wait_until_started("https://target.example/async-link");
+
+        // Cancel via UiCommand::EmergencyStop first.
+        live_shell.push_shell_command(ShellActionCommand::Core(UiCommand::EmergencyStop));
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            fetcher
+                .cancellation_for("https://target.example/async-link")
+                .expect("async link cancellation")
+                .is_cancelled()
+        );
+        assert!(!coordinator.has_any_in_flight());
+        assert!(!live_shell.navigation_state().is_loading);
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::WaitingForHuman)
+        );
+        // Take manual control to exit EmergencyStop and release gate so a fresh activation completes.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::ResolveSafetyPrompt {
+                action: SafetyPromptActionKind::TakeManualControl,
+                pre_auth: None,
+            }],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        gate_async.release();
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // Now trigger ActivateViewportNode again and let it complete cleanly.
+        let _ = proxy.drain_recorded_frames();
+        let _ = proxy.take_recorded_wakeups();
+        queue_viewport_click(&mut live_shell, async_link_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(coordinator.has_in_flight(active_tab_id));
+        wait_for_wakeup(&proxy);
+        handle_desktop_loop_event_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut boot_cb,
+            Some(&mut coordinator),
+        );
+        assert_eq!(
+            app.web_engine().current_url(),
+            "https://target.example/async-link"
+        );
+        assert_eq!(
+            app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
+            Some(TabState::Ready)
+        );
+        assert!(live_shell.navigation_state().can_go_back);
+        assert!(
+            !proxy.drain_recorded_frames().is_empty(),
+            "completed async link navigation must emit a viewport frame"
+        );
+        assert!(
+            live_shell
+                .viewport_accessibility()
+                .expect("updated subtree")
+                .nodes
+                .values()
+                .any(|n| n.name.contains("Async Destination"))
+        );
+
+        // 5. Local `about:` link executes synchronously without entering BackgroundNavigationCoordinator.
+        app.orchestrator_mut()
+            .engine_mut()
+            .load_html("https://start.example/", initial_html);
+        app.sync_viewport_accessibility();
+        sync_shell_from_app(&app, &mut live_shell);
+        let _ = proxy.drain_recorded_frames();
+        queue_viewport_click(&mut live_shell, about_link_id);
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(!coordinator.has_any_in_flight());
+        assert_eq!(app.web_engine().current_url(), "about:blank");
+        assert!(
+            !proxy.drain_recorded_frames().is_empty(),
+            "synchronous about: link navigation must refresh viewport frame"
+        );
+    }
 }

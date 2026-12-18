@@ -54,6 +54,11 @@ mod browsing;
     feature = "gui-wgpu",
     not(any(target_os = "android", target_os = "ios"))
 ))]
+mod desktop_background_nav;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 pub mod desktop_host;
 mod handoff_ui;
 mod handoff_workspace;

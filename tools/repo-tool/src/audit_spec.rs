@@ -4,8 +4,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use crate::audit::check_issue_template_sync;
 use crate::audit::{
-    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0006_REL_PATH, ValidateOptions, validate_repo_state,
+    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0006_REL_PATH, REQUIRED_ISSUE_TEMPLATE_FILES,
+    ValidateOptions, validate_repo_state,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
@@ -519,6 +522,10 @@ fn setup_temp_repo_copy(repo_root: &Path, dest: &Path) {
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/workflows/ci.yml",
     ] {
+        copy_file_with_parents(&repo_root.join(rel), &dest.join(rel));
+    }
+
+    for &rel in REQUIRED_ISSUE_TEMPLATE_FILES {
         copy_file_with_parents(&repo_root.join(rel), &dest.join(rel));
     }
 
@@ -1212,6 +1219,136 @@ pub fn run_self_test(
         }
     }
 
+    // 12. GitHub issue template governance & crate dropdown drift checks
+    let issue_repo = tmp_root.join("issue_template_drift_repo");
+    setup_temp_repo_copy(repo_root, &issue_repo);
+    let issue_manifest_path = issue_repo.join("repo-state.json");
+
+    // 12a. Missing crate option in bug_report.yml
+    let bug_report_path = issue_repo.join(".github/ISSUE_TEMPLATE/bug_report.yml");
+    if let Ok(original_bug) = fs::read_to_string(&bug_report_path) {
+        let mutated_bug = original_bug
+            .lines()
+            .filter(|l| l.trim() != "- browser-app-ffi")
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let _ = fs::write(&bug_report_path, mutated_bug);
+        let bug_errors = validate_repo_state(
+            &issue_repo,
+            &issue_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !bug_errors.iter().any(|e| {
+            e.contains("Issue template crate dropdown drift")
+                && e.contains("bug_report.yml")
+                && e.contains("browser-app-ffi")
+        }) {
+            failures.push(format!(
+                "Removing browser-app-ffi from bug_report.yml did not trigger expected crate dropdown drift error: {bug_errors:?}"
+            ));
+        }
+        let _ = fs::write(&bug_report_path, original_bug);
+    }
+
+    // 12b. Stale crate slug in feature_request.yml
+    let feature_req_path = issue_repo.join(".github/ISSUE_TEMPLATE/feature_request.yml");
+    if let Ok(original_feat) = fs::read_to_string(&feature_req_path) {
+        let mutated_feat = original_feat.replacen(
+            "- browser-app-ffi",
+            "- browser-app-ffi\n        - obsolete-stale-crate",
+            1,
+        );
+        let _ = fs::write(&feature_req_path, mutated_feat);
+        let feat_errors = validate_repo_state(
+            &issue_repo,
+            &issue_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !feat_errors.iter().any(|e| {
+            e.contains("Issue template crate dropdown drift")
+                && e.contains("feature_request.yml")
+                && e.contains("obsolete-stale-crate")
+        }) {
+            failures.push(format!(
+                "Adding stale crate slug to feature_request.yml did not trigger expected crate dropdown drift error: {feat_errors:?}"
+            ));
+        }
+        let _ = fs::write(&feature_req_path, original_feat);
+    }
+
+    // 12c. Missing required form keys in platform_compatibility.yml
+    let platform_path = issue_repo.join(".github/ISSUE_TEMPLATE/platform_compatibility.yml");
+    if let Ok(original_platform) = fs::read_to_string(&platform_path) {
+        let _ = fs::write(&platform_path, "title: \"[Compat]: \"\n");
+        let platform_errors = validate_repo_state(
+            &issue_repo,
+            &issue_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !platform_errors
+            .iter()
+            .any(|e| e.contains("platform_compatibility.yml") && e.contains("name:"))
+            || !platform_errors
+                .iter()
+                .any(|e| e.contains("platform_compatibility.yml") && e.contains("description:"))
+            || !platform_errors
+                .iter()
+                .any(|e| e.contains("platform_compatibility.yml") && e.contains("body:"))
+        {
+            failures.push(format!(
+                "Removing required form keys from platform_compatibility.yml did not trigger expected errors: {platform_errors:?}"
+            ));
+        }
+        let _ = fs::write(&platform_path, original_platform);
+    }
+
+    // 12d. Missing file (security_or_compat_regression.yml) & malformed config.yml
+    let sec_form_path = issue_repo.join(".github/ISSUE_TEMPLATE/security_or_compat_regression.yml");
+    let config_path = issue_repo.join(".github/ISSUE_TEMPLATE/config.yml");
+    let original_sec = fs::read_to_string(&sec_form_path).ok();
+    let original_cfg = fs::read_to_string(&config_path).ok();
+    let _ = fs::remove_file(&sec_form_path);
+    let _ = fs::write(&config_path, "blank_issues_enabled: maybe\n");
+    let missing_and_cfg_errors = validate_repo_state(
+        &issue_repo,
+        &issue_manifest_path,
+        ValidateOptions {
+            check_milestone_lag: false,
+            ..ValidateOptions::default()
+        },
+    );
+    if !missing_and_cfg_errors.iter().any(|e| {
+        e.contains("missing required file") && e.contains("security_or_compat_regression.yml")
+    }) {
+        failures.push(format!(
+            "Deleting security_or_compat_regression.yml did not trigger expected missing-file error: {missing_and_cfg_errors:?}"
+        ));
+    }
+    if !missing_and_cfg_errors
+        .iter()
+        .any(|e| e.contains("config.yml") && e.contains("blank_issues_enabled"))
+    {
+        failures.push(format!(
+            "Malformed config.yml did not trigger expected blank_issues_enabled error: {missing_and_cfg_errors:?}"
+        ));
+    }
+    if let Some(sec) = original_sec {
+        let _ = fs::write(&sec_form_path, sec);
+    }
+    if let Some(cfg) = original_cfg {
+        let _ = fs::write(&config_path, cfg);
+    }
+
     if !failures.is_empty() {
         eprintln!("Self-test FAILED:");
         for item in &failures {
@@ -1221,7 +1358,7 @@ pub fn run_self_test(
     }
 
     println!(
-        "Self-test PASSED (live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, deny.toml/ADR 0003 exception & ban-wrapper parity enforcement, ADR 0006 transport & default-feature enforcement, workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, milestone freshness detection, CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
+        "Self-test PASSED (live repo-state.json & CI manifest parity validation, wasmtime/wasmtime-wasi ban enforcement, deny.toml/ADR 0003 exception & ban-wrapper parity enforcement, ADR 0006 transport & default-feature enforcement, GitHub issue template & crate-dropdown parity enforcement, workspace dependency inheritance enforcement, manifest & doc crate-count drift detection, milestone freshness detection, CI parity drift detection, stale-claim detection, policy-contradiction detection, and clean-spec verification)."
     );
     0
 }
@@ -1269,5 +1406,140 @@ mod tests {
         assert!(!matches_policy_conflicting_rmcp_version(
             "Inherit `rmcp = { workspace = true, optional = true }` in `crates/agent-mcp/Cargo.toml`."
         ));
+    }
+
+    fn make_temp_issue_dir(tag: &str) -> (PathBuf, TempDirGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "repo_tool_issue_tpl_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(dir.join(".github/ISSUE_TEMPLATE"));
+        let guard = TempDirGuard(dir.clone());
+        (dir, guard)
+    }
+
+    fn write_valid_issue_templates(root: &Path, crates: &[&str]) {
+        let tpl_dir = root.join(".github/ISSUE_TEMPLATE");
+        let _ = fs::create_dir_all(&tpl_dir);
+        let _ = fs::write(
+            tpl_dir.join("config.yml"),
+            "blank_issues_enabled: false\ncontact_links:\n  - name: Support\n    url: https://example.com\n    about: Help\n",
+        );
+
+        let mut options_block = String::new();
+        for (idx, c) in crates.iter().enumerate() {
+            if idx == 1 {
+                options_block.push_str("\n        # comment inside options\n");
+                options_block.push_str(&format!("        - \"{c}\" # inline comment\n"));
+            } else if idx == 2 {
+                options_block.push_str(&format!("        - '{c}'\n"));
+            } else {
+                options_block.push_str(&format!("        - {c}\n"));
+            }
+        }
+        options_block.push_str("        - CI / Build / Tooling\n");
+        options_block.push_str("        - Multiple / Unknown\n");
+
+        let crate_form = format!(
+            "name: Bug Report\ndescription: Report a bug\nbody:\n  - type: dropdown\n    id: crate\n    attributes:\n      label: Crate\n      options:\n{options_block}    validations:\n      required: true\n"
+        );
+        let _ = fs::write(tpl_dir.join("bug_report.yml"), &crate_form);
+        let _ = fs::write(tpl_dir.join("feature_request.yml"), &crate_form);
+        let _ = fs::write(
+            tpl_dir.join("security_or_compat_regression.yml"),
+            &crate_form,
+        );
+        let _ = fs::write(
+            tpl_dir.join("platform_compatibility.yml"),
+            "name: Platform Compat\ndescription: Platform issue\nbody:\n  - type: textarea\n    id: details\n    attributes:\n      label: Details\n",
+        );
+    }
+
+    #[test]
+    fn issue_template_sync_accepts_quoted_options_blank_lines_and_fallbacks() {
+        let (root, _guard) = make_temp_issue_dir("valid");
+        let crates = ["alpha-core", "beta-engine", "gamma-app"];
+        write_valid_issue_templates(&root, &crates);
+        let crate_vec: Vec<String> = crates.iter().map(|s| (*s).to_string()).collect();
+
+        let errors = check_issue_template_sync(&root, &crate_vec);
+        assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+    }
+
+    #[test]
+    fn issue_template_sync_detects_missing_and_malformed_files() {
+        let (root, _guard) = make_temp_issue_dir("missing_malformed");
+        let crates = ["alpha-core", "beta-engine"];
+        write_valid_issue_templates(&root, &crates);
+        let crate_vec: Vec<String> = crates.iter().map(|s| (*s).to_string()).collect();
+
+        let _ = fs::remove_file(root.join(".github/ISSUE_TEMPLATE/feature_request.yml"));
+        let _ = fs::write(
+            root.join(".github/ISSUE_TEMPLATE/config.yml"),
+            "contact_links:\n",
+        );
+        let _ = fs::write(
+            root.join(".github/ISSUE_TEMPLATE/platform_compatibility.yml"),
+            "name: Only Name\n",
+        );
+
+        let errors = check_issue_template_sync(&root, &crate_vec);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("missing required file") && e.contains("feature_request.yml")),
+            "expected missing feature_request.yml error, got {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("config.yml") && e.contains("blank_issues_enabled")),
+            "expected config.yml blank_issues_enabled error, got {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("config.yml") && e.contains("contact_links")),
+            "expected config.yml contact_links error, got {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("platform_compatibility.yml") && e.contains("description:")),
+            "expected platform_compatibility.yml description error, got {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("platform_compatibility.yml") && e.contains("body:")),
+            "expected platform_compatibility.yml body error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn issue_template_sync_detects_crate_dropdown_drift() {
+        let (root, _guard) = make_temp_issue_dir("dropdown_drift");
+        let crates = ["alpha-core", "beta-engine"];
+        write_valid_issue_templates(&root, &crates);
+        let crate_vec: Vec<String> = crates.iter().map(|s| (*s).to_string()).collect();
+
+        let _ = fs::write(
+            root.join(".github/ISSUE_TEMPLATE/bug_report.yml"),
+            "name: Bug Report\ndescription: Report a bug\nbody:\n  - type: dropdown\n    id: crate\n    attributes:\n      label: Crate\n      options:\n        - alpha-core\n        - stale-crate\n        - CI / Build / Tooling\n",
+        );
+
+        let errors = check_issue_template_sync(&root, &crate_vec);
+        assert!(
+            errors.iter().any(|e| {
+                e.contains("bug_report.yml")
+                    && e.contains("beta-engine")
+                    && e.contains("stale-crate")
+            }),
+            "expected missing beta-engine and extra stale-crate error, got {errors:?}"
+        );
     }
 }

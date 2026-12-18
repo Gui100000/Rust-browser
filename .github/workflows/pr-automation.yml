@@ -9,6 +9,7 @@ on:
       - edited
       - labeled
       - ready_for_review
+      - closed
 
 permissions:
   contents: write
@@ -24,7 +25,7 @@ concurrency:
 jobs:
   label:
     name: Auto-Label PR
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -37,7 +38,7 @@ jobs:
 
   milestone:
     name: Auto-Assign Active Milestone
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -208,6 +209,7 @@ jobs:
 
   hygiene:
     name: PR Hygiene & Pure-Rust Check
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -275,6 +277,7 @@ jobs:
   auto-merge:
     name: Auto-Merge Readiness
     if: >-
+      github.event.action != 'closed' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
       (
@@ -330,12 +333,12 @@ jobs:
           esac
 
           set +e
-          output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash 2>&1)"
+          output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash --delete-branch 2>&1)"
           status=$?
           set -e
 
           if [ "$status" -eq 0 ]; then
-            echo "Auto-merge (squash) enabled for PR #$PR_NUMBER."
+            echo "Auto-merge (squash, delete-branch) enabled for PR #$PR_NUMBER."
             exit 0
           fi
 
@@ -347,3 +350,116 @@ jobs:
 
           echo "::notice::Auto-merge could not be enabled right now for PR #$PR_NUMBER (output logged above). Skipping without failing workflow."
           exit 0
+
+  cleanup-merged-branch:
+    name: Cleanup Merged PR Branch
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete merged same-repo PR head branch safely
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.info("No pull_request payload present; skipping branch cleanup.");
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const repoFullName = `${owner}/${repo}`;
+            const branch = String(pr.head?.ref || "").trim();
+            const baseBranch = String(pr.base?.ref || "").trim();
+            const headRepoFullName = String(pr.head?.repo?.full_name || "");
+
+            if (!pr.merged) {
+              core.info(`PR #${pr.number} was closed without merging; skipping branch cleanup.`);
+              return;
+            }
+
+            if (headRepoFullName !== repoFullName) {
+              core.info(`PR #${pr.number} head repository (${headRepoFullName || "unknown"}) is external; skipping branch cleanup.`);
+              return;
+            }
+
+            if (!branch) {
+              core.info(`PR #${pr.number} has no head branch ref; skipping branch cleanup.`);
+              return;
+            }
+
+            const isPreservedBranch = (name) =>
+              name === "main" ||
+              name === baseBranch ||
+              name === "gh-pages" ||
+              name === "stitch/pr-assets" ||
+              name.startsWith("release/") ||
+              name.startsWith("refs/tags/");
+
+            if (isPreservedBranch(branch)) {
+              core.info(`Skipping preserved branch '${branch}' for merged PR #${pr.number}.`);
+              return;
+            }
+
+            let branchInfo;
+            try {
+              const resp = await github.rest.repos.getBranch({ owner, repo, branch });
+              branchInfo = resp.data;
+            } catch (err) {
+              if (err.status === 404) {
+                core.info(`Branch '${branch}' for merged PR #${pr.number} is already deleted (404); nothing to do.`);
+                return;
+              }
+              throw err;
+            }
+
+            if (branchInfo.protected) {
+              core.info(`Skipping protected branch '${branch}' for merged PR #${pr.number}.`);
+              return;
+            }
+
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+            const blockingPr = openPrs.find(
+              (openPr) =>
+                openPr.base?.ref === branch ||
+                (openPr.head?.ref === branch && openPr.head?.repo?.full_name === repoFullName)
+            );
+            if (blockingPr) {
+              core.info(
+                `Skipping branch '${branch}' because open PR #${blockingPr.number} still references it.`
+              );
+              return;
+            }
+
+            try {
+              await github.rest.git.deleteRef({
+                owner,
+                repo,
+                ref: `heads/${branch}`,
+              });
+              core.info(`Deleted merged branch '${branch}' for PR #${pr.number}.`);
+            } catch (err) {
+              const msg = String(err.message || "");
+              if (
+                err.status === 404 ||
+                (err.status === 422 && /reference does not exist|not found/i.test(msg))
+              ) {
+                core.info(
+                  `Branch '${branch}' for merged PR #${pr.number} was already removed (${err.status}: ${msg}); treating as idempotent success.`
+                );
+                return;
+              }
+              throw err;
+            }

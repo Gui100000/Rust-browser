@@ -105,6 +105,7 @@ impl HeadlessUiShell {
             handoff_switch,
             handoff_workspace,
             settings,
+            adblock_available: false,
             system_prefers_dark: None,
             emergency_stop_triggered: false,
             announcement_sequence: 1,
@@ -144,6 +145,19 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn is_accessibility_attached(&self) -> bool {
         self.accessibility_attached
+    }
+
+    /// Returns `true` when this binary was compiled with the optional `adblock` content-blocking
+    /// engine available.
+    #[must_use]
+    pub const fn adblock_available(&self) -> bool {
+        self.adblock_available
+    }
+
+    /// Sets whether the optional `adblock` content-blocking engine is compiled into the active
+    /// host binary.
+    pub fn set_adblock_available(&mut self, available: bool) {
+        self.adblock_available = available;
     }
 
     /// Returns the most recent host operating system dark-mode hint (`Some(true)` for dark,

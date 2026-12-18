@@ -5,6 +5,8 @@ use browser_core::{
     AccessibilityConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState,
     TabManager, TabState, ThemePreference, TrustLevel, ViewportSize,
 };
+#[cfg(not(feature = "adblock"))]
+use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord};
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
     InputOutcome, PreAuthDecisionCommand, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
@@ -71,6 +73,21 @@ impl BrowserApp {
         self.orchestrator
             .engine_mut()
             .set_adblock_enabled(self.config.privacy.adblock_enabled);
+        #[cfg(not(feature = "adblock"))]
+        {
+            self.ui.set_adblock_available(false);
+            if self.config.privacy.adblock_enabled {
+                self.orchestrator.audit_sink().record(AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::Navigation,
+                    AuditOutcome::Denied {
+                        reason: "Ad & Tracker Blocker is unavailable in this build because the optional adblock engine is not included.".to_owned(),
+                    },
+                    "Ad & Tracker Blocker was requested in settings, but this build omits the optional adblock engine",
+                ));
+            }
+        }
         self.ui.update_settings(settings);
         self.orchestrator
             .set_device_form_factor(self.ui.layout().form_factor);

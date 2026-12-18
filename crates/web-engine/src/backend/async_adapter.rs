@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockE
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use crate::adblock::{BlockDecision, ContentBlocker};
+use crate::adblock::ContentBlocker;
 use crate::diagnostics::CompatibilityDiagnostic;
 use crate::dom::{PreferredColorScheme, PreferredContrast, PreferredReducedMotion};
 use crate::layout::LayoutViewport;
@@ -279,19 +279,6 @@ impl HttpFetcher for SharedHttpFetcher {
         cancellation: &FetchCancellation,
     ) -> Result<HttpResponse, HttpFetchError> {
         self.0.fetch_cancellable(request, cancellation)
-    }
-}
-
-struct SharedContentBlocker(Arc<dyn ContentBlocker>);
-
-impl ContentBlocker for SharedContentBlocker {
-    fn check_request(
-        &self,
-        request_url: &str,
-        source_url: &str,
-        request_type: &str,
-    ) -> BlockDecision {
-        self.0.check_request(request_url, source_url, request_type)
     }
 }
 
@@ -975,8 +962,14 @@ impl WebEngineFactory for AsyncPureRustWebEngineFactory {
             engine = engine.with_http_fetcher(Box::new(SharedHttpFetcher(Arc::clone(fetcher))));
         }
         if let Some(ref blocker) = self.content_blocker {
-            engine =
-                engine.with_content_blocker(Box::new(SharedContentBlocker(Arc::clone(blocker))));
+            engine = engine.with_content_blocker(Box::new(Arc::clone(blocker)));
+        } else {
+            #[cfg(feature = "adblock")]
+            {
+                engine = engine.with_content_blocker(Box::new(
+                    crate::adblock::AdblockContentBlocker::shared_baseline(),
+                ));
+            }
         }
         engine.set_viewport_metrics(
             self.viewport.width,

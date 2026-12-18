@@ -271,3 +271,22 @@ fn async_pure_rust_factory_forwards_full_config_and_renders_viewport_without_som
     assert_eq!(frame.som_marker_count, 0);
     assert!(frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 }
+
+#[cfg(feature = "adblock")]
+#[test]
+fn async_pure_rust_factory_wires_shared_baseline_adblocker_by_default() {
+    let factory = AsyncPureRustWebEngineFactory::new();
+    let engine = factory.create_engine(42);
+
+    let blocked = block_on(engine.navigate("https://ads.doubleclick.net/pagead/js/adsbygoogle.js"));
+    assert!(
+        matches!(blocked, Err(EngineError::NavigationFailed { .. })),
+        "AsyncPureRustWebEngineFactory must block baseline ad domains when adblock feature is enabled"
+    );
+
+    let malformed = block_on(engine.navigate("://malformed-url"));
+    assert!(
+        matches!(malformed, Err(EngineError::NavigationFailed { .. })),
+        "malformed URLs must fail closed"
+    );
+}

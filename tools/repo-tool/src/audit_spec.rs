@@ -1166,8 +1166,28 @@ pub fn run_self_test(
         }
 
         // 11c. Non-optional runtime/transport crate in crates/agent-mcp/Cargo.toml
+        // Remove any existing optional `tokio` entry in `[dependencies]` before injecting
+        // `tokio.workspace = true` so a later `optional = true` line cannot overwrite it.
         let normalized_agent_mcp = original_agent_mcp.replace("\r\n", "\n");
-        let mutated_dep = normalized_agent_mcp.replacen(
+        let mut in_dependencies = false;
+        let mut stripped_lines = Vec::new();
+        for line in normalized_agent_mcp.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_dependencies = trimmed == "[dependencies]";
+            }
+            if in_dependencies
+                && (trimmed.starts_with("tokio ")
+                    || trimmed.starts_with("tokio=")
+                    || trimmed.starts_with("tokio."))
+            {
+                continue;
+            }
+            stripped_lines.push(line);
+        }
+        let mut stripped_agent_mcp = stripped_lines.join("\n");
+        stripped_agent_mcp.push('\n');
+        let mutated_dep = stripped_agent_mcp.replacen(
             "[dependencies]\n",
             "[dependencies]\ntokio.workspace = true\n",
             1,

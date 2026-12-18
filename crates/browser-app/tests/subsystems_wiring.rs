@@ -776,3 +776,131 @@ fn site_description_translation_conversion_and_granular_capture_wiring() {
         .expect("extract frames via BidirectionalFormatConverter");
     assert!(!frames.is_empty());
 }
+
+#[test]
+fn browser_app_http_fetcher_forwards_midflight_cancellation_through_engine() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use web_engine::net::FetchCancellation;
+    use web_engine::{
+        EngineNavigationPolicy, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
+        HttpResponseMetadata, PureRustWebEngine,
+    };
+
+    struct CancellableProbeFetcher {
+        cancellable_calls: AtomicUsize,
+        wait_for_cancel: bool,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl HttpFetcher for CancellableProbeFetcher {
+        fn fetch(&self, _request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            panic!("BrowserApp must forward fetch_cancellable without falling back to fetch");
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            self.cancellable_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered_tx.lock().expect("lock entered_tx").take() {
+                let _ = tx.send(());
+            }
+            if self.wait_for_cancel {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancellation.is_cancelled() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if cancellation.is_cancelled() {
+                    return Err(HttpFetchError::Cancelled {
+                        redacted_url: request.url.clone(),
+                    });
+                }
+            }
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    request.url.clone(),
+                    200,
+                    BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    )]),
+                ),
+                body: b"<html><head><title>Cancellable</title></head><body>OK</body></html>"
+                    .to_vec(),
+            })
+        }
+    }
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1280, 720, 1.0),
+    );
+
+    // 1. Verify BrowserApp's attached Arc<dyn HttpFetcher> forwards fetch_cancellable directly
+    //    into PureRustWebEngine (no private ArcHttpFetcher dropping fetch_cancellable).
+    let immediate_probe = Arc::new(CancellableProbeFetcher {
+        cancellable_calls: AtomicUsize::new(0),
+        wait_for_cancel: false,
+        entered_tx: Mutex::new(None),
+    });
+    let immediate_dyn: Arc<dyn HttpFetcher> = immediate_probe.clone();
+    app.with_http_fetcher(immediate_dyn);
+
+    let meta = app
+        .orchestrator_mut()
+        .engine_mut()
+        .fetch_and_load_url("https://example.com/cancellable-probe")
+        .expect("fetch_and_load_url must invoke fetch_cancellable on boxed Arc<dyn HttpFetcher>");
+    assert_eq!(
+        meta.response.final_url,
+        "https://example.com/cancellable-probe"
+    );
+    assert!(
+        immediate_probe.cancellable_calls.load(Ordering::SeqCst) >= 1,
+        "expected fetch_cancellable to be called on attached Arc<dyn HttpFetcher>"
+    );
+
+    // 2. Verify mid-flight FetchCancellation propagates through app.http_fetcher() and
+    //    PureRustWebEngine::fetch_remote_document_cancellable.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let blocking_probe: Arc<dyn HttpFetcher> = Arc::new(CancellableProbeFetcher {
+        cancellable_calls: AtomicUsize::new(0),
+        wait_for_cancel: true,
+        entered_tx: Mutex::new(Some(entered_tx)),
+    });
+    app.with_http_fetcher(blocking_probe);
+
+    let attached = app
+        .http_fetcher()
+        .expect("BrowserApp should expose attached Arc<dyn HttpFetcher>");
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mid-flight fetch_cancellable entered");
+        cancel_trigger.cancel();
+    });
+
+    let err = PureRustWebEngine::fetch_remote_document_cancellable(
+        attached.as_ref(),
+        &EngineNavigationPolicy::default(),
+        "https://example.com/midflight-cancel",
+        &cancel,
+    )
+    .expect_err("mid-flight cancel through BrowserApp Arc<dyn HttpFetcher> must abort");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancelled error, got {err}"
+    );
+    canceller.join().expect("canceller thread");
+}

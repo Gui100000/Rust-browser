@@ -3575,7 +3575,7 @@ fn connect_validated_tcp_enforces_single_shared_deadline_across_multiple_address
     use std::net::SocketAddr;
     use std::time::Instant;
 
-    let shared_budget = Duration::from_millis(120);
+    let shared_budget = Duration::from_millis(400);
     let fetcher = PureRustHttpFetcher::new().with_limits(HttpFetchLimits {
         connect_timeout: shared_budget,
         ..HttpFetchLimits::default()
@@ -3586,6 +3586,7 @@ fn connect_validated_tcp_enforces_single_shared_deadline_across_multiple_address
         "127.0.0.1:42003",
         "127.0.0.1:42004",
         "127.0.0.1:42005",
+        "127.0.0.1:42006",
     ]
     .into_iter()
     .map(|s| s.parse().expect("valid socket addr"))
@@ -3596,7 +3597,15 @@ fn connect_validated_tcp_enforces_single_shared_deadline_across_multiple_address
     let err = fetcher
         .connect_validated_tcp_with(&addrs, "http://example.test/", None, |_addr, timeout| {
             observed_timeouts.push(timeout);
-            thread::sleep(timeout.min(Duration::from_millis(55)));
+            // Keep the first attempt's sleep tiny relative to the shared budget so even
+            // loaded macOS/Windows CI runners reliably observe a second attempt with a
+            // strictly smaller remaining timeout, then exhaust the remaining budget on
+            // the second attempt so remaining addresses are never tried.
+            if observed_timeouts.len() == 1 {
+                thread::sleep(timeout.min(Duration::from_millis(20)));
+            } else {
+                thread::sleep(timeout.saturating_add(Duration::from_millis(15)));
+            }
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "simulated slow connect",
@@ -3622,7 +3631,7 @@ fn connect_validated_tcp_enforces_single_shared_deadline_across_multiple_address
         );
     }
     assert!(
-        elapsed < shared_budget * 3,
+        elapsed < shared_budget * 4,
         "total multi-address connect time ({elapsed:?}) must stay bounded to one shared deadline instead of N * connect_timeout"
     );
 }

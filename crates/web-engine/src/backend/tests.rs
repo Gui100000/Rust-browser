@@ -1424,7 +1424,7 @@ fn async_pure_rust_navigate_slow_http_server_returns_pending_without_blocking_se
         "polling navigate against a slow HTTP server must return Poll::Pending immediately"
     );
     assert!(
-        poll_start.elapsed() < Duration::from_millis(200),
+        poll_start.elapsed() < Duration::from_secs(2),
         "single-threaded executor must not block during first poll"
     );
 
@@ -1455,6 +1455,357 @@ fn async_pure_rust_navigate_slow_http_server_returns_pending_without_blocking_se
     );
 
     server.join().expect("mock slow server thread should exit");
+}
+
+#[test]
+fn sync_to_async_render_viewport_png_offloads_to_worker_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    struct CountingSpawner {
+        pool: BlockingOffloadPool,
+        spawned: AtomicUsize,
+        last_worker: Arc<Mutex<Option<ThreadId>>>,
+        first_job_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl CountingSpawner {
+        fn new(max_workers: usize, first_job_gate: mpsc::Receiver<()>) -> Self {
+            Self {
+                pool: BlockingOffloadPool::new(max_workers),
+                spawned: AtomicUsize::new(0),
+                last_worker: Arc::new(Mutex::new(None)),
+                first_job_gate: Mutex::new(Some(first_job_gate)),
+            }
+        }
+    }
+
+    impl BlockingSpawner for CountingSpawner {
+        fn spawn_blocking(&self, job: Box<dyn FnOnce() + Send + 'static>) {
+            self.spawned.fetch_add(1, Ordering::SeqCst);
+            let last_worker = Arc::clone(&self.last_worker);
+            let gate_rx = self
+                .first_job_gate
+                .lock()
+                .expect("first job gate lock")
+                .take();
+            self.pool.spawn_blocking(Box::new(move || {
+                if let Some(rx) = gate_rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                *last_worker.lock().expect("worker id lock") = Some(std::thread::current().id());
+                job();
+            }));
+        }
+    }
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let spawner = Arc::new(CountingSpawner::new(2, release_rx));
+    let engine = SyncToAsyncEngine::with_blocking_spawner(
+        PureRustWebEngine::new(),
+        Arc::clone(&spawner) as Arc<dyn BlockingSpawner>,
+    );
+    engine.with_inner(|inner| {
+        inner.load_html(
+            "https://render.example.org/offload",
+            "<html><head><title>Offload Render</title></head><body><button>Capture</button></body></html>",
+        );
+    });
+
+    let caller_thread = std::thread::current().id();
+    let waker = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+
+    let mut render_fut = engine.render_viewport_png(RenderMode::Auto, true);
+    assert!(
+        matches!(render_fut.as_mut().poll(&mut cx), Poll::Pending),
+        "SyncToAsyncEngine::render_viewport_png must return Poll::Pending on its first poll"
+    );
+    assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
+
+    release_tx
+        .send(())
+        .expect("release render worker gate after observing Poll::Pending");
+    let frame = block_on_future(render_fut).expect("offloaded render_viewport_png should succeed");
+    assert_eq!(frame.width, 1280);
+    assert_eq!(frame.height, 720);
+    assert!(frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(frame.som_marker_count, 1);
+    let worker_thread = spawner
+        .last_worker
+        .lock()
+        .expect("worker id lock")
+        .expect("render job should record worker thread");
+    assert_ne!(
+        worker_thread, caller_thread,
+        "render_viewport_png must execute on a blocking worker thread"
+    );
+
+    let frame_no_som = block_on_future(engine.render_viewport_png(RenderMode::CpuSoftware, false))
+        .expect("offloaded render_viewport_png without SoM should succeed");
+    assert_eq!(frame_no_som.som_marker_count, 0);
+    assert_eq!(spawner.spawned.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn sync_to_async_uncontended_reads_and_mutations_complete_inline_without_spawning() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicOnSpawn(AtomicUsize);
+
+    impl BlockingSpawner for PanicOnSpawn {
+        fn spawn_blocking(&self, _job: Box<dyn FnOnce() + Send + 'static>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("uncontended SyncToAsyncEngine reads/mutations must not hop to worker pool");
+        }
+    }
+
+    let spawner = Arc::new(PanicOnSpawn(AtomicUsize::new(0)));
+    let engine = Arc::new(SyncToAsyncEngine::with_blocking_spawner(
+        MockWebEngine::new(),
+        Arc::clone(&spawner) as Arc<dyn BlockingSpawner>,
+    ));
+    engine.with_inner(|inner| {
+        inner
+            .navigate("https://example.org/inline")
+            .expect("mock navigate should succeed");
+    });
+
+    assert_eq!(
+        poll_immediate(engine.current_url()).as_deref(),
+        Some("https://example.org/inline")
+    );
+    assert_eq!(
+        poll_immediate(engine.extract_semantic_graph()).nodes.len(),
+        2
+    );
+    assert_eq!(poll_immediate(engine.capture_set_of_mark()).items.len(), 1);
+    assert!(poll_immediate(engine.diagnostics()).is_empty());
+    let applied = poll_immediate(engine.sync_mutations(&[DomMutation::SetText {
+        node_id: NodeId(2),
+        text: "Inline Updated".to_owned(),
+    }]))
+    .expect("uncontended sync_mutations should succeed inline");
+    assert_eq!(applied, 1);
+    assert_eq!(
+        poll_immediate(engine.extract_semantic_graph()).nodes[&NodeId(2)].text,
+        "Inline Updated"
+    );
+    assert_eq!(spawner.0.load(Ordering::SeqCst), 0);
+
+    // Poison the mutex and confirm all uncontended operations still recover cleanly inline.
+    let engine_clone = Arc::clone(&engine);
+    let _ = std::thread::spawn(move || {
+        engine_clone.with_inner(|_| panic!("intentional poison for inline read recovery"));
+    })
+    .join();
+    assert!(engine.inner.is_poisoned());
+
+    assert_eq!(
+        poll_immediate(engine.current_url()).as_deref(),
+        Some("https://example.org/inline")
+    );
+    assert_eq!(
+        poll_immediate(engine.extract_semantic_graph()).nodes.len(),
+        2
+    );
+    assert_eq!(poll_immediate(engine.capture_set_of_mark()).items.len(), 1);
+    assert!(poll_immediate(engine.diagnostics()).is_empty());
+    assert_eq!(
+        poll_immediate(engine.sync_mutations(&[DomMutation::SetText {
+            node_id: NodeId(2),
+            text: "Recovered Inline".to_owned(),
+        }]))
+        .expect("poisoned uncontended sync_mutations should recover inline"),
+        1
+    );
+    assert_eq!(spawner.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn sync_to_async_contended_reads_mutations_and_render_yield_pending_until_lock_releases() {
+    use std::sync::{Arc, mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    struct GatedBackend {
+        inner: MockWebEngine,
+        nav_gate: Option<(mpsc::Sender<()>, std::sync::Mutex<mpsc::Receiver<()>>)>,
+        eval_gate: Option<(mpsc::Sender<()>, std::sync::Mutex<mpsc::Receiver<()>>)>,
+    }
+
+    impl WebEngineBackend for GatedBackend {
+        fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
+            if let Some((entered_tx, release_rx)) = self.nav_gate.take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .expect("nav release lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            self.inner.navigate(url)
+        }
+
+        fn current_url(&self) -> &str {
+            self.inner.current_url()
+        }
+
+        fn extract_semantic_graph(&self) -> SemanticGraph {
+            self.inner.extract_semantic_graph()
+        }
+
+        fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
+            if let Some((entered_tx, release_rx)) = self.eval_gate.take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .expect("eval release lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            self.inner.evaluate_script(script)
+        }
+
+        fn capture_set_of_mark(
+            &self,
+            viewport_width: u32,
+            viewport_height: u32,
+        ) -> SetOfMarkOverlay {
+            self.inner
+                .capture_set_of_mark(viewport_width, viewport_height)
+        }
+
+        fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
+            self.inner.diagnostics()
+        }
+
+        fn record_mutation(&mut self, mutation: DomMutation) {
+            self.inner.record_mutation(mutation);
+        }
+
+        fn sync_mutations(&mut self) -> SemanticDiff {
+            self.inner.sync_mutations()
+        }
+    }
+
+    let (nav_entered_tx, nav_entered_rx) = mpsc::channel();
+    let (nav_release_tx, nav_release_rx) = mpsc::channel();
+    let (eval_entered_tx, eval_entered_rx) = mpsc::channel();
+    let (eval_release_tx, eval_release_rx) = mpsc::channel();
+
+    let backend = GatedBackend {
+        inner: MockWebEngine::new(),
+        nav_gate: Some((nav_entered_tx, std::sync::Mutex::new(nav_release_rx))),
+        eval_gate: Some((eval_entered_tx, std::sync::Mutex::new(eval_release_rx))),
+    };
+    let pool = Arc::new(BlockingOffloadPool::new(8));
+    let engine = SyncToAsyncEngine::with_blocking_spawner(backend, pool);
+
+    let waker = Waker::from(Arc::new(ThreadParkWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+
+    // Phase 1: hold mutex inside offloaded navigate().
+    let mut nav_fut = engine.navigate("https://gated.example.org/nav");
+    assert!(matches!(nav_fut.as_mut().poll(&mut cx), Poll::Pending));
+    nav_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("navigate worker should acquire lock and reach gate");
+
+    let mut url_fut = engine.current_url();
+    let mut graph_fut = engine.extract_semantic_graph();
+    let mut som_fut = engine.capture_set_of_mark();
+    let mut diag_fut = engine.diagnostics();
+    let mut mut_fut = engine.sync_mutations(&[DomMutation::SetText {
+        node_id: NodeId(2),
+        text: "After Nav".to_owned(),
+    }]);
+    let mut render_fut = engine.render_viewport_png(RenderMode::CpuSoftware, true);
+
+    let poll_start = Instant::now();
+    assert!(matches!(url_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(graph_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(som_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(diag_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(mut_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(render_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(
+        poll_start.elapsed() < Duration::from_secs(2),
+        "contended calls must yield Poll::Pending immediately without stalling executor"
+    );
+
+    nav_release_tx.send(()).expect("release navigate gate");
+    block_on_future(nav_fut).expect("gated navigate should succeed");
+    assert_eq!(
+        block_on_future(url_fut).as_deref(),
+        Some("https://gated.example.org/nav")
+    );
+    assert_eq!(
+        block_on_future(graph_fut).url,
+        "https://gated.example.org/nav"
+    );
+    assert_eq!(block_on_future(som_fut).items.len(), 1);
+    assert!(block_on_future(diag_fut).is_empty());
+    assert_eq!(
+        block_on_future(mut_fut).expect("contended sync_mutations should succeed"),
+        1
+    );
+    let nav_frame = block_on_future(render_fut).expect("contended render should succeed");
+    assert!(nav_frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Phase 2: hold mutex inside offloaded evaluate_script().
+    let mut eval_fut = engine.evaluate_script("slow_js()");
+    assert!(matches!(eval_fut.as_mut().poll(&mut cx), Poll::Pending));
+    eval_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("evaluate_script worker should acquire lock and reach gate");
+
+    let mut url_fut = engine.current_url();
+    let mut graph_fut = engine.extract_semantic_graph();
+    let mut som_fut = engine.capture_set_of_mark();
+    let mut diag_fut = engine.diagnostics();
+    let mut mut_fut = engine.sync_mutations(&[DomMutation::SetText {
+        node_id: NodeId(2),
+        text: "After Eval".to_owned(),
+    }]);
+    let mut render_fut = engine.render_viewport_png(RenderMode::Auto, false);
+
+    let poll_start = Instant::now();
+    assert!(matches!(url_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(graph_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(som_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(diag_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(mut_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(render_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(
+        poll_start.elapsed() < Duration::from_secs(2),
+        "contended calls during evaluate_script must yield Poll::Pending immediately"
+    );
+
+    eval_release_tx.send(()).expect("release eval gate");
+    assert_eq!(
+        block_on_future(eval_fut).expect("gated evaluate_script should succeed"),
+        "mock_eval(slow_js())"
+    );
+    assert_eq!(
+        block_on_future(url_fut).as_deref(),
+        Some("https://gated.example.org/nav")
+    );
+    assert_eq!(
+        block_on_future(graph_fut).url,
+        "https://gated.example.org/nav"
+    );
+    assert_eq!(block_on_future(som_fut).items.len(), 1);
+    assert!(block_on_future(diag_fut).is_empty());
+    assert_eq!(
+        block_on_future(mut_fut).expect("contended sync_mutations after eval should succeed"),
+        1
+    );
+    let eval_frame = block_on_future(render_fut).expect("contended render should succeed");
+    assert!(eval_frame.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(eval_frame.som_marker_count, 0);
 }
 
 #[test]

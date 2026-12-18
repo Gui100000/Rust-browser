@@ -172,7 +172,7 @@ fn sixteen_concurrent_pure_rust_tabs_isolate_dom_graphs_and_js_realms() {
                     Some(url.as_str())
                 );
 
-                let frame = poll_noop(engine.render_viewport_png(RenderMode::GpuVello, true))
+                let frame = block_on(engine.render_viewport_png(RenderMode::GpuVello, true))
                     .expect("render_viewport_png should fall back cleanly to CPU software");
                 assert_eq!(frame.width, 800);
                 assert_eq!(frame.height, 600);
@@ -264,7 +264,7 @@ fn async_pure_rust_factory_forwards_full_config_and_renders_viewport_without_som
     assert_eq!(graph.title, "Factory Parity");
 
     // Verify render_viewport_png preserves non-default viewport dimensions when include_som is false.
-    let frame = poll_noop(engine.render_viewport_png(RenderMode::CpuSoftware, false))
+    let frame = block_on(engine.render_viewport_png(RenderMode::CpuSoftware, false))
         .expect("render_viewport_png without SoM should succeed");
     assert_eq!(frame.width, 640);
     assert_eq!(frame.height, 480);

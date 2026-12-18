@@ -2433,15 +2433,6 @@ const APPROVED_THIRD_PARTY_ACTIONS: &[&str] = &[
     "Swatinem/rust-cache",
 ];
 
-const READ_ONLY_TOP_LEVEL_PERMISSION_WORKFLOWS: &[&str] = &[
-    "ci.yml",
-    "release.yml",
-    "pr-automation.yml",
-    "prerelease-windows-android.yml",
-    "security-watch.yml",
-    "build-artifacts.yml",
-];
-
 const NO_CACHE_RELEASE_WORKFLOWS: &[&str] = &["release.yml", "prerelease-windows-android.yml"];
 
 const MIN_ACTION_MAJOR_VERSIONS: &[(&str, u32, &str)] = &[
@@ -3156,6 +3147,16 @@ fn run_workflow_policy_self_test() -> Result<(), String> {
         return Err("failed to catch simulated top-level `contents: write` in release.yml".into());
     }
 
+    let mut top_level_write_all_errors = Vec::new();
+    check_workflow_top_level_read_only_permissions(
+        ".github/workflows/codeql.yml",
+        "name: CodeQL\npermissions: write-all\njobs:\n  analyze:\n    timeout-minutes: 30\n",
+        &mut top_level_write_all_errors,
+    );
+    if top_level_write_all_errors.is_empty() {
+        return Err("failed to catch simulated top-level `permissions: write-all`".into());
+    }
+
     let mut build_job_write_errors = Vec::new();
     check_release_publish_only_contents_write(
         ".github/workflows/release.yml",
@@ -3251,10 +3252,8 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
         }
 
         check_workflow_job_timeouts(&rel_path, &text, &mut errors);
+        check_workflow_top_level_read_only_permissions(&rel_path, &text, &mut errors);
 
-        if READ_ONLY_TOP_LEVEL_PERMISSION_WORKFLOWS.contains(&wf_name.as_str()) {
-            check_workflow_top_level_read_only_permissions(&rel_path, &text, &mut errors);
-        }
         if wf_name == "release.yml" {
             check_release_publish_only_contents_write(&rel_path, &text, &mut errors);
         }
@@ -3706,7 +3705,7 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         );
         let _ = fs::write(
             root.join(".github/workflows/codeql.yml"),
-            "name: CodeQL\njobs:\n  analyze:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
+            "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
         );
 
         let guard = TempDirCleanup(root.clone());
@@ -3841,7 +3840,7 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         let (root, _guard) = make_synthetic_workflow_repo("reusable_caller");
         let _ = fs::write(
             root.join(".github/workflows/orchestrator.yml"),
-            "name: Orchestrator\njobs:\n  detect:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n  call-ci:\n    needs: detect\n    uses: ./.github/workflows/ci.yml\n",
+            "name: Orchestrator\npermissions:\n  contents: read\njobs:\n  detect:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n  call-ci:\n    needs: detect\n    uses: ./.github/workflows/ci.yml\n",
         );
         let report = audit_workflows(&root);
         assert!(
@@ -3879,6 +3878,70 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
                 .any(|e| e.contains(".github/workflows/pr-automation.yml")
                     && e.contains("contents: write")),
             "expected top-level write permission error for pr-automation.yml, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_rejects_top_level_write_all_and_write_grants_in_any_workflow() {
+        let (root, _guard) = make_synthetic_workflow_repo("all_workflows_top_level_perms");
+        let _ = fs::write(
+            root.join(".github/workflows/codeql.yml"),
+            "name: CodeQL\npermissions:\n  contents: read\n  security-events: write\njobs:\n  analyze:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
+        );
+        let _ = fs::write(
+            root.join(".github/workflows/pr-recovery.yml"),
+            "name: PR Recovery\npermissions: write-all\njobs:\n  recover:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let _ = fs::write(
+            root.join(".github/workflows/custom.yml"),
+            "name: Custom\njobs:\n  run:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/codeql.yml")
+                    && e.contains("security-events: write")),
+            "expected top-level security-events: write error for codeql.yml, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/pr-recovery.yml")
+                    && e.contains("permissions: write-all")),
+            "expected top-level write-all error for pr-recovery.yml, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/workflows/custom.yml")
+                    && e.contains("missing explicit top-level `permissions:`")),
+            "expected missing top-level permissions error for custom.yml, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn workflow_hygiene_allows_read_only_top_level_shorthands_with_job_writes() {
+        let (root, _guard) = make_synthetic_workflow_repo("readonly_top_level_shorthands");
+        let _ = fs::write(
+            root.join(".github/workflows/empty-root.yml"),
+            "name: Empty Root\npermissions: {}\njobs:\n  cancel:\n    timeout-minutes: 10\n    permissions:\n      actions: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let _ = fs::write(
+            root.join(".github/workflows/read-all-root.yml"),
+            "name: Read All Root\npermissions: read-all\njobs:\n  triage:\n    timeout-minutes: 10\n    permissions:\n      issues: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report.errors.is_empty(),
+            "expected read-only top-level permissions shorthands to pass, got: {:?}",
             report.errors
         );
     }

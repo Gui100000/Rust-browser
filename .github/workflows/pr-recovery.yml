@@ -23,8 +23,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.pr_number }}
@@ -35,6 +34,9 @@ jobs:
     name: Execute PR Recovery Action
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Check whether label already exists
         id: check-label

@@ -19,7 +19,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (${{ matrix.group }})` | 2-group cross-compilation matrix (`aarch64-apple-ios` to preserve the required `Mobile & ARM64 Cross-Check (aarch64-apple-ios)` ruleset check, plus `android-and-other-targets` for the remaining 7 Android, iOS, ARM64 Linux/Windows, and macOS targets) checking `browser-app` and `browser-app-ffi` |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
-| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
+| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
 | `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
 | `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 10 upstream CI jobs report `success` |
 
@@ -34,7 +34,7 @@ Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labe
 - **Cleanup Merged PR Branch (`cleanup-merged-branch`):** Runs on `closed` when `merged == true` for same-repo PRs (`timeout-minutes: 10`, `contents: write`, `pull-requests: read`, SHA-pinned `actions/github-script@v9`). Skips `main`, the base branch, protected branches, `release/*`, `gh-pages`, `stitch/pr-assets`, and branches referenced by open PRs. Deletes `heads/<branch>` idempotently (`404`/`422` missing-ref treated as success).
 
 ### 3. `pr-recovery.yml` — On-Demand PR Recovery
-Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dispatch`).
+Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dispatch`) with top-level `contents: read` and job-level `contents: write` + `pull-requests: write` scoped to `recover`.
 
 | Input | Description |
 | --- | --- |
@@ -76,7 +76,7 @@ Triggers on `push` to `main` and manual `workflow_dispatch`. Uses `actions/check
 
 - Runs `cargo test --manifest-path tools/repo-tool/Cargo.toml` and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test` to verify the Pure-Rust audit tool's own ban-list, drift, and spec-scanning checks.
 - Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history` to verify `repo-state.json` matches `Cargo.toml` workspace crates (9 crates including `browser-app-ffi`), `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` and `AGENTS.md` match the live crate count, and `repo-state.json` milestone commit metadata does not lag `main` by more than 3 commits.
-- Verifies workflow hygiene across `.github/workflows/*.yml`, rejecting hardcoded `toolchain:` inputs, direct `dtolnay/rust-toolchain@*` / `@stable` tags (requiring `./.github/actions/setup-rust`), and deprecated Node 20 action majors.
+- Verifies workflow hygiene across all `.github/workflows/*.yml` via `audit-workflows`, rejecting hardcoded `toolchain:` inputs, direct `dtolnay/rust-toolchain@*` / `@stable` tags (requiring `./.github/actions/setup-rust`), deprecated Node 20 action majors, and non-read-only top-level `permissions:` (requiring explicit read-only root `permissions:` such as `contents: read`, rejecting missing `permissions:`, `write-all`, or any top-level `: write` grant so write scopes stay job-local).
 - Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
 
 ### 7. `repo-metadata-sync.yml` — Automated Repository Metadata & Social Preview Sync
@@ -97,7 +97,7 @@ Triggers on `push` to `main` when `.github/prerelease-manifest.json` or `.github
 - **Android ARM64 pipeline (`build-android-ffi` -> `build-android-apk` -> `publish-android`):** Cross-compiles `libbrowser_app_ffi.so` for `aarch64-linux-android` (`--no-default-features --features net,vector-render,layout`) with C99 header validation, passes `-PrustBrowserVersionCode` / `-PrustBrowserVersionName` to Gradle, optionally signs `app-release.apk` with v2/v3 signatures when `ANDROID_KEYSTORE_BASE64`/`ANDROID_KEYSTORE_PASSWORD`/`ANDROID_KEY_ALIAS`/`ANDROID_KEY_PASSWORD` secrets are configured (falling back gracefully to unsigned release + debug APK when absent), verifies `unzip -l`, `aapt2 dump badging` (including `versionCode` and `versionName`), and `apksigner verify --print-certs` (when signed), and idempotently publishes the Android prerelease with `SHA256SUMS.txt`.
 
 ### 9. `codeql.yml` — CodeQL Advanced Setup (Static Security Analysis)
-Triggers on `push` to `main`, `pull_request` targeting `main`, weekly `schedule` (Mondays at 04:30 UTC), and manual `workflow_dispatch` with least-privilege permissions (`contents: read`, `actions: read`, `security-events: write`). Uses `actions/checkout@v7`, `github/codeql-action/init@v3`, and `github/codeql-action/analyze@v3` with `build-mode: none` across `rust`, `actions`, and `c-cpp` (omitting `java-kotlin`).
+Triggers on `push` to `main`, `pull_request` targeting `main`, weekly `schedule` (Mondays at 04:30 UTC), and manual `workflow_dispatch` with top-level `contents: read` and job-level `contents: read`, `actions: read`, and `security-events: write` on `analyze`. Uses `actions/checkout@v7`, `github/codeql-action/init@v4`, and `github/codeql-action/analyze@v4` with `build-mode: none` across `rust`, `actions`, and `c-cpp` (omitting `java-kotlin`).
 
 - **Production vs. Test Separation (`.github/codeql/codeql-config.yml`):** Scans 100% of production Rust (`crates/**/*.rs`, `tools/**/*.rs`), GitHub Actions (`.github/workflows/**`), and C/C++ (`android/app/src/main/cpp/**`, `crates/browser-app-ffi/include/**`) while excluding test-only fixtures (`**/tests/**`, `**/src/tests.rs`, `**/src/**/tests.rs`, `**/src/*_tests.rs`, `**/src/**/*_tests.rs`, `**/benches/**`) so adversarial security, invalid-pointer FFI, and cleartext-logging test harnesses do not flood Code Scanning with false positives.
 
@@ -134,7 +134,7 @@ Triggers on `issues` (`opened`, `edited`, `reopened`) with per-issue concurrency
 - **Duplicate-Similarity Hints (`opened` only):** Uses Node 24 `actions/github-script@v9` to sanitize `issue.title` in JavaScript (stripping template prefixes, punctuation, and short/stop words), queries `github.rest.search.issuesAndPullRequests` scoped to `repo:<owner>/<repo> is:issue`, excludes the current issue, and posts one idempotent `<!-- duplicate-similarity-hint -->` comment listing up to 3 candidate issues. Rate-limit or query errors (`403`/`422`/`429`) log `core.warning` without failing the triage job.
 
 ### 13. `cancel-closed-pr-runs.yml` — Automatic Closed-PR Run Cancellation
-Triggers on `pull_request` (`closed`) with least-privilege `permissions: { actions: write }` and `timeout-minutes: 10`. Uses `actions/github-script@v9` to cancel any still-queued, waiting, or in-progress PR workflow runs for the closed or merged PR's number, head SHA, or same-repo non-`main` branch so superseded runs never starve the runner pool.
+Triggers on `pull_request` (`closed`) with top-level `contents: read`, job-level `actions: write` scoped to `cancel-runs`, and `timeout-minutes: 10`. Uses `actions/github-script@v9` to cancel any still-queued, waiting, or in-progress PR workflow runs for the closed or merged PR's number, head SHA, or same-repo non-`main` branch so superseded runs never starve the runner pool.
 
 ### 14. `post-merge-orchestrator.yml` — Zero-Secret Post-Merge Orchestrator
 Triggers on `pull_request` (`closed`) targeting `main` when `merged == true` and `merged_by.login == 'github-actions[bot]'`. Because `GITHUB_TOKEN` auto-merges suppress downstream `push` events on `main`, `detect-changes` inspects the merged PR's files and invokes reusable `workflow_call` targets against `merge_commit_sha`:

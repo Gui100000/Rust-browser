@@ -12,11 +12,7 @@ on:
       - closed
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  checks: read
-  actions: read
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -28,6 +24,9 @@ jobs:
     if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Label PR by touched crate and path
         uses: actions/labeler@v7
@@ -212,6 +211,10 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     steps:
       - name: Validate PR title and description
         env:
@@ -341,6 +344,10 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
     steps:
       - name: Enable GitHub auto-merge (squash)
         env:

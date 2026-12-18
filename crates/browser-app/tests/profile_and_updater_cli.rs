@@ -303,6 +303,91 @@ fn cli_update_channel_validation_and_help_text() {
     assert!(String::from_utf8_lossy(&bad_channel.stderr).contains("stable"));
 }
 
+#[test]
+fn cli_offline_blocks_check_update_and_apply_update_fail_closed() {
+    for flag in ["--check-update", "--apply-update"] {
+        let output = Command::new(browser_app_bin())
+            .args(["--offline", flag, "--update-channel", "prerelease"])
+            .output()
+            .expect("browser-app --offline update command should execute");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit code for --offline {flag}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "stdout must stay clean on offline updater error for {flag}, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--offline") && stderr.contains(flag),
+            "expected plain-language offline guard error naming {flag} and --offline, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("--rollback-update"),
+            "expected guidance mentioning local --rollback-update, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_offline_permits_rollback_update() {
+    #[cfg(feature = "updater")]
+    {
+        let dir = temp_profile_dir("offline-rollback-allowed");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let exe_name = if cfg!(windows) {
+            "browser-app.exe"
+        } else {
+            "browser-app"
+        };
+        let copied_exe = dir.join(exe_name);
+        let backup_exe = dir.join(format!("{exe_name}.old"));
+        let backup_sentinel = b"offline-restored-previous-binary";
+
+        fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
+        fs::write(&backup_exe, backup_sentinel).expect("write .old backup");
+
+        let rollback = run_cmd_retrying_txtbsy(
+            Command::new(&copied_exe).args(["--offline", "--rollback-update"]),
+            "run --offline --rollback-update",
+        );
+        assert!(
+            rollback.status.success(),
+            "expected --offline --rollback-update to succeed, stderr: {}",
+            String::from_utf8_lossy(&rollback.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&rollback.stdout)
+                .contains("restored previous browser-app binary")
+        );
+        assert_eq!(
+            fs::read(&copied_exe).expect("read restored binary"),
+            backup_sentinel
+        );
+        assert!(!backup_exe.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "updater"))]
+    {
+        let output = Command::new(browser_app_bin())
+            .args(["--offline", "--rollback-update"])
+            .output()
+            .expect("browser-app --offline --rollback-update should execute");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("updater") && !stderr.contains("cannot run while --offline"),
+            "expected --offline --rollback-update to reach rollback handler (not offline guard), got: {stderr}"
+        );
+    }
+}
+
 #[cfg(feature = "updater")]
 #[test]
 fn cli_rollback_update_and_boot_time_recovery_work_end_to_end() {

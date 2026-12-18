@@ -3664,3 +3664,291 @@ fn connect_validated_tcp_succeeds_on_fallback_loopback_address_within_shared_dea
 
     accept_handle.join().expect("accept thread");
 }
+
+#[test]
+fn cookie_jar_registrable_domain_key_groups_subdomains_suffixes_ips_and_single_labels() {
+    use super::cookies::registrable_domain_key;
+    use super::{CookieJar, HttpMethod};
+
+    // Standard domains and nested subdomains share the same eTLD+1 bucket.
+    assert_eq!(registrable_domain_key("example.com", false), "example.com");
+    assert_eq!(
+        registrable_domain_key("a.b.example.com", false),
+        "example.com"
+    );
+
+    // Multi-label public suffixes group subdomains under `<label>.<suffix>`.
+    assert_eq!(registrable_domain_key("site.co.uk", false), "site.co.uk");
+    assert_eq!(
+        registrable_domain_key("app.site.co.uk", false),
+        "site.co.uk"
+    );
+    assert_eq!(registrable_domain_key("co.uk", false), "co.uk");
+
+    // Three-label public suffixes (`s3.amazonaws.com`) match before shorter suffixes
+    // (`amazonaws.com`).
+    assert_eq!(
+        registrable_domain_key("x.bucket.s3.amazonaws.com", false),
+        "bucket.s3.amazonaws.com"
+    );
+    assert_eq!(
+        registrable_domain_key("bucket.s3.amazonaws.com", false),
+        "bucket.s3.amazonaws.com"
+    );
+    assert_eq!(
+        registrable_domain_key("s3.amazonaws.com", false),
+        "s3.amazonaws.com"
+    );
+    assert_eq!(
+        registrable_domain_key("foo.amazonaws.com", false),
+        "foo.amazonaws.com"
+    );
+    assert_eq!(
+        registrable_domain_key("a.foo.amazonaws.com", false),
+        "foo.amazonaws.com"
+    );
+
+    // IP literals, single-label hosts, and trailing-dot hosts remain exact keys.
+    assert_eq!(registrable_domain_key("127.0.0.1", true), "127.0.0.1");
+    assert_eq!(registrable_domain_key("::1", true), "::1");
+    assert_eq!(registrable_domain_key("localhost", false), "localhost");
+    assert_eq!(registrable_domain_key("intranet", false), "intranet");
+    assert_eq!(
+        registrable_domain_key("origin-a.com.", false),
+        "origin-a.com."
+    );
+    assert_eq!(registrable_domain_key("", false), "");
+
+    // End-to-end bucket isolation for 3-label suffixes in CookieJar.
+    let jar = CookieJar::new();
+    jar.store_from_response(
+        "https://x.bucket.s3.amazonaws.com/",
+        &["k=1; Domain=bucket.s3.amazonaws.com; Path=/; Secure"],
+    );
+    jar.store_from_response("https://other.s3.amazonaws.com/", &["k=2; Path=/; Secure"]);
+    assert_eq!(jar.bucket_count(), 2);
+    assert_eq!(jar.bucket_len("bucket.s3.amazonaws.com"), 1);
+    assert_eq!(jar.bucket_len("other.s3.amazonaws.com"), 1);
+    assert_eq!(
+        jar.cookie_header_for_request("https://y.bucket.s3.amazonaws.com/", HttpMethod::Get, false),
+        Some("k=1".to_owned())
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://other.s3.amazonaws.com/", HttpMethod::Get, false),
+        Some("k=2".to_owned())
+    );
+}
+
+#[test]
+fn cookie_jar_batched_store_set_cookies_preserves_order_deletion_shadowing_and_fifo_eviction() {
+    use super::url_util::ParsedHttpUrl;
+    use super::{CookieJar, HttpMethod};
+
+    let jar = CookieJar::new();
+    let https_url = ParsedHttpUrl::parse("https://app.example.com/account").expect("parse https");
+    let http_url = ParsedHttpUrl::parse("http://app.example.com/account").expect("parse http");
+    let now = 1_700_000_000_i64;
+
+    // 1. Empty or invalid-only batches are no-ops.
+    jar.store_set_cookies_for_url(&https_url, std::iter::empty::<&str>(), now);
+    jar.store_set_cookies_for_url(&http_url, ["bad=1; Secure", "also_bad; Path=/"], now);
+    assert!(jar.is_empty());
+    assert_eq!(jar.bucket_count(), 0);
+
+    // 2. Header order & Max-Age=0 deletion inside a single batch.
+    jar.store_set_cookies_for_url(
+        &https_url,
+        [
+            "first=1; Path=/; Secure",
+            "temp=old; Path=/; Secure",
+            "first=2; Path=/; Secure",
+            "temp=gone; Path=/; Max-Age=0; Secure",
+            "second=3; Path=/account; Secure",
+        ],
+        now,
+    );
+    assert_eq!(jar.len(), 2);
+    assert_eq!(jar.bucket_count(), 1);
+    assert_eq!(
+        jar.cookie_header_for_parsed_url(&https_url, HttpMethod::Get, false, now),
+        Some("second=3; first=2".to_owned())
+    );
+
+    // Deleting remaining cookies via Max-Age=0 removes the empty bucket.
+    jar.store_set_cookies_for_url(
+        &https_url,
+        [
+            "first=0; Path=/; Max-Age=0; Secure",
+            "second=0; Path=/account; Max-Age=0; Secure",
+        ],
+        now,
+    );
+    assert!(jar.is_empty());
+    assert_eq!(jar.bucket_count(), 0);
+
+    // 3. Non-HTTPS batch cannot overwrite, expire, or shadow an existing Secure cookie,
+    // while unrelated cookies in the same batch still apply.
+    jar.store_set_cookies_for_url(&https_url, ["sid=real_https; Path=/; Secure"], now);
+    jar.store_set_cookies_for_url(
+        &http_url,
+        [
+            "before=ok; Path=/",
+            "sid=evil_http; Path=/",
+            "sid=del_http; Path=/; Max-Age=0",
+            "sid=narrow_shadow; Path=/account",
+            "after=ok; Path=/",
+        ],
+        now,
+    );
+    assert_eq!(jar.len(), 3);
+    let https_header = jar
+        .cookie_header_for_parsed_url(&https_url, HttpMethod::Get, false, now)
+        .expect("https cookies");
+    assert!(https_header.contains("sid=real_https"));
+    assert!(https_header.contains("before=ok"));
+    assert!(https_header.contains("after=ok"));
+    assert!(!https_header.contains("evil_http"));
+    assert!(!https_header.contains("narrow_shadow"));
+
+    // 4. Global FIFO eviction under `with_max_cookies`: non-Secure evicted before Secure,
+    // non-HTTPS never evicts Secure, empty buckets removed, and expired entries swept first.
+    let bounded = CookieJar::new().with_max_cookies(3);
+    let url_a = ParsedHttpUrl::parse("https://a.test/").expect("parse a");
+    let url_b = ParsedHttpUrl::parse("http://b.test/").expect("parse b");
+    let url_c = ParsedHttpUrl::parse("http://c.test/").expect("parse c");
+    let url_d = ParsedHttpUrl::parse("https://d.test/").expect("parse d");
+    let url_e = ParsedHttpUrl::parse("https://e.test/").expect("parse e");
+
+    // seq 0: Secure on a.test, seq 1: non-Secure on b.test, seq 2: non-Secure on c.test
+    bounded.store_set_cookies_for_url(&url_a, ["sa=1; Path=/; Secure"], now);
+    bounded.store_set_cookies_for_url(&url_b, ["pb=1; Path=/"], now);
+    bounded.store_set_cookies_for_url(&url_c, ["pc=1; Path=/"], now);
+    assert_eq!(bounded.len(), 3);
+    assert_eq!(bounded.bucket_count(), 3);
+
+    // Inserting 2 Secure cookies on d.test must evict pb (seq 1) then pc (seq 2) before sa (seq 0).
+    bounded.store_set_cookies_for_url(
+        &url_d,
+        ["sd1=1; Path=/; Secure", "sd2=2; Path=/; Secure"],
+        now,
+    );
+    assert_eq!(bounded.len(), 3);
+    assert_eq!(bounded.bucket_count(), 2);
+    assert_eq!(bounded.bucket_len("b.test"), 0);
+    assert_eq!(bounded.bucket_len("c.test"), 0);
+    assert_eq!(
+        bounded.cookie_header_for_parsed_url(&url_a, HttpMethod::Get, false, now),
+        Some("sa=1".to_owned())
+    );
+
+    // Non-HTTPS response must NOT evict any Secure cookie when jar is full of Secure cookies.
+    bounded.store_set_cookies_for_url(&url_b, ["flood=1; Path=/", "flood=2; Path=/"], now);
+    assert_eq!(bounded.len(), 3);
+    assert_eq!(bounded.bucket_len("b.test"), 0);
+
+    // HTTPS response evicts the oldest Secure cookie (sa on a.test, seq 0) and removes empty bucket.
+    bounded.store_set_cookies_for_url(&url_e, ["se=1; Path=/; Secure"], now);
+    assert_eq!(bounded.len(), 3);
+    assert_eq!(bounded.bucket_count(), 2);
+    assert_eq!(bounded.bucket_len("a.test"), 0);
+    assert_eq!(
+        bounded.cookie_header_for_parsed_url(&url_a, HttpMethod::Get, false, now),
+        None
+    );
+    assert_eq!(
+        bounded.cookie_header_for_parsed_url(&url_e, HttpMethod::Get, false, now),
+        Some("se=1".to_owned())
+    );
+
+    // Expired cookies in other buckets are purged at capacity before evicting live entries.
+    let exp_jar = CookieJar::new().with_max_cookies(2);
+    exp_jar.store_set_cookies_for_url(&url_a, ["short=1; Path=/; Max-Age=10; Secure"], now);
+    exp_jar.store_set_cookies_for_url(&url_d, ["live=1; Path=/; Secure"], now);
+    exp_jar.store_set_cookies_for_url(&url_e, ["fresh=1; Path=/; Secure"], now + 20);
+    assert_eq!(exp_jar.len(), 2);
+    assert_eq!(exp_jar.bucket_len("a.test"), 0);
+    assert_eq!(
+        exp_jar.cookie_header_for_parsed_url(&url_d, HttpMethod::Get, false, now + 20),
+        Some("live=1".to_owned())
+    );
+    assert_eq!(
+        exp_jar.cookie_header_for_parsed_url(&url_e, HttpMethod::Get, false, now + 20),
+        Some("fresh=1".to_owned())
+    );
+}
+
+#[test]
+fn cookie_jar_bucketed_lookup_across_1024_cookies_and_64_domains() {
+    use super::url_util::ParsedHttpUrl;
+    use super::{CookieJar, DEFAULT_MAX_COOKIES, HttpMethod};
+
+    let jar = CookieJar::new();
+    let now = 1_700_000_000_i64;
+
+    // Populate 1,024 cookies across 64 distinct registrable domains (16 per domain).
+    for domain_idx in 0..64 {
+        let host = format!("app.site{domain_idx:02}.test");
+        let url = ParsedHttpUrl::parse(&format!("https://{host}/a/b")).expect("parse domain url");
+        let mut headers = Vec::with_capacity(16);
+        for cookie_idx in 0..16 {
+            if cookie_idx < 8 {
+                headers.push(format!(
+                    "dom_{cookie_idx}=v{domain_idx}_{cookie_idx}; Domain=site{domain_idx:02}.test; Path=/a; Secure"
+                ));
+            } else {
+                headers.push(format!(
+                    "host_{cookie_idx}=v{domain_idx}_{cookie_idx}; Path=/a/b; Secure; HttpOnly"
+                ));
+            }
+        }
+        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        jar.store_set_cookies_for_url(&url, header_refs, now);
+    }
+
+    assert_eq!(jar.len(), DEFAULT_MAX_COOKIES);
+    assert_eq!(jar.bucket_count(), 64);
+    assert_eq!(jar.bucket_len("site07.test"), 16);
+
+    // Uppercase host lookup resolves only the matching bucket with RFC 6265 longest-path-first order.
+    let target_url = ParsedHttpUrl::parse("https://APP.SITE07.TEST/a/b/page").expect("parse");
+    let header = jar
+        .cookie_header_for_parsed_url(&target_url, HttpMethod::Get, false, now)
+        .expect("matching cookies for site07.test");
+    let pairs: Vec<&str> = header.split("; ").collect();
+    assert_eq!(pairs.len(), 16);
+    // First 8 entries must be the longer `/a/b` path cookies (`host_8..host_15`), followed by `/a`.
+    assert!(pairs[..8].iter().all(|p| p.starts_with("host_")));
+    assert!(pairs[8..].iter().all(|p| p.starts_with("dom_")));
+
+    // Sibling subdomain sees only the 8 domain-scoped cookies from the same bucket.
+    let sibling_url = ParsedHttpUrl::parse("https://api.site07.test/a/b/page").expect("parse");
+    let sibling_header = jar
+        .cookie_header_for_parsed_url(&sibling_url, HttpMethod::Get, false, now)
+        .expect("domain cookies for sibling subdomain");
+    assert_eq!(sibling_header.split("; ").count(), 8);
+
+    // `cookies_for_url` with `include_http_only = false` hides the 8 HttpOnly cookies.
+    let script_cookies = jar.cookies_for_url("https://app.site07.test/a/b/page", false);
+    assert_eq!(script_cookies.len(), 8);
+    assert!(script_cookies.iter().all(|c| !c.http_only));
+
+    // Verify lookup purges expired entries ONLY in the queried bucket (not unrelated buckets).
+    let exp_jar = CookieJar::new();
+    let u0 = ParsedHttpUrl::parse("https://a.site00.test/").expect("parse u0");
+    let u1 = ParsedHttpUrl::parse("https://a.site01.test/").expect("parse u1");
+    exp_jar.store_set_cookies_for_url(&u0, ["e0=1; Path=/; Max-Age=5; Secure"], now);
+    exp_jar.store_set_cookies_for_url(&u1, ["e1=1; Path=/; Max-Age=5; Secure"], now);
+    assert_eq!(exp_jar.len(), 2);
+    assert_eq!(exp_jar.bucket_count(), 2);
+
+    assert_eq!(
+        exp_jar.cookie_header_for_parsed_url(&u0, HttpMethod::Get, false, now + 10),
+        None
+    );
+    assert_eq!(exp_jar.bucket_len("site00.test"), 0);
+    assert_eq!(
+        exp_jar.bucket_len("site01.test"),
+        1,
+        "unrelated bucket must not be scanned or mutated during site00.test lookup"
+    );
+}

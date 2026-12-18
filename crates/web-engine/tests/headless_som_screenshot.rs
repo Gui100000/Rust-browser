@@ -508,6 +508,15 @@ fn vector_renderer_draws_visible_text_glyphs_clipped_to_node_bounds() {
 }
 
 #[cfg(feature = "vector-render")]
+fn count_crimson_pixels(rgba: &[u8]) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] >= 200 && px[1] <= 60 && px[2] <= 60)
+        .count()
+}
+
+#[cfg(feature = "vector-render")]
 #[test]
 fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
     let mut graph = SemanticGraph::new("https://example.org/scale", "Scale Test");
@@ -540,6 +549,7 @@ fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
     let vp_1x = LayoutViewport::new(420, 200, 1.0, 1.0);
     let vp_zoom_2x = LayoutViewport::new(420, 200, 1.0, 2.0);
     let vp_hidpi_2x = LayoutViewport::new(420, 200, 2.0, 1.0);
+    let vp_hidpi_3x = LayoutViewport::new(420, 200, 3.0, 1.0);
 
     // 1. font_scale = 2.0 produces substantially more glyph ink pixels than font_scale = 1.0.
     let (w, _, rgba_1x) = decode_rgba_from_png(
@@ -567,7 +577,7 @@ fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
         "font_scale=2.0 should cover more glyph pixels than 1.0 ({ink_zoom} vs {ink_1x})"
     );
 
-    // 2. scale_factor = 2.0 preserves logical-space Set-of-Mark badge/stroke geometry on a logical canvas.
+    // 2. scale_factor = 2.0 and 3.0 preserve logical-space Set-of-Mark badge/stroke geometry on a logical canvas.
     let (_, _, rgba_som_1x) = decode_rgba_from_png(
         &renderer
             .render_png(&graph, Some(&som), vp_1x)
@@ -580,23 +590,206 @@ fn vector_renderer_scales_text_and_som_badges_with_font_scale_and_hidpi() {
             .expect("2x som")
             .png_bytes,
     );
-    let count_crimson = |rgba: &[u8]| -> usize {
-        rgba.as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[0] >= 200 && px[1] <= 60 && px[2] <= 60)
-            .count()
-    };
-    let crimson_1x = count_crimson(&rgba_som_1x);
-    let crimson_2x = count_crimson(&rgba_som_2x);
+    let (_, _, rgba_som_3x) = decode_rgba_from_png(
+        &renderer
+            .render_png(&graph, Some(&som), vp_hidpi_3x)
+            .expect("3x som")
+            .png_bytes,
+    );
+    let crimson_1x = count_crimson_pixels(&rgba_som_1x);
+    let crimson_2x = count_crimson_pixels(&rgba_som_2x);
+    let crimson_3x = count_crimson_pixels(&rgba_som_3x);
+    assert!(
+        crimson_1x > 0,
+        "expected visible Set-of-Mark crimson pixels"
+    );
     assert_eq!(
         crimson_2x, crimson_1x,
         "logical-space canvas should keep SoM badge/stroke coverage identical at scale_factor=2.0 ({crimson_2x} vs {crimson_1x})"
     );
     assert_eq!(
+        crimson_3x, crimson_1x,
+        "logical-space canvas should keep SoM badge/stroke coverage identical at scale_factor=3.0 ({crimson_3x} vs {crimson_1x})"
+    );
+    assert_eq!(
         rgba_som_2x, rgba_som_1x,
         "logical-space render at scale_factor=2.0 must match scale_factor=1.0 without inflating text or badges"
     );
+    assert_eq!(
+        rgba_som_3x, rgba_som_1x,
+        "logical-space render at scale_factor=3.0 must match scale_factor=1.0 without inflating text or badges"
+    );
+}
+
+#[cfg(feature = "vector-render")]
+#[test]
+fn vector_renderer_tablet_and_phone_hidpi_viewports_keep_unclipped_text_and_proportional_som_badges()
+ {
+    let renderer = CpuSoftwareRenderer::new();
+    let profiles = [
+        (
+            web_engine::CaptureDeviceProfile::Tablet,
+            1024u32,
+            768u32,
+            2.0f32,
+        ),
+        (
+            web_engine::CaptureDeviceProfile::Phone,
+            390u32,
+            844u32,
+            3.0f32,
+        ),
+    ];
+
+    for (profile, expected_w, expected_h, expected_dpr) in profiles {
+        let hidpi_vp = profile.default_viewport();
+        assert_eq!(hidpi_vp.width, expected_w);
+        assert_eq!(hidpi_vp.height, expected_h);
+        assert!((hidpi_vp.scale_factor - expected_dpr).abs() < f32::EPSILON);
+
+        let logical_1x_vp = LayoutViewport::new(expected_w, expected_h, 1.0, 1.0);
+
+        let button_bounds = BoundingBox {
+            x: 20.0,
+            y: 24.0,
+            width: 140.0,
+            height: 36.0,
+        };
+        let link_bounds = BoundingBox {
+            x: 20.0,
+            y: 80.0,
+            width: 160.0,
+            height: 24.0,
+        };
+
+        let mut graph = SemanticGraph::new("https://example.org/hidpi", "HiDPI Controls");
+        graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Button, "Continue").with_bounds(button_bounds),
+        );
+        graph.upsert_node(
+            SemanticNode::new(NodeId(2), AriaRole::Link, "Read docs").with_bounds(link_bounds),
+        );
+
+        let mut blank_graph = SemanticGraph::new("https://example.org/hidpi", "HiDPI Controls");
+        blank_graph.upsert_node(
+            SemanticNode::new(NodeId(1), AriaRole::Button, "").with_bounds(button_bounds),
+        );
+        blank_graph
+            .upsert_node(SemanticNode::new(NodeId(2), AriaRole::Link, "").with_bounds(link_bounds));
+
+        let som = SetOfMarkOverlay {
+            viewport_width: expected_w,
+            viewport_height: expected_h,
+            items: vec![
+                SetOfMarkItem {
+                    mark_id: 1,
+                    node_id: NodeId(1),
+                    bounds: button_bounds,
+                    role: AriaRole::Button,
+                    label: "Continue".to_owned(),
+                },
+                SetOfMarkItem {
+                    mark_id: 2,
+                    node_id: NodeId(2),
+                    bounds: link_bounds,
+                    role: AriaRole::Link,
+                    label: "Read docs".to_owned(),
+                },
+            ],
+        };
+
+        let frame_1x = renderer
+            .render_png(&graph, None, logical_1x_vp)
+            .expect("1x control render");
+        let frame_hidpi = renderer
+            .render_png(&graph, None, hidpi_vp)
+            .expect("hidpi control render");
+        let frame_blank = renderer
+            .render_png(&blank_graph, None, hidpi_vp)
+            .expect("hidpi blank render");
+
+        assert_eq!(
+            (frame_hidpi.width, frame_hidpi.height),
+            (expected_w, expected_h)
+        );
+        let (w, _, rgba_1x) = decode_rgba_from_png(&frame_1x.png_bytes);
+        let (_, _, rgba_hidpi) = decode_rgba_from_png(&frame_hidpi.png_bytes);
+        let (_, _, rgba_blank) = decode_rgba_from_png(&frame_blank.png_bytes);
+
+        // HiDPI render must match 1x logical render pixel-for-pixel without scaling up fonts.
+        assert_eq!(
+            rgba_hidpi, rgba_1x,
+            "{profile:?} ({expected_dpr}x) text render must match 1x logical pixels"
+        );
+
+        // Both the 36px button and 24px link must show legible glyph ink inside their boxes,
+        // keep trailing horizontal headroom (unclipped), and never bleed outside their bounds.
+        let button_ink =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 20, 24, 160, 60);
+        let link_ink =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 20, 80, 180, 104);
+        assert!(
+            button_ink > 20,
+            "{profile:?}: expected visible glyph ink in 36px button, found {button_ink}"
+        );
+        assert!(
+            link_ink > 20,
+            "{profile:?}: expected visible glyph ink in 24px link, found {link_ink}"
+        );
+
+        let button_right_margin_ink =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 145, 24, 160, 60);
+        let link_right_margin_ink =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 165, 80, 180, 104);
+        assert_eq!(
+            button_right_margin_ink, 0,
+            "{profile:?}: short button label should fit without clipping into right edge"
+        );
+        assert_eq!(
+            link_right_margin_ink, 0,
+            "{profile:?}: short link label should fit without clipping into right edge"
+        );
+
+        let leaked_below_button =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 20, 61, 200, 79);
+        let leaked_below_link =
+            count_differing_pixels_in_rect(w, &rgba_hidpi, &rgba_blank, 20, 105, 220, 140);
+        assert_eq!(
+            leaked_below_button, 0,
+            "{profile:?}: 36px button text must not bleed below box"
+        );
+        assert_eq!(
+            leaked_below_link, 0,
+            "{profile:?}: 24px link text must not bleed below box"
+        );
+
+        // Set-of-Mark overlays must stay proportional and DPR-invariant on Tablet (2x) and Phone (3x).
+        let frame_som_1x = renderer
+            .render_png(&graph, Some(&som), logical_1x_vp)
+            .expect("1x som render");
+        let frame_som_hidpi = renderer
+            .render_png(&graph, Some(&som), hidpi_vp)
+            .expect("hidpi som render");
+        assert_eq!(frame_som_hidpi.som_marker_count, 2);
+        let (_, _, rgba_som_1x) = decode_rgba_from_png(&frame_som_1x.png_bytes);
+        let (_, _, rgba_som_hidpi) = decode_rgba_from_png(&frame_som_hidpi.png_bytes);
+
+        let crimson_1x = count_crimson_pixels(&rgba_som_1x);
+        let crimson_hidpi = count_crimson_pixels(&rgba_som_hidpi);
+        assert_eq!(
+            crimson_hidpi, crimson_1x,
+            "{profile:?} ({expected_dpr}x): SoM crimson coverage must remain DPR-invariant ({crimson_hidpi} vs {crimson_1x})"
+        );
+        assert_eq!(
+            rgba_som_hidpi, rgba_som_1x,
+            "{profile:?} ({expected_dpr}x): SoM render must match 1x logical render"
+        );
+        let total_controls_area = (140 * 36) + (160 * 24);
+        assert!(
+            crimson_hidpi > 100 && crimson_hidpi < total_controls_area / 2,
+            "{profile:?}: SoM badges and strokes should remain proportional to controls ({crimson_hidpi} px vs {total_controls_area} px area)"
+        );
+    }
 }
 
 #[cfg(feature = "vector-render")]

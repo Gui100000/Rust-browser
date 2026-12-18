@@ -3325,6 +3325,185 @@ fn http1_keep_alive_pool_rejects_ssrf_before_checkout_and_cleans_up_on_cancellat
 }
 
 #[test]
+fn blanket_arc_and_box_http_fetcher_forward_midflight_cancellation() {
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
+    use super::{FetchCancellation, HttpResponse, HttpResponseMetadata};
+
+    struct MidFlightCancelFetcher {
+        entered_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl MidFlightCancelFetcher {
+        fn new() -> (Self, mpsc::Receiver<()>) {
+            let (tx, rx) = mpsc::channel();
+            (
+                Self {
+                    entered_tx: std::sync::Mutex::new(Some(tx)),
+                },
+                rx,
+            )
+        }
+    }
+
+    impl HttpFetcher for MidFlightCancelFetcher {
+        fn fetch(&self, _request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            panic!("blanket Arc/Box HttpFetcher must forward fetch_cancellable, not fetch");
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            if let Some(tx) = self.entered_tx.lock().expect("lock entered_tx").take() {
+                let _ = tx.send(());
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !cancellation.is_cancelled() {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(HttpResponse {
+                        metadata: HttpResponseMetadata::from_headers(
+                            request.url.clone(),
+                            200,
+                            BTreeMap::new(),
+                        ),
+                        body: b"<html><body>timed out waiting for cancel</body></html>".to_vec(),
+                    });
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(HttpFetchError::Cancelled {
+                redacted_url: redact_url_for_error(&request.url),
+            })
+        }
+    }
+
+    // 1. Arc<dyn HttpFetcher>
+    let (inner_arc, entered_rx) = MidFlightCancelFetcher::new();
+    let arc_fetcher: Arc<dyn HttpFetcher> = Arc::new(inner_arc);
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Arc fetch_cancellable entered");
+        cancel_trigger.cancel();
+    });
+    let err = arc_fetcher
+        .fetch_cancellable(&HttpRequest::get("https://example.com/arc"), &cancel)
+        .expect_err("mid-flight cancel through Arc<dyn HttpFetcher> must abort");
+    assert!(
+        matches!(err, HttpFetchError::Cancelled { .. }),
+        "expected Cancelled through Arc<dyn HttpFetcher>, got {err:?}"
+    );
+    canceller.join().expect("canceller thread");
+
+    // 2. Box<dyn HttpFetcher>
+    let (inner_box, entered_rx) = MidFlightCancelFetcher::new();
+    let box_fetcher: Box<dyn HttpFetcher> = Box::new(inner_box);
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Box fetch_cancellable entered");
+        cancel_trigger.cancel();
+    });
+    let err = box_fetcher
+        .fetch_cancellable(&HttpRequest::get("https://example.com/box"), &cancel)
+        .expect_err("mid-flight cancel through Box<dyn HttpFetcher> must abort");
+    assert!(
+        matches!(err, HttpFetchError::Cancelled { .. }),
+        "expected Cancelled through Box<dyn HttpFetcher>, got {err:?}"
+    );
+    canceller.join().expect("canceller thread");
+
+    // 3. Box<dyn HttpFetcher> wrapping Arc<dyn HttpFetcher> through PureRustWebEngine
+    let (inner_nested, entered_rx) = MidFlightCancelFetcher::new();
+    let shared_fetcher: Arc<dyn HttpFetcher> = Arc::new(inner_nested);
+    let boxed_arc: Box<dyn HttpFetcher> = Box::new(Arc::clone(&shared_fetcher));
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("nested Box<Arc> fetch_cancellable entered");
+        cancel_trigger.cancel();
+    });
+    let policy = EngineNavigationPolicy::default();
+    let engine_err = PureRustWebEngine::fetch_remote_document_cancellable(
+        boxed_arc.as_ref(),
+        &policy,
+        "https://example.com/nested",
+        &cancel,
+    )
+    .expect_err(
+        "mid-flight cancel through PureRustWebEngine + Box<Arc<dyn HttpFetcher>> must abort",
+    );
+    assert!(
+        engine_err.to_string().contains("cancelled"),
+        "expected cancelled error from PureRustWebEngine, got {engine_err}"
+    );
+    canceller.join().expect("canceller thread");
+}
+
+#[test]
+fn blanket_boxed_arc_pure_rust_http_fetcher_cancels_inflight_socket_read() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
+    use super::FetchCancellation;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let _ = arrived_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+    });
+
+    let live_fetcher: Arc<dyn HttpFetcher> =
+        Arc::new(PureRustHttpFetcher::new().with_allow_loopback_for_tests(true));
+    let boxed_arc: Box<dyn HttpFetcher> = Box::new(Arc::clone(&live_fetcher));
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        arrived_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server received HTTP request");
+        cancel_trigger.cancel();
+    });
+
+    let url = format!("http://127.0.0.1:{}/slow", addr.port());
+    let err = boxed_arc
+        .get_cancellable(&url, &cancel)
+        .expect_err("mid-flight socket read through Box<Arc<dyn HttpFetcher>> must abort");
+    assert!(
+        matches!(err, HttpFetchError::Cancelled { .. }),
+        "expected HttpFetchError::Cancelled, got {err:?}"
+    );
+
+    let _ = release_tx.send(());
+    canceller.join().expect("canceller thread");
+    server.join().expect("server thread");
+}
+
+#[test]
 fn connect_validated_tcp_stops_iterating_remaining_addresses_on_cancellation() {
     use std::io;
     use std::net::SocketAddr;

@@ -144,6 +144,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 self.engine.navigate(validated_url.as_str())?;
                 let current_url = self.engine.current_url().to_owned();
                 let current_graph = self.engine.extract_semantic_graph();
+                let stability_hash = current_graph.stability_root_hash();
                 let commit_outcome = {
                     let tab = self
                         .tabs
@@ -161,6 +162,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         can_emit,
                         current_url,
                         current_graph,
+                        stability_hash,
                         actor,
                         command.trust,
                         correlation_id,
@@ -176,6 +178,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 self.engine.navigate(validated_url.as_str())?;
                 let current_url = self.engine.current_url().to_owned();
                 let current_graph = self.engine.extract_semantic_graph();
+                let stability_hash = current_graph.stability_root_hash();
                 let commit_outcome = {
                     let tab = self
                         .tabs
@@ -193,6 +196,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         can_emit,
                         current_url,
                         current_graph,
+                        stability_hash,
                         actor,
                         command.trust,
                         correlation_id,

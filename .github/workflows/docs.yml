@@ -65,6 +65,11 @@ jobs:
               ".github/repo-metadata.json",
               ".github/social-preview.png",
               ".github/social-preview.svg",
+              ".github/ISSUE_TEMPLATE/config.yml",
+              ".github/ISSUE_TEMPLATE/bug_report.yml",
+              ".github/ISSUE_TEMPLATE/feature_request.yml",
+              ".github/ISSUE_TEMPLATE/platform_compatibility.yml",
+              ".github/ISSUE_TEMPLATE/security_or_compat_regression.yml",
               "docs/adr/template.md",
               "docs/adr/0001-pure-rust-workspace-boundaries.md",
               "crates/browser-core/README.md",
@@ -86,6 +91,56 @@ jobs:
               sys.exit(1)
 
           print(f"All {len(required_files)} required documentation files exist.")
+          PY
+
+      - name: Validate GitHub issue form YAML syntax
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          try:
+              import yaml
+          except ModuleNotFoundError:
+              print(
+                  "ERROR: PyYAML (`yaml` module) is required to validate .github/ISSUE_TEMPLATE/*.y*ml files.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          template_dir = Path(".github/ISSUE_TEMPLATE")
+          yaml_files = (
+              sorted(
+                  p
+                  for p in template_dir.iterdir()
+                  if p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+              )
+              if template_dir.is_dir()
+              else []
+          )
+
+          if not yaml_files:
+              print("ERROR: No YAML files found under .github/ISSUE_TEMPLATE/.", file=sys.stderr)
+              sys.exit(1)
+
+          errors = []
+          for path in yaml_files:
+              try:
+                  data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                  if not isinstance(data, dict):
+                      errors.append(
+                          f"{path}: expected top-level YAML mapping, got {type(data).__name__}"
+                      )
+              except Exception as exc:
+                  errors.append(f"{path}: invalid YAML syntax: {exc}")
+
+          if errors:
+              print("ERROR: GitHub issue template YAML validation FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Validated YAML syntax for {len(yaml_files)} GitHub issue template file(s).")
           PY
 
       - name: Verify internal Markdown links resolve

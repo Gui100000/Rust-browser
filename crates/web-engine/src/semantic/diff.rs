@@ -1,14 +1,26 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::dom::MAX_DOM_DEPTH;
 
+use super::aria::is_animation_class_token;
 use super::{
     DiffStats, NodeId, SemanticGraph, SemanticNode, SubtreeHashView, VolatilityFilter, fnv_mix,
     mix_opt_bool, quantize_px,
 };
+
+fn default_volatility_filter() -> &'static VolatilityFilter {
+    static DEFAULT_FILTER: OnceLock<VolatilityFilter> = OnceLock::new();
+    DEFAULT_FILTER.get_or_init(VolatilityFilter::default)
+}
+
+enum StabilityFrame {
+    Enter { id: NodeId, depth: usize },
+    Exit { id: NodeId, descend: bool },
+}
 
 /// Incremental diff between two [`SemanticGraph`] snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,13 +348,21 @@ impl SemanticGraph {
     /// excluded so dynamic page noise cannot defeat anti-loop circuit breakers.
     #[must_use]
     pub fn stability_root_hash(&self) -> u64 {
-        self.stability_root_hash_with_filter(&VolatilityFilter::default())
+        if self.node_hashes.len() != self.nodes.len() {
+            return self.stability_root_hash_with_filter(default_volatility_filter());
+        }
+        *self
+            .stability_root_hash_cache
+            .get_or_init(|| self.stability_root_hash_with_filter(default_volatility_filter()))
     }
 
     /// Computes a volatility-filtered deterministic FNV-1a 64-bit Merkle stability root hash
     /// using an explicit [`VolatilityFilter`].
     #[must_use]
     pub fn stability_root_hash_with_filter(&self, filter: &VolatilityFilter) -> u64 {
+        #[cfg(test)]
+        super::record_stability_hash_compute();
+
         // Identify all volatile root nodes and their descendants so excluded subtrees are skipped
         // completely (including from their parents' child lists).
         let mut excluded = HashSet::new();
@@ -365,6 +385,7 @@ impl SemanticGraph {
 
         let mut cache = BTreeMap::new();
         let mut visiting = HashSet::new();
+        let mut stack = Vec::new();
         for &id in self.nodes.keys() {
             if !excluded.contains(&id) {
                 let _ = self.compute_stability_subtree_hash(
@@ -373,6 +394,7 @@ impl SemanticGraph {
                     &excluded,
                     &mut cache,
                     &mut visiting,
+                    &mut stack,
                 );
             }
         }
@@ -425,11 +447,19 @@ impl SemanticGraph {
                 continue;
             }
             if k.eq_ignore_ascii_case("class") && filter.exclude_animation_classes {
-                let filtered = filter.filter_class_value(v);
-                if !filtered.is_empty() {
-                    fnv_mix(&mut hash, k.as_bytes());
-                    fnv_mix(&mut hash, b"=");
-                    fnv_mix(&mut hash, filtered.as_bytes());
+                let mut wrote_any = false;
+                for tok in v.split_whitespace() {
+                    if is_animation_class_token(tok) {
+                        continue;
+                    }
+                    if !wrote_any {
+                        fnv_mix(&mut hash, k.as_bytes());
+                        fnv_mix(&mut hash, b"=");
+                        wrote_any = true;
+                    } else {
+                        fnv_mix(&mut hash, b" ");
+                    }
+                    fnv_mix(&mut hash, tok.as_bytes());
                 }
                 continue;
             }
@@ -482,12 +512,8 @@ impl SemanticGraph {
         excluded: &HashSet<NodeId>,
         cache: &mut BTreeMap<NodeId, u64>,
         visiting: &mut HashSet<NodeId>,
+        stack: &mut Vec<StabilityFrame>,
     ) -> Option<u64> {
-        enum Frame {
-            Enter { id: NodeId, depth: usize },
-            Exit { id: NodeId, descend: bool },
-        }
-
         if excluded.contains(&root_id) {
             return None;
         }
@@ -498,14 +524,15 @@ impl SemanticGraph {
             return None;
         }
 
-        let mut stack = vec![Frame::Enter {
+        stack.clear();
+        stack.push(StabilityFrame::Enter {
             id: root_id,
             depth: 0,
-        }];
+        });
 
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::Enter { id, depth } => {
+                StabilityFrame::Enter { id, depth } => {
                     if excluded.contains(&id) || cache.contains_key(&id) {
                         continue;
                     }
@@ -516,11 +543,11 @@ impl SemanticGraph {
                         continue;
                     }
                     let descend = depth < MAX_DOM_DEPTH;
-                    stack.push(Frame::Exit { id, descend });
+                    stack.push(StabilityFrame::Exit { id, descend });
                     if descend {
                         for &child_id in node.children.iter().rev() {
-                            if !excluded.contains(&child_id) {
-                                stack.push(Frame::Enter {
+                            if !excluded.contains(&child_id) && !cache.contains_key(&child_id) {
+                                stack.push(StabilityFrame::Enter {
                                     id: child_id,
                                     depth: depth + 1,
                                 });
@@ -528,7 +555,7 @@ impl SemanticGraph {
                         }
                     }
                 }
-                Frame::Exit { id, descend } => {
+                StabilityFrame::Exit { id, descend } => {
                     let Some(node) = self.nodes.get(&id) else {
                         visiting.remove(&id);
                         continue;

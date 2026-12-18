@@ -117,6 +117,7 @@ impl GovernanceCore {
         can_emit: bool,
         current_url: String,
         current_graph: SemanticGraph,
+        stability_hash: u64,
         compatibility_diagnostics: Vec<CompatibilityDiagnostic>,
         actor: &ActorIdentity,
         trust: TrustLevel,
@@ -155,7 +156,6 @@ impl GovernanceCore {
                     trigger_handoff,
                 };
             }
-            let stability_hash = current_graph.stability_root_hash();
             if let GateOutcome::Reject {
                 error,
                 trigger_handoff,
@@ -245,7 +245,6 @@ impl GovernanceCore {
                     trigger_handoff,
                 };
             }
-            let stability_hash = current_graph.stability_root_hash();
             if let GateOutcome::Reject {
                 error,
                 trigger_handoff,
@@ -465,6 +464,7 @@ impl GovernanceCore {
         can_emit: bool,
         current_url: String,
         current_graph: SemanticGraph,
+        stability_hash: u64,
         mut normalized_bundle: Option<NormalizedBundle>,
         actor: &ActorIdentity,
         trust: TrustLevel,
@@ -494,7 +494,6 @@ impl GovernanceCore {
                 trigger_handoff,
             };
         }
-        let stability_hash = current_graph.stability_root_hash();
         if let GateOutcome::Reject {
             error,
             trigger_handoff,

@@ -13,6 +13,7 @@ mod tests;
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,7 @@ pub use self::registry::NodeIdRegistry;
 #[cfg(test)]
 thread_local! {
     static REBUILD_HASH_CACHE_CALLS: Cell<usize> = const { Cell::new(0) };
+    static STABILITY_HASH_COMPUTE_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -40,6 +42,21 @@ pub(crate) fn reset_rebuild_hash_cache_count() {
 #[cfg(test)]
 pub(crate) fn rebuild_hash_cache_count() -> usize {
     REBUILD_HASH_CACHE_CALLS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_stability_hash_compute_count() {
+    STABILITY_HASH_COMPUTE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn stability_hash_compute_count() -> usize {
+    STABILITY_HASH_COMPUTE_CALLS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn record_stability_hash_compute() {
+    STABILITY_HASH_COMPUTE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
 }
 
 /// Internal read-only view over resolved subtree Merkle hashes, avoiding full-map clones when
@@ -301,6 +318,8 @@ pub struct SemanticGraph {
     parent_links: HashMap<NodeId, NodeId>,
     #[serde(skip)]
     dirty_nodes: BTreeSet<NodeId>,
+    #[serde(skip)]
+    stability_root_hash_cache: OnceLock<u64>,
 }
 
 impl PartialEq for SemanticGraph {
@@ -329,6 +348,7 @@ impl SemanticGraph {
             subtree_hash_cache: HashMap::new(),
             parent_links: HashMap::new(),
             dirty_nodes: BTreeSet::new(),
+            stability_root_hash_cache: OnceLock::new(),
         }
     }
 
@@ -349,6 +369,7 @@ impl SemanticGraph {
         }
         self.nodes.insert(id, node);
         self.node_hashes.insert(id, hash);
+        self.stability_root_hash_cache = OnceLock::new();
         self.mark_dirty(id);
     }
 
@@ -384,6 +405,7 @@ impl SemanticGraph {
         self.node_hashes.remove(&id);
         self.subtree_hash_cache.remove(&id);
         self.dirty_nodes.remove(&id);
+        self.stability_root_hash_cache = OnceLock::new();
         let removed = self.nodes.remove(&id);
         if let Some(ref node) = removed {
             for &child_id in &node.children {
@@ -401,6 +423,7 @@ impl SemanticGraph {
     /// Marks `id` and all of its ancestors dirty so only that ancestor chain is re-hashed on
     /// [`Self::recompute_dirty_hashes`].
     pub fn mark_dirty(&mut self, id: NodeId) {
+        self.stability_root_hash_cache = OnceLock::new();
         let mut cursor = Some(id);
         let mut steps = 0usize;
         let mut visited = HashSet::new();
@@ -438,6 +461,7 @@ impl SemanticGraph {
     /// Recomputes cached subtree hashes exclusively for dirty nodes and their ancestors,
     /// clearing the dirty set and returning the number of nodes re-hashed.
     pub fn recompute_dirty_hashes(&mut self) -> usize {
+        self.stability_root_hash_cache = OnceLock::new();
         if self.node_hashes.len() != self.nodes.len() {
             self.rebuild_hash_cache();
             return self.nodes.len();
@@ -552,6 +576,7 @@ impl SemanticGraph {
         self.subtree_hash_cache.clear();
         self.subtree_hash_cache.reserve(node_count);
         self.dirty_nodes.clear();
+        self.stability_root_hash_cache = OnceLock::new();
 
         let mut non_leaf_ids = Vec::new();
         for (&id, node) in &self.nodes {

@@ -488,21 +488,59 @@ impl Default for VolatilityFilter {
     }
 }
 
+fn contains_trimmed_ascii_lowercase(set: &BTreeSet<String>, value: &str) -> bool {
+    let trimmed = value.trim();
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return set.contains(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[..bytes.len()].make_ascii_lowercase();
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return set.contains(lower);
+        }
+    }
+    set.iter().any(|entry| {
+        entry.len() == bytes.len()
+            && entry
+                .bytes()
+                .zip(bytes.iter().copied())
+                .all(|(e, t)| e == t.to_ascii_lowercase())
+    })
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+pub(super) fn is_animation_class_token(tok: &str) -> bool {
+    starts_with_ignore_ascii_case(tok, "animate-")
+        || starts_with_ignore_ascii_case(tok, "transition-")
+        || starts_with_ignore_ascii_case(tok, "fade-")
+        || tok.eq_ignore_ascii_case("animate")
+        || tok.eq_ignore_ascii_case("pulse")
+        || tok.eq_ignore_ascii_case("spin")
+        || tok.eq_ignore_ascii_case("bounce")
+}
+
 impl VolatilityFilter {
     /// Returns `true` if the given attribute name is considered volatile under this filter.
     #[must_use]
     pub fn is_volatile_attribute(&self, name: &str) -> bool {
-        let lower = name.trim().to_ascii_lowercase();
-        self.excluded_attributes.contains(&lower)
+        contains_trimmed_ascii_lowercase(&self.excluded_attributes, name)
     }
 
     /// Returns `true` if `node` (and its entire subtree) should be excluded from stability hashing.
     #[must_use]
     pub fn is_volatile_node(&self, node: &SemanticNode) -> bool {
         if let Some(role_attr) = node.attributes.get("role")
-            && self
-                .excluded_roles
-                .contains(&role_attr.trim().to_ascii_lowercase())
+            && contains_trimmed_ascii_lowercase(&self.excluded_roles, role_attr)
         {
             return true;
         }
@@ -510,9 +548,7 @@ impl VolatilityFilter {
             .attributes
             .get("tag")
             .or_else(|| node.attributes.get("data-tag"))
-            && self
-                .excluded_tags
-                .contains(&tag_attr.trim().to_ascii_lowercase())
+            && contains_trimmed_ascii_lowercase(&self.excluded_tags, tag_attr)
         {
             return true;
         }
@@ -532,13 +568,7 @@ impl VolatilityFilter {
         }
         value
             .split_whitespace()
-            .filter(|tok| {
-                let lower = tok.to_ascii_lowercase();
-                !(lower.starts_with("animate-")
-                    || lower.starts_with("transition-")
-                    || lower.starts_with("fade-")
-                    || matches!(lower.as_str(), "animate" | "pulse" | "spin" | "bounce"))
-            })
+            .filter(|tok| !is_animation_class_token(tok))
             .collect::<Vec<_>>()
             .join(" ")
     }

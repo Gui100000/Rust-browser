@@ -778,6 +778,34 @@ pub trait HttpFetcher: Send + Sync {
     }
 }
 
+impl<T: HttpFetcher + ?Sized> HttpFetcher for Arc<T> {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.as_ref().fetch(request)
+    }
+
+    fn fetch_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        self.as_ref().fetch_cancellable(request, cancellation)
+    }
+}
+
+impl<T: HttpFetcher + ?Sized> HttpFetcher for Box<T> {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.as_ref().fetch(request)
+    }
+
+    fn fetch_cancellable(
+        &self,
+        request: &HttpRequest,
+        cancellation: &FetchCancellation,
+    ) -> Result<HttpResponse, HttpFetchError> {
+        self.as_ref().fetch_cancellable(request, cancellation)
+    }
+}
+
 /// Fail-closed [`HttpFetcher`] that rejects all outbound requests (default offline mode).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DisabledHttpFetcher;

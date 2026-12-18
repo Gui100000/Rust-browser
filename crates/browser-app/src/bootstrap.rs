@@ -31,9 +31,8 @@ use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNo
 use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::BTreeMap;
 use web_engine::{
-    CookieJar, EngineNavigationPolicy, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse,
-    MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
-    PureRustWebEngine,
+    CookieJar, EngineNavigationPolicy, HttpFetcher, MediaQueryContext, PreferredColorScheme,
+    PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
 };
 
 /// Default startup homepage URL used for fresh online desktop launches when no explicit
@@ -54,14 +53,6 @@ pub(crate) fn to_engine_navigation_policy(
         block_https_downgrades: policy.block_https_downgrades,
         https_only: false,
         allowed_file_roots: policy.allowed_file_roots.clone(),
-    }
-}
-
-struct ArcHttpFetcher(Arc<dyn HttpFetcher>);
-
-impl HttpFetcher for ArcHttpFetcher {
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
-        self.0.fetch(request)
     }
 }
 
@@ -127,7 +118,7 @@ pub(crate) fn build_web_engine(
         media_preferences.prefers_reduced_motion,
     );
     if let Some(fetcher) = http_fetcher {
-        let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(fetcher)));
+        let boxed: Box<dyn HttpFetcher> = Box::new(Arc::clone(fetcher));
         engine.set_http_fetcher(Some(boxed));
     }
     engine
@@ -422,7 +413,7 @@ impl BrowserApp {
     /// without recording a duplicate compliance [`AuditRecord`].
     pub(crate) fn reattach_http_fetcher(&mut self) {
         if let Some(fetcher) = self.http_fetcher.as_ref() {
-            let boxed: Box<dyn HttpFetcher> = Box::new(ArcHttpFetcher(Arc::clone(fetcher)));
+            let boxed: Box<dyn HttpFetcher> = Box::new(Arc::clone(fetcher));
             self.orchestrator.engine_mut().set_http_fetcher(Some(boxed));
         }
     }

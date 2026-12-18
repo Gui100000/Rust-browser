@@ -86,196 +86,23 @@ jobs:
           cargo build --release --target "$TARGET" -p browser-app --features "$DESKTOP_FEATURES"
           cargo build --release --target "$TARGET" -p browser-app-ffi --no-default-features --features "$DESKTOP_FFI_FEATURES"
 
-      - name: Install compliance tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
-          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
-
-      - name: Generate third-party notices and SBOM
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-
-          cargo about generate \
-            --locked \
-            --fail \
-            --config about.toml \
-            --manifest-path crates/browser-app/Cargo.toml \
-            --features "$DESKTOP_FEATURES" \
-            --target "$TARGET" \
-            -o dist/THIRD_PARTY_LICENSES.txt \
-            about.hbs
-
-          cargo cyclonedx \
-            --manifest-path crates/browser-app/Cargo.toml \
-            --features "$DESKTOP_FEATURES" \
-            --format json \
-            --spec-version 1.5 \
-            --describe binaries \
-            --target "$TARGET"
-
-          sbom_path="dist/rust-browser-${TAG}-${TARGET}.cdx.json"
-          mv crates/browser-app/browser-app_bin.cdx.json "$sbom_path"
-
-          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-            PYTHON=python3
-          else
-            PYTHON=python
-          fi
-
-          "$PYTHON" - "$TARGET" "$sbom_path" <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
-
-          target = sys.argv[1]
-          sbom_path = pathlib.Path(sys.argv[2])
-          desktop_features = os.environ["DESKTOP_FEATURES"]
-
-          # Validate generated CycloneDX JSON SBOM is well-formed and non-empty.
-          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
-          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
-              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
-
-          # Validate THIRD_PARTY_LICENSES.txt is non-empty.
-          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
-          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
-              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
-
-          # Collect upstream NOTICE* files from non-dev third-party dependencies of browser-app.
-          meta = json.loads(
-              subprocess.check_output(
-                  [
-                      "cargo",
-                      "metadata",
-                      "--manifest-path",
-                      "crates/browser-app/Cargo.toml",
-                      "--features",
-                      desktop_features,
-                      "--format-version",
-                      "1",
-                      "--locked",
-                      "--filter-platform",
-                      target,
-                  ],
-                  text=True,
-              )
-          )
-
-          packages = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app"]
-          if len(root_ids) != 1:
-              raise SystemExit(f"Expected 1 browser-app package, found {len(root_ids)}")
-
-          visited = set()
-          stack = list(root_ids)
-          while stack:
-              pid = stack.pop()
-              if pid in visited:
-                  continue
-              visited.add(pid)
-              node = nodes.get(pid)
-              if not node:
-                  continue
-              for dep in node.get("deps", []):
-                  kinds = dep.get("dep_kinds", [])
-                  if kinds and all(k.get("kind") == "dev" for k in kinds):
-                      continue
-                  stack.append(dep["pkg"])
-
-          sections = []
-          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
-              pkg = packages[pid]
-              if pkg.get("source") is None:
-                  continue
-              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
-              if not pkg_dir.is_dir():
-                  continue
-              notice_files = sorted(
-                  p for p in pkg_dir.iterdir()
-                  if p.is_file() and p.name.upper().startswith("NOTICE")
-              )
-              for notice in notice_files:
-                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
-                  if text:
-                      sections.append(
-                          "================================================================================\n"
-                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
-                          "--------------------------------------------------------------------------------\n"
-                          f"{text}\n"
-                      )
-
-          header = (
-              "THIRD-PARTY NOTICES\n"
-              "===================\n\n"
-              "This file collects upstream NOTICE files from third-party dependencies\n"
-              "included in Rust-browser (browser-app).\n\n"
-          )
-          body = (
-              "\n".join(sections)
-              if sections
-              else "No upstream NOTICE files were found in third-party dependencies.\n"
-          )
-          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
-          PY
-
-      - name: Verify SBOM desktop feature crates
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          sbom_path="dist/rust-browser-${TAG}-${TARGET}.cdx.json"
-
-          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-            PYTHON=python3
-          else
-            PYTHON=python
-          fi
-
-          "$PYTHON" - "$sbom_path" <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          sbom_path = pathlib.Path(sys.argv[1])
-
-          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
-          component_names = {
-              comp.get("name", "")
-              for comp in sbom.get("components", [])
-              if isinstance(comp, dict)
-          }
-
-          expected_feature_crates = [
-              "wgpu",
-              "wasmi",
-              "rustls",
-              "redb",
-              "keyring",
-              "symphonia",
-              "vello_cpu",
-              "ed25519-dalek",
-              "semver",
-              "sha2",
-          ]
-          missing = [c for c in expected_feature_crates if c not in component_names]
-          if missing:
-              raise SystemExit(
-                  f"ERROR: CycloneDX SBOM {sbom_path} is missing expected desktop feature crates: {missing}"
-              )
-          print(f"PASS: SBOM contains all expected desktop feature crates ({', '.join(expected_feature_crates)})")
-          PY
+      - name: Generate unified third-party notices, NOTICE, and SBOM (browser-app + browser-app-ffi)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: ${{ matrix.target }}
+          manifest-1: crates/browser-app/Cargo.toml
+          features-1: ${{ env.DESKTOP_FEATURES }}
+          describe-1: binaries
+          manifest-2: crates/browser-app-ffi/Cargo.toml
+          no-default-features-2: "true"
+          features-2: ${{ env.DESKTOP_FFI_FEATURES }}
+          describe-2: crate
+          output-dir: dist
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
+          label: Rust-browser (browser-app + browser-app-ffi)
+          expected-crates: wgpu,wasmi,rustls,redb,keyring,symphonia,vello_cpu,ed25519-dalek,semver,sha2,adblock
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
       - name: Smoke test binary (--help, --dry-run, --mcp-stdio, --mcp-http, --remote-debugging-port)
         uses: ./.github/actions/smoke-test-desktop
@@ -393,153 +220,21 @@ jobs:
             fi
           done
 
-      - name: Install compliance tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
-          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
-
-      - name: Generate third-party notices and SBOM (Android FFI)
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: aarch64-linux-android
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-
-          cargo about generate \
-            --locked \
-            --fail \
-            --config about.toml \
-            --manifest-path crates/browser-app-ffi/Cargo.toml \
-            --no-default-features \
-            --features "$MOBILE_FFI_FEATURES" \
-            --target "$TARGET" \
-            -o dist/THIRD_PARTY_LICENSES.txt \
-            about.hbs
-
-          cargo cyclonedx \
-            --manifest-path crates/browser-app-ffi/Cargo.toml \
-            --no-default-features \
-            --features "$MOBILE_FFI_FEATURES" \
-            --format json \
-            --spec-version 1.5 \
-            --describe crate \
-            --target "$TARGET"
-
-          sbom_path="dist/rust-browser-${TAG}-${TARGET}-ffi.cdx.json"
-          mv crates/browser-app-ffi/browser-app-ffi.cdx.json "$sbom_path"
-
-          python3 - "$TARGET" "$sbom_path" <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
-
-          target = sys.argv[1]
-          sbom_path = pathlib.Path(sys.argv[2])
-          mobile_features = os.environ["MOBILE_FFI_FEATURES"]
-
-          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
-          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
-              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
-
-          component_names = {
-              comp.get("name", "")
-              for comp in sbom.get("components", [])
-              if isinstance(comp, dict)
-          }
-          expected = ["vello_cpu", "taffy", "boa_engine", "redb", "adblock", "wasmi"]
-          missing = [c for c in expected if c not in component_names]
-          if missing:
-              raise SystemExit(f"ERROR: Mobile SBOM {sbom_path} missing expected crates: {missing}")
-          if "rustls-rustcrypto" in component_names:
-              raise SystemExit(f"ERROR: ADR 0005 violation — rustls-rustcrypto found in tagged release SBOM {sbom_path}")
-
-          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
-          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
-              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
-
-          meta = json.loads(
-              subprocess.check_output(
-                  [
-                      "cargo",
-                      "metadata",
-                      "--manifest-path",
-                      "crates/browser-app-ffi/Cargo.toml",
-                      "--no-default-features",
-                      "--features",
-                      mobile_features,
-                      "--format-version",
-                      "1",
-                      "--locked",
-                      "--filter-platform",
-                      target,
-                  ],
-                  text=True,
-              )
-          )
-
-          packages = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app-ffi"]
-          if len(root_ids) != 1:
-              raise SystemExit(f"Expected 1 browser-app-ffi package, found {len(root_ids)}")
-
-          visited = set()
-          stack = list(root_ids)
-          while stack:
-              pid = stack.pop()
-              if pid in visited:
-                  continue
-              visited.add(pid)
-              node = nodes.get(pid)
-              if not node:
-                  continue
-              for dep in node.get("deps", []):
-                  kinds = dep.get("dep_kinds", [])
-                  if kinds and all(k.get("kind") == "dev" for k in kinds):
-                      continue
-                  stack.append(dep["pkg"])
-
-          sections = []
-          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
-              pkg = packages[pid]
-              if pkg.get("source") is None:
-                  continue
-              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
-              if not pkg_dir.is_dir():
-                  continue
-              notice_files = sorted(
-                  p for p in pkg_dir.iterdir()
-                  if p.is_file() and p.name.upper().startswith("NOTICE")
-              )
-              for notice in notice_files:
-                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
-                  if text:
-                      sections.append(
-                          "================================================================================\n"
-                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
-                          "--------------------------------------------------------------------------------\n"
-                          f"{text}\n"
-                      )
-
-          header = (
-              "THIRD-PARTY NOTICES\n"
-              "===================\n\n"
-              "This file collects upstream NOTICE files from third-party dependencies\n"
-              "included in Rust-browser (browser-app-ffi).\n\n"
-          )
-          body = (
-              "\n".join(sections)
-              if sections
-              else "No upstream NOTICE files were found in third-party dependencies.\n"
-          )
-          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
-          PY
+      - name: Generate third-party notices, NOTICE, and SBOM (Android FFI)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: aarch64-linux-android
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.MOBILE_FFI_FEATURES }}
+          describe-1: crate
+          output-dir: dist
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.cdx.json
+          label: Rust-browser (browser-app-ffi)
+          expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: rustls-rustcrypto
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
       - name: Package Android FFI release archive and stage for APK
         shell: bash
@@ -603,153 +298,21 @@ jobs:
             exit 1
           fi
 
-      - name: Install compliance tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo install --locked --version "$CARGO_ABOUT_VERSION" --features cli cargo-about
-          cargo install --locked --version "$CARGO_CYCLONEDX_VERSION" cargo-cyclonedx
-
-      - name: Generate third-party notices and SBOM (iOS FFI)
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-          TARGET: aarch64-apple-ios
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-
-          cargo about generate \
-            --locked \
-            --fail \
-            --config about.toml \
-            --manifest-path crates/browser-app-ffi/Cargo.toml \
-            --no-default-features \
-            --features "$MOBILE_FFI_FEATURES" \
-            --target "$TARGET" \
-            -o dist/THIRD_PARTY_LICENSES.txt \
-            about.hbs
-
-          cargo cyclonedx \
-            --manifest-path crates/browser-app-ffi/Cargo.toml \
-            --no-default-features \
-            --features "$MOBILE_FFI_FEATURES" \
-            --format json \
-            --spec-version 1.5 \
-            --describe crate \
-            --target "$TARGET"
-
-          sbom_path="dist/rust-browser-${TAG}-${TARGET}-ffi.cdx.json"
-          mv crates/browser-app-ffi/browser-app-ffi.cdx.json "$sbom_path"
-
-          python3 - "$TARGET" "$sbom_path" <<'PY'
-          import json
-          import os
-          import pathlib
-          import subprocess
-          import sys
-
-          target = sys.argv[1]
-          sbom_path = pathlib.Path(sys.argv[2])
-          mobile_features = os.environ["MOBILE_FFI_FEATURES"]
-
-          sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
-          if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
-              raise SystemExit(f"Invalid or empty CycloneDX SBOM: {sbom_path}")
-
-          component_names = {
-              comp.get("name", "")
-              for comp in sbom.get("components", [])
-              if isinstance(comp, dict)
-          }
-          expected = ["vello_cpu", "taffy", "boa_engine", "redb", "adblock", "wasmi"]
-          missing = [c for c in expected if c not in component_names]
-          if missing:
-              raise SystemExit(f"ERROR: Mobile SBOM {sbom_path} missing expected crates: {missing}")
-          if "rustls-rustcrypto" in component_names:
-              raise SystemExit(f"ERROR: ADR 0005 violation — rustls-rustcrypto found in tagged release SBOM {sbom_path}")
-
-          licenses_path = pathlib.Path("dist/THIRD_PARTY_LICENSES.txt")
-          if not licenses_path.is_file() or licenses_path.stat().st_size == 0:
-              raise SystemExit(f"Missing or empty license notice file: {licenses_path}")
-
-          meta = json.loads(
-              subprocess.check_output(
-                  [
-                      "cargo",
-                      "metadata",
-                      "--manifest-path",
-                      "crates/browser-app-ffi/Cargo.toml",
-                      "--no-default-features",
-                      "--features",
-                      mobile_features,
-                      "--format-version",
-                      "1",
-                      "--locked",
-                      "--filter-platform",
-                      target,
-                  ],
-                  text=True,
-              )
-          )
-
-          packages = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          root_ids = [p["id"] for p in meta["packages"] if p["name"] == "browser-app-ffi"]
-          if len(root_ids) != 1:
-              raise SystemExit(f"Expected 1 browser-app-ffi package, found {len(root_ids)}")
-
-          visited = set()
-          stack = list(root_ids)
-          while stack:
-              pid = stack.pop()
-              if pid in visited:
-                  continue
-              visited.add(pid)
-              node = nodes.get(pid)
-              if not node:
-                  continue
-              for dep in node.get("deps", []):
-                  kinds = dep.get("dep_kinds", [])
-                  if kinds and all(k.get("kind") == "dev" for k in kinds):
-                      continue
-                  stack.append(dep["pkg"])
-
-          sections = []
-          for pid in sorted(visited, key=lambda i: (packages[i]["name"], packages[i]["version"])):
-              pkg = packages[pid]
-              if pkg.get("source") is None:
-                  continue
-              pkg_dir = pathlib.Path(pkg["manifest_path"]).parent
-              if not pkg_dir.is_dir():
-                  continue
-              notice_files = sorted(
-                  p for p in pkg_dir.iterdir()
-                  if p.is_file() and p.name.upper().startswith("NOTICE")
-              )
-              for notice in notice_files:
-                  text = notice.read_text(encoding="utf-8", errors="replace").strip()
-                  if text:
-                      sections.append(
-                          "================================================================================\n"
-                          f"Package: {pkg['name']} {pkg['version']} ({notice.name})\n"
-                          "--------------------------------------------------------------------------------\n"
-                          f"{text}\n"
-                      )
-
-          header = (
-              "THIRD-PARTY NOTICES\n"
-              "===================\n\n"
-              "This file collects upstream NOTICE files from third-party dependencies\n"
-              "included in Rust-browser (browser-app-ffi).\n\n"
-          )
-          body = (
-              "\n".join(sections)
-              if sections
-              else "No upstream NOTICE files were found in third-party dependencies.\n"
-          )
-          pathlib.Path("dist/NOTICE").write_text(header + body, encoding="utf-8")
-          PY
+      - name: Generate third-party notices, NOTICE, and SBOM (iOS FFI)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: aarch64-apple-ios
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.MOBILE_FFI_FEATURES }}
+          describe-1: crate
+          output-dir: dist
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.cdx.json
+          label: Rust-browser (browser-app-ffi)
+          expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: rustls-rustcrypto
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
       - name: Package iOS FFI release archive
         shell: bash
@@ -787,7 +350,7 @@ jobs:
           name: staging-mobile-ffi-android
           path: dist/staging-mobile-ffi-android
 
-      - name: Stage libbrowser_app_ffi.so into Android jniLibs
+      - name: Stage libbrowser_app_ffi.so and legal assets into Android project
         shell: bash
         run: |
           set -euo pipefail
@@ -796,9 +359,12 @@ jobs:
             echo "ERROR: Missing or empty Android FFI shared library at ${so_src}" >&2
             exit 1
           fi
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/legal-staging
           cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
-          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+          cp LICENSE android/app/legal-staging/LICENSE
+          cp dist/staging-mobile-ffi-android/THIRD_PARTY_LICENSES.txt android/app/legal-staging/THIRD_PARTY_LICENSES.txt
+          cp dist/staging-mobile-ffi-android/NOTICE android/app/legal-staging/NOTICE
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so android/app/legal-staging/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -848,7 +414,7 @@ jobs:
           delay=15
           for attempt in $(seq 1 "${max_attempts}"); do
             echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
-            if ./gradlew --no-daemon --max-workers=2 assembleDebug assembleRelease; then
+            if ./gradlew --no-daemon --max-workers=2 -PrustBrowserRequireStagedLegal=true assembleDebug assembleRelease; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then
@@ -880,6 +446,9 @@ jobs:
               "classes.dex",
               "lib/arm64-v8a/libbrowser_app_ffi.so",
               "lib/arm64-v8a/libbrowser_jni.so",
+              "assets/legal/LICENSE",
+              "assets/legal/THIRD_PARTY_LICENSES.txt",
+              "assets/legal/NOTICE",
           ]
           with zipfile.ZipFile(apk_path, "r") as zf:
               infos = {info.filename: info for info in zf.infolist()}

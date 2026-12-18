@@ -8,6 +8,7 @@ on:
       - '.github/prerelease-manifest.json'
       - '.github/workflows/prerelease-windows-android.yml'
       - '.github/actions/smoke-test-desktop/**'
+      - '.github/actions/generate-compliance-bundle/**'
   workflow_dispatch:
     inputs:
       publish_windows:
@@ -27,6 +28,7 @@ on:
       - '.github/prerelease-manifest.json'
       - '.github/workflows/prerelease-windows-android.yml'
       - '.github/actions/smoke-test-desktop/**'
+      - '.github/actions/generate-compliance-bundle/**'
   workflow_run:
     workflows:
       - "CI"
@@ -43,6 +45,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_ABOUT_VERSION: "0.9.3"
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"
   MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
@@ -279,6 +283,20 @@ jobs:
           binary-path: ${{ env.BIN_PATH }}
           target: x86_64-pc-windows-msvc
 
+      - name: Generate third-party notices, NOTICE, and SBOM (Windows)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: x86_64-pc-windows-msvc
+          manifest-1: crates/browser-app/Cargo.toml
+          features-1: ${{ env.DESKTOP_FEATURES }}
+          describe-1: binaries
+          output-dir: compliance-out
+          sbom-path: compliance-out/rust-browser-${{ needs.validate-manifest.outputs.version }}-x86_64-pc-windows-msvc.cdx.json
+          label: Rust-browser (browser-app)
+          expected-crates: wgpu,wasmi,rustls,redb,keyring,symphonia,vello_cpu,ed25519-dalek,semver,sha2
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
       - name: Stage Windows bundle and generate inner SHA-256 checksums
         shell: bash
         env:
@@ -292,10 +310,13 @@ jobs:
           mkdir -p "${stage_dir}"
 
           cp "${BIN_PATH}" "${stage_dir}/browser-app.exe"
-          cp README.md THIRD_PARTY_LICENSES.md "${stage_dir}/"
+          cp README.md THIRD_PARTY_LICENSES.md compliance-out/THIRD_PARTY_LICENSES.txt compliance-out/NOTICE "${stage_dir}/"
           for license_file in LICENSE*; do
             cp "${license_file}" "${stage_dir}/"
           done
+
+          cp LICENSE compliance-out/THIRD_PARTY_LICENSES.txt compliance-out/NOTICE \
+            "compliance-out/rust-browser-${VERSION}-x86_64-pc-windows-msvc.cdx.json" dist/
 
           if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
             PYTHON=python3
@@ -347,10 +368,21 @@ jobs:
             $binSrc.Dispose()
           }
 
-          $zipHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $binGzHash = (Get-FileHash -Path $binGzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sbomName = "rust-browser-$env:VERSION-x86_64-pc-windows-msvc.cdx.json"
+          $filesToHash = @(
+            $archiveName,
+            $binGzName,
+            $sbomName,
+            "LICENSE",
+            "THIRD_PARTY_LICENSES.txt",
+            "NOTICE"
+          )
+          $lines = foreach ($name in $filesToHash) {
+            $h = (Get-FileHash -Path "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $name"
+          }
           $checksumsPath = Join-Path (Get-Location) "dist\SHA256SUMS.txt"
-          $checksumsContent = "$zipHash  $archiveName`n$binGzHash  $binGzName`n"
+          $checksumsContent = ($lines -join "`n") + "`n"
           [System.IO.File]::WriteAllText($checksumsPath, $checksumsContent, [System.Text.UTF8Encoding]::new($false))
           Get-Content $checksumsPath
 
@@ -361,6 +393,10 @@ jobs:
           path: |
             dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-windows-x86_64.zip
             dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-x86_64-pc-windows-msvc.bin.gz
+            dist/rust-browser-${{ needs.validate-manifest.outputs.version }}-x86_64-pc-windows-msvc.cdx.json
+            dist/LICENSE
+            dist/THIRD_PARTY_LICENSES.txt
+            dist/NOTICE
             dist/SHA256SUMS.txt
           retention-days: 7
 
@@ -596,8 +632,25 @@ jobs:
           fi
           ls -lh "${so_path}"
 
-      - name: Stage Android FFI shared library
+      - name: Generate third-party notices, NOTICE, and SBOM (Android FFI)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: aarch64-linux-android
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.MOBILE_FFI_FEATURES }}
+          describe-1: crate
+          output-dir: compliance-out
+          sbom-path: compliance-out/rust-browser-${{ needs.validate-manifest.outputs.version }}-aarch64-linux-android-ffi.cdx.json
+          label: Rust-browser (browser-app-ffi)
+          expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Stage Android FFI shared library and compliance outputs
         shell: bash
+        env:
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
         run: |
           set -euo pipefail
           rm -rf dist/prerelease-android-ffi
@@ -605,6 +658,10 @@ jobs:
                    dist/prerelease-android-ffi/lib/android-aarch64
           cp crates/browser-app-ffi/include/browser_app_ffi.h dist/prerelease-android-ffi/include/
           cp target/aarch64-linux-android/release/libbrowser_app_ffi.so dist/prerelease-android-ffi/lib/android-aarch64/
+          cp compliance-out/THIRD_PARTY_LICENSES.txt dist/prerelease-android-ffi/THIRD_PARTY_LICENSES.txt
+          cp compliance-out/NOTICE dist/prerelease-android-ffi/NOTICE
+          cp "compliance-out/rust-browser-${VERSION}-aarch64-linux-android-ffi.cdx.json" \
+            "dist/prerelease-android-ffi/rust-browser-${VERSION}-aarch64-linux-android-ffi.cdx.json"
 
       - name: Upload Android FFI staging artifact
         uses: actions/upload-artifact@v7
@@ -633,7 +690,7 @@ jobs:
           name: prerelease-android-ffi-staging
           path: dist/prerelease-android-ffi
 
-      - name: Stage libbrowser_app_ffi.so into Android jniLibs
+      - name: Stage libbrowser_app_ffi.so and legal assets into Android project
         shell: bash
         run: |
           set -euo pipefail
@@ -646,9 +703,12 @@ jobs:
             echo "ERROR: Missing crates/browser-app-ffi/include/browser_app_ffi.h" >&2
             exit 1
           fi
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/legal-staging
           cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
-          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+          cp LICENSE android/app/legal-staging/LICENSE
+          cp dist/prerelease-android-ffi/THIRD_PARTY_LICENSES.txt android/app/legal-staging/THIRD_PARTY_LICENSES.txt
+          cp dist/prerelease-android-ffi/NOTICE android/app/legal-staging/NOTICE
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so android/app/legal-staging/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -755,6 +815,7 @@ jobs:
             if ./gradlew --no-daemon --max-workers=2 \
               -PrustBrowserVersionCode="${ANDROID_VERSION_CODE}" \
               -PrustBrowserVersionName="${VERSION}" \
+              -PrustBrowserRequireStagedLegal=true \
               assembleDebug assembleRelease; then
               exit 0
             fi
@@ -799,6 +860,9 @@ jobs:
               "classes.dex",
               "lib/arm64-v8a/libbrowser_app_ffi.so",
               "lib/arm64-v8a/libbrowser_jni.so",
+              "assets/legal/LICENSE",
+              "assets/legal/THIRD_PARTY_LICENSES.txt",
+              "assets/legal/NOTICE",
           ]
           with zipfile.ZipFile(apk_path, "r") as zf:
               infos = {info.filename: info for info in zf.infolist()}
@@ -882,9 +946,15 @@ jobs:
               "${stage_dir}/rust-browser-${VERSION}-android-arm64-release-unsigned.apk"
           fi
 
+          cp LICENSE \
+            dist/prerelease-android-ffi/THIRD_PARTY_LICENSES.txt \
+            dist/prerelease-android-ffi/NOTICE \
+            "dist/prerelease-android-ffi/rust-browser-${VERSION}-aarch64-linux-android-ffi.cdx.json" \
+            "${stage_dir}/"
+
           (
             cd "${stage_dir}"
-            sha256sum *.apk > SHA256SUMS.txt
+            sha256sum *.apk *.cdx.json LICENSE THIRD_PARTY_LICENSES.txt NOTICE > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )

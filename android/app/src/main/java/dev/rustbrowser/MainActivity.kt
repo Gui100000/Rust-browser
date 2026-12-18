@@ -22,6 +22,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -1501,6 +1502,9 @@ class MainActivity : Activity() {
                             switchToTab(chosenId)
                         }
                     }
+                    .setPositiveButton("Open Source Licenses") { _, _ ->
+                        showOpenSourceLicensesDialog()
+                    }
                     .setNeutralButton("Close Active Tab") { _, _ ->
                         val closingId = activeTabId
                         if (closingId > 0L) {
@@ -1511,6 +1515,145 @@ class MainActivity : Activity() {
                     .show()
             }
         }
+    }
+
+    internal fun showOpenSourceLicensesDialog(
+        initialDocument: LegalDocument = LegalDocument.PROJECT_LICENSE
+    ): AlertDialog {
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.rootSurface)
+            setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
+        }
+
+        val subtitle = TextView(this).apply {
+            text = "Offline license texts and copyright notices bundled with this app."
+            textSize = 13f
+            setTextColor(palette.inkMuted)
+            setPadding(0, 0, 0, dpToPx(10))
+        }
+        container.addView(
+            subtitle,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val selectorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val documentHeading = TextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(palette.inkPrimary)
+            setPadding(0, dpToPx(10), 0, dpToPx(6))
+            isFocusable = true
+        }
+
+        val documentBody = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(palette.inkPrimary)
+            setTextIsSelectable(true)
+            isFocusable = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(palette.navPillBg)
+            setPadding(dpToPx(10), dpToPx(10), dpToPx(10), dpToPx(10))
+            addView(
+                documentBody,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        val docs = LegalDocument.values()
+        val buttons = mutableListOf<Pair<LegalDocument, Button>>()
+
+        fun selectDocument(selected: LegalDocument) {
+            val content = LegalAssets.loadDocument(assets, selected)
+            documentHeading.text = selected.heading
+            documentBody.text = content
+            documentBody.contentDescription = "${selected.heading}. $content"
+            scrollView.scrollTo(0, 0)
+            for ((doc, btn) in buttons) {
+                val active = doc == selected
+                btn.isSelected = active
+                if (active) {
+                    btn.setTextColor(palette.humanOnAccent)
+                    btn.background =
+                        makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(12))
+                } else {
+                    btn.setTextColor(palette.inkPrimary)
+                    btn.background =
+                        makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(12))
+                }
+            }
+        }
+
+        val gapPx = dpToPx(6)
+        docs.forEachIndexed { idx, doc ->
+            val btn = Button(this).apply {
+                text = doc.buttonLabel
+                contentDescription = doc.contentDescription
+                textSize = 12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                isAllCaps = false
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                minHeight = touchMinPx
+                minWidth = touchMinPx
+                setPadding(dpToPx(8), 0, dpToPx(8), 0)
+                stateListAnimator = null
+                setOnClickListener { selectDocument(doc) }
+            }
+            buttons.add(doc to btn)
+            val params = LinearLayout.LayoutParams(0, touchMinPx, 1f).apply {
+                marginStart = if (idx == 0) 0 else gapPx
+            }
+            selectorRow.addView(btn, params)
+        }
+
+        container.addView(
+            selectorRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        container.addView(
+            documentHeading,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        container.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dpToPx(320)
+            )
+        )
+
+        selectDocument(initialDocument)
+
+        return AlertDialog.Builder(this)
+            .setTitle("Open Source Licenses")
+            .setView(container)
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun switchToTab(tabId: Long) {

@@ -30,6 +30,66 @@ val hasReleaseSigning = !keystorePath.isNullOrEmpty() &&
     !keyAliasName.isNullOrEmpty() &&
     !keyPasswordValue.isNullOrEmpty()
 
+val legalStagingDir = providers.gradleProperty("rustBrowserLegalDir")
+    .orNull
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?.let { file(it) }
+    ?: file("legal-staging")
+val requireStagedLegal = providers.gradleProperty("rustBrowserRequireStagedLegal")
+    .orNull
+    ?.trim()
+    ?.equals("true", ignoreCase = true)
+    ?: false
+val generatedLegalAssetsDir = layout.buildDirectory.dir("generated/legalAssets")
+val repoRootDir = rootProject.projectDir.parentFile
+
+val prepareLegalAssets = tasks.register("prepareLegalAssets") {
+    val outDirProvider = generatedLegalAssetsDir
+    outputs.dir(outDirProvider)
+    doLast {
+        val legalOutDir = outDirProvider.get().asFile.resolve("legal")
+        legalOutDir.mkdirs()
+
+        fun copyOrFail(targetName: String, stagedFile: File, fallbackFile: File?, fallbackText: String?) {
+            val dest = legalOutDir.resolve(targetName)
+            when {
+                stagedFile.isFile && stagedFile.length() > 0L -> stagedFile.copyTo(dest, overwrite = true)
+                requireStagedLegal -> throw GradleException(
+                    "Missing or empty required CI-staged legal asset: ${stagedFile.absolutePath}"
+                )
+                fallbackFile != null && fallbackFile.isFile && fallbackFile.length() > 0L -> {
+                    fallbackFile.copyTo(dest, overwrite = true)
+                }
+                fallbackText != null -> dest.writeText(fallbackText, Charsets.UTF_8)
+                else -> throw GradleException(
+                    "Unable to resolve legal asset `$targetName` from ${stagedFile.absolutePath}"
+                )
+            }
+        }
+
+        copyOrFail(
+            targetName = "LICENSE",
+            stagedFile = legalStagingDir.resolve("LICENSE"),
+            fallbackFile = repoRootDir.resolve("LICENSE"),
+            fallbackText = null
+        )
+        copyOrFail(
+            targetName = "THIRD_PARTY_LICENSES.txt",
+            stagedFile = legalStagingDir.resolve("THIRD_PARTY_LICENSES.txt"),
+            fallbackFile = repoRootDir.resolve("THIRD_PARTY_LICENSES.md"),
+            fallbackText = null
+        )
+        copyOrFail(
+            targetName = "NOTICE",
+            stagedFile = legalStagingDir.resolve("NOTICE"),
+            fallbackFile = repoRootDir.resolve("NOTICE"),
+            fallbackText = "THIRD-PARTY NOTICES\n===================\n\n" +
+                "Local development build. Full upstream NOTICE attributions are generated during CI release and prerelease builds.\n"
+        )
+    }
+}
+
 android {
     namespace = "dev.rustbrowser"
     compileSdk = 35
@@ -105,6 +165,9 @@ android {
     }
 
     sourceSets {
+        getByName("main") {
+            assets.directories.add(generatedLegalAssetsDir.get().asFile.path)
+        }
         getByName("test") {
             java.directories.add("src/sharedTest/java")
             kotlin.directories.add("src/sharedTest/java")
@@ -134,4 +197,10 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
     androidTestImplementation("junit:junit:4.13.2")
+}
+
+tasks.matching {
+    it.name == "preBuild" || (it.name.startsWith("merge") && it.name.endsWith("Assets"))
+}.configureEach {
+    dependsOn(prepareLegalAssets)
 }

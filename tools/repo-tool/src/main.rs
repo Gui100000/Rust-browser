@@ -8,6 +8,7 @@
 
 mod audit;
 mod audit_spec;
+mod compliance_bundle;
 mod compliance_sync;
 mod docs_sync;
 mod io_cancel_lint;
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state, run_audit_workflows};
+use compliance_bundle::{ComplianceBundleOptions, ManifestSpec, run_generate_compliance_bundle};
 use docs_sync::{DocsSyncOptions, run_check_docs_sync};
 use licenses::run_generate_licenses;
 use wiki::{StageWikiOptions, run_stage_wiki};
@@ -43,6 +45,12 @@ fn print_usage() {
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
            audit-workflows [--repo-root PATH]\n\
            check-docs-sync [--max-commit-lag N] [--require-git-history] [README_PATH] [MAIN_RS_PATH]\n\
+           generate-compliance-bundle [--repo-root PATH] [--target TRIPLE]\n\
+                                      (--manifest PATH [--features CSV] [--no-default-features]\n\
+                                       [--describe binaries|crate|all-cargo-targets])...\n\
+                                      [--output-dir PATH] [--licenses-out PATH] [--notice-out PATH]\n\
+                                      [--sbom-out PATH] [--about-config PATH] [--about-template PATH]\n\
+                                      [--label TEXT] [--expect-crate CSV]... [--forbid-crate CSV]...\n\
            generate-licenses [--check] [--output PATH]\n\
            stage-wiki [--repo-root PATH] [--manifest PATH] [--output PATH]\n\
                       [--repo OWNER/REPO] [--branch BRANCH]"
@@ -66,6 +74,7 @@ fn main() -> ExitCode {
         "audit-repo-state" => parse_and_run_audit(rest),
         "audit-workflows" => parse_and_run_audit_workflows(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
+        "generate-compliance-bundle" => parse_and_run_generate_compliance_bundle(rest),
         "generate-licenses" => parse_and_run_licenses(rest),
         "stage-wiki" => parse_and_run_stage_wiki(rest),
         other => {
@@ -317,4 +326,185 @@ fn parse_and_run_stage_wiki(args: &[String]) -> i32 {
     }
 
     run_stage_wiki(opts)
+}
+
+fn split_csv_values(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_and_run_generate_compliance_bundle(args: &[String]) -> i32 {
+    let mut opts = ComplianceBundleOptions {
+        repo_root: default_repo_root(),
+        target: None,
+        manifests: Vec::new(),
+        output_dir: PathBuf::from("dist"),
+        licenses_out: None,
+        notice_out: None,
+        sbom_out: PathBuf::from("dist/sbom.cdx.json"),
+        about_config: None,
+        about_template: None,
+        label: "Rust-browser".to_string(),
+        expected_crates: Vec::new(),
+        forbidden_crates: Vec::new(),
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            "--target" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --target requires a target triple argument");
+                    return 2;
+                };
+                opts.target = Some(val.clone());
+            }
+            "--manifest" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --manifest requires a path argument");
+                    return 2;
+                };
+                opts.manifests.push(ManifestSpec {
+                    manifest_path: PathBuf::from(val),
+                    features: None,
+                    no_default_features: false,
+                    describe: "crate".to_string(),
+                });
+            }
+            "--features" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --features requires a comma-separated feature list");
+                    return 2;
+                };
+                let Some(current) = opts.manifests.last_mut() else {
+                    eprintln!("ERROR: --features must follow a --manifest flag");
+                    return 2;
+                };
+                current.features = Some(val.clone());
+            }
+            "--no-default-features" => {
+                let Some(current) = opts.manifests.last_mut() else {
+                    eprintln!("ERROR: --no-default-features must follow a --manifest flag");
+                    return 2;
+                };
+                current.no_default_features = true;
+            }
+            "--describe" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!(
+                        "ERROR: --describe requires an argument (binaries|crate|all-cargo-targets)"
+                    );
+                    return 2;
+                };
+                let Some(current) = opts.manifests.last_mut() else {
+                    eprintln!("ERROR: --describe must follow a --manifest flag");
+                    return 2;
+                };
+                current.describe = val.clone();
+            }
+            "--output-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --output-dir requires a path argument");
+                    return 2;
+                };
+                opts.output_dir = PathBuf::from(val);
+            }
+            "--licenses-out" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --licenses-out requires a path argument");
+                    return 2;
+                };
+                opts.licenses_out = Some(PathBuf::from(val));
+            }
+            "--notice-out" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --notice-out requires a path argument");
+                    return 2;
+                };
+                opts.notice_out = Some(PathBuf::from(val));
+            }
+            "--sbom-out" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --sbom-out requires a path argument");
+                    return 2;
+                };
+                opts.sbom_out = PathBuf::from(val);
+            }
+            "--about-config" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --about-config requires a path argument");
+                    return 2;
+                };
+                opts.about_config = Some(PathBuf::from(val));
+            }
+            "--about-template" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --about-template requires a path argument");
+                    return 2;
+                };
+                opts.about_template = Some(PathBuf::from(val));
+            }
+            "--label" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --label requires a text argument");
+                    return 2;
+                };
+                opts.label = val.clone();
+            }
+            "--expect-crate" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --expect-crate requires a crate name or CSV list");
+                    return 2;
+                };
+                opts.expected_crates.extend(split_csv_values(val));
+            }
+            "--forbid-crate" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --forbid-crate requires a crate name or CSV list");
+                    return 2;
+                };
+                opts.forbidden_crates.extend(split_csv_values(val));
+            }
+            other => {
+                eprintln!("ERROR: unknown argument for generate-compliance-bundle: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    if opts.manifests.is_empty() {
+        eprintln!("ERROR: generate-compliance-bundle requires at least one --manifest");
+        return 2;
+    }
+
+    run_generate_compliance_bundle(opts)
 }

@@ -144,7 +144,7 @@ pub(crate) fn record_desktop_core_error(
 }
 
 /// Processes a single rendered desktop chrome frame:
-/// 1. Drains all queued [`ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
+/// 1. Drains all queued [`browser_ui::ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
 /// 2. Applies all emitted [`ChromeRenderAction`] items to [`BrowserApp`] (avoiding duplicate
 ///    pre-auth resolution when a `PreAuthDecision*` shell command already resolved the prompt).
 /// 3. Drains any queued [`browser_ui::UiHostCommand`] items from [`BrowserApp::host_bridge`] and

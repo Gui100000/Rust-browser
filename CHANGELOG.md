@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #400 (`46419a70`, covering PRs #284–#400); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #414 (`4dd7439c`, covering PRs #284–#414); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, `rmcp` transport, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -81,6 +81,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `CI Required Gate` aggregator and cross-workflow parity audit (PR #316), Pure-Rust `stage-wiki` subcommand with declarative wiki manifest (PR #326), Android JNI C sanitizer & Kotlin JUnit CI gates (PR #345), Pure-Rust `audit-workflows` PR gate (PR #360), and zero-secret post-merge orchestrator with `branch=main` README badges and staggered daily schedules (PR #381).
   - Added Priority #2 real end-to-end test harnesses across Android UI/screenshots (`androidTest`; PR #368), live HTTP/layout/hit-test & C-ABI/FFI (PR #369), and Windows/Linux desktop (`desktop_e2e_harness`; PR #370), wired into `workspace-matrix` and `android-tests` CI (PR #375).
   - Enforced a FIFO audit ring buffer with unified secret redaction in `browser-core` (PR #395), added a per-origin `robots.txt` TTL cache and SSRF-safe HTTP/1.1 keep-alive pool in `web-engine` (PR #397), added GitHub issue-form & crate dropdown parity validation in `tools/repo-tool` (PR #398), and added automated active milestone assignment on PRs with merged-PR backfill mode in CI (PR #399).
+  - Added 3x DPR and Tablet/Phone logical CSS pixel regression tests in `web-engine` (PR #406), added the Android Shell guide to the wiki manifest reusing `stage-wiki` (PR #410), unified SBOM, license, and `NOTICE` bundle across release, prerelease, and Android APK builds (PR #413), and unified the binary magic sniffer while aligning `PostCaptureMediaEditor` formats across `file-normalizer` and `browser-app` (PR #414).
 
 ### Changed
 
@@ -105,6 +106,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Aligned `.cargo/audit.toml` with `deny.toml` and auto-labeled `RUSTSEC` issues (PR #385), and gated wiki/label sync workflows off `PR Automation` with preflight and `workflow_call` (PR #386).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #386 and enforced commit-lag freshness checks in `tools/repo-tool` (PR #392).
 - Optimized `web-engine` and `agent-mcp` hot paths: offloaded viewport rendering and contended `SyncToAsyncEngine` reads (PR #389), precomputed O(1) CSS sibling lookup (PR #391), optimized CSS cascade, 7-field inheritance, and cached layout sizing (PR #396), and cached `stability_root_hash` with pre-lock hash handoff (PR #400).
+- Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 
 ### Fixed
 
@@ -126,6 +128,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed desktop and Android UX/accessibility: mounted GUI viewport tree and AccessKit updates (PR #318), synced viewport a11y bounds on scroll/resize/HiDPI (PR #321), offloaded Android UI FFI calls and resolved a11y snapshot regressions (PR #317, #353), kept `MODE_GUI` for TalkBack with 48dp targets and plain-language copy (PR #351), wired live adblock toggle and fail-closed settings validation (PR #352), and guarded cross-tab background navigations (PR #377).
 - Fixed Priority #3 Wave 1 real-device bugs across Android, FFI, and desktop: viewport touch hit-testing, link activation, and mobile phantom-chrome isolation (PR #376), desktop Headless window persistence, omnibox search, Google default startup, and AI Agent mode visual differentiation (PR #379), and Android real-device fixes plus omnibox search parity, tap URL sync, and tab-close zoom bringing Android E2E to 54/54 with 0 `@Ignore` (PR #374, #380).
 - Bounded Markdown heading bytes with cached heading tokenization in `file-normalizer` (PR #390), and bounded bookmark extraction memory while eliminating quadratic HTML scans in `browser-migrator` (PR #393).
+- Fixed `web-engine` and `browser-app` navigation & HTTP ergonomics: added blanket `Arc`/`Box` `HttpFetcher` impls forwarding `fetch_cancellable` (PR #401), replaced detached navigation threads with a bounded worker pool and shared TCP connect deadline (PR #403), and offloaded desktop `CloseTab` fallback and viewport link navigations (PR #411).
+- Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), and fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412).
 
 ### Security
 

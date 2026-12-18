@@ -24,11 +24,29 @@ use web_engine::MockWebEngine;
 
 const VALID_WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
+/// Sets a non-zero read timeout on `stream`, clamping to at least 1 ms so
+/// `Duration::ZERO` is never passed to `setsockopt`, and tolerating macOS/BSD
+/// `EINVAL` (`ErrorKind::InvalidInput`) or disconnect errors when the peer has
+/// already closed or reset the connection (for example, immediately after
+/// sending HTTP 408 or 503).
+fn set_read_timeout_allow_closed(stream: &TcpStream, timeout: Duration, context: &str) {
+    let clamped = timeout.max(Duration::from_millis(1));
+    if let Err(err) = stream.set_read_timeout(Some(clamped))
+        && !matches!(
+            err.kind(),
+            ErrorKind::InvalidInput
+                | ErrorKind::NotConnected
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+        )
+    {
+        panic!("{context}: {err:?}");
+    }
+}
+
 fn send_raw_http_bytes(addr: SocketAddr, raw: &[u8]) -> (u16, Vec<(String, String)>, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set read timeout");
+    set_read_timeout_allow_closed(&stream, Duration::from_secs(3), "set read timeout");
     stream.write_all(raw).expect("write raw HTTP bytes");
     stream.flush().expect("flush raw HTTP bytes");
 
@@ -1633,9 +1651,7 @@ fn trickle_and_read_http_response(
 ) -> String {
     let mut resp = Vec::new();
     let mut buf = [0u8; 1024];
-    stream
-        .set_read_timeout(Some(interval))
-        .expect("set trickle read timeout");
+    set_read_timeout_allow_closed(stream, interval, "set trickle read timeout");
 
     for chunk in chunks {
         if stream.write_all(chunk).is_err() {
@@ -1653,9 +1669,7 @@ fn trickle_and_read_http_response(
         }
     }
 
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set final read timeout");
+    set_read_timeout_allow_closed(stream, Duration::from_secs(3), "set final read timeout");
     let _ = stream.read_to_end(&mut resp);
     String::from_utf8_lossy(&resp).into_owned()
 }

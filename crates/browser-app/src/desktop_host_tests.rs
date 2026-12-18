@@ -2936,8 +2936,11 @@ mod background_navigation_tests {
 
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak_active.fetch_max(cur, Ordering::SeqCst);
-            self.started_count.fetch_add(1, Ordering::SeqCst);
-            self.started_cv.notify_all();
+            {
+                let _started_guard = self.started_mu.lock().expect("started_mu");
+                self.started_count.fetch_add(1, Ordering::SeqCst);
+                self.started_cv.notify_all();
+            }
 
             self.gate.wait();
             self.active.fetch_sub(1, Ordering::SeqCst);
@@ -2996,7 +2999,10 @@ mod background_navigation_tests {
         let mut coordinator = BackgroundNavigationCoordinator::with_pool_config(2, 16);
         let mut boot_cb = None;
 
-        // Fire 6 rapid navigations (3x the 2-worker pool cap).
+        // Fire 6 rapid navigations (3x the 2-worker pool cap). Wait for the
+        // first navigation to enter the fetcher so worker #1 is deterministically
+        // occupied before subsequent navigations supersede it; worker #2 is then
+        // guaranteed to start at least the final non-cancelled navigation.
         for idx in 1..=6 {
             let url = format!("https://burst.example/page-{idx}");
             let _ = live_shell.navigate_to_url(&url);
@@ -3007,6 +3013,9 @@ mod background_navigation_tests {
                 Some(&proxy),
                 Some(&mut coordinator),
             );
+            if idx == 1 {
+                fetcher.wait_for_started_count(1);
+            }
         }
 
         fetcher.wait_for_started_count(2);

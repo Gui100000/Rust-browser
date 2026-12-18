@@ -452,54 +452,52 @@ jobs:
           TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
         run: |
           set -euo pipefail
-          (
-            cd release-assets
-            sha256sum -c SHA256SUMS.txt
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
 
-            python3 - <<'PY'
-            import datetime
-            import hashlib
-            import json
-            import os
-            import pathlib
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
 
-            repo = os.environ["REPO"]
-            version = os.environ["VERSION"]
-            tag = os.environ["TAG"]
-            target = "x86_64-pc-windows-msvc"
-            bin_gz_name = f"rust-browser-{version}-{target}.bin.gz"
-            bin_gz_path = pathlib.Path(bin_gz_name)
-            if not bin_gz_path.is_file():
-                raise SystemExit(f"ERROR: Missing expected prerelease updater asset {bin_gz_name}")
+          repo = os.environ["REPO"]
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          target = "x86_64-pc-windows-msvc"
+          bin_gz_name = f"rust-browser-{version}-{target}.bin.gz"
+          bin_gz_path = pathlib.Path(bin_gz_name)
+          if not bin_gz_path.is_file():
+              raise SystemExit(f"ERROR: Missing expected prerelease updater asset {bin_gz_name}")
 
-            data = bin_gz_path.read_bytes()
-            now = datetime.datetime.now(datetime.timezone.utc)
-            manifest = {
-                "schema_version": 1,
-                "channel": "prerelease",
-                "version": version,
-                "published_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "expires_at_utc_ms": int((now + datetime.timedelta(days=90)).timestamp() * 1000),
-                "artifacts": {
-                    target: {
-                        "target": target,
-                        "url": f"https://github.com/{repo}/releases/download/{tag}/{bin_gz_name}",
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                        "size_bytes": len(data),
-                        "archive_format": "bin.gz",
-                    }
-                },
-            }
-            pathlib.Path("update-manifest.json").write_text(
-                json.dumps(manifest, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            PY
-
-            sha256sum update-manifest.json >> SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-            ls -lh
+          data = bin_gz_path.read_bytes()
+          now = datetime.datetime.now(datetime.timezone.utc)
+          manifest = {
+              "schema_version": 1,
+              "channel": "prerelease",
+              "version": version,
+              "published_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "expires_at_utc_ms": int((now + datetime.timedelta(days=90)).timestamp() * 1000),
+              "artifacts": {
+                  target: {
+                      "target": target,
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{bin_gz_name}",
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                      "size_bytes": len(data),
+                      "archive_format": "bin.gz",
+                  }
+              },
+          }
+          pathlib.Path("update-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
           )
+          PY
+
+          sha256sum update-manifest.json >> SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
 
       - name: Publish Windows GitHub prerelease (idempotent)
         shell: bash

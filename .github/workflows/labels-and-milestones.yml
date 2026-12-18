@@ -37,6 +37,12 @@ on:
     types:
       - completed
   workflow_dispatch:
+    inputs:
+      backfill_merged_prs:
+        description: "Idempotently assign the active prerelease milestone to recent merged PRs missing a milestone"
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ref:
@@ -777,4 +783,182 @@ jobs:
             core.info(
               `Sync complete: labels (${labelsCreated} created, ${labelsUpdated} updated); ` +
               `milestones (${milestonesCreated} created, ${milestonesUpdated} updated).`
+            );
+
+  backfill-merged-prs:
+    name: Backfill Active Milestone on Merged PRs
+    needs:
+      - preflight
+      - validate
+      - sync
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.backfill_merged_prs == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout main manifests
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Resolve active open milestone from main
+        id: resolve
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def write_output(target: str, reason: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"target_milestone={target}\n")
+                  fh.write(f"reason={reason}\n")
+
+          def load_yaml(path: Path):
+              try:
+                  import yaml
+                  return yaml.safe_load(path.read_text(encoding="utf-8"))
+              except ModuleNotFoundError:
+                  out = subprocess.check_output(
+                      [
+                          "ruby",
+                          "-ryaml",
+                          "-rjson",
+                          "-e",
+                          "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                          str(path),
+                      ],
+                      text=True,
+                  )
+                  return json.loads(out)
+
+          manifest_path = Path(".github/prerelease-manifest.json")
+          milestones_path = Path(".github/milestones.yml")
+
+          if not manifest_path.is_file():
+              write_output("", "Missing .github/prerelease-manifest.json on refs/heads/main.")
+              raise SystemExit(0)
+          if not milestones_path.is_file():
+              write_output("", "Missing .github/milestones.yml on refs/heads/main.")
+              raise SystemExit(0)
+
+          try:
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          except Exception as exc:
+              write_output("", f"Failed to parse .github/prerelease-manifest.json: {exc}")
+              raise SystemExit(0)
+
+          version = manifest.get("version") if isinstance(manifest, dict) else None
+          if not isinstance(version, str) or not version.strip():
+              write_output("", ".github/prerelease-manifest.json has no non-empty version.")
+              raise SystemExit(0)
+
+          target_title = f"v{version.strip()}"
+
+          try:
+              milestones = load_yaml(milestones_path)
+          except Exception as exc:
+              write_output("", f"Failed to parse .github/milestones.yml: {exc}")
+              raise SystemExit(0)
+
+          if not isinstance(milestones, list):
+              write_output("", ".github/milestones.yml is not a YAML list.")
+              raise SystemExit(0)
+
+          matched = None
+          for entry in milestones:
+              if isinstance(entry, dict) and isinstance(entry.get("title"), str):
+                  if entry["title"].strip() == target_title:
+                      matched = entry
+                      break
+
+          if matched is None:
+              write_output("", f"Milestone '{target_title}' is not declared in .github/milestones.yml.")
+              raise SystemExit(0)
+
+          state = matched.get("state")
+          if state != "open":
+              write_output("", f"Milestone '{target_title}' has state '{state}' in .github/milestones.yml (expected 'open').")
+              raise SystemExit(0)
+
+          write_output(target_title, "")
+          print(f"Resolved active open milestone from refs/heads/main: {target_title}")
+          PY
+
+      - name: Backfill active milestone on recent merged PRs
+        uses: actions/github-script@v9
+        env:
+          TARGET_MILESTONE: ${{ steps.resolve.outputs.target_milestone }}
+          RESOLVE_REASON: ${{ steps.resolve.outputs.reason }}
+        with:
+          script: |
+            const targetTitle = (process.env.TARGET_MILESTONE || "").trim();
+            if (!targetTitle) {
+              const reason = (process.env.RESOLVE_REASON || "").trim() || "No active open milestone resolved from refs/heads/main.";
+              core.notice(`Skipping merged-PR milestone backfill: ${reason}`);
+              return;
+            }
+
+            const openMilestones = await github.paginate(
+              github.rest.issues.listMilestones,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "open",
+                per_page: 100,
+              }
+            );
+            const matched = openMilestones.find(
+              (m) => typeof m.title === "string" && m.title.trim() === targetTitle
+            );
+            if (!matched) {
+              core.notice(
+                `Open milestone '${targetTitle}' was not found on GitHub (missing or closed); skipping backfill.`
+              );
+              return;
+            }
+
+            const { data: recentClosedPrs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "closed",
+              base: "main",
+              sort: "updated",
+              direction: "desc",
+              per_page: 100,
+            });
+
+            let assigned = 0;
+            let skippedAlreadySet = 0;
+            let skippedUnmerged = 0;
+
+            for (const pr of recentClosedPrs) {
+              if (!pr.merged_at) {
+                skippedUnmerged++;
+                continue;
+              }
+              if (pr.milestone) {
+                skippedAlreadySet++;
+                continue;
+              }
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                milestone: matched.number,
+              });
+              assigned++;
+            }
+
+            core.info(
+              `Backfill complete for milestone '${matched.title}' (#${matched.number}): ` +
+              `${assigned} merged PR(s) assigned, ${skippedAlreadySet} already had a milestone, ` +
+              `${skippedUnmerged} closed without merge (scanned ${recentClosedPrs.length} recent closed PRs on main).`
             );

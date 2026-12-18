@@ -708,7 +708,7 @@ fn render_central_viewport(
     result: &mut ChromeRenderResult,
 ) {
     let viewport_rect = ui.available_rect_before_wrap();
-    if ui.rect_contains_pointer(viewport_rect) {
+    if shell.active_safety_prompt().is_none() && ui.rect_contains_pointer(viewport_rect) {
         let delta = ui.input(|i| i.smooth_scroll_delta);
         if delta.x.is_finite()
             && delta.y.is_finite()

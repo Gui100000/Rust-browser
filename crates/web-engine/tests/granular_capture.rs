@@ -587,3 +587,95 @@ fn oom_and_invalid_input_guards_reject_unsafe_requests() {
     assert_eq!(clamped_video.fps, MAX_RECORDING_FPS);
     assert_eq!(clamped_video.zoom_scale, MAX_CAPTURE_ZOOM_SCALE);
 }
+
+#[test]
+fn granular_screenshot_threads_scroll_zoom_som_and_reclamps_different_viewport() {
+    use web_engine::{
+        CpuSoftwareRenderer, WebEngineBackend, render_granular_screenshot,
+        render_granular_screenshot_with_scroll,
+    };
+
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(640, 360);
+    engine.load_html(
+        "https://example.org/scroll-granular-shot",
+        concat!(
+            r#"<html><body><main style="width: 600px; height: 1100px;">"#,
+            r#"<button style="width: 150px; height: 40px;">Top Button</button>"#,
+            r#"<div style="width: 600px; height: 620px;">Tall spacer</div>"#,
+            r#"<button style="width: 190px; height: 44px;">Bottom Button</button>"#,
+            r#"</main></body></html>"#,
+        ),
+    );
+
+    let same_vp_req = GranularScreenshotRequest::new()
+        .with_dimensions(640, 360)
+        .with_set_of_mark(true);
+    let unscrolled = engine
+        .capture_granular_screenshot(&same_vp_req)
+        .expect("unscrolled granular capture");
+    assert_eq!(
+        unscrolled.som_marker_count, 1,
+        "only the top button should be visible at scroll_y = 0"
+    );
+
+    // Backward-compatible render_granular_screenshot matches zero-scroll 1.0 zoom helper.
+    let geometry = same_vp_req.resolve_geometry().expect("resolve geometry");
+    let graph = engine.extract_semantic_graph();
+    let som = engine.capture_set_of_mark(640, 360);
+    let renderer = CpuSoftwareRenderer::new();
+    let compat = render_granular_screenshot(&renderer, &graph, Some(&som), &geometry)
+        .expect("compat render");
+    let explicit_zero = render_granular_screenshot_with_scroll(
+        &renderer,
+        &graph,
+        Some(&som),
+        &geometry,
+        0.0,
+        0.0,
+        1.0,
+    )
+    .expect("explicit zero-scroll render");
+    assert_eq!(compat.png_bytes, explicit_zero.png_bytes);
+    assert_eq!(compat.png_bytes, unscrolled.png_bytes);
+
+    // Scroll down so the top button leaves the viewport and the bottom button enters.
+    let (_, sy) = engine.scroll_by(0.0, 500.0);
+    assert!(sy >= 400.0, "expected vertical scroll >= 400px, got {sy}");
+    let scrolled = engine
+        .capture_granular_screenshot(&same_vp_req)
+        .expect("scrolled granular capture");
+    assert_ne!(
+        scrolled.png_bytes, unscrolled.png_bytes,
+        "scrolled granular screenshot must differ from unscrolled"
+    );
+    assert_eq!(
+        scrolled.som_marker_count, 1,
+        "only the bottom button should be visible after scrolling down"
+    );
+
+    // Zooming changes rendered pixels for the scrolled granular screenshot.
+    let _ = engine.set_viewport_zoom(1.5);
+    let zoomed = engine
+        .capture_granular_screenshot(&same_vp_req)
+        .expect("zoomed granular capture");
+    assert_ne!(
+        zoomed.png_bytes, scrolled.png_bytes,
+        "zoomed granular screenshot must differ from 1.0x capture"
+    );
+
+    // Capturing at a tall custom viewport where max_scroll_y == 0 re-clamps scroll_y to 0 so
+    // both buttons are visible rather than pushed off the top edge.
+    let _ = engine.set_viewport_zoom(1.0);
+    let tall_vp_req = GranularScreenshotRequest::new()
+        .with_orientation(ViewportOrientation::Portrait)
+        .with_dimensions(640, 1400)
+        .with_set_of_mark(true);
+    let tall_capture = engine
+        .capture_granular_screenshot(&tall_vp_req)
+        .expect("tall viewport capture");
+    assert_eq!(
+        tall_capture.som_marker_count, 2,
+        "re-clamped scroll_y for tall viewport must expose both top and bottom buttons"
+    );
+}

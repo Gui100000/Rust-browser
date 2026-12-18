@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use browser_core::ViewportSize;
 
-use crate::host::{FrameSurfaceUpdate, UiHost, UiHostCommand, UiHostError};
+use crate::host::{FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError};
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
@@ -169,8 +169,10 @@ impl WgpuHostProxy {
     /// upload via [`UiHost::present_frame`] (or records it when constructed via [`Self::recording`]).
     ///
     /// # Errors
-    /// Returns [`UiHostError::InvalidFramePayloadLength`] if `rgba_bytes.len()` does not equal
-    /// `width * height * 4`, or [`UiHostError::HostShutDown`] if the event loop has exited.
+    /// Returns [`UiHostError::FrameDimensionsExceedLimit`] if `width` or `height` exceeds
+    /// [`MAX_CPU_RGBA_DIMENSION`], [`UiHostError::InvalidFramePayloadLength`] if
+    /// `rgba_bytes.len()` does not equal `width * height * 4`, or [`UiHostError::HostShutDown`] if
+    /// the event loop has exited.
     pub fn present_cpu_rgba_frame(
         &self,
         viewport: ViewportSize,
@@ -187,6 +189,13 @@ impl WgpuHostProxy {
             return Err(UiHostError::InvalidFramePayloadLength {
                 expected: expected.unwrap_or(usize::MAX),
                 actual: rgba_bytes.len(),
+            });
+        }
+        if width > MAX_CPU_RGBA_DIMENSION || height > MAX_CPU_RGBA_DIMENSION {
+            return Err(UiHostError::FrameDimensionsExceedLimit {
+                width,
+                height,
+                max_dimension: MAX_CPU_RGBA_DIMENSION,
             });
         }
         let payload = CpuRgbaFramePayload {

@@ -201,7 +201,7 @@ impl ViewportRecorder {
     }
 
     /// Captures a single viewport frame from `engine` at `elapsed_ms` milliseconds since recording
-    /// start, reusing [`WebEngineBackend::render_viewport_png`] and [`crate::semantic::SemanticGraph::merkle_root_hash`].
+    /// start, reusing [`WebEngineBackend::render_viewport_png`] and [`WebEngineBackend::viewport_frame_hash`].
     pub fn capture_frame<E: WebEngineBackend + ?Sized>(
         &mut self,
         engine: &mut E,
@@ -215,17 +215,21 @@ impl ViewportRecorder {
             .include_set_of_mark;
 
         let (width, height) = engine.viewport_dimensions();
-        let semantic_root_hash = engine.semantic_root_hash();
+        let viewport_frame_hash = engine.viewport_frame_hash();
         let url = engine.current_url().to_owned();
 
-        if let Some(outcome) =
-            self.try_deduplicate_before_render(&url, semantic_root_hash, width, height, elapsed_ms)?
-        {
+        if let Some(outcome) = self.try_deduplicate_before_render(
+            &url,
+            viewport_frame_hash,
+            width,
+            height,
+            elapsed_ms,
+        )? {
             return Ok(outcome);
         }
 
         let frame = engine.render_viewport_png(include_som)?;
-        self.capture_rendered_frame(&url, semantic_root_hash, frame, elapsed_ms)
+        self.capture_rendered_frame(&url, viewport_frame_hash, frame, elapsed_ms)
     }
 
     /// Records an already-rasterized [`RenderedFrame`] alongside its `source_url` and

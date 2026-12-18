@@ -27,7 +27,9 @@ pub use self::geometry::{
     PixelCropRect, ResolvedCaptureGeometry, ViewportOrientation,
 };
 pub(crate) use self::pipeline::validate_dimensions;
-pub use self::pipeline::{crop_and_zoom_rgba, render_granular_screenshot};
+pub use self::pipeline::{
+    crop_and_zoom_rgba, render_granular_screenshot, render_granular_screenshot_with_scroll,
+};
 pub use self::requests::{
     GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
 };

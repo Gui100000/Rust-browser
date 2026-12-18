@@ -114,7 +114,29 @@ pub fn render_granular_screenshot(
     som: Option<&SetOfMarkOverlay>,
     geometry: &ResolvedCaptureGeometry,
 ) -> Result<GranularScreenshotResult, CaptureError> {
-    let (vw, vh, rgba, som_marker_count) = renderer.rasterize_rgba(graph, som, geometry.viewport);
+    render_granular_screenshot_with_scroll(renderer, graph, som, geometry, 0.0, 0.0, 1.0)
+}
+
+/// Renders a granular screenshot from `graph` and optional `som` overlay using `geometry` and
+/// [`CpuSoftwareRenderer`], translating node coordinates by `(scroll_x, scroll_y)` and scaling by
+/// `viewport_zoom` before applying RGBA crop, zoom, quality policy, and Pure-Rust PNG encoding.
+pub fn render_granular_screenshot_with_scroll(
+    renderer: &CpuSoftwareRenderer,
+    graph: &SemanticGraph,
+    som: Option<&SetOfMarkOverlay>,
+    geometry: &ResolvedCaptureGeometry,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+) -> Result<GranularScreenshotResult, CaptureError> {
+    let (vw, vh, rgba, som_marker_count) = renderer.rasterize_rgba_with_scroll(
+        graph,
+        som,
+        geometry.viewport,
+        scroll_x,
+        scroll_y,
+        viewport_zoom,
+    );
     let (out_w, out_h, processed_rgba) = crop_and_zoom_rgba(
         &rgba,
         vw,

@@ -2839,4 +2839,430 @@ mod background_navigation_tests {
         );
         assert!(!live_shell.resolved_dark_mode());
     }
+
+    struct BlockingGate {
+        released: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl BlockingGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                released: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn release(&self) {
+            let mut guard = self.released.lock().expect("blocking gate lock");
+            *guard = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut guard = self.released.lock().expect("blocking gate lock");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !*guard {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, _) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .expect("blocking gate wait");
+                guard = next_guard;
+            }
+        }
+    }
+
+    struct ConcurrencyTrackingFetcher {
+        gate: Arc<BlockingGate>,
+        active: std::sync::atomic::AtomicUsize,
+        peak_active: std::sync::atomic::AtomicUsize,
+        started_count: std::sync::atomic::AtomicUsize,
+        started_cv: Condvar,
+        started_mu: Mutex<()>,
+    }
+
+    impl ConcurrencyTrackingFetcher {
+        fn new(gate: Arc<BlockingGate>) -> Self {
+            Self {
+                gate,
+                active: std::sync::atomic::AtomicUsize::new(0),
+                peak_active: std::sync::atomic::AtomicUsize::new(0),
+                started_count: std::sync::atomic::AtomicUsize::new(0),
+                started_cv: Condvar::new(),
+                started_mu: Mutex::new(()),
+            }
+        }
+
+        fn wait_for_started_count(&self, target: usize) {
+            let mut guard = self.started_mu.lock().expect("started_mu");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.started_count.load(std::sync::atomic::Ordering::SeqCst) < target {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for {target} fetches to start"
+                );
+                let (next_guard, _) = self
+                    .started_cv
+                    .wait_timeout(guard, remaining)
+                    .expect("started_cv wait");
+                guard = next_guard;
+            }
+        }
+    }
+
+    impl HttpFetcher for ConcurrencyTrackingFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            self.fetch_cancellable(request, &FetchCancellation::new())
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            use std::sync::atomic::Ordering;
+
+            if request.url.ends_with("/robots.txt") {
+                return Err(HttpFetchError::Io {
+                    redacted_url: request.url.clone(),
+                    reason: "no robots.txt".to_owned(),
+                });
+            }
+
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_active.fetch_max(cur, Ordering::SeqCst);
+            {
+                let _started_guard = self.started_mu.lock().expect("started_mu");
+                self.started_count.fetch_add(1, Ordering::SeqCst);
+                self.started_cv.notify_all();
+            }
+
+            self.gate.wait();
+            self.active.fetch_sub(1, Ordering::SeqCst);
+
+            if cancellation.is_cancelled() {
+                return Err(HttpFetchError::Cancelled {
+                    redacted_url: request.url.clone(),
+                });
+            }
+
+            let body = format!(
+                "<html><head><title>{}</title></head><body><h1>{}</h1></body></html>",
+                request.url, request.url
+            );
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata {
+                    final_url: request.url.clone(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    content_language: None,
+                    x_robots_tag: None,
+                    tdm_reservation: None,
+                    tdm_policy: None,
+                    headers: BTreeMap::new(),
+                    raw_headers: Vec::new(),
+                },
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    #[test]
+    fn desktop_worker_pool_bounds_concurrency_clamps_size_and_completes_non_cancelled_navigation() {
+        use std::sync::atomic::Ordering;
+
+        // Verify default and clamped pool sizes (2..=8).
+        assert_eq!(BackgroundNavigationCoordinator::new().worker_count(), 4);
+        assert_eq!(
+            BackgroundNavigationCoordinator::with_pool_config(0, 4).worker_count(),
+            2
+        );
+        assert_eq!(
+            BackgroundNavigationCoordinator::with_pool_config(1, 4).worker_count(),
+            2
+        );
+        assert_eq!(
+            BackgroundNavigationCoordinator::with_pool_config(32, 4).worker_count(),
+            8
+        );
+
+        let gate = BlockingGate::new();
+        let fetcher = Arc::new(ConcurrencyTrackingFetcher::new(Arc::clone(&gate)));
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::with_pool_config(2, 16);
+        let mut boot_cb = None;
+
+        // Fire 6 rapid navigations (3x the 2-worker pool cap). Wait for the
+        // first navigation to enter the fetcher so worker #1 is deterministically
+        // occupied before subsequent navigations supersede it; worker #2 is then
+        // guaranteed to start at least the final non-cancelled navigation.
+        for idx in 1..=6 {
+            let url = format!("https://burst.example/page-{idx}");
+            let _ = live_shell.navigate_to_url(&url);
+            process_desktop_frame_with_coordinator(
+                &mut app,
+                &mut live_shell,
+                &[],
+                Some(&proxy),
+                Some(&mut coordinator),
+            );
+            if idx == 1 {
+                fetcher.wait_for_started_count(1);
+            }
+        }
+
+        fetcher.wait_for_started_count(2);
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            fetcher.peak_active.load(Ordering::SeqCst) <= 2,
+            "active fetches must never exceed fixed worker pool cap of 2"
+        );
+
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.web_engine().current_url() != "https://burst.example/page-6" {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for final non-cancelled navigation to complete"
+            );
+            wait_for_wakeup(&proxy);
+            handle_desktop_loop_event_with_coordinator(
+                &mut app,
+                &mut live_shell,
+                DesktopLoopCallbackEvent::BackgroundWakeup,
+                &proxy,
+                &mut boot_cb,
+                Some(&mut coordinator),
+            );
+        }
+
+        assert!(
+            fetcher.peak_active.load(Ordering::SeqCst) <= 2,
+            "peak concurrency must remain bounded at <= 2 across entire burst"
+        );
+        let active_tab = app.tabs().active_tab().expect("active tab");
+        assert_eq!(active_tab.state, TabState::Ready);
+        assert!(!coordinator.has_any_in_flight());
+    }
+
+    #[test]
+    fn desktop_coordinator_drop_cancels_active_drains_queued_and_joins_all_workers() {
+        let fetcher = Arc::new(DelayedTestFetcher::new());
+        let gate1 = Gate::new();
+        let gate2 = Gate::new();
+        let gate3 = Gate::new();
+        fetcher.add_route(
+            "https://drop.example/1",
+            "<html><body>1</body></html>",
+            Some(Arc::clone(&gate1)),
+        );
+        fetcher.add_route(
+            "https://drop.example/2",
+            "<html><body>2</body></html>",
+            Some(Arc::clone(&gate2)),
+        );
+        fetcher.add_route(
+            "https://drop.example/3",
+            "<html><body>3</body></html>",
+            Some(Arc::clone(&gate3)),
+        );
+
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::with_pool_config(2, 8);
+
+        let _ = live_shell.navigate_to_url("https://drop.example/1");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://drop.example/1");
+
+        let _ = live_shell.navigate_to_url("https://drop.example/2");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_until_started("https://drop.example/2");
+
+        let cancel2 = fetcher
+            .cancellation_for("https://drop.example/2")
+            .expect("cancel handle for /2");
+        assert!(!cancel2.is_cancelled());
+
+        // Drop the coordinator while /2 is active; Drop must cancel /2, close & drain the queue,
+        // and join every worker thread cleanly without hanging.
+        let drop_start = Instant::now();
+        drop(coordinator);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(5),
+            "Drop must join all worker threads promptly after cancelling active fetches"
+        );
+        assert!(
+            cancel2.is_cancelled(),
+            "Drop must cancel active in-flight fetches"
+        );
+        assert!(
+            fetcher.cancellation_for("https://drop.example/3").is_none(),
+            "unstarted queued requests must never run after Drop"
+        );
+    }
+
+    #[test]
+    fn desktop_queue_saturation_prunes_cancelled_and_zero_worker_failure_never_strands_tabs() {
+        // Part A: Queue saturation rejects cleanly without stranding tabs, and pruning cancelled
+        // entries frees capacity for subsequent navigations.
+        let gate = BlockingGate::new();
+        let fetcher = Arc::new(ConcurrencyTrackingFetcher::new(Arc::clone(&gate)));
+        let (mut app, mut live_shell) = make_desktop_app_and_shell();
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let proxy = WgpuHostProxy::recording();
+        let mut coordinator = BackgroundNavigationCoordinator::with_pool_config(2, 1);
+        let tab1_id = app.tabs().active_tab().expect("tab1").id;
+        let tab2_id = app
+            .open_tab_without_engine_sync("https://sat.example/tab2")
+            .expect("tab2");
+        app.tabs.activate_tab(tab1_id).expect("activate tab1");
+        sync_shell_from_app(&app, &mut live_shell);
+
+        // Occupy both workers with blocking fetches.
+        let _ = live_shell.navigate_to_url("https://sat.example/w1");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_for_started_count(1);
+
+        let _ = live_shell.navigate_to_url("https://sat.example/w2");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        fetcher.wait_for_started_count(2);
+
+        // Fill the 1-slot pending queue with an uncancelled request on tab1.
+        let _ = live_shell.navigate_to_url("https://sat.example/queued");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert_eq!(coordinator.queued_len(), 1);
+        assert!(coordinator.has_in_flight(tab1_id));
+
+        // Now trigger SelectTab(tab2) while both workers are busy and the 1-slot queue is full of
+        // an uncancelled request -> must reject cleanly without stranding tab2 in Loading or
+        // inserting tab2 into in_flight.
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::SelectTab(tab2_id)],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            !coordinator.has_in_flight(tab2_id),
+            "rejected saturated request must not be inserted into in_flight"
+        );
+        assert_eq!(
+            app.tabs().get_tab(tab2_id).map(|t| t.state.clone()),
+            Some(TabState::Ready),
+            "rejected saturated request must not strand tab2 in Loading state"
+        );
+        assert!(
+            app.action_log_store()
+                .snapshot()
+                .iter()
+                .any(|entry| entry.summary.contains("saturated")),
+            "queue saturation must record a redacted error in action log"
+        );
+
+        // Cancel the queued request (StopLoading cancels all in-flight requests, marking the
+        // queued item cancelled). The next navigation must prune that cancelled entry and succeed.
+        let _ = live_shell.stop_loading();
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert_eq!(coordinator.queued_len(), 1);
+        assert!(!coordinator.has_any_in_flight());
+
+        let _ = live_shell.navigate_to_url("https://sat.example/after-prune");
+        process_desktop_frame_with_coordinator(
+            &mut app,
+            &mut live_shell,
+            &[],
+            Some(&proxy),
+            Some(&mut coordinator),
+        );
+        assert!(
+            coordinator.has_in_flight(tab1_id),
+            "enqueue must prune already-cancelled queued items before rejecting new work"
+        );
+        assert_eq!(coordinator.queued_len(), 1);
+
+        gate.release();
+        drop(coordinator);
+
+        // Part B: Zero-worker startup failure rejects cleanly without stranding in_flight or tab
+        // loading state.
+        let (mut app_zero, mut shell_zero) = make_desktop_app_and_shell();
+        app_zero.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+        let mut zero_coord = BackgroundNavigationCoordinator::with_zero_workers_for_test(4);
+        assert_eq!(zero_coord.worker_count(), 0);
+        let zero_tab_id = app_zero.tabs().active_tab().expect("active tab").id;
+
+        let _ = shell_zero.navigate_to_url("https://zero-workers.example/page");
+        process_desktop_frame_with_coordinator(
+            &mut app_zero,
+            &mut shell_zero,
+            &[],
+            Some(&proxy),
+            Some(&mut zero_coord),
+        );
+        assert!(
+            !zero_coord.has_any_in_flight(),
+            "zero-worker coordinator must not insert into in_flight"
+        );
+        assert_eq!(
+            app_zero
+                .tabs()
+                .get_tab(zero_tab_id)
+                .map(|t| t.state.clone()),
+            Some(TabState::Ready),
+            "zero-worker failure must not strand tab in Loading state"
+        );
+        assert!(
+            shell_zero
+                .latest_announcement()
+                .message
+                .contains("Unable to load page"),
+            "zero-worker failure must surface plain-language status announcement"
+        );
+    }
 }

@@ -2435,3 +2435,56 @@ fn pure_rust_engine_scroll_offset_parity_across_rgba_png_and_set_of_mark() {
         "scrolled PNG frame must reflect scroll offset"
     );
 }
+
+#[test]
+fn pure_rust_engine_same_url_load_html_resets_3x_zoom_while_flush_mutations_preserves_zoom() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(412, 892);
+    let url = "https://zoom-reset.example/page";
+    let html = r#"<html><body><main style="width: 412px; height: 892px;">
+        <button id="action" style="width: 180px; height: 48px;">Action</button>
+    </main></body></html>"#;
+    engine.load_html(url, html);
+
+    assert!((engine.set_viewport_zoom(3.0) - 3.0).abs() < f32::EPSILON);
+    let (zoomed_max_x, _) = engine.max_scroll_offset();
+    assert!(
+        (zoomed_max_x - 824.0).abs() < 1.0,
+        "3.0x zoom on 412dp viewport should yield ~824dp max_scroll_x, got {zoomed_max_x}"
+    );
+    let (sx, sy) = engine.scroll_by(200.0, 120.0);
+    assert!(sx > 0.0 && sy > 0.0);
+
+    // In-page DOM mutations flush via recompute_styles_layout_and_graph() and preserve active zoom.
+    engine.load_html(
+        url,
+        r#"<html><body><main style="width: 412px; height: 892px;">
+            <p id="status">initial</p>
+            <script>document.getElementById("status").textContent = "updated";</script>
+        </main></body></html>"#,
+    );
+    assert!(
+        (engine.viewport_zoom() - 1.0).abs() < f32::EPSILON,
+        "same-URL load_html must reset viewport_zoom from 3.0x to 1.0x"
+    );
+    assert_eq!(engine.scroll_offset(), (0.0, 0.0));
+    let (reset_max_x, _) = engine.max_scroll_offset();
+    assert!(
+        reset_max_x.abs() < 0.01,
+        "1.0x zoom on 412dp viewport should have max_scroll_x == 0.0, got {reset_max_x}"
+    );
+
+    // Verify dynamic DOM mutation via execute_inline_scripts_best_effort preserves active 3.0x zoom.
+    assert!((engine.set_viewport_zoom(3.0) - 3.0).abs() < f32::EPSILON);
+    let _ = engine.execute_inline_scripts_best_effort();
+    assert!(
+        (engine.viewport_zoom() - 3.0).abs() < f32::EPSILON,
+        "in-page script mutations must not reset active pinch zoom"
+    );
+
+    // Reloading the exact same URL via load_html resets 3.0x zoom back to 1.0x.
+    engine.load_html(url, html);
+    assert!((engine.viewport_zoom() - 1.0).abs() < f32::EPSILON);
+    let (final_max_x, _) = engine.max_scroll_offset();
+    assert!(final_max_x.abs() < 0.01);
+}

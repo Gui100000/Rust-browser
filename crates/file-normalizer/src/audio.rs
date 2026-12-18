@@ -1,7 +1,7 @@
 //! Pure-Rust audio decoding and metadata extraction via [`AudioDecoder`].
 //!
 //! Provides a unified, resource-bounded decoding abstraction across all targets:
-//! - [`SymphoniaAudioDecoder`] (enabled under `#[cfg(feature = "media")]`) decodes MP3, FLAC,
+//! - `SymphoniaAudioDecoder` (enabled under `#[cfg(feature = "media")]`) decodes MP3, FLAC,
 //!   OGG/Vorbis, AAC, ALAC, ADPCM, PCM, WAV, and audio tracks inside ISO MP4 / Matroska / WebM
 //!   containers using 100% Pure-Rust `symphonia 0.6`.
 //! - [`WavFallbackAudioDecoder`] (always available, including `--no-default-features`) decodes
@@ -192,7 +192,7 @@ pub trait AudioDecoder: Send + Sync {
 }
 
 /// Returns the default [`AudioDecoder`] for the active Cargo feature set:
-/// [`SymphoniaAudioDecoder`] when `feature = "media"` is enabled, otherwise
+/// `SymphoniaAudioDecoder` when `feature = "media"` is enabled, otherwise
 /// [`WavFallbackAudioDecoder`].
 #[must_use]
 pub fn default_audio_decoder() -> Box<dyn AudioDecoder> {

@@ -2,9 +2,10 @@
 //! drainer, structured redacted error surfacing, and authoritative state synchronization for
 //! [`BrowserApp`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use agent_mcp::BridgeChannelId;
@@ -229,32 +230,115 @@ fn execute_background_fetch(
     }
 }
 
-fn run_background_navigation_worker(
-    request_rx: mpsc::Receiver<BackgroundFetchRequest>,
-    result_tx: mpsc::Sender<BackgroundFetchResult>,
-) {
-    while let Ok(req) = request_rx.recv() {
-        if req.cancellation.is_cancelled() {
-            execute_background_fetch(req, &result_tx);
-            continue;
-        }
-        let tx = result_tx.clone();
-        if let Err(err) = thread::Builder::new()
-            .name("rust-browser-nav-fetch".to_owned())
-            .spawn(move || execute_background_fetch(req, &tx))
-        {
-            // Thread spawn failure is rare; log and keep the coordinator running.
-            eprintln!("Rust-browser background fetch thread spawn failed: {err}");
+const DEFAULT_NAV_WORKER_COUNT: usize = 4;
+const MIN_NAV_WORKER_COUNT: usize = 2;
+const MAX_NAV_WORKER_COUNT: usize = 8;
+const DEFAULT_NAV_QUEUE_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundEnqueueError {
+    QueueFull,
+    NoWorkersAvailable,
+    ShuttingDown,
+}
+
+impl fmt::Display for BackgroundEnqueueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueFull => write!(
+                f,
+                "background navigation queue is saturated; please wait or select Reload"
+            ),
+            Self::NoWorkersAvailable => {
+                write!(f, "background navigation worker pool is unavailable")
+            }
+            Self::ShuttingDown => write!(f, "background navigation coordinator is shutting down"),
         }
     }
 }
 
-/// Offloads desktop HTTP/HTTPS navigations onto a `std::thread` background worker with per-tab
-/// monotonic request IDs, cooperative [`FetchCancellation`], and [`WgpuHostProxy`] wakeups.
+struct NavigationQueueState {
+    pending: VecDeque<BackgroundFetchRequest>,
+    capacity: usize,
+    closed: bool,
+}
+
+struct SharedNavigationQueue {
+    state: Mutex<NavigationQueueState>,
+    cv: Condvar,
+}
+
+impl SharedNavigationQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(NavigationQueueState {
+                pending: VecDeque::with_capacity(capacity.max(1)),
+                capacity: capacity.max(1),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, req: BackgroundFetchRequest) -> Result<(), BackgroundEnqueueError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return Err(BackgroundEnqueueError::ShuttingDown);
+        }
+        if guard.pending.len() >= guard.capacity {
+            guard
+                .pending
+                .retain(|queued| !queued.cancellation.is_cancelled());
+        }
+        if guard.pending.len() >= guard.capacity {
+            return Err(BackgroundEnqueueError::QueueFull);
+        }
+        guard.pending.push_back(req);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn pop_next(&self) -> Option<BackgroundFetchRequest> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(req) = guard.pending.pop_front() {
+                return Some(req);
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close_and_drain(&self) -> usize {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        let drained = guard.pending.len();
+        for req in guard.pending.drain(..) {
+            req.cancellation.cancel();
+        }
+        self.cv.notify_all();
+        drained
+    }
+}
+
+fn run_background_navigation_worker(
+    queue: Arc<SharedNavigationQueue>,
+    result_tx: mpsc::Sender<BackgroundFetchResult>,
+) {
+    while let Some(req) = queue.pop_next() {
+        execute_background_fetch(req, &result_tx);
+    }
+}
+
+/// Offloads desktop HTTP/HTTPS navigations onto a fixed bounded `std::thread` worker pool with
+/// per-tab monotonic request IDs, cooperative [`FetchCancellation`], and [`WgpuHostProxy`]
+/// wakeups.
 pub struct BackgroundNavigationCoordinator {
-    request_tx: Option<mpsc::Sender<BackgroundFetchRequest>>,
+    queue: Arc<SharedNavigationQueue>,
     result_rx: mpsc::Receiver<BackgroundFetchResult>,
-    worker: Option<thread::JoinHandle<()>>,
+    workers: Vec<thread::JoinHandle<()>>,
     next_request_id: u64,
     selection_generation: u64,
     in_flight: BTreeMap<TabId, ActiveTabRequest>,
@@ -267,23 +351,50 @@ impl Default for BackgroundNavigationCoordinator {
 }
 
 impl BackgroundNavigationCoordinator {
-    /// Creates a new [`BackgroundNavigationCoordinator`] and spawns its `std::thread` worker.
+    /// Creates a new [`BackgroundNavigationCoordinator`] with the default bounded `std::thread`
+    /// worker pool (4 workers, clamped to `2..=8`).
     #[must_use]
     pub fn new() -> Self {
-        let (request_tx, request_rx) = mpsc::channel();
+        Self::with_pool_config(DEFAULT_NAV_WORKER_COUNT, DEFAULT_NAV_QUEUE_CAPACITY)
+    }
+
+    /// Creates a new [`BackgroundNavigationCoordinator`] with a custom worker count (clamped to
+    /// `2..=8`) and bounded pending queue capacity (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_pool_config(worker_count: usize, queue_capacity: usize) -> Self {
+        let clamped_workers = worker_count.clamp(MIN_NAV_WORKER_COUNT, MAX_NAV_WORKER_COUNT);
+        let queue = Arc::new(SharedNavigationQueue::new(queue_capacity));
         let (result_tx, result_rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("rust-browser-nav-worker".to_owned())
-            .spawn(move || run_background_navigation_worker(request_rx, result_tx))
-            .ok();
+        let mut workers = Vec::with_capacity(clamped_workers);
+        for idx in 0..clamped_workers {
+            let worker_queue = Arc::clone(&queue);
+            let worker_tx = result_tx.clone();
+            match thread::Builder::new()
+                .name(format!("rust-browser-nav-worker-{idx}"))
+                .spawn(move || run_background_navigation_worker(worker_queue, worker_tx))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    eprintln!(
+                        "Rust-browser background navigation worker-{idx} spawn failed: {err}"
+                    );
+                }
+            }
+        }
         Self {
-            request_tx: Some(request_tx),
+            queue,
             result_rx,
-            worker,
+            workers,
             next_request_id: 1,
             selection_generation: 0,
             in_flight: BTreeMap::new(),
         }
+    }
+
+    /// Returns the number of live worker threads owned by this coordinator.
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
     }
 
     /// Cancels any active background navigation for `tab_id`, returning `true` if a request was
@@ -348,8 +459,10 @@ impl BackgroundNavigationCoordinator {
         fetcher: Arc<dyn HttpFetcher>,
         navigation_policy: EngineNavigationPolicy,
         wakeup_proxy: Option<WgpuHostProxy>,
-    ) -> Option<Vec<TabId>> {
-        let tx = self.request_tx.as_ref()?;
+    ) -> Result<Vec<TabId>, BackgroundEnqueueError> {
+        if self.workers.is_empty() {
+            return Err(BackgroundEnqueueError::NoWorkersAvailable);
+        }
         let next_selection_generation = if kind == BackgroundNavigationKind::SelectTab {
             self.selection_generation.wrapping_add(1)
         } else {
@@ -368,9 +481,7 @@ impl BackgroundNavigationCoordinator {
             cancellation: cancellation.clone(),
             wakeup_proxy,
         };
-        if tx.send(req).is_err() {
-            return None;
-        }
+        self.queue.try_push(req)?;
         let cancelled_tabs = self.cancel_all_returning_tabs();
         self.next_request_id = self.next_request_id.wrapping_add(1);
         self.selection_generation = next_selection_generation;
@@ -383,7 +494,7 @@ impl BackgroundNavigationCoordinator {
                 cancellation,
             },
         );
-        Some(cancelled_tabs)
+        Ok(cancelled_tabs)
     }
 
     /// Drains all completed background navigation results on the main thread, discarding stale
@@ -548,8 +659,8 @@ impl BackgroundNavigationCoordinator {
 impl Drop for BackgroundNavigationCoordinator {
     fn drop(&mut self) {
         let _ = self.cancel_all();
-        let _ = self.request_tx.take();
-        if let Some(handle) = self.worker.take() {
+        let _ = self.queue.close_and_drain();
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
@@ -598,7 +709,7 @@ fn try_dispatch_background_navigation(
         return Ok(false);
     };
     let navigation_policy = app.web_engine().navigation_policy().clone();
-    if let Some(cancelled_tabs) = coordinator.enqueue(
+    match coordinator.enqueue(
         tab_id,
         kind,
         validated_url,
@@ -606,15 +717,16 @@ fn try_dispatch_background_navigation(
         navigation_policy,
         host_proxy.cloned(),
     ) {
-        for cancelled_id in cancelled_tabs {
-            if cancelled_id != tab_id {
-                app.clear_tab_loading(cancelled_id);
+        Ok(cancelled_tabs) => {
+            for cancelled_id in cancelled_tabs {
+                if cancelled_id != tab_id {
+                    app.clear_tab_loading(cancelled_id);
+                }
             }
+            app.begin_tab_loading(tab_id);
+            Ok(true)
         }
-        app.begin_tab_loading(tab_id);
-        Ok(true)
-    } else {
-        Ok(false)
+        Err(err) => Err(CoreError::NavigationFailed(err.to_string())),
     }
 }
 
@@ -1911,6 +2023,36 @@ pub fn run_desktop_gui(
             eprintln!("{}", format_desktop_host_startup_error(&err));
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+impl SharedNavigationQueue {
+    fn pending_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .len()
+    }
+}
+
+#[cfg(test)]
+impl BackgroundNavigationCoordinator {
+    pub(crate) fn with_zero_workers_for_test(queue_capacity: usize) -> Self {
+        let (_result_tx, result_rx) = mpsc::channel();
+        Self {
+            queue: Arc::new(SharedNavigationQueue::new(queue_capacity)),
+            result_rx,
+            workers: Vec::new(),
+            next_request_id: 1,
+            selection_generation: 0,
+            in_flight: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queue.pending_len()
     }
 }
 

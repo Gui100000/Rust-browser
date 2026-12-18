@@ -3502,3 +3502,165 @@ fn blanket_boxed_arc_pure_rust_http_fetcher_cancels_inflight_socket_read() {
     canceller.join().expect("canceller thread");
     server.join().expect("server thread");
 }
+
+#[test]
+fn connect_validated_tcp_stops_iterating_remaining_addresses_on_cancellation() {
+    use std::io;
+    use std::net::SocketAddr;
+
+    use super::FetchCancellation;
+
+    let fetcher = PureRustHttpFetcher::new();
+    let addrs: Vec<SocketAddr> = [
+        "127.0.0.1:41001",
+        "127.0.0.1:41002",
+        "127.0.0.1:41003",
+        "127.0.0.1:41004",
+    ]
+    .into_iter()
+    .map(|s| s.parse().expect("valid socket addr"))
+    .collect();
+
+    // 1. Pre-cancelled handle must abort before trying any address.
+    let pre_cancel = FetchCancellation::new();
+    pre_cancel.cancel();
+    let mut pre_attempts = 0usize;
+    let err = fetcher
+        .connect_validated_tcp_with(
+            &addrs,
+            "http://example.test/",
+            Some(&pre_cancel),
+            |_addr, _timeout| {
+                pre_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "should not run"))
+            },
+        )
+        .expect_err("pre-cancelled connect must fail with Cancelled");
+    assert!(matches!(err, HttpFetchError::Cancelled { .. }));
+    assert_eq!(pre_attempts, 0);
+
+    // 2. Cancelling during the first address attempt must abort immediately without trying
+    //    addresses 2..=4.
+    let mid_cancel = FetchCancellation::new();
+    let mut attempted = Vec::new();
+    let err = fetcher
+        .connect_validated_tcp_with(
+            &addrs,
+            "http://example.test/",
+            Some(&mid_cancel),
+            |addr, _timeout| {
+                attempted.push(*addr);
+                mid_cancel.cancel();
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "simulated slow connect",
+                ))
+            },
+        )
+        .expect_err("mid-connect cancellation must abort with Cancelled");
+    assert!(
+        matches!(err, HttpFetchError::Cancelled { .. }),
+        "expected HttpFetchError::Cancelled, got {err:?}"
+    );
+    assert_eq!(
+        attempted,
+        vec![addrs[0]],
+        "connect_validated_tcp must stop iterating remaining addresses once cancelled"
+    );
+}
+
+#[test]
+fn connect_validated_tcp_enforces_single_shared_deadline_across_multiple_addresses() {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    let shared_budget = Duration::from_millis(400);
+    let fetcher = PureRustHttpFetcher::new().with_limits(HttpFetchLimits {
+        connect_timeout: shared_budget,
+        ..HttpFetchLimits::default()
+    });
+    let addrs: Vec<SocketAddr> = [
+        "127.0.0.1:42001",
+        "127.0.0.1:42002",
+        "127.0.0.1:42003",
+        "127.0.0.1:42004",
+        "127.0.0.1:42005",
+        "127.0.0.1:42006",
+    ]
+    .into_iter()
+    .map(|s| s.parse().expect("valid socket addr"))
+    .collect();
+
+    let mut observed_timeouts = Vec::new();
+    let start = Instant::now();
+    let err = fetcher
+        .connect_validated_tcp_with(&addrs, "http://example.test/", None, |_addr, timeout| {
+            observed_timeouts.push(timeout);
+            // Keep the first attempt's sleep tiny relative to the shared budget so even
+            // loaded macOS/Windows CI runners reliably observe a second attempt with a
+            // strictly smaller remaining timeout, then exhaust the remaining budget on
+            // the second attempt so remaining addresses are never tried.
+            if observed_timeouts.len() == 1 {
+                thread::sleep(timeout.min(Duration::from_millis(20)));
+            } else {
+                thread::sleep(timeout.saturating_add(Duration::from_millis(15)));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "simulated slow connect",
+            ))
+        })
+        .expect_err("exhausted shared connect deadline must return Io error");
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(err, HttpFetchError::Io { .. }),
+        "expected HttpFetchError::Io, got {err:?}"
+    );
+    assert!(
+        observed_timeouts.len() >= 2 && observed_timeouts.len() < addrs.len(),
+        "shared deadline should stop before trying all {} addresses (attempted {})",
+        addrs.len(),
+        observed_timeouts.len()
+    );
+    for pair in observed_timeouts.windows(2) {
+        assert!(
+            pair[1] < pair[0],
+            "each subsequent connect attempt must receive a strictly smaller remaining deadline: {observed_timeouts:?}"
+        );
+    }
+    assert!(
+        elapsed < shared_budget * 4,
+        "total multi-address connect time ({elapsed:?}) must stay bounded to one shared deadline instead of N * connect_timeout"
+    );
+}
+
+#[test]
+fn connect_validated_tcp_succeeds_on_fallback_loopback_address_within_shared_deadline() {
+    use super::FetchCancellation;
+
+    let live_listener = TcpListener::bind("127.0.0.1:0").expect("bind live loopback listener");
+    let live_addr = live_listener.local_addr().expect("live local_addr");
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind temp loopback listener");
+    let closed_addr = closed_listener.local_addr().expect("closed local_addr");
+    drop(closed_listener);
+
+    let accept_handle = thread::spawn(move || {
+        let _ = live_listener.accept();
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let cancel = FetchCancellation::new();
+    let (_stream, ip) = fetcher
+        .connect_validated_tcp(
+            &[closed_addr, live_addr],
+            "http://127.0.0.1/",
+            Some(&cancel),
+        )
+        .expect("connect_validated_tcp should fall back from refused address to live address");
+    assert_eq!(ip, live_addr.ip());
+
+    accept_handle.join().expect("accept thread");
+}

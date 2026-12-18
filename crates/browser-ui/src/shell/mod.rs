@@ -20,7 +20,7 @@ use crate::action_log_ui::ActionLogViewerModel;
 use crate::ai_inspector::AiInspectorModel;
 use crate::browsing::{
     BookmarksDrawerModel, BrowserDrawerKind, DownloadsDrawerModel, HistoryDrawerModel,
-    TabNavigationState,
+    PreAuthGrantSummary, TabNavigationState,
 };
 use crate::handoff_ui::{HandoffSwitchState, HandoffWorkspaceSummaryModel};
 use crate::input::{InputEvent, InputOutcome, ShellActionCommand};
@@ -208,6 +208,7 @@ pub struct HeadlessUiShell {
     url_bar: UrlBarModel,
     focus_state: FocusState,
     active_safety_prompt: Option<SafetyPromptModel>,
+    pre_auth_grants: Vec<PreAuthGrantSummary>,
     compatibility_notices: Vec<CompatibilityNotice>,
     viewport_subtree: Option<ViewportAccessibilitySubtree>,
     accessibility_attached: bool,
@@ -249,6 +250,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("url_bar", &self.url_bar)
             .field("focus_state", &self.focus_state)
             .field("active_safety_prompt", &self.active_safety_prompt)
+            .field("pre_auth_grants", &self.pre_auth_grants)
             .field("compatibility_notices", &self.compatibility_notices)
             .field("viewport_subtree", &self.viewport_subtree)
             .field("accessibility_attached", &self.accessibility_attached)
@@ -292,6 +294,7 @@ impl Clone for HeadlessUiShell {
             url_bar: self.url_bar.clone(),
             focus_state: self.focus_state.clone(),
             active_safety_prompt: self.active_safety_prompt.clone(),
+            pre_auth_grants: self.pre_auth_grants.clone(),
             compatibility_notices: self.compatibility_notices.clone(),
             viewport_subtree: self.viewport_subtree.clone(),
             accessibility_attached: self.accessibility_attached,

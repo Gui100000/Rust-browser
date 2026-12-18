@@ -113,7 +113,8 @@ pub use ai_inspector::{
 };
 pub use browsing::{
     BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,
-    DownloadStatus, DownloadsDrawerModel, HistoryDrawerModel, HistoryEntry, TabNavigationState,
+    DownloadStatus, DownloadsDrawerModel, HistoryDrawerModel, HistoryEntry, PreAuthGrantSummary,
+    TabNavigationState,
 };
 pub use handoff_ui::{
     HandoffPacketSummaryItem, HandoffSwitchState, HandoffWorkspaceSummaryModel,
@@ -168,9 +169,10 @@ pub use translation_ui::{
 #[cfg(feature = "gui-wgpu")]
 pub use wgpu_host::{
     AccessKitForwardingSink, ChromeDrawerInputState, ChromeRenderAction, ChromeRenderResult,
-    DesktopAccessKitAdapter, DesktopLoopCallbackEvent, RecordingAccessKitSink,
-    ViewportSurfaceBinding, ViewportTextureStore, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError,
-    WgpuHostProxy, render_desktop_chrome,
+    DesktopAccessKitAdapter, DesktopLoopCallbackEvent, LoopbackControlBridge,
+    RecordingAccessKitSink, ViewportSurfaceBinding, ViewportTextureStore, WgpuEguiUiHost,
+    WgpuHostConfig, WgpuHostError, WgpuHostProxy, format_desktop_window_title,
+    render_desktop_chrome,
 };
 #[cfg(all(
     feature = "gui-wgpu",

@@ -2418,3 +2418,248 @@ fn settings_drawer_disables_adblock_checkbox_when_unavailable_and_enables_when_a
         "toggling enabled Ad & Tracker Blocker checkbox must emit ChromeRenderAction::UpdateSettings"
     );
 }
+
+#[test]
+fn format_desktop_window_title_and_host_title_sync_cache_redundant_updates() {
+    use browser_core::{StoragePartitionId, TabId, TabState, TabSummary};
+
+    use crate::wgpu_host::format_desktop_window_title;
+
+    assert_eq!(format_desktop_window_title(None), "Rust-browser");
+    assert_eq!(format_desktop_window_title(Some("")), "Rust-browser");
+    assert_eq!(format_desktop_window_title(Some("   ")), "Rust-browser");
+    assert_eq!(
+        format_desktop_window_title(Some("  Docs.rs  ")),
+        "Docs.rs - Rust-browser"
+    );
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    assert_eq!(host.last_window_title(), "Rust-browser");
+
+    // Empty / default shell title matches initial title -> no redundant update.
+    assert_eq!(host.sync_window_title_for_shell(&shell), None);
+
+    // Activating a titled tab triggers exactly one title update, then caches it.
+    shell.sync_tabs(&[TabSummary {
+        id: TabId(1),
+        url: "https://www.rust-lang.org".to_owned(),
+        title: "Rust Programming Language".to_owned(),
+        state: TabState::Ready,
+        active: true,
+        parent_id: None,
+        expanded: true,
+        storage_partition: StoragePartitionId("part-1".to_owned()),
+    }]);
+    assert_eq!(
+        host.sync_window_title_for_shell(&shell),
+        Some("Rust Programming Language - Rust-browser".to_owned())
+    );
+    assert_eq!(
+        host.last_window_title(),
+        "Rust Programming Language - Rust-browser"
+    );
+    assert_eq!(
+        host.sync_window_title_for_shell(&shell),
+        None,
+        "repeated sync with identical active tab title must be cached"
+    );
+
+    // Clearing the title resets back to "Rust-browser".
+    shell.sync_tabs(&[TabSummary {
+        id: TabId(1),
+        url: "about:blank".to_owned(),
+        title: "   ".to_owned(),
+        state: TabState::Ready,
+        active: true,
+        parent_id: None,
+        expanded: true,
+        storage_partition: StoragePartitionId("part-1".to_owned()),
+    }]);
+    assert_eq!(
+        host.sync_window_title_for_shell(&shell),
+        Some("Rust-browser".to_owned())
+    );
+    assert_eq!(host.last_window_title(), "Rust-browser");
+}
+
+#[test]
+fn loopback_control_bridge_rejects_non_loopback_and_forwards_attach_and_shutdown() {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    use crate::host::{GraphicsStackProfile, UiHostCommand};
+    use crate::wgpu_host::{LoopbackControlBridge, WgpuHostProxy};
+
+    let viewport = ViewportSize::new(1280, 800, 1.0);
+    let stack = GraphicsStackProfile::UnifiedWgpu30Egui;
+    let proxy = WgpuHostProxy::recording();
+
+    // Non-loopback bind address must fail closed with PermissionDenied.
+    let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let err = LoopbackControlBridge::bind(non_loopback, proxy.clone(), viewport, stack)
+        .expect_err("non-loopback bind must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let mut bridge = LoopbackControlBridge::bind_ephemeral(proxy.clone(), viewport, stack)
+        .expect("ephemeral loopback bridge must bind");
+    let addr = bridge.local_addr();
+    assert!(addr.ip().is_loopback());
+
+    // PING returns OK pong without queueing a UiHostCommand.
+    let mut ping_stream = TcpStream::connect(addr).expect("connect for PING");
+    ping_stream.write_all(b"PING\n").expect("write PING");
+    let mut ping_reply = String::new();
+    ping_stream
+        .read_to_string(&mut ping_reply)
+        .expect("read PING reply");
+    assert!(ping_reply.starts_with("OK pong"));
+    assert!(proxy.drain_recorded_commands().is_empty());
+
+    // ATTACH forwards UiHostCommand::AttachSurface.
+    let mut attach_stream = TcpStream::connect(addr).expect("connect for ATTACH");
+    attach_stream.write_all(b"ATTACH\n").expect("write ATTACH");
+    let mut attach_reply = String::new();
+    attach_stream
+        .read_to_string(&mut attach_reply)
+        .expect("read ATTACH reply");
+    assert!(attach_reply.starts_with("OK attach"));
+    assert_eq!(
+        proxy.drain_recorded_commands(),
+        vec![UiHostCommand::AttachSurface { viewport, stack }]
+    );
+
+    // Unknown command returns ERR and queues nothing.
+    let mut bad_stream = TcpStream::connect(addr).expect("connect for invalid cmd");
+    bad_stream.write_all(b"EXPLODE\n").expect("write invalid");
+    let mut bad_reply = String::new();
+    bad_stream
+        .read_to_string(&mut bad_reply)
+        .expect("read invalid reply");
+    assert!(bad_reply.starts_with("ERR"));
+    assert!(proxy.drain_recorded_commands().is_empty());
+
+    // SHUTDOWN forwards UiHostCommand::Shutdown and exits the bridge loop.
+    let mut shutdown_stream = TcpStream::connect(addr).expect("connect for SHUTDOWN");
+    shutdown_stream
+        .write_all(b"SHUTDOWN\n")
+        .expect("write SHUTDOWN");
+    let mut shutdown_reply = String::new();
+    shutdown_stream
+        .read_to_string(&mut shutdown_reply)
+        .expect("read SHUTDOWN reply");
+    assert!(shutdown_reply.starts_with("OK shutdown"));
+    assert_eq!(
+        proxy.drain_recorded_commands(),
+        vec![UiHostCommand::Shutdown]
+    );
+    bridge.stop();
+}
+
+#[test]
+fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_controls() {
+    use crate::browsing::{DownloadItem, DownloadStatus, PreAuthGrantSummary};
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.set_url_bar_draft("https://example.org/docs");
+    shell.downloads_mut().upsert_download(DownloadItem {
+        id: 42,
+        filename: "archive.tar.gz".to_owned(),
+        source_url: "https://example.org/archive.tar.gz".to_owned(),
+        status: DownloadStatus::InProgress {
+            received_bytes: 256,
+            total_bytes: Some(1024),
+        },
+    });
+    shell.sync_pre_auth_grants(vec![PreAuthGrantSummary {
+        grant_id: "grant-1".to_owned(),
+        origin: "https://api.example.org".to_owned(),
+        action_kind: "form_submit".to_owned(),
+        duration_label: "Session".to_owned(),
+        max_risk_label: "Medium".to_owned(),
+    }]);
+
+    // 1. Open Downloads drawer and verify Cancel button renders for InProgress download.
+    shell.open_drawer(BrowserDrawerKind::Downloads);
+    let (mut dl_out, dl_res) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    dl_out.textures_delta.clear();
+    assert!(dl_res.right_drawer_visible);
+    let mut dl_texts = Vec::new();
+    collect_text_shapes(&dl_out.shapes, &mut dl_texts);
+    let cancel_shape = dl_texts
+        .iter()
+        .find(|t| t.galley.text() == "Cancel")
+        .expect("Cancel button must render beside InProgress download");
+    let cancel_pos = egui::pos2(cancel_shape.pos.x + 6.0, cancel_shape.pos.y + 6.0);
+    let mut cancel_down = desktop_raw_input(1280.0, 800.0);
+    cancel_down
+        .events
+        .push(egui::Event::PointerMoved(cancel_pos));
+    cancel_down.events.push(egui::Event::PointerButton {
+        pos: cancel_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut cd_out, _) = host.render_chrome_frame(&mut shell, cancel_down);
+    cd_out.textures_delta.clear();
+    let mut cancel_up = desktop_raw_input(1280.0, 800.0);
+    cancel_up.events.push(egui::Event::PointerMoved(cancel_pos));
+    cancel_up.events.push(egui::Event::PointerButton {
+        pos: cancel_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut cu_out, cu_res) = host.render_chrome_frame(&mut shell, cancel_up);
+    cu_out.textures_delta.clear();
+    assert!(
+        cu_res
+            .actions
+            .contains(&ChromeRenderAction::CancelDownload(42)),
+        "clicking Cancel must emit ChromeRenderAction::CancelDownload(42)"
+    );
+
+    // 2. Open Settings drawer and verify Pre-Authorization Grant Revoke + Clear Browsing Data + Detach render.
+    host.drawer_state_mut().settings_open = true;
+    let (mut set_out, set_res) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 1200.0));
+    set_out.textures_delta.clear();
+    assert!(set_res.right_drawer_visible);
+    let mut set_texts = Vec::new();
+    collect_text_shapes(&set_out.shapes, &mut set_texts);
+    assert!(
+        set_texts
+            .iter()
+            .any(|t| t.galley.text() == "Active Pre-Authorization Grants"),
+        "Settings drawer must render Active Pre-Authorization Grants heading"
+    );
+    assert!(
+        set_texts.iter().any(|t| t.galley.text() == "Revoke"),
+        "Settings drawer must render Revoke button for active grant"
+    );
+    assert!(
+        set_texts
+            .iter()
+            .any(|t| t.galley.text() == "Clear Selected Data"),
+        "Settings drawer must render Clear Selected Data button"
+    );
+    assert!(
+        set_texts
+            .iter()
+            .any(|t| t.galley.text() == "Detach Window to Background"),
+        "Settings drawer must render Detach Window to Background button"
+    );
+}

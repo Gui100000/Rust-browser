@@ -9,15 +9,17 @@ use browser_core::action_log::{
     ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
 };
 use browser_core::{
-    BookmarkId, ControlMode, CoreError, DownloadId, ExecutionMode, HandoffState, HistoryEntryId,
-    TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
+    BookmarkId, ControlMode, CoreError, DownloadId, ExecutionMode, GrantDuration, HandoffState,
+    HistoryEntryId, PreAuthorizationGrant, TabManager, TabState, TrustLevel, ViewportSize,
+    redact_sensitive_text,
 };
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, BrowserDrawerKind, ChromeRenderAction,
-    DesktopLoopCallbackEvent, FrameSurfaceUpdate, HeadlessUiShell, InputEvent,
-    PreAuthDecisionCommand, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel,
-    ShellActionCommand, UiCommand, UiHost, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostConfig,
-    WgpuHostError, WgpuHostProxy,
+    DesktopLoopCallbackEvent, FrameSurfaceUpdate, GraphicsStackProfile, HeadlessUiShell,
+    InputEvent, LoopbackControlBridge, PreAuthDecisionCommand, PreAuthGrantSummary, SafeAreaInsets,
+    SafetyPromptActionKind, SafetyPromptModel, ShellActionCommand, UiCommand, UiHost,
+    UiHostCommand, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError,
+    WgpuHostProxy,
 };
 use web_engine::WebEngineBackend;
 
@@ -165,7 +167,18 @@ pub fn process_desktop_frame_with_coordinator(
     live_shell: &mut HeadlessUiShell,
     actions: &[ChromeRenderAction],
     host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+) {
+    process_desktop_frame_internal(app, live_shell, actions, host_proxy, nav_coordinator, None);
+}
+
+fn process_desktop_frame_internal(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    actions: &[ChromeRenderAction],
+    host_proxy: Option<&WgpuHostProxy>,
     mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    mut loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
 ) {
     let mut errors: Vec<String> = Vec::new();
     let mut status_announcements: Vec<String> = Vec::new();
@@ -202,6 +215,7 @@ pub fn process_desktop_frame_with_coordinator(
             action,
             host_proxy,
             nav_coordinator.as_deref_mut(),
+            loopback_bridge.as_deref_mut(),
             &mut errors,
         ) {
             needs_viewport_frame_refresh = true;
@@ -543,6 +557,7 @@ fn dispatch_core_ui_command(
             },
             host_proxy,
             nav_coordinator,
+            None,
             errors,
         ),
         UiCommand::DismissSafetyPrompt => {
@@ -580,7 +595,7 @@ fn dispatch_core_ui_command(
 /// state mutations without panicking, recording redacted errors on failure.
 pub fn apply_chrome_action(app: &mut BrowserApp, action: &ChromeRenderAction) -> Option<String> {
     let mut errors = Vec::new();
-    let _ = apply_chrome_action_collecting_errors(app, action, None, None, &mut errors);
+    let _ = apply_chrome_action_collecting_errors(app, action, None, None, None, &mut errors);
     errors.pop()
 }
 
@@ -589,6 +604,7 @@ fn apply_chrome_action_collecting_errors(
     action: &ChromeRenderAction,
     host_proxy: Option<&WgpuHostProxy>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
     errors: &mut Vec<String>,
 ) -> bool {
     match action {
@@ -743,6 +759,16 @@ fn apply_chrome_action_collecting_errors(
             }
             true
         }
+        ChromeRenderAction::ToggleActiveTabBookmark => {
+            if let Err(err) = app.toggle_bookmark_for_active_tab("General") {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.toggle_bookmark",
+                    &err.to_string(),
+                ));
+            }
+            false
+        }
         ChromeRenderAction::RemoveBookmark(id) => {
             if app.remove_bookmark(BookmarkId(*id)).is_none() {
                 errors.push(record_redacted_desktop_error(
@@ -767,6 +793,16 @@ fn apply_chrome_action_collecting_errors(
             let _removed = app.clear_browsing_history();
             false
         }
+        ChromeRenderAction::CancelDownload(id) => {
+            if let Err(err) = app.cancel_download(DownloadId(*id)) {
+                errors.push(record_redacted_desktop_error(
+                    app,
+                    "desktop.cancel_download",
+                    &err.to_string(),
+                ));
+            }
+            false
+        }
         ChromeRenderAction::RemoveDownload(id) => {
             if app.remove_download(DownloadId(*id)).is_none() {
                 errors.push(record_redacted_desktop_error(
@@ -774,6 +810,80 @@ fn apply_chrome_action_collecting_errors(
                     "desktop.remove_download",
                     &format!("download {id} was not found"),
                 ));
+            }
+            false
+        }
+        ChromeRenderAction::RevokePreAuthorization(grant_id) => {
+            match app.revoke_pre_authorization(grant_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.revoke_pre_authorization",
+                        "pre-authorization grant was not found or already revoked",
+                    ));
+                }
+                Err(err) => {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.revoke_pre_authorization",
+                        &err.to_string(),
+                    ));
+                }
+            }
+            false
+        }
+        ChromeRenderAction::ClearBrowsingData(scope) => {
+            let _receipt = app.clear_browsing_data(*scope);
+            !scope.is_empty()
+        }
+        ChromeRenderAction::DetachToBackground => {
+            if let HandoffState::WaitingForHuman { reason, .. } =
+                app.orchestrator().handoff().state()
+            {
+                app.ui_mut()
+                    .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                let handoff_state = app.orchestrator().handoff().state();
+                app.ui_mut().sync_handoff(handoff_state);
+                return false;
+            }
+            app.orchestrator_mut()
+                .switch_control_mode(ControlMode::HeadlessGrounding);
+            let handoff_state = app.orchestrator().handoff().state();
+            app.ui_mut().sync_handoff(handoff_state);
+            if let Some(proxy) = host_proxy {
+                if let Some(bridge_slot) = loopback_bridge
+                    && bridge_slot.is_none()
+                {
+                    match LoopbackControlBridge::bind_ephemeral(
+                        proxy.clone(),
+                        app.ui().layout().viewport,
+                        GraphicsStackProfile::UnifiedWgpu30Egui,
+                    ) {
+                        Ok(bridge) => {
+                            let addr = bridge.local_addr();
+                            eprintln!(
+                                "Rust-browser detached to background mode. Local recovery bridge listening on {addr} (send ATTACH to re-open window or SHUTDOWN to exit)."
+                            );
+                            *bridge_slot = Some(bridge);
+                        }
+                        Err(err) => {
+                            errors.push(record_redacted_desktop_error(
+                                app,
+                                "desktop.detach_background_bridge",
+                                &err.to_string(),
+                            ));
+                            return false;
+                        }
+                    }
+                }
+                if let Err(err) = proxy.send_command(UiHostCommand::DetachSurface) {
+                    errors.push(record_redacted_desktop_error(
+                        app,
+                        "desktop.detach_to_background",
+                        &err.to_string(),
+                    ));
+                }
             }
             false
         }
@@ -886,6 +996,16 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     let dl_len = dl_model.items.len();
     dl_model.selected_index = dl_model.selected_index.filter(|&idx| idx < dl_len);
 
+    // 5b. Active pre-authorization grants for Settings drawer
+    if let Ok(grants) = app.orchestrator().pre_authorization_store().list_grants() {
+        let summaries = grants
+            .into_iter()
+            .filter(PreAuthorizationGrant::is_active)
+            .map(summarize_pre_auth_grant)
+            .collect();
+        shell.sync_pre_auth_grants(summaries);
+    }
+
     // 6. Dual Tab Context panel (preserve user input drafts)
     let app_tab_ctx = app.ui().tab_context_panel();
     shell
@@ -966,6 +1086,22 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     }
 }
 
+fn summarize_pre_auth_grant(grant: PreAuthorizationGrant) -> PreAuthGrantSummary {
+    let duration_label = match &grant.duration {
+        GrantDuration::AllowOnce => "Once".to_owned(),
+        GrantDuration::AllowTimes { remaining } => format!("{remaining} remaining"),
+        GrantDuration::AllowForSession { .. } => "Session".to_owned(),
+        GrantDuration::AllowPermanently => "Permanent".to_owned(),
+    };
+    PreAuthGrantSummary {
+        grant_id: grant.grant_id,
+        origin: grant.scope.origin,
+        action_kind: grant.scope.action_kind,
+        duration_label,
+        max_risk_label: grant.max_risk_level.to_string(),
+    }
+}
+
 /// Classification of the desktop display environment for the compiled `gui-wgpu` backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
@@ -1000,6 +1136,23 @@ pub(crate) fn classify_unix_display_status(
         DesktopDisplayStatus::WaylandOnlyUnsupported
     } else {
         DesktopDisplayStatus::Unavailable
+    }
+}
+
+/// Formats a plain-language display-server preflight error message when the compiled `gui-wgpu`
+/// backend cannot open a desktop window, or `None` when a supported display server is available.
+#[must_use]
+pub(crate) fn format_display_preflight_error(status: DesktopDisplayStatus) -> Option<&'static str> {
+    match status {
+        DesktopDisplayStatus::Available => None,
+        DesktopDisplayStatus::WaylandOnlyUnsupported => Some(
+            "Rust-browser desktop GUI could not open a window: only a Wayland display was detected (WAYLAND_DISPLAY is set, but DISPLAY is unset or empty).\n\
+             This build requires an X11 or XWayland display server to preserve the 100% Pure-Rust policy. Enable XWayland (so DISPLAY is set), or run without a GUI window using --headless, --mcp-http <ADDR>, --remote-debugging-port <PORT>, or --dry-run.",
+        ),
+        DesktopDisplayStatus::Unavailable => Some(
+            "Rust-browser desktop GUI could not open a window: no X11 desktop display server was detected (DISPLAY is unset or empty).\n\
+             Start inside an X11 or XWayland graphical session, or run without a GUI window using --headless, --mcp-http <ADDR>, --remote-debugging-port <PORT>, or --dry-run.",
+        ),
     }
 }
 
@@ -1043,6 +1196,7 @@ pub(crate) fn handle_desktop_loop_event(
 /// Dispatches a single desktop event-loop callback event with an optional
 /// [`BackgroundNavigationCoordinator`] for off-main-thread network navigations and
 /// [`DesktopLoopCallbackEvent::BackgroundWakeup`] draining.
+#[cfg(test)]
 pub(crate) fn handle_desktop_loop_event_with_coordinator(
     app: &mut BrowserApp,
     shell: &mut HeadlessUiShell,
@@ -1050,6 +1204,26 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
     proxy: &WgpuHostProxy,
     on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+) {
+    handle_desktop_loop_event_internal(
+        app,
+        shell,
+        event,
+        proxy,
+        on_boot_ready,
+        nav_coordinator,
+        None,
+    );
+}
+
+fn handle_desktop_loop_event_internal(
+    app: &mut BrowserApp,
+    shell: &mut HeadlessUiShell,
+    event: DesktopLoopCallbackEvent<'_>,
+    proxy: &WgpuHostProxy,
+    on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
 ) {
     match event {
         DesktopLoopCallbackEvent::ProxyReady => {
@@ -1085,12 +1259,13 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
             }
         }
         DesktopLoopCallbackEvent::FrameActions(actions) => {
-            process_desktop_frame_with_coordinator(
+            process_desktop_frame_internal(
                 app,
                 shell,
                 actions,
                 Some(proxy),
                 nav_coordinator,
+                loopback_bridge,
             );
         }
         DesktopLoopCallbackEvent::ViewportResized(viewport) => {
@@ -1153,35 +1328,24 @@ pub fn run_desktop_gui(
         return std::process::ExitCode::SUCCESS;
     }
 
-    match desktop_display_status() {
-        DesktopDisplayStatus::Available => {}
-        DesktopDisplayStatus::WaylandOnlyUnsupported => {
-            eprintln!(
-                "Rust-browser desktop GUI could not open a window: only a Wayland display was detected (WAYLAND_DISPLAY is set, but DISPLAY is unset or empty).\n\
-                 This build requires an X11 or XWayland display server. Enable XWayland (so DISPLAY is set), pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
-            );
-            return std::process::ExitCode::FAILURE;
-        }
-        DesktopDisplayStatus::Unavailable => {
-            eprintln!(
-                "Rust-browser desktop GUI could not open a window: no X11 desktop display server was detected (DISPLAY is unset or empty).\n\
-                 Start inside an X11 or XWayland graphical session, pass --headless for Headless Grounding mode, or pass --dry-run to validate startup."
-            );
-            return std::process::ExitCode::FAILURE;
-        }
+    if let Some(err_msg) = format_display_preflight_error(desktop_display_status()) {
+        eprintln!("{err_msg}");
+        return std::process::ExitCode::FAILURE;
     }
 
     let mut live_shell = prepare_desktop_live_shell(app);
     let mut nav_coordinator = BackgroundNavigationCoordinator::new();
+    let mut loopback_bridge: Option<LoopbackControlBridge> = None;
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
-        handle_desktop_loop_event_with_coordinator(
+        handle_desktop_loop_event_internal(
             app,
             shell,
             event,
             proxy,
             &mut on_boot_ready,
             Some(&mut nav_coordinator),
+            Some(&mut loopback_bridge),
         );
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,

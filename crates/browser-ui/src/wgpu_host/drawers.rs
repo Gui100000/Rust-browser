@@ -2,7 +2,8 @@
 //! Settings, Bookmarks, History, Downloads, Live AI Inspector & Rollback, and Segmented Action Log.
 
 use browser_core::{
-    ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, ImportMode, ThemePreference,
+    ActionActorSegment, ActionLogFileFormat, AgentAutonomyLevel, ClearBrowsingDataScope,
+    ImportMode, ThemePreference,
 };
 
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
@@ -11,6 +12,7 @@ use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
+use crate::wgpu_host::settings_privacy::render_settings_privacy_and_background_sections;
 use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
@@ -32,6 +34,8 @@ pub struct ChromeDrawerInputState {
     pub rollback_steps: usize,
     /// Optional JSON/NDJSON import payload draft for the Action Log viewer.
     pub action_log_import_draft: String,
+    /// Selected browsing data categories for the Settings Clear Browsing Data controls.
+    pub clear_data_scope: ClearBrowsingDataScope,
     /// Focus target captured before opening a host-owned right-hand drawer (Settings, Media
     /// Editor, or Metadata Inspector) so Escape dismissal restores prior focus.
     pub previous_focus: Option<ChromeFocusTarget>,
@@ -46,6 +50,7 @@ impl Default for ChromeDrawerInputState {
             rollback_reason_draft: String::new(),
             rollback_steps: 2,
             action_log_import_draft: String::new(),
+            clear_data_scope: ClearBrowsingDataScope::session_only(),
             previous_focus: None,
         }
     }
@@ -208,6 +213,10 @@ pub(crate) fn render_settings_drawer(
     ui.add_space(8.0);
     ui.separator();
     render_translation_override_section(ui, shell, result);
+
+    ui.add_space(8.0);
+    ui.separator();
+    render_settings_privacy_and_background_sections(ui, shell, drawer_state, result);
 }
 
 /// Renders the Agent Translation Override controls (`DefaultEnglish`, `OriginalLanguage`, or
@@ -346,6 +355,29 @@ fn render_bookmarks_drawer(
     shell: &mut HeadlessUiShell,
     result: &mut ChromeRenderResult,
 ) {
+    let is_bookmarked = shell
+        .bookmarks()
+        .entries
+        .iter()
+        .any(|b| b.url == shell.url_bar().value);
+    let toggle_label = if is_bookmarked {
+        "Remove Current Page Bookmark"
+    } else {
+        "Bookmark Current Page"
+    };
+    if ui
+        .add(
+            egui::Button::new(toggle_label)
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        )
+        .clicked()
+    {
+        result
+            .actions
+            .push(ChromeRenderAction::ToggleActiveTabBookmark);
+    }
+    ui.add_space(6.0);
+
     let mut filter = shell.bookmarks().filter_query.clone();
     if ui
         .add(egui::TextEdit::singleline(&mut filter).hint_text("Filter bookmarks..."))
@@ -480,18 +512,39 @@ fn render_downloads_drawer(
         return;
     }
 
+    let mut cancel_id: Option<u64> = None;
     let mut remove_id: Option<u64> = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         for item in items {
+            let can_cancel = matches!(
+                item.status,
+                DownloadStatus::InProgress { .. } | DownloadStatus::Paused
+            );
             ui.horizontal(|ui| {
                 ui.strong(&item.filename);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("×")
+                        .add(
+                            egui::Button::new("×")
+                                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                        )
                         .on_hover_text("Remove download")
                         .clicked()
                     {
                         remove_id = Some(item.id);
+                    }
+                    if can_cancel
+                        && ui
+                            .add(
+                                egui::Button::new("Cancel").min_size(egui::vec2(
+                                    MIN_DRAWER_TARGET_PX,
+                                    MIN_DRAWER_TARGET_PX,
+                                )),
+                            )
+                            .on_hover_text("Cancel download")
+                            .clicked()
+                    {
+                        cancel_id = Some(item.id);
                     }
                 });
             });
@@ -514,6 +567,9 @@ fn render_downloads_drawer(
         }
     });
 
+    if let Some(id) = cancel_id {
+        result.actions.push(ChromeRenderAction::CancelDownload(id));
+    }
     if let Some(id) = remove_id {
         let _ = shell.downloads_mut().remove_download(id);
         result.actions.push(ChromeRenderAction::RemoveDownload(id));

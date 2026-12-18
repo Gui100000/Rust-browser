@@ -8,7 +8,7 @@ use crate::ai_inspector::{
 };
 use crate::browsing::{
     BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadsDrawerModel,
-    HistoryDrawerModel, TabNavigationState,
+    HistoryDrawerModel, PreAuthGrantSummary, TabNavigationState,
 };
 use crate::handoff_ui::HandoffWorkspaceSummaryModel;
 use crate::input::ShellActionCommand;
@@ -163,6 +163,17 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn active_drawer(&self) -> Option<BrowserDrawerKind> {
         self.active_drawer
+    }
+
+    /// Returns display-safe summaries of currently active human pre-authorization grants.
+    #[must_use]
+    pub fn pre_auth_grants(&self) -> &[PreAuthGrantSummary] {
+        &self.pre_auth_grants
+    }
+
+    /// Synchronizes active human pre-authorization grant summaries for display in Settings.
+    pub fn sync_pre_auth_grants(&mut self, grants: Vec<PreAuthGrantSummary>) {
+        self.pre_auth_grants = grants;
     }
 
     /// Maps a [`BrowserDrawerKind`] to its corresponding [`ChromeFocusTarget`].

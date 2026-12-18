@@ -971,3 +971,94 @@ fn collect_visible_text_treats_br_elements_as_newlines() {
         "def f():\n    return 1\n"
     );
 }
+
+#[test]
+fn sibling_combinators_handle_interleaved_text_comments_and_chained_rules() {
+    let html = r#"<html><head><style>
+        a + b { width: 110px; }
+        a ~ b { padding: 12px; }
+        section > h1 + p ~ span { margin: 14px; }
+        div > a + b + c { height: 77px; }
+    </style></head><body>
+        <section>
+            <b id="before-a">Before</b>
+            <a id="anchor">Anchor</a>
+            loose text node
+            <!-- comment between siblings -->
+            more text
+            <b id="adj-b">Adjacent B</b>
+            <!-- another comment -->
+            text
+            <b id="later-b">Later B</b>
+            <h1>Title</h1>
+            <!-- comment -->
+            <p>Intro</p>
+            text between p and span
+            <span id="chained-span">Matched by section &gt; h1 + p ~ span</span>
+        </section>
+        <div>
+            <a>1</a><!-- c1 --><b>2</b> text <c id="triple-c">3</c>
+        </div>
+        <div>
+            <a>1</a><p>break</p><b>2</b><c id="broken-c">3</c>
+        </div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let find_by_id = |target: &str| {
+        doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing element #{target}"))
+    };
+
+    // Element before <a> must match neither `a + b` nor `a ~ b`.
+    assert_eq!(find_by_id("before-a").computed_style.width_px, None);
+    assert_eq!(find_by_id("before-a").computed_style.padding_px, 0.0);
+
+    // Immediately following element sibling (skipping text and comments) matches both `+` and `~`.
+    assert_eq!(find_by_id("adj-b").computed_style.width_px, Some(110.0));
+    assert_eq!(find_by_id("adj-b").computed_style.padding_px, 12.0);
+
+    // Later element sibling matches `~` but not `+`.
+    assert_eq!(find_by_id("later-b").computed_style.width_px, None);
+    assert_eq!(find_by_id("later-b").computed_style.padding_px, 12.0);
+
+    // Chained child + adjacent + general sibling combinators.
+    assert_eq!(find_by_id("chained-span").computed_style.margin_px, 14.0);
+    assert_eq!(find_by_id("triple-c").computed_style.height_px, Some(77.0));
+    assert_eq!(find_by_id("broken-c").computed_style.height_px, None);
+}
+
+#[test]
+fn general_sibling_combinator_handles_two_thousand_siblings_without_quadratic_scan() {
+    let mut html = String::with_capacity(24 * 1024);
+    html.push_str(
+        "<html><head><style>\
+         a ~ b { width: 42px; }\
+         x ~ b { height: 99px; }\
+         </style></head><body><div><a>first</a>",
+    );
+    for idx in 0..2000 {
+        if idx % 100 == 0 {
+            html.push_str("<!-- gap --> ");
+        }
+        html.push_str(&format!("<b id=\"b{idx}\"></b>"));
+    }
+    html.push_str("</div></body></html>");
+
+    let doc = DomDocument::parse_html(&html);
+    let find_by_id = |target: &str| {
+        doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing element #{target}"))
+    };
+
+    // Siblings within MAX_DOM_DEPTH of `<a>` match `a ~ b`, and none match `x ~ b`.
+    assert_eq!(find_by_id("b0").computed_style.width_px, Some(42.0));
+    assert_eq!(find_by_id("b0").computed_style.height_px, None);
+    assert_eq!(find_by_id("b500").computed_style.width_px, Some(42.0));
+    assert_eq!(find_by_id("b500").computed_style.height_px, None);
+    assert_eq!(find_by_id("b1999").computed_style.height_px, None);
+}

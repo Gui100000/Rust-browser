@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state, run_audit_workflows};
-use docs_sync::run_check_docs_sync;
+use docs_sync::{DocsSyncOptions, run_check_docs_sync};
 use licenses::run_generate_licenses;
 use wiki::{StageWikiOptions, run_stage_wiki};
 
@@ -42,7 +42,7 @@ fn print_usage() {
            audit-repo-state [--repo-root PATH] [--manifest PATH] [--check-spec PATH]...\n\
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
            audit-workflows [--repo-root PATH]\n\
-           check-docs-sync [README_PATH] [MAIN_RS_PATH]\n\
+           check-docs-sync [--max-commit-lag N] [--require-git-history] [README_PATH] [MAIN_RS_PATH]\n\
            generate-licenses [--check] [--output PATH]\n\
            stage-wiki [--repo-root PATH] [--manifest PATH] [--output PATH]\n\
                       [--repo OWNER/REPO] [--branch BRANCH]"
@@ -175,19 +175,37 @@ fn parse_and_run_audit_workflows(args: &[String]) -> i32 {
 }
 
 fn parse_and_run_docs_sync(args: &[String]) -> i32 {
+    let mut opts = DocsSyncOptions::default();
     let mut positional: Vec<PathBuf> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "-h" | "--help" => {
                 print_usage();
                 return 0;
             }
+            "--max-commit-lag" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --max-commit-lag requires an integer argument");
+                    return 2;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) => opts.max_commit_lag = n,
+                    Err(_) => {
+                        eprintln!("ERROR: invalid integer for --max-commit-lag: `{val}`");
+                        return 2;
+                    }
+                }
+            }
+            "--require-git-history" => opts.require_git_history = true,
             s if s.starts_with('-') => {
                 eprintln!("ERROR: unknown flag for check-docs-sync: `{s}`");
                 return 2;
             }
             path => positional.push(PathBuf::from(path)),
         }
+        i += 1;
     }
     if positional.len() > 2 {
         eprintln!("ERROR: check-docs-sync accepts at most 2 positional arguments");
@@ -198,6 +216,7 @@ fn parse_and_run_docs_sync(args: &[String]) -> i32 {
         &repo_root,
         positional.first().map(PathBuf::as_path),
         positional.get(1).map(PathBuf::as_path),
+        opts,
     )
 }
 

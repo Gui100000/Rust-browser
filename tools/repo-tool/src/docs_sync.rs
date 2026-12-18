@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::audit::{
-    ADR_0001_REL_PATH, extract_crate_count_mentions, extract_doc_crate_table_names,
-    extract_milestone_pr_commit,
+    ADR_0001_REL_PATH, DEFAULT_MAX_COMMIT_LAG, extract_crate_count_mentions,
+    extract_doc_crate_table_names, extract_milestone_pr_commit,
 };
 use crate::compliance_sync::{check_compliance_docs, check_markdown_readability};
 #[cfg(test)]
@@ -18,10 +18,26 @@ use crate::json::{JsonValue, parse_json};
 use crate::licenses;
 use crate::toml_parser::{TomlValue, parse_toml};
 
+#[derive(Debug, Clone, Copy)]
+pub struct DocsSyncOptions {
+    pub max_commit_lag: usize,
+    pub require_git_history: bool,
+}
+
+impl Default for DocsSyncOptions {
+    fn default() -> Self {
+        Self {
+            max_commit_lag: DEFAULT_MAX_COMMIT_LAG,
+            require_git_history: false,
+        }
+    }
+}
+
 pub fn run_check_docs_sync(
     repo_root: &Path,
     readme_override: Option<&Path>,
     main_rs_override: Option<&Path>,
+    opts: DocsSyncOptions,
 ) -> i32 {
     let readme_path = readme_override
         .map(Path::to_path_buf)
@@ -258,6 +274,7 @@ pub fn run_check_docs_sync(
         &readme,
         expected_crate_count,
         &expected_crate_names,
+        opts,
         &mut errors,
     );
 
@@ -586,8 +603,10 @@ fn check_repo_state_and_doc_counts(
     readme: &str,
     expected_crate_count: usize,
     expected_crate_names: &[String],
+    opts: DocsSyncOptions,
     errors: &mut Vec<String>,
 ) {
+    let mut repo_state_pr: Option<u64> = None;
     let repo_state_path = repo_root.join("repo-state.json");
     if !repo_state_path.is_file() {
         errors.push("Missing `repo-state.json` manifest at repository root.".into());
@@ -598,6 +617,10 @@ fn check_repo_state_and_doc_counts(
         {
             Err(e) => errors.push(format!("Invalid JSON in `repo-state.json`: {e}")),
             Ok(repo_state) => {
+                repo_state_pr = repo_state
+                    .get("latest_merged_pr")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u64::try_from(v).ok());
                 let manifest_crates: Option<Vec<String>> = repo_state
                     .get("workspace_crates")
                     .and_then(JsonValue::as_array)
@@ -625,42 +648,25 @@ fn check_repo_state_and_doc_counts(
                         "`repo-state.json` `milestone_phase` must record a milestone PR and commit SHA (e.g. `PR #98 (46e585f6)`)."
                             .into(),
                     ),
-                    Some((pr_num, commit_sha)) if repo_root.join(".git").exists() => {
-                        let verify = Command::new("git")
-                            .args([
-                                "-C",
-                                &repo_root.to_string_lossy(),
-                                "rev-parse",
-                                "--verify",
-                                &format!("{commit_sha}^{{commit}}"),
-                            ])
-                            .output();
-                        if let Ok(v) = verify
-                            && v.status.success()
-                                && let Ok(lag_out) = Command::new("git")
-                                    .args([
-                                        "-C",
-                                        &repo_root.to_string_lossy(),
-                                        "rev-list",
-                                        "--count",
-                                        &format!("{commit_sha}..HEAD"),
-                                    ])
-                                    .output()
-                                    && lag_out.status.success()
-                                        && let Ok(lag) = String::from_utf8_lossy(&lag_out.stdout)
-                                            .trim()
-                                            .parse::<usize>()
-                                            && lag > 3 {
-                                                errors.push(format!(
-                                                    "`repo-state.json` milestone PR #{pr_num} ({commit_sha}) lags HEAD by {lag} commits (max allowed: 3)."
-                                                ));
-                                            }
+                    Some((pr_num, commit_sha)) => {
+                        if repo_state_pr.is_none() {
+                            repo_state_pr = pr_num.parse::<u64>().ok();
+                        }
+                        check_git_milestone_lag(
+                            repo_root,
+                            "`repo-state.json`",
+                            &pr_num,
+                            &commit_sha,
+                            opts,
+                            errors,
+                        );
                     }
-                    _ => {}
                 }
             }
         }
     }
+
+    check_changelog_freshness(repo_root, repo_state_pr, opts, errors);
 
     let agents_text = fs::read_to_string(repo_root.join("AGENTS.md")).ok();
     let adr_text = fs::read_to_string(repo_root.join(ADR_0001_REL_PATH)).ok();
@@ -710,6 +716,168 @@ fn check_repo_state_and_doc_counts(
             }
         }
     }
+}
+
+fn check_git_milestone_lag(
+    repo_root: &Path,
+    source_label: &str,
+    pr_num: &str,
+    commit_sha: &str,
+    opts: DocsSyncOptions,
+    errors: &mut Vec<String>,
+) {
+    if !repo_root.join(".git").exists() {
+        if opts.require_git_history {
+            errors.push(format!(
+                "Git repository metadata not found under {} while verifying {source_label} milestone PR #{pr_num} ({commit_sha}).",
+                repo_root.display()
+            ));
+        }
+        return;
+    }
+
+    let repo_str = repo_root.to_string_lossy().to_string();
+    let verify = Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "rev-parse",
+            "--verify",
+            &format!("{commit_sha}^{{commit}}"),
+        ])
+        .output();
+
+    let verified = verify.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    if !verified {
+        let is_shallow = Command::new("git")
+            .args(["-C", &repo_str, "rev-parse", "--is-shallow-repository"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+            .unwrap_or(false);
+        if is_shallow && !opts.require_git_history {
+            eprintln!(
+                "WARNING: shallow git clone cannot resolve {source_label} milestone PR #{pr_num} ({commit_sha}); \
+                 skipping commit-lag check (pass --require-git-history with full history to enforce)."
+            );
+            return;
+        }
+        if is_shallow {
+            errors.push(format!(
+                "{source_label} milestone PR #{pr_num} ({commit_sha}) cannot be verified in a shallow git clone; \
+                 fetch full git history (`fetch-depth: 0`) when running with `--require-git-history`."
+            ));
+        } else {
+            errors.push(format!(
+                "{source_label} references milestone PR #{pr_num} commit `{commit_sha}`, which was not found in git history."
+            ));
+        }
+        return;
+    }
+
+    let lag_out = match Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "rev-list",
+            "--count",
+            &format!("{commit_sha}..HEAD"),
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            errors.push(format!(
+                "Failed to compute commit lag for {source_label} milestone `{commit_sha}`: {e}"
+            ));
+            return;
+        }
+    };
+
+    if !lag_out.status.success() {
+        errors.push(format!(
+            "Failed to compute commit lag for {source_label} milestone `{commit_sha}`: {}",
+            String::from_utf8_lossy(&lag_out.stderr).trim()
+        ));
+        return;
+    }
+
+    let lag = String::from_utf8_lossy(&lag_out.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    if lag > opts.max_commit_lag {
+        errors.push(format!(
+            "{source_label} milestone PR #{pr_num} ({commit_sha}) lags HEAD by {lag} commits (max allowed: {}).",
+            opts.max_commit_lag
+        ));
+    }
+}
+
+fn check_changelog_freshness(
+    repo_root: &Path,
+    repo_state_pr: Option<u64>,
+    opts: DocsSyncOptions,
+    errors: &mut Vec<String>,
+) {
+    let changelog_path = repo_root.join("CHANGELOG.md");
+    let Ok(changelog_text) = fs::read_to_string(&changelog_path) else {
+        errors.push("Missing `CHANGELOG.md` at repository root.".into());
+        return;
+    };
+    validate_changelog_freshness(repo_root, &changelog_text, repo_state_pr, opts, errors);
+}
+
+fn extract_changelog_header(changelog_text: &str) -> &str {
+    for (idx, line) in changelog_text.lines().enumerate() {
+        if line.trim() == "## [Unreleased]" {
+            // Find byte offset of this line
+            let mut offset = 0usize;
+            for prev in changelog_text.lines().take(idx) {
+                offset += prev.len() + 1;
+            }
+            return &changelog_text[..offset.min(changelog_text.len())];
+        }
+    }
+    changelog_text
+}
+
+fn validate_changelog_freshness(
+    repo_root: &Path,
+    changelog_text: &str,
+    repo_state_pr: Option<u64>,
+    opts: DocsSyncOptions,
+    errors: &mut Vec<String>,
+) {
+    let header = extract_changelog_header(changelog_text);
+    let Some((pr_num, commit_sha)) = extract_milestone_pr_commit(header) else {
+        errors.push(
+            "`CHANGELOG.md` pre-release header above `## [Unreleased]` must record a milestone PR and commit SHA (e.g. `PR #386 (`2ac0fcdd`)`)."
+                .into(),
+        );
+        return;
+    };
+
+    if let (Some(repo_pr), Ok(changelog_pr)) = (repo_state_pr, pr_num.parse::<u64>())
+        && repo_pr > changelog_pr
+        && (repo_pr - changelog_pr) as usize > opts.max_commit_lag
+    {
+        errors.push(format!(
+            "`CHANGELOG.md` milestone PR #{changelog_pr} lags `repo-state.json` PR #{repo_pr} by {} PRs (max allowed: {}).",
+            repo_pr - changelog_pr,
+            opts.max_commit_lag
+        ));
+    }
+
+    check_git_milestone_lag(
+        repo_root,
+        "`CHANGELOG.md`",
+        &pr_num,
+        &commit_sha,
+        opts,
+        errors,
+    );
 }
 
 fn check_registry_metadata(
@@ -842,12 +1010,14 @@ fn check_doc_readability(repo_root: &Path, readme: &str, errors: &mut Vec<String
     let agents = fs::read_to_string(repo_root.join("AGENTS.md")).ok();
     let roadmap = fs::read_to_string(repo_root.join("docs/roadmap.md")).ok();
     let contributing = fs::read_to_string(repo_root.join("CONTRIBUTING.md")).ok();
+    let changelog = fs::read_to_string(repo_root.join("CHANGELOG.md")).ok();
 
-    let targets: [(&str, Option<&str>, bool); 4] = [
+    let targets: [(&str, Option<&str>, bool); 5] = [
         ("README.md", Some(readme), true),
         ("AGENTS.md", agents.as_deref(), true),
         ("docs/roadmap.md", roadmap.as_deref(), true),
         ("CONTRIBUTING.md", contributing.as_deref(), false),
+        ("CHANGELOG.md", changelog.as_deref(), false),
     ];
 
     for (doc_name, doc_opt, enforce_pr_limit) in targets {
@@ -1334,5 +1504,189 @@ contact_links:
                 .iter()
                 .any(|e| e.contains("SUPPORT.md") && e.contains("(if enabled)"))
         );
+    }
+
+    #[test]
+    fn changelog_readability_enforces_500_char_limit_without_pr_cap() {
+        let long_line = format!("- {}", "a".repeat(505));
+        let ok_many_prs = "- Summarizes PR #1, PR #2, PR #3, and PR #4.\n";
+        let mut errors = Vec::new();
+        check_markdown_readability("CHANGELOG.md", ok_many_prs, false, &mut errors);
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+
+        check_markdown_readability("CHANGELOG.md", &long_line, false, &mut errors);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("CHANGELOG.md:1") && errors[0].contains("500"));
+    }
+
+    #[test]
+    fn changelog_freshness_catches_missing_header_marker_and_pr_drift() {
+        let no_git_dir = std::env::temp_dir().join("repo_tool_no_git_dir_fixture");
+        let missing_header = "# Changelog\n\n## [Unreleased]\n\n- PR #386 (`2ac0fcdd`)\n";
+        let mut errors = Vec::new();
+        validate_changelog_freshness(
+            &no_git_dir,
+            missing_header,
+            Some(386),
+            DocsSyncOptions::default(),
+            &mut errors,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("CHANGELOG.md") && e.contains("## [Unreleased]")),
+            "expected missing header marker error, got: {errors:?}"
+        );
+
+        let drifted = "# Changelog\n\n> Summary through PR #350 (`2ac0fcdd`).\n\n## [Unreleased]\n";
+        let mut drift_errors = Vec::new();
+        validate_changelog_freshness(
+            &no_git_dir,
+            drifted,
+            Some(386),
+            DocsSyncOptions {
+                max_commit_lag: 3,
+                require_git_history: false,
+            },
+            &mut drift_errors,
+        );
+        assert!(
+            drift_errors
+                .iter()
+                .any(|e| e.contains("PR #350") && e.contains("PR #386")),
+            "expected PR drift error, got: {drift_errors:?}"
+        );
+    }
+
+    #[test]
+    fn git_milestone_lag_respects_require_git_history_and_custom_max_lag() {
+        let base = std::env::temp_dir().join(format!(
+            "repo_tool_git_lag_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let origin = base.join("origin");
+        let shallow = base.join("shallow");
+        let _ = fs::create_dir_all(&origin);
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&origin, &["init", "-b", "main"]);
+        run_git(&origin, &["config", "user.email", "test@example.com"]);
+        run_git(&origin, &["config", "user.name", "Test"]);
+        fs::write(origin.join("a.txt"), "1\n").unwrap();
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-m", "c1"]);
+        let first_sha = run_git(&origin, &["rev-parse", "--short=8", "HEAD"]);
+
+        for n in 2..=5 {
+            fs::write(origin.join("a.txt"), format!("{n}\n")).unwrap();
+            run_git(&origin, &["add", "."]);
+            run_git(&origin, &["commit", "-m", &format!("c{n}")]);
+        }
+
+        // Full repo: lag is 4 commits -> fails with max_commit_lag=3, passes with max_commit_lag=4
+        let mut errs_default = Vec::new();
+        check_git_milestone_lag(
+            &origin,
+            "`CHANGELOG.md`",
+            "10",
+            &first_sha,
+            DocsSyncOptions {
+                max_commit_lag: 3,
+                require_git_history: true,
+            },
+            &mut errs_default,
+        );
+        assert!(
+            errs_default
+                .iter()
+                .any(|e| e.contains("lags HEAD by 4 commits")),
+            "expected lag=4 failure, got: {errs_default:?}"
+        );
+
+        let mut errs_custom = Vec::new();
+        check_git_milestone_lag(
+            &origin,
+            "`CHANGELOG.md`",
+            "10",
+            &first_sha,
+            DocsSyncOptions {
+                max_commit_lag: 4,
+                require_git_history: true,
+            },
+            &mut errs_custom,
+        );
+        assert!(
+            errs_custom.is_empty(),
+            "expected lag=4 to pass with max_commit_lag=4, got: {errs_custom:?}"
+        );
+
+        // Shallow clone (depth 1) cannot see first_sha
+        let origin_url = format!("file://{}", origin.display());
+        run_git(
+            &base,
+            &[
+                "clone",
+                "--depth",
+                "1",
+                &origin_url,
+                &shallow.to_string_lossy(),
+            ],
+        );
+
+        let mut errs_shallow_skip = Vec::new();
+        check_git_milestone_lag(
+            &shallow,
+            "`CHANGELOG.md`",
+            "10",
+            &first_sha,
+            DocsSyncOptions {
+                max_commit_lag: 3,
+                require_git_history: false,
+            },
+            &mut errs_shallow_skip,
+        );
+        assert!(
+            errs_shallow_skip.is_empty(),
+            "expected shallow clone without --require-git-history to skip, got: {errs_shallow_skip:?}"
+        );
+
+        let mut errs_shallow_req = Vec::new();
+        check_git_milestone_lag(
+            &shallow,
+            "`CHANGELOG.md`",
+            "10",
+            &first_sha,
+            DocsSyncOptions {
+                max_commit_lag: 3,
+                require_git_history: true,
+            },
+            &mut errs_shallow_req,
+        );
+        assert!(
+            errs_shallow_req
+                .iter()
+                .any(|e| e.contains("shallow git clone") && e.contains("fetch-depth: 0")),
+            "expected shallow clone with --require-git-history to fail, got: {errs_shallow_req:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -638,65 +638,106 @@ fn read_chunked_body<R: BufRead>(
     Ok(body)
 }
 
+/// Maximum number of stacked `Content-Encoding` tokens accepted in a single HTTP response
+/// (counting repeated `identity` tokens) to prevent chained decompression DoS.
+pub(crate) const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+
+/// Maximum cumulative decoded bytes multiplier across stacked `Content-Encoding` layers
+/// relative to `max_body_bytes`.
+const MAX_CUMULATIVE_DECODED_BYTES_MULTIPLIER: usize = 2;
+
 /// Decodes `gzip` / `x-gzip` / `deflate` / `br` (when `net` is enabled) / `identity` content
-/// encodings with a strict upper bound on decompressed size to prevent decompression-bomb memory
-/// exhaustion, borrowing `raw` without copying when only `identity` (or empty) encodings apply.
+/// encodings with a strict upper bound on stacked layers and cumulative decompressed size to
+/// prevent decompression-bomb memory/CPU exhaustion, borrowing `raw` without copying when only
+/// `identity` (or empty) encodings apply.
 pub(crate) fn decode_content_encoding_cow<'a>(
     raw: &'a [u8],
     encoding_header: &str,
     redacted_url: &str,
     max_body_bytes: usize,
 ) -> Result<Cow<'a, [u8]>, HttpFetchError> {
-    let encodings: Vec<String> = encoding_header
+    if encoding_header.trim().is_empty() {
+        return Ok(Cow::Borrowed(raw));
+    }
+
+    let encodings: Vec<&str> = encoding_header
         .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    if encodings.len() > MAX_CONTENT_ENCODING_LAYERS {
+        return Err(HttpFetchError::DecompressionError {
+            redacted_url: redacted_url.to_owned(),
+            reason: format!(
+                "Content-Encoding chain has {} layers, exceeding maximum of {MAX_CONTENT_ENCODING_LAYERS}",
+                encodings.len()
+            ),
+        });
+    }
+
+    let cumulative_budget = max_body_bytes.saturating_mul(MAX_CUMULATIVE_DECODED_BYTES_MULTIPLIER);
+    let mut cumulative_decoded_bytes = 0usize;
 
     // Apply decoders in reverse order of Content-Encoding application (RFC 9110 §8.4).
     let mut current: Cow<'a, [u8]> = Cow::Borrowed(raw);
-    for enc in encodings.iter().rev() {
-        match enc.as_str() {
-            "identity" => {}
-            "gzip" | "x-gzip" => {
-                current = Cow::Owned(decompress_gzip_bounded(
-                    &current,
-                    redacted_url,
-                    max_body_bytes,
-                )?);
+    for &enc in encodings.iter().rev() {
+        if enc.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+
+        let remaining_budget = cumulative_budget.saturating_sub(cumulative_decoded_bytes);
+        let layer_limit = max_body_bytes.min(remaining_budget);
+
+        let decoded_res = if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip")
+        {
+            decompress_gzip_bounded(&current, redacted_url, layer_limit)
+        } else if enc.eq_ignore_ascii_case("deflate") || enc.eq_ignore_ascii_case("x-deflate") {
+            decompress_deflate_bounded(&current, redacted_url, layer_limit)
+        } else if enc.eq_ignore_ascii_case("br") {
+            #[cfg(feature = "net")]
+            {
+                decompress_brotli_bounded(&current, redacted_url, layer_limit)
             }
-            "deflate" | "x-deflate" => {
-                current = Cow::Owned(decompress_deflate_bounded(
-                    &current,
-                    redacted_url,
-                    max_body_bytes,
-                )?);
-            }
-            "br" => {
-                #[cfg(feature = "net")]
-                {
-                    current = Cow::Owned(decompress_brotli_bounded(
-                        &current,
-                        redacted_url,
-                        max_body_bytes,
-                    )?);
-                }
-                #[cfg(not(feature = "net"))]
-                {
-                    return Err(HttpFetchError::DecompressionError {
-                        redacted_url: redacted_url.to_owned(),
-                        reason: "Brotli (br) Content-Encoding requires the opt-in `web-engine/net` Cargo feature"
-                            .to_owned(),
-                    });
-                }
-            }
-            other => {
+            #[cfg(not(feature = "net"))]
+            {
                 return Err(HttpFetchError::DecompressionError {
                     redacted_url: redacted_url.to_owned(),
-                    reason: format!("unsupported Content-Encoding '{other}'"),
+                    reason:
+                        "Brotli (br) Content-Encoding requires the opt-in `web-engine/net` Cargo feature"
+                            .to_owned(),
                 });
             }
-        }
+        } else {
+            return Err(HttpFetchError::DecompressionError {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!(
+                    "unsupported Content-Encoding '{}'",
+                    enc.to_ascii_lowercase()
+                ),
+            });
+        };
+
+        let decoded = match decoded_res {
+            Ok(bytes) => bytes,
+            Err(HttpFetchError::ResponseTooLarge { redacted_url, .. })
+                if layer_limit < max_body_bytes =>
+            {
+                return Err(HttpFetchError::ResponseTooLarge {
+                    redacted_url,
+                    limit_bytes: cumulative_budget,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        cumulative_decoded_bytes = cumulative_decoded_bytes
+            .checked_add(decoded.len())
+            .filter(|&total| total <= cumulative_budget)
+            .ok_or_else(|| HttpFetchError::ResponseTooLarge {
+                redacted_url: redacted_url.to_owned(),
+                limit_bytes: cumulative_budget,
+            })?;
+        current = Cow::Owned(decoded);
     }
     Ok(current)
 }

@@ -79,7 +79,7 @@ fn import_bundle_rejects_unsafe_homepage_bookmark_and_history_urls() {
     for bad_url in unsafe_urls {
         let mut bad_homepage = PortableMigrationBundle::default();
         bad_homepage.settings.config.default_homepage = bad_url.to_owned();
-        let encoded = migrator.export_bundle(&bad_homepage).expect("export");
+        let encoded = serde_json::to_string_pretty(&bad_homepage).expect("raw fixture");
         assert!(
             matches!(
                 migrator.import_bundle(&encoded),
@@ -94,7 +94,7 @@ fn import_bundle_rejects_unsafe_homepage_bookmark_and_history_urls() {
             url: bad_url.to_owned(),
             folder: None,
         });
-        let encoded = migrator.export_bundle(&bad_bookmark).expect("export");
+        let encoded = serde_json::to_string_pretty(&bad_bookmark).expect("raw fixture");
         assert!(
             matches!(
                 migrator.import_bundle(&encoded),
@@ -109,7 +109,7 @@ fn import_bundle_rejects_unsafe_homepage_bookmark_and_history_urls() {
             title: "Bad".to_owned(),
             visit_count: 1,
         });
-        let encoded = migrator.export_bundle(&bad_history).expect("export");
+        let encoded = serde_json::to_string_pretty(&bad_history).expect("raw fixture");
         assert!(
             matches!(
                 migrator.import_bundle(&encoded),
@@ -225,7 +225,7 @@ fn import_bundle_redacts_disallowed_bookmark_and_history_urls_with_index() {
         url: "https://alice:supersecret@example.org/private?token=leak123".to_owned(),
         folder: None,
     });
-    let encoded = migrator.export_bundle(&bad_bookmark).expect("export");
+    let encoded = serde_json::to_string_pretty(&bad_bookmark).expect("raw fixture");
     let err = migrator
         .import_bundle(&encoded)
         .expect_err("bookmark with userinfo must be rejected");
@@ -249,7 +249,7 @@ fn import_bundle_redacts_disallowed_bookmark_and_history_urls_with_index() {
         title: "Metadata".to_owned(),
         visit_count: 1,
     });
-    let encoded = migrator.export_bundle(&bad_history).expect("export");
+    let encoded = serde_json::to_string_pretty(&bad_history).expect("raw fixture");
     let err = migrator
         .import_bundle(&encoded)
         .expect_err("metadata history URL must be rejected");
@@ -554,4 +554,148 @@ fn import_bundle_and_encrypted_bundle_reject_ssrf_downgrade_and_host_local_paths
             "expected skill_directories '{skill_dir}' to be rejected in encrypted import"
         );
     }
+}
+
+#[test]
+fn export_bundle_redacts_query_and_fragment_secrets_across_all_urls() {
+    let migrator = JsonPortableMigrator;
+    let mut bundle = PortableMigrationBundle::default();
+    bundle.settings.config.default_homepage =
+        "https://home.example.org/?api_key=home_k111&view=grid#access_token=home_t222".to_owned();
+    bundle.bookmarks.push(PortableBookmark {
+        title: "OAuth Callback".to_owned(),
+        url: "https://app.example.org/cb?code=oauth_c333&page=4#id_token=jwt_i444".to_owned(),
+        folder: Some("Auth".to_owned()),
+    });
+    bundle.history.push(PortableHistoryEntry {
+        url: "https://docs.example.org/search?q=rust&session_token=hist_s555#section".to_owned(),
+        title: "Search".to_owned(),
+        visit_count: 2,
+    });
+
+    let encoded = migrator
+        .export_bundle(&bundle)
+        .expect("export of safe URLs with query params should succeed");
+    assert!(!encoded.contains("home_k111"));
+    assert!(!encoded.contains("home_t222"));
+    assert!(!encoded.contains("oauth_c333"));
+    assert!(!encoded.contains("jwt_i444"));
+    assert!(!encoded.contains("hist_s555"));
+    assert!(encoded.contains("api_key=[REDACTED]"));
+    assert!(encoded.contains("access_token=[REDACTED]"));
+    assert!(encoded.contains("code=[REDACTED]"));
+    assert!(encoded.contains("id_token=[REDACTED]"));
+    assert!(encoded.contains("session_token=[REDACTED]"));
+    assert!(encoded.contains("view=grid"));
+    assert!(encoded.contains("page=4"));
+    assert!(encoded.contains("q=rust"));
+    assert!(encoded.contains("#section"));
+
+    // Encrypted export delegates to export_bundle and must also redact before encrypting.
+    let passphrase = "redaction-check-passphrase";
+    let encrypted = migrator
+        .export_encrypted_bundle(&bundle, passphrase, ExportSelection::default())
+        .expect("encrypted export should succeed");
+    let decrypted = migrator
+        .import_encrypted_bundle(&encrypted, passphrase)
+        .expect("encrypted import should succeed");
+    assert_eq!(
+        decrypted.settings.config.default_homepage,
+        "https://home.example.org/?api_key=[REDACTED]&view=grid#access_token=[REDACTED]"
+    );
+    assert_eq!(
+        decrypted.bookmarks[0].url,
+        "https://app.example.org/cb?code=[REDACTED]&page=4#id_token=[REDACTED]"
+    );
+    assert_eq!(
+        decrypted.history[0].url,
+        "https://docs.example.org/search?q=rust&session_token=[REDACTED]#section"
+    );
+}
+
+#[test]
+fn export_bundle_rejects_unsafe_and_userinfo_urls_without_leaking_credentials() {
+    let migrator = JsonPortableMigrator;
+    let disallowed = [
+        ("javascript:alert('js_val_01')", "js_val_01"),
+        ("data:text/html,<script>data_val_02</script>", "data_val_02"),
+        ("file:///etc/passwd", "passwd"),
+        (
+            "https://alice:cred_val_03@example.org/private?token=tok_val_04",
+            "cred_val_03",
+        ),
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "169.254.169.254",
+        ),
+    ];
+
+    for (bad_url, forbidden_substr) in disallowed {
+        let mut bad_homepage = PortableMigrationBundle::default();
+        bad_homepage.settings.config.default_homepage = bad_url.to_owned();
+        let err = migrator
+            .export_bundle(&bad_homepage)
+            .expect_err("unsafe homepage must be rejected on export");
+        assert!(matches!(err, MigrationError::Validation(_)));
+        let msg = err.to_string();
+        assert!(!msg.contains(forbidden_substr));
+        assert!(!msg.contains("tok_val_04"));
+
+        let mut bad_bookmark = PortableMigrationBundle::default();
+        bad_bookmark.bookmarks.push(PortableBookmark {
+            title: "Safe".to_owned(),
+            url: "https://www.rust-lang.org".to_owned(),
+            folder: None,
+        });
+        bad_bookmark.bookmarks.push(PortableBookmark {
+            title: "Unsafe".to_owned(),
+            url: bad_url.to_owned(),
+            folder: None,
+        });
+        let err = migrator
+            .export_bundle(&bad_bookmark)
+            .expect_err("unsafe bookmark must be rejected on export");
+        assert!(matches!(err, MigrationError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("index 1"));
+        assert!(!msg.contains(forbidden_substr));
+        assert!(!msg.contains("tok_val_04"));
+
+        let mut bad_history = PortableMigrationBundle::default();
+        bad_history.history.push(PortableHistoryEntry {
+            url: bad_url.to_owned(),
+            title: "Unsafe".to_owned(),
+            visit_count: 1,
+        });
+        let err = migrator
+            .export_bundle(&bad_history)
+            .expect_err("unsafe history must be rejected on export");
+        assert!(matches!(err, MigrationError::Validation(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("index 0"));
+        assert!(!msg.contains(forbidden_substr));
+        assert!(!msg.contains("tok_val_04"));
+    }
+}
+
+#[test]
+fn export_bundle_rejects_oversized_payload() {
+    let migrator = JsonPortableMigrator;
+    let mut bundle = PortableMigrationBundle::default();
+    bundle.bookmarks.push(PortableBookmark {
+        title: "x".repeat(MAX_PORTABLE_BUNDLE_BYTES + 1),
+        url: "https://example.org/".to_owned(),
+        folder: None,
+    });
+
+    let err = migrator
+        .export_bundle(&bundle)
+        .expect_err("oversized bundle must be rejected on export");
+    assert!(matches!(
+        err,
+        MigrationError::PayloadTooLarge {
+            actual_bytes,
+            max_bytes,
+        } if actual_bytes > MAX_PORTABLE_BUNDLE_BYTES && max_bytes == MAX_PORTABLE_BUNDLE_BYTES
+    ));
 }

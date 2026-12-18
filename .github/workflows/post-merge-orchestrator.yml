@@ -30,6 +30,8 @@ jobs:
       merge_sha: ${{ steps.changes.outputs.merge_sha }}
       run_repo_metadata_sync: ${{ steps.changes.outputs.run_repo_metadata_sync }}
       run_devcontainer_ci: ${{ steps.changes.outputs.run_devcontainer_ci }}
+      run_wiki_sync: ${{ steps.changes.outputs.run_wiki_sync }}
+      run_labels_and_milestones: ${{ steps.changes.outputs.run_labels_and_milestones }}
     steps:
       - name: Checkout merge commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -76,13 +78,55 @@ jobs:
                 p === ".github/workflows/devcontainer-ci.yml"
             );
 
+            const wikiExactPaths = new Set([
+              "README.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "PRIVACY.md",
+              "ACCESSIBILITY.md",
+              "SUPPORT.md",
+              ".github/wiki-manifest.json",
+              ".github/workflows/wiki-sync.yml",
+            ]);
+            const runWikiSync = paths.some(
+              (p) =>
+                wikiExactPaths.has(p) ||
+                p.startsWith("docs/") ||
+                /^crates\/[^/]+\/README\.md$/.test(p) ||
+                p.startsWith(".github/actions/stage-wiki/") ||
+                p.startsWith("tools/repo-tool/")
+            );
+
+            const labelsExactPaths = new Set([
+              ".github/labels.yml",
+              ".github/milestones.yml",
+              ".github/prerelease-manifest.json",
+              ".github/labeler.yml",
+              ".github/release.yml",
+              ".github/dependabot.yml",
+              ".github/workflows/issue-triage.yml",
+              ".github/workflows/pr-automation.yml",
+              ".github/workflows/pr-recovery.yml",
+              ".github/workflows/labels-and-milestones.yml",
+            ]);
+            const runLabelsAndMilestones = paths.some(
+              (p) =>
+                labelsExactPaths.has(p) ||
+                /^\.github\/ISSUE_TEMPLATE\/[^/]+\.yml$/.test(p)
+            );
+
             core.setOutput("merge_sha", mergeSha);
             core.setOutput("run_repo_metadata_sync", String(runRepoMetadataSync));
             core.setOutput("run_devcontainer_ci", String(runDevcontainerCi));
+            core.setOutput("run_wiki_sync", String(runWikiSync));
+            core.setOutput("run_labels_and_milestones", String(runLabelsAndMilestones));
 
             core.info(
               `PR #${pr.number} auto-merged by ${pr.merged_by?.login} at ${mergeSha} ` +
-                `(${paths.length} files; repo-metadata-sync=${runRepoMetadataSync}, devcontainer-ci=${runDevcontainerCi}).`
+                `(${paths.length} files; repo-metadata-sync=${runRepoMetadataSync}, ` +
+                `devcontainer-ci=${runDevcontainerCi}, wiki-sync=${runWikiSync}, ` +
+                `labels-and-milestones=${runLabelsAndMilestones}).`
             );
 
   alignment-audit:
@@ -142,5 +186,32 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/devcontainer-ci.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  wiki-sync:
+    name: Post-Merge Wiki Sync
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.merge_sha != '' &&
+      needs.detect-changes.outputs.run_wiki_sync == 'true'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/wiki-sync.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  labels-and-milestones:
+    name: Post-Merge Labels and Milestones Sync
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.merge_sha != '' &&
+      needs.detect-changes.outputs.run_labels_and_milestones == 'true'
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    uses: ./.github/workflows/labels-and-milestones.yml
     with:
       ref: ${{ needs.detect-changes.outputs.merge_sha }}

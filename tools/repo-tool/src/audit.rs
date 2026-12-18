@@ -85,7 +85,12 @@ pub fn run_audit_repo_state(opts: AuditOptions) -> i32 {
         .unwrap_or_else(|| repo_root.join("repo-state.json"));
 
     if opts.self_test {
-        return run_self_test(&repo_root, &manifest_path, opts.require_git_history);
+        return run_self_test(
+            &repo_root,
+            &manifest_path,
+            opts.max_commit_lag,
+            opts.require_git_history,
+        );
     }
 
     let mut all_issues = validate_repo_state(
@@ -178,10 +183,15 @@ pub fn parse_workspace_crates(cargo_toml_path: &Path) -> Result<Vec<String>, Str
 pub fn extract_milestone_pr_commit(text: &str) -> Option<(String, String)> {
     let bytes = text.as_bytes();
     let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'P' && bytes[i + 1] == b'R' {
+    while i < bytes.len() {
+        // Form 1: `PR #123 (abcdef01)`, `PR #123 (`abcdef01`)`, `PR `#123` (`abcdef01`)`
+        if i + 2 < bytes.len() && bytes[i] == b'P' && bytes[i + 1] == b'R' {
             let mut j = i + 2;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let pr_backticked = j < bytes.len() && bytes[j] == b'`';
+            if pr_backticked {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'#' {
@@ -192,20 +202,66 @@ pub fn extract_milestone_pr_commit(text: &str) -> Option<(String, String)> {
                 }
                 if j > pr_start {
                     let pr_num = &text[pr_start..j];
+                    if pr_backticked {
+                        if j < bytes.len() && bytes[j] == b'`' {
+                            j += 1;
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
                     if j < bytes.len() && bytes[j] == b'(' {
                         j += 1;
-                        let sha_start = j;
-                        while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                             j += 1;
                         }
-                        let sha_len = j - sha_start;
-                        let boundary_ok = j == bytes.len()
-                            || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
-                        if (7..=64).contains(&sha_len) && boundary_ok {
-                            return Some((pr_num.to_string(), text[sha_start..j].to_string()));
+                        if let Some(sha) = parse_commit_sha_token(text, j) {
+                            return Some((pr_num.to_string(), sha.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Form 2: `(`#123` / `abcdef01`)` or `(#123 / abcdef01)`
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let pr_backticked = j < bytes.len() && bytes[j] == b'`';
+            if pr_backticked {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+                let pr_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > pr_start {
+                    let pr_num = &text[pr_start..j];
+                    if pr_backticked {
+                        if j < bytes.len() && bytes[j] == b'`' {
+                            j += 1;
+                        } else {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'/' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if let Some(sha) = parse_commit_sha_token(text, j) {
+                            return Some((pr_num.to_string(), sha.to_string()));
                         }
                     }
                 }
@@ -214,6 +270,33 @@ pub fn extract_milestone_pr_commit(text: &str) -> Option<(String, String)> {
         i += 1;
     }
     None
+}
+
+fn parse_commit_sha_token(text: &str, start: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut j = start;
+    let backticked = j < bytes.len() && bytes[j] == b'`';
+    if backticked {
+        j += 1;
+    }
+    let sha_start = j;
+    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    let sha_end = j;
+    let sha_len = sha_end - sha_start;
+    if !(7..=64).contains(&sha_len) {
+        return None;
+    }
+    if backticked {
+        if j < bytes.len() && bytes[j] == b'`' {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    let boundary_ok = j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+    boundary_ok.then_some(&text[sha_start..sha_end])
 }
 
 pub fn extract_crate_count_mentions(text: &str) -> Vec<(String, usize)> {
@@ -3001,5 +3084,35 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
         );
         assert!(report.workflow_files_checked > 0);
         assert!(report.action_files_checked >= 3);
+    }
+
+    #[test]
+    fn extract_milestone_pr_commit_supports_plain_and_backticked_tokens() {
+        assert_eq!(
+            extract_milestone_pr_commit("Merged through PR #386 (2ac0fcdd, covering Wave 2)"),
+            Some(("386".into(), "2ac0fcdd".into()))
+        );
+        assert_eq!(
+            extract_milestone_pr_commit("Entries through PR #386 (`2ac0fcdd`, covering PRs)."),
+            Some(("386".into(), "2ac0fcdd".into()))
+        );
+        assert_eq!(
+            extract_milestone_pr_commit("Entries through PR `#386` (`2ac0fcdd`)."),
+            Some(("386".into(), "2ac0fcdd".into()))
+        );
+        assert_eq!(
+            extract_milestone_pr_commit("Current baseline (`#386` / `2ac0fcdd`) on main."),
+            Some(("386".into(), "2ac0fcdd".into()))
+        );
+        assert_eq!(
+            extract_milestone_pr_commit("Current baseline (#386 / 2ac0fcdd) on main."),
+            Some(("386".into(), "2ac0fcdd".into()))
+        );
+        assert_eq!(
+            extract_milestone_pr_commit(
+                "Too short PR #386 (abc123) or unclosed PR #386 (`2ac0fcdd)"
+            ),
+            None
+        );
     }
 }

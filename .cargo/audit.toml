@@ -1,0 +1,29 @@
+# cargo-audit configuration for Gui100000/Rust-browser.
+# Mirrors the accepted transitive unmaintained advisories in `deny.toml` ([advisories].ignore)
+# so `rustsec/audit-check` (PR CI and scheduled Security Watch) stays aligned with `cargo-deny`.
+#
+# Keep in sync with `deny.toml` and remove each entry once its upstream exit criterion is met.
+
+[advisories]
+ignore = [
+    # Unmaintained transitive crate `paste 1.0.15` pulled by `rustls-rustcrypto 0.1.0-pre.0`
+    # under opt-in `web-engine/net` feature.
+    # Exit criterion (deny.toml): remove when `rustls-rustcrypto` drops `paste` or is replaced
+    # under the ADR 0005 Pure-Rust `X25519MLKEM768` review trigger.
+    "RUSTSEC-2024-0436",
+
+    # Unmaintained transitive crate `zvariant 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
+    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
+    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    "RUSTSEC-2026-0370",
+
+    # Unmaintained transitive crate `zbus_names 4.3.5` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
+    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
+    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    "RUSTSEC-2026-0371",
+
+    # Unmaintained transitive crate `zvariant_derive 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
+    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
+    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    "RUSTSEC-2026-0372",
+]

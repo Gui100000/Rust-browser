@@ -107,7 +107,7 @@ fn portable_migrator_rejects_downgrades_unsafe_urls_and_oversized_payloads() {
         url: "http://169.254.169.254/latest/meta-data/".to_owned(),
         folder: None,
     });
-    let encoded = migrator.export_bundle(&unsafe_bookmark).expect("export");
+    let encoded = serde_json::to_string_pretty(&unsafe_bookmark).expect("raw fixture");
     assert!(matches!(
         migrator.import_bundle(&encoded),
         Err(MigrationError::Validation(_))
@@ -407,16 +407,37 @@ fn encrypted_portable_migrator_integration_round_trip_filtering_and_rejection() 
     assert!(filtered_decoded.history.is_empty());
     assert_eq!(filtered_decoded.settings, bundle.settings);
 
-    // Encrypted bundle containing a disallowed URL must fail validation without leaking the URL.
+    // Encrypted bundle containing a disallowed URL must fail validation on export
+    // and on import (for externally crafted envelopes) without leaking the URL.
     let mut unsafe_bundle = PortableMigrationBundle::default();
     unsafe_bundle.bookmarks.push(PortableBookmark {
         title: "Secret".to_owned(),
         url: "http://169.254.169.254/latest/meta-data/?secret=xyz".to_owned(),
         folder: None,
     });
-    let unsafe_encoded = migrator
+    let export_err = migrator
         .export_encrypted_bundle(&unsafe_bundle, passphrase, ExportSelection::default())
-        .expect("export of raw bundle succeeds");
+        .expect_err("unsafe bookmark must be rejected on encrypted export");
+    let export_msg = export_err.to_string();
+    assert!(matches!(export_err, MigrationError::Validation(_)));
+    assert!(export_msg.contains("index 0"));
+    assert!(!export_msg.contains("169.254.169.254") && !export_msg.contains("secret=xyz"));
+
+    struct RawTestMigrator;
+    impl PortableMigrator for RawTestMigrator {
+        fn export_bundle(
+            &self,
+            bundle: &PortableMigrationBundle,
+        ) -> Result<String, MigrationError> {
+            Ok(serde_json::to_string_pretty(bundle)?)
+        }
+        fn import_bundle(&self, encoded: &str) -> Result<PortableMigrationBundle, MigrationError> {
+            JsonPortableMigrator.import_bundle(encoded)
+        }
+    }
+    let unsafe_encoded = RawTestMigrator
+        .export_encrypted_bundle(&unsafe_bundle, passphrase, ExportSelection::default())
+        .expect("raw encrypted fixture succeeds");
     let err = migrator
         .import_encrypted_bundle(&unsafe_encoded, passphrase)
         .expect_err("unsafe bookmark inside encrypted bundle must be rejected on import");

@@ -1,8 +1,10 @@
 name: "Rust-browser CodeQL Config"
 
 # Scan 100% of production Rust (crates/**/*.rs, tools/**/*.rs), GitHub Actions
-# (.github/workflows/**), and C/C++ (android/app/src/main/cpp/**,
-# crates/browser-app-ffi/include/**).
+# (.github/workflows/**), Android Kotlin (android/app/src/main/java/dev/rustbrowser/**,
+# compiled via `build-mode: manual` with `:app:compileDebugKotlin`), and C/C++
+# (android/app/src/main/cpp/**, crates/browser-app-ffi/include/**, compiled via
+# `build-mode: manual` with the runner Android NDK clang).
 #
 # Exclude test-only files and benchmarks so adversarial security test fixtures
 # (e.g., synthetic credential/cleartext logging assertions, intentional invalid

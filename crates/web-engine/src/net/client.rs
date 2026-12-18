@@ -1106,11 +1106,11 @@ impl PureRustHttpFetcher {
 
             if let Some(ref jar) = self.cookie_jar {
                 let now = current_epoch_secs();
-                for (name, value) in &raw_headers {
-                    if name == "set-cookie" {
-                        jar.store_set_cookie_for_url(&current, value, now);
-                    }
-                }
+                let set_cookies = raw_headers
+                    .iter()
+                    .filter(|(name, _)| name == "set-cookie")
+                    .map(|(_, value)| value.as_str());
+                jar.store_set_cookies_for_url(&current, set_cookies, now);
             }
 
             if is_redirect_status(status_code) {

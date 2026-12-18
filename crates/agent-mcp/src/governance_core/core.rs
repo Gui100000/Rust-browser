@@ -661,4 +661,45 @@ impl GovernanceCore {
             }),
         }))
     }
+
+    /// Reads non-secret metadata for an active or recently completed handoff ticket URI
+    /// (`browser://session/handoff/{handoff_id}`).
+    pub(crate) fn read_handoff_ticket_resource(
+        &self,
+        handoff_id: &str,
+    ) -> Result<serde_json::Value, AgentError> {
+        if let Some(entry) = self
+            .active_handoff_tickets
+            .values()
+            .find(|entry| entry.ticket.handoff_id == handoff_id)
+        {
+            return Ok(json!({
+                "status": "waiting_for_human",
+                "handoff_id": entry.ticket.handoff_id,
+                "tab_id": entry.ticket.tab_id,
+                "reason": entry.ticket.reason,
+                "resource_uri": format!("browser://session/handoff/{}", entry.ticket.handoff_id),
+                "local_ui_notice": entry.ticket.local_ui_notice,
+                "agent_message": entry.ticket.agent_message,
+                "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
+            }));
+        }
+        if let Some(record) = self.completed_handoffs.get(handoff_id) {
+            return Ok(json!({
+                "status": "resumed",
+                "handoff_id": record.ticket.handoff_id,
+                "tab_id": record.ticket.tab_id,
+                "reason": record.ticket.reason,
+                "resource_uri": format!("browser://session/handoff/{}", record.ticket.handoff_id),
+                "url": record.url,
+                "agent_message": record.ticket.agent_message,
+                "human_decision": record.human_decision,
+                "human_message": record.human_message,
+                "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
+            }));
+        }
+        Err(AgentError::Protocol(format!(
+            "unknown handoff ticket resource: {handoff_id}"
+        )))
+    }
 }

@@ -737,7 +737,7 @@ fn mcp_tool_catalog_jsonrpc_and_stdio_server_discovery_and_trust_ceiling() {
     )
     .expect("valid json");
     assert_eq!(inspect_resp["result"]["isError"], json!(false));
-    let payload = &inspect_resp["result"]["structuredContent"]["payload"];
+    let payload = &inspect_resp["result"]["structuredContent"];
     assert_eq!(payload["detected_format"], json!("json"));
     assert_eq!(payload["trust"], json!("untrusted_web_content"));
 
@@ -761,9 +761,9 @@ fn mcp_tool_catalog_jsonrpc_and_stdio_server_discovery_and_trust_ceiling() {
             .expect("stdio escalate response"),
     )
     .expect("valid json");
-    assert_eq!(escalate_resp["result"]["isError"], json!(true));
+    assert_eq!(escalate_resp["error"]["code"], json!(-32002));
     assert_eq!(
-        escalate_resp["result"]["structuredContent"]["error_code"],
+        escalate_resp["error"]["data"]["kind"],
         json!("taint_denied")
     );
 

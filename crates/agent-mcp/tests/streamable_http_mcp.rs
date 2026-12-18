@@ -116,11 +116,28 @@ fn disallowed_origin_and_oversized_frame_are_rejected() {
         assert_eq!(status, 403, "origin {evil_origin} must be rejected");
     }
 
-    // Valid exact-port loopback Origin succeeds.
+    // Missing Mcp-Session-Id on non-initialize POST is rejected with 400 Bad Request.
     let valid_origin = format!("http://127.0.0.1:{}", addr.port());
-    let (status, headers, body) = post_mcp(
+    let (status_no_sid, _, _) = post_mcp(
         addr,
         &[("Origin", valid_origin.as_str())],
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+    );
+    assert_eq!(status_no_sid, 400);
+
+    // Valid exact-port loopback Origin succeeds on initialize and authenticated ping.
+    let (init_status, init_headers, _) = post_mcp(
+        addr,
+        &[("Origin", valid_origin.as_str())],
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" }),
+    );
+    assert_eq!(init_status, 200);
+    let sid = header_value(&init_headers, "mcp-session-id")
+        .expect("initialize must assign Mcp-Session-Id")
+        .to_owned();
+    let (status, headers, body) = post_mcp(
+        addr,
+        &[("Origin", valid_origin.as_str()), ("Mcp-Session-Id", &sid)],
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
     );
     assert_eq!(status, 200);

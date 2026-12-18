@@ -16,6 +16,7 @@ Shared-state orchestration layer coordinating **MCP 2026-07-28** (stdio and Stre
 
 | Feature | Default | Description |
 | --- | --- | --- |
+| `rmcp-transport` | No | Opt-in 100% Pure-Rust `rmcp` + `tokio` async stdio (`transport-io`) and Streamable-HTTP (`transport-streamable-http-server`) transport shell (`rmcp_transport`). |
 | `wasmi` | No | Enables `web-engine/wasmi` and `WasmiWasiSandbox` in `wasi_runtime` for Pure-Rust WebAssembly/WASI execution. |
 
 ## Key Public Modules, Traits & Types
@@ -29,6 +30,7 @@ Shared-state orchestration layer coordinating **MCP 2026-07-28** (stdio and Stre
 | `multi_agent_bridge` | `MultiAgentBridge`, `BridgeChannelId`, `ParticipantDescriptor`, `HumanInspectionPolicy`, `LiveInspectionSnapshot` | Safe multi-agent and agent-to-LLM collaboration bridge with rate limiting, trust clamping, and human inspection. |
 | `orchestrator` | `SharedStateOrchestrator<E: WebEngineBackend>`, `MAX_ACTIVE_HANDOFF_TICKETS`, `MAX_SUBSCRIPTION_EVENTS` | Coordinates shared browser state across MCP, CDP, and grounding with Zero-Token Sleep and Merkle circuit breaking. |
 | `protocol` | `McpServerInterface`, `AsyncMcpServerInterface`, `McpJsonRpcDispatcher`, `CdpBridge`, `GroundingEndpoint`, `AgentError` | Protocol-agnostic MCP, CDP, and headless grounding traits, JSON-RPC 2.0 envelopes, and tool catalog. |
+| `rmcp_transport` (`rmcp-transport`) | `RmcpStreamableHttpServer`, `RmcpStreamableHttpHandle`, `RmcpDispatchTarget`, `HostRmcpTarget`, `serve_rmcp_stdio_io` | Opt-in Pure-Rust `rmcp` + `tokio` async stdio and Streamable-HTTP transport shell with zero-polling `HandoffWaitGate` and SSE wakeup. |
 | `rollback` | `RollbackJournal`, `AgentCheckpoint`, `RollbackOutcome` | Bounded, deterministic agent action checkpointing and human-directed rollback/restore. |
 | `session_handoff` | `SessionHandoffWorkspace`, `HandoffPacket`, `HandoffPacketSummary` | Browser-hosted structured session handoff workspace for looped AI agents with trust-guarded saves. |
 | `stdio_transport` | `StdioMcpServer`, `StdioServerConfig`, `JsonRpcFraming` | Pure-Rust JSON-RPC 2.0 / MCP `2026-07-28` stdio transport server over `BufRead`/`Write` with fail-closed trust ceiling. |

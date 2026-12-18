@@ -31,7 +31,7 @@ pub use jsonrpc::{
     MCP_ERR_CIRCUIT_BREAKER_TRIPPED, MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_POLICY_BLOCKED,
     MCP_ERR_TAINT_DENIED, MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION, McpElicitationCapability,
     McpJsonRpcDispatcher, McpResourcesCapability, McpServerCapabilities, McpServerInfo,
-    McpToolDefinition, McpToolsCapability,
+    McpSubscriptionsCapability, McpToolDefinition, McpToolsCapability,
 };
 pub use mcp::{
     AsyncMcpServerInterface, ClientCapabilities, HandoffResolutionReceipt, HandoffTicket,

@@ -4,12 +4,105 @@
 #![warn(missing_docs)]
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use crate::protocol::SubscriptionFilter;
+
+/// High-entropy 128-bit CSPRNG bearer secret protecting a local Streamable-HTTP MCP listener
+/// against unauthorized local processes.
+///
+/// Redacts its value in [`fmt::Debug`] and zeroizes its backing bytes on [`Drop`].
+#[derive(Clone)]
+pub struct LaunchSecret {
+    secret: Vec<u8>,
+}
+
+impl fmt::Debug for LaunchSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LaunchSecret([REDACTED])")
+    }
+}
+
+impl Drop for LaunchSecret {
+    fn drop(&mut self) {
+        self.secret.fill(0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl LaunchSecret {
+    /// Generates a fresh 128-bit CSPRNG hex launch secret via `getrandom`.
+    ///
+    /// # Errors
+    /// Returns [`SessionCreateError::EntropyUnavailable`] if the OS CSPRNG fails.
+    pub fn generate() -> Result<Self, SessionCreateError> {
+        let mut raw = [0u8; SESSION_TOKEN_BYTES];
+        getrandom::fill(&mut raw)
+            .map_err(|err| SessionCreateError::EntropyUnavailable(err.to_string()))?;
+        let mut hex = String::with_capacity(SESSION_TOKEN_BYTES * 2);
+        for byte in raw {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(Self {
+            secret: hex.into_bytes(),
+        })
+    }
+
+    /// Wraps an explicit caller-supplied non-empty secret token.
+    ///
+    /// Returns `None` if `token` is empty or contains whitespace/control characters.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        Some(Self {
+            secret: token.as_bytes().to_vec(),
+        })
+    }
+
+    /// Returns the raw bearer secret string for passing to an authorized local client.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.secret).unwrap_or("")
+    }
+
+    /// Verifies an HTTP `Authorization` header value (`Bearer <secret>`) using constant-time
+    /// byte comparison.
+    #[must_use]
+    pub fn verify_authorization_header(&self, header_value: Option<&str>) -> bool {
+        let Some(raw) = header_value else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        let Some((scheme, token)) = trimmed.split_once(' ') else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return false;
+        }
+        constant_time_eq(&self.secret, token.trim().as_bytes())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
 
 /// Default maximum number of concurrent Streamable-HTTP MCP sessions retained in memory.
 pub const DEFAULT_MAX_HTTP_SESSIONS: usize = 64;
@@ -44,6 +137,8 @@ pub struct McpHttpSession {
     pub session_id: String,
     /// Optional active `subscriptions/listen` filter for SSE streaming on `GET /mcp`.
     pub subscription_filter: SubscriptionFilter,
+    /// Per-session non-destructive sequence cursor into the orchestrator's subscription event log.
+    pub last_event_seq: u64,
     /// Monotonic timestamp of the most recent valid activity on this session.
     pub last_active: Instant,
 }
@@ -113,6 +208,7 @@ impl McpSessionStore {
             McpHttpSession {
                 session_id: session_id.clone(),
                 subscription_filter: SubscriptionFilter::default(),
+                last_event_seq: 0,
                 last_active: now,
             },
         );
@@ -169,19 +265,44 @@ impl McpSessionStore {
             .map(|s| s.subscription_filter.clone())
     }
 
-    /// Returns the active [`SubscriptionFilter`] for `session_id` and refreshes `last_active`.
+    /// Returns the active [`SubscriptionFilter`] and current `last_event_seq` cursor for
+    /// `session_id` and refreshes `last_active`.
     ///
     /// Removes the session and returns `None` if it has expired.
-    pub fn get_filter_and_touch(&mut self, session_id: &str) -> Option<SubscriptionFilter> {
+    pub fn get_filter_cursor_and_touch(
+        &mut self,
+        session_id: &str,
+    ) -> Option<(SubscriptionFilter, u64)> {
         let now = Instant::now();
         if let Some(session) = self.sessions.get_mut(session_id) {
             if now.saturating_duration_since(session.last_active) < self.session_ttl {
                 session.last_active = now;
-                return Some(session.subscription_filter.clone());
+                return Some((session.subscription_filter.clone(), session.last_event_seq));
             }
             self.sessions.remove(session_id);
         }
         None
+    }
+
+    /// Advances the per-session `last_event_seq` cursor monotonically and refreshes `last_active`.
+    pub fn update_event_cursor(&mut self, session_id: &str, new_cursor: u64) {
+        let now = Instant::now();
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && now.saturating_duration_since(session.last_active) < self.session_ttl
+        {
+            if new_cursor > session.last_event_seq {
+                session.last_event_seq = new_cursor;
+            }
+            session.last_active = now;
+        }
+    }
+
+    /// Returns the active [`SubscriptionFilter`] for `session_id` and refreshes `last_active`.
+    ///
+    /// Removes the session and returns `None` if it has expired.
+    pub fn get_filter_and_touch(&mut self, session_id: &str) -> Option<SubscriptionFilter> {
+        self.get_filter_cursor_and_touch(session_id)
+            .map(|(filter, _)| filter)
     }
 
     /// Returns the current number of stored sessions.

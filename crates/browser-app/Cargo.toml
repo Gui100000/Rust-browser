@@ -32,6 +32,7 @@ net = ["web-engine/net"]
 persistence = ["browser-core/persistence"]
 desktop-keyring = ["browser-core/desktop-keyring"]
 media = ["file-normalizer/media"]
+rmcp-transport = ["agent-mcp/rmcp-transport"]
 updater = ["browser-core/updater", "dep:serde_json"]
 
 [dependencies]

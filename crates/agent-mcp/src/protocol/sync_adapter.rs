@@ -111,11 +111,44 @@ impl<E: WebEngineBackend> SyncOrchestratorAsyncAdapter<E> {
 
     /// Asynchronously dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
     /// [`McpToolOutcome`] contract.
+    ///
+    /// When `handoff_status` is called with `wait_secs > 0` while the target tab is suspended in
+    /// `WaitingForHuman` inside an active Tokio runtime (`rmcp-transport` feature), parks
+    /// asynchronously on the tab's [`HandoffWaitGate`] with zero polling and zero orchestrator
+    /// mutex held across `.await`.
     pub fn call_tool_v2(
         &self,
         call: McpToolCall,
     ) -> BoxFuture<'_, Result<McpToolOutcome, AgentError>> {
         Box::pin(async move {
+            #[cfg(feature = "rmcp-transport")]
+            if call.tool_name == "handoff_status"
+                && tokio::runtime::Handle::try_current().is_ok()
+                && let Ok(wait_secs) =
+                    crate::governance_core::parse_capped_wait_secs(&call.arguments)
+                && wait_secs > 0
+            {
+                let gate_opt = {
+                    let guard = self.lock_orchestrator()?;
+                    if matches!(
+                        guard.handoff().state(),
+                        browser_core::HandoffState::WaitingForHuman { .. }
+                    ) {
+                        let target_tab = call.tab_id.unwrap_or_else(|| guard.active_tab_id());
+                        guard.tab_handoff_gate(target_tab).ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(gate) = gate_opt {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(wait_secs),
+                        gate.wait_until_resumed(),
+                    )
+                    .await;
+                }
+            }
+
             let mut guard = self.lock_orchestrator()?;
             guard.call_tool_v2(call)
         })

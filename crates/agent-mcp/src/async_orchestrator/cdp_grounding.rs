@@ -43,6 +43,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         let parsed = parse_browser_resource_uri(resource_uri)?;
         let payload = match parsed {
+            ParsedBrowserResourceUri::HandoffTicket(handoff_id) => {
+                self.read_core().read_handoff_ticket_resource(&handoff_id)?
+            }
             ParsedBrowserResourceUri::Tabs => {
                 if !self.can_emit_any_agent_updates() {
                     return Err(AgentError::ZeroTokenSleepActive);

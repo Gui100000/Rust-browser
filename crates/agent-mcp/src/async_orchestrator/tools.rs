@@ -5,11 +5,12 @@ use browser_core::{
     LifecycleEvent, SandboxDecision, TabId, TrustLevel, redact_sensitive_text,
 };
 use serde_json::json;
-use web_engine::{AsyncWebEngineBackend, WebEngineFactory};
+use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
 use crate::governance_core::{
-    GateOutcome, GovernanceCore, HandoffTriggerRequest, SansIoToolOutcome, audit_outcome_for_error,
-    classify_mcp_tool, execute_translate_page_on_graph, parse_list_checkpoints_arguments,
+    CapturePageMode, GateOutcome, GovernanceCore, HandoffTriggerRequest, SansIoToolOutcome,
+    audit_outcome_for_error, classify_mcp_tool, execute_translate_page_on_graph,
+    parse_capture_page_arguments, parse_list_checkpoints_arguments,
     parse_optional_auth_message_arg, parse_rollback_arguments, parse_wasi_tool_arguments,
     try_execute_privileged_mcp_tool,
 };
@@ -19,6 +20,7 @@ use crate::protocol::{
     GroundingResponse, McpToolCall, McpToolOutcome, McpToolResponse,
 };
 use crate::rollback::RollbackReceiptSummary;
+use crate::wasi_runtime::encode_base64;
 
 use super::{AsyncSharedStateOrchestrator, TabSessionState};
 
@@ -46,6 +48,24 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
             match call.tool_name.as_str() {
                 "handoff_status" => {
+                    #[cfg(feature = "rmcp-transport")]
+                    if tokio::runtime::Handle::try_current().is_ok()
+                        && let Ok(wait_secs) =
+                            crate::governance_core::parse_capped_wait_secs(&call.arguments)
+                        && wait_secs > 0
+                        && let Ok(session) = self.resolve_session(call.tab_id)
+                        && matches!(
+                            session.handoff_state(),
+                            HandoffState::WaitingForHuman { .. }
+                        )
+                    {
+                        let gate = Arc::clone(&session.handoff_gate);
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(wait_secs),
+                            gate.wait_until_resumed(),
+                        )
+                        .await;
+                    }
                     let result = self.resolve_session(call.tab_id).and_then(|session| {
                         let target_tab = session.tab_id;
                         let is_waiting = matches!(
@@ -652,6 +672,35 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     )
                 };
                 Ok((target_tab, resp))
+            }
+            "capture_page" => {
+                let req = parse_capture_page_arguments(&call.arguments)?;
+                let som = req.mode == CapturePageMode::SetOfMark;
+                let engine = session.engine();
+                let frame = engine.render_viewport_png(RenderMode::Auto, som).await?;
+                let set_of_mark = if som {
+                    Some(engine.capture_set_of_mark().await)
+                } else {
+                    None
+                };
+                let tab_url = { session.lock_state().gov.url_str().to_owned() };
+                let url = if tab_url.is_empty() {
+                    engine.current_url().await.unwrap_or_default()
+                } else {
+                    tab_url
+                };
+                Ok((
+                    target_tab,
+                    McpToolResponse {
+                        success: true,
+                        payload: json!({
+                            "tab_id": target_tab, "mode": req.mode.as_str(), "url": url,
+                            "mime_type": "image/png", "width": frame.width, "height": frame.height,
+                            "png_base64": encode_base64(&frame.png_bytes), "set_of_mark": set_of_mark,
+                            "trust": TrustLevel::UntrustedWebContent, "content_tag": "UntrustedData",
+                        }),
+                    },
+                ))
             }
             "translate_page" => {
                 // Strictly zero locks held across engine `.await`.

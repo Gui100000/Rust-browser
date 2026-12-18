@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 mod control;
+mod host;
 pub mod http_codec;
 pub mod session;
 
@@ -31,24 +32,24 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use web_engine::WebEngineBackend;
 
-use crate::governance_core::TabTargetSnapshot;
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::jsonrpc_resources::parse_subscription_filter;
 use crate::protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, DEFAULT_MAX_JSONRPC_FRAME_BYTES,
-    JsonRpcNotification, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpJsonRpcDispatcher,
-    McpServerInfo, SubscriptionEvent, SubscriptionFilter,
+    DEFAULT_MAX_JSONRPC_FRAME_BYTES, JsonRpcNotification, MCP_PROTOCOL_VERSION,
+    McpJsonRpcDispatcher, McpServerInfo,
 };
 
+pub use host::OrchestratorHost;
 pub use http_codec::{
     HttpReadError, HttpRequest, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS, read_http_request,
     read_http_request_with_deadline, read_http_request_with_timeout, validate_loopback_host_header,
-    validate_loopback_origin, validate_loopback_origin_for_port, write_http_response,
-    write_sse_comment, write_sse_event, write_sse_headers,
+    validate_loopback_host_header_for_port, validate_loopback_origin,
+    validate_loopback_origin_for_port, write_http_response, write_sse_comment, write_sse_event,
+    write_sse_headers,
 };
 pub use session::{
-    DEFAULT_HTTP_SESSION_TTL, DEFAULT_MAX_HTTP_SESSIONS, HARD_MAX_HTTP_SESSIONS, McpHttpSession,
-    McpSessionStore, SessionCreateError,
+    DEFAULT_HTTP_SESSION_TTL, DEFAULT_MAX_HTTP_SESSIONS, HARD_MAX_HTTP_SESSIONS, LaunchSecret,
+    McpHttpSession, McpSessionStore, SessionCreateError,
 };
 
 /// Hard upper bound for inbound Streamable-HTTP JSON-RPC frame size (4 MiB).
@@ -106,6 +107,9 @@ pub struct StreamableHttpConfig {
     pub sse_keepalive_interval: Duration,
     /// Server identity advertised during `initialize`.
     pub server_info: McpServerInfo,
+    /// Optional 128-bit CSPRNG bearer secret required in `Authorization: Bearer <secret>`
+    /// headers on all requests when configured.
+    pub launch_secret: Option<LaunchSecret>,
 }
 
 impl Default for StreamableHttpConfig {
@@ -122,6 +126,7 @@ impl Default for StreamableHttpConfig {
             sse_poll_interval: Duration::from_millis(25),
             sse_keepalive_interval: DEFAULT_SSE_KEEPALIVE_INTERVAL,
             server_info: McpServerInfo::default(),
+            launch_secret: None,
         }
     }
 }
@@ -131,6 +136,13 @@ impl StreamableHttpConfig {
     #[must_use]
     pub const fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
         self.bind_addr = addr;
+        self
+    }
+
+    /// Requires `Authorization: Bearer <secret>` authentication on all HTTP requests.
+    #[must_use]
+    pub fn with_launch_secret(mut self, secret: LaunchSecret) -> Self {
+        self.launch_secret = Some(secret);
         self
     }
 
@@ -237,123 +249,6 @@ impl Drop for StreamableHttpHandle {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-    }
-}
-
-/// Object-safe host boundary allowing live loopback MCP HTTP and CDP servers to
-/// dispatch against any shared orchestrator owner (such as a detached
-/// `Arc<Mutex<SharedStateOrchestrator<E>>>` or a full `BrowserApp` session wrapper).
-///
-/// Implementations must acquire any internal mutex only for the synchronous
-/// dispatch and reconciliation step and never hold locks across blocking socket I/O.
-pub trait OrchestratorHost: Send + Sync {
-    /// Dispatches a raw JSON-RPC 2.0 MCP request frame using `dispatcher`.
-    ///
-    /// Returns `None` if the underlying host state is unavailable (for example,
-    /// due to a poisoned mutex).
-    fn dispatch_mcp_json_sync(
-        &self,
-        dispatcher: &McpJsonRpcDispatcher,
-        raw_body: &str,
-    ) -> Option<Option<JsonRpcResponse>>;
-
-    /// Polls subscription events for `GET /mcp` SSE streams while honoring Zero-Token Sleep.
-    ///
-    /// Returns `Some((true, Vec::new()))` when agent updates are paused for human control,
-    /// `Some((false, events))` when active, or `None` if the host state is unavailable.
-    fn poll_subscription_events(
-        &self,
-        filter: &SubscriptionFilter,
-    ) -> Option<(bool, Vec<SubscriptionEvent>)>;
-
-    /// Returns a snapshot of live tab targets for CDP discovery (`/json/list` and
-    /// `/devtools/page/{tab_id}` validation), or `None` if the host state is unavailable.
-    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>>;
-
-    /// Dispatches a single CDP command, returning `None` if the host state is unavailable.
-    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>>;
-
-    /// Requests re-attachment of a detached desktop GUI surface (`POST /control/attach`).
-    ///
-    /// Returns `Ok(true)` if an attach request was dispatched to a live GUI host, `Ok(false)` if
-    /// no desktop GUI host is registered (headless-only run), or `Err` on dispatch failure.
-    fn request_surface_attach(&self) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    /// Resolves a pending `WaitingForHuman` handoff or pre-authorization prompt from a loopback
-    /// operator control endpoint (`POST /control/approve` or `POST /control/deny`).
-    ///
-    /// # Errors
-    /// Returns a plain-language error if no handoff/pre-authorization is pending or the host does
-    /// not support operator resolution.
-    fn resolve_operator_handoff(
-        &self,
-        _approve: bool,
-        _rationale: Option<&str>,
-    ) -> Result<String, String> {
-        Err("operator handoff resolution is not supported by this host".to_owned())
-    }
-}
-
-impl<E: WebEngineBackend + Send + 'static> OrchestratorHost for Mutex<SharedStateOrchestrator<E>> {
-    fn dispatch_mcp_json_sync(
-        &self,
-        dispatcher: &McpJsonRpcDispatcher,
-        raw_body: &str,
-    ) -> Option<Option<JsonRpcResponse>> {
-        self.lock()
-            .ok()
-            .map(|mut orch| dispatcher.handle_raw_json_sync(&mut *orch, raw_body))
-    }
-
-    fn poll_subscription_events(
-        &self,
-        filter: &SubscriptionFilter,
-    ) -> Option<(bool, Vec<SubscriptionEvent>)> {
-        self.lock().ok().map(|mut orch| {
-            if !orch.handoff().can_emit_agent_updates() {
-                (true, Vec::new())
-            } else {
-                let events = orch.drain_subscription_events(filter);
-                (false, events)
-            }
-        })
-    }
-
-    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>> {
-        self.lock().ok().map(|orch| orch.tab_targets_snapshot())
-    }
-
-    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>> {
-        self.lock().ok().map(|mut orch| orch.dispatch_cdp(command))
-    }
-}
-
-impl<E: WebEngineBackend + Send + 'static> OrchestratorHost
-    for Arc<Mutex<SharedStateOrchestrator<E>>>
-{
-    fn dispatch_mcp_json_sync(
-        &self,
-        dispatcher: &McpJsonRpcDispatcher,
-        raw_body: &str,
-    ) -> Option<Option<JsonRpcResponse>> {
-        (**self).dispatch_mcp_json_sync(dispatcher, raw_body)
-    }
-
-    fn poll_subscription_events(
-        &self,
-        filter: &SubscriptionFilter,
-    ) -> Option<(bool, Vec<SubscriptionEvent>)> {
-        (**self).poll_subscription_events(filter)
-    }
-
-    fn tab_targets_snapshot(&self) -> Option<Vec<TabTargetSnapshot>> {
-        (**self).tab_targets_snapshot()
-    }
-
-    fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>> {
-        (**self).dispatch_cdp(command)
     }
 }
 
@@ -531,7 +426,7 @@ fn handle_connection(
                 "Length Required",
                 &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
                 "application/json",
-                br#"{"error":"chunked transfer encoding is not supported; send Content-Length"}"#,
+                br#"{"error":"unsupported Transfer-Encoding; send Content-Length or chunked"}"#,
             );
             close_http_gracefully(&mut stream);
             return;
@@ -552,12 +447,14 @@ fn handle_connection(
         Err(HttpReadError::Io(_)) => return,
     };
 
-    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin against the exact
-    // bound port, and validate Host against loopback authorities.
+    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin and Host header
+    // strictly against loopback authorities pinned to the exact bound port.
     let origins_valid = req
         .header_values("origin")
         .all(|origin| validate_loopback_origin_for_port(Some(origin), local_addr.port()));
-    if !origins_valid || !validate_loopback_host_header(req.header("host")) {
+    if !origins_valid
+        || !validate_loopback_host_header_for_port(req.header("host"), local_addr.port())
+    {
         let _ = write_http_response(
             &mut stream,
             403,
@@ -565,6 +462,25 @@ fn handle_connection(
             &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
             "application/json",
             br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
+        );
+        close_http_gracefully(&mut stream);
+        return;
+    }
+
+    // Fail-closed LaunchSecret bearer authentication when configured.
+    if let Some(ref secret) = config.launch_secret
+        && !secret.verify_authorization_header(req.header("authorization"))
+    {
+        let _ = write_http_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &[
+                ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
+                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+            ],
+            "application/json",
+            br#"{"error":"missing or invalid Authorization bearer token"}"#,
         );
         close_http_gracefully(&mut stream);
         return;
@@ -691,8 +607,23 @@ fn handle_post_mcp(
         .as_ref()
         .is_some_and(|(m, _)| m == "initialize");
 
-    let client_session_id = req.header("mcp-session-id").map(str::to_owned);
-    if !is_initialize && let Some(ref sid) = client_session_id {
+    let client_session_id = req
+        .header("mcp-session-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !is_initialize {
+        let Some(ref sid) = client_session_id else {
+            let _ = write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+                "application/json",
+                br#"{"error":"missing Mcp-Session-Id header; call initialize first"}"#,
+            );
+            return;
+        };
         let valid = sessions
             .lock()
             .map(|mut store| store.touch(sid))
@@ -883,7 +814,8 @@ fn handle_get_mcp_sse(
     }
 
     let keepalive_interval = config.effective_sse_keepalive_interval();
-    let poll_interval = config.effective_sse_poll_interval();
+    let fallback_poll_interval = config.effective_sse_poll_interval();
+    let event_notifier = host.subscription_event_notifier();
     let mut last_write = Instant::now();
     let mut was_paused = false;
 
@@ -892,17 +824,27 @@ fn handle_get_mcp_sse(
             break;
         }
 
-        let filter = match sessions.lock() {
-            Ok(mut store) => match store.get_filter_and_touch(&sid) {
-                Some(f) => f,
+        let (filter, mut cursor) = match sessions.lock() {
+            Ok(mut store) => match store.get_filter_cursor_and_touch(&sid) {
+                Some(pair) => pair,
                 None => break, // Session terminated via DELETE /mcp or expired.
             },
             Err(_) => break,
         };
 
-        let Some((paused, events)) = host.poll_subscription_events(&filter) else {
+        let gen_before = event_notifier
+            .as_ref()
+            .map(|n| n.current_generation())
+            .unwrap_or(0);
+
+        let Some((paused, events)) = host.poll_subscription_events_since(&mut cursor, &filter)
+        else {
             break;
         };
+
+        if let Ok(mut store) = sessions.lock() {
+            store.update_event_cursor(&sid, cursor);
+        }
 
         if paused {
             if !was_paused {
@@ -912,8 +854,21 @@ fn handle_get_mcp_sse(
                 }
                 last_write = Instant::now();
             }
+            // Park event-driven on HandoffWaitGate with zero orchestrator lock polling.
+            let wait_slice = keepalive_interval
+                .saturating_sub(last_write.elapsed())
+                .min(Duration::from_millis(250))
+                .max(Duration::from_millis(5));
+            if let Some(gate) = host.handoff_gate(filter.tab_id) {
+                let _ = gate.wait_until_resumed_sync_timeout(wait_slice);
+            } else if let Some(ref notifier) = event_notifier {
+                let _ = notifier.wait_sync_timeout(gen_before, wait_slice);
+            } else {
+                thread::sleep(fallback_poll_interval);
+            }
         } else {
             was_paused = false;
+            let delivered_any = !events.is_empty();
             for event in events {
                 let payload = serde_json::to_value(&event).unwrap_or_else(|_| json!({}));
                 let notification = JsonRpcNotification::new(
@@ -932,6 +887,18 @@ fn handle_get_mcp_sse(
                     last_write = Instant::now();
                 }
             }
+
+            if !delivered_any {
+                let wait_slice = keepalive_interval
+                    .saturating_sub(last_write.elapsed())
+                    .min(Duration::from_millis(250))
+                    .max(Duration::from_millis(5));
+                if let Some(ref notifier) = event_notifier {
+                    let _ = notifier.wait_sync_timeout(gen_before, wait_slice);
+                } else {
+                    thread::sleep(fallback_poll_interval);
+                }
+            }
         }
 
         if last_write.elapsed() >= keepalive_interval {
@@ -940,8 +907,6 @@ fn handle_get_mcp_sse(
             }
             last_write = Instant::now();
         }
-
-        thread::sleep(poll_interval);
     }
 }
 

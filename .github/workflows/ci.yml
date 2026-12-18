@@ -97,6 +97,10 @@ jobs:
     name: Feature Matrix (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -120,6 +124,7 @@ jobs:
               file-normalizer ocr
               file-normalizer media
               agent-mcp wasmi
+              agent-mcp rmcp-transport
               browser-migrator desktop-profiles
               media-describer ocr
               media-describer candle
@@ -129,6 +134,7 @@ jobs:
             pairs: |
               browser-app desktop-profiles
               browser-app wasmi
+              browser-app rmcp-transport
               browser-app adblock
               browser-app accesskit
               browser-app gui-wgpu
@@ -180,7 +186,18 @@ jobs:
     name: Workspace All-Features Test & Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -219,7 +236,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|webpki-roots|brotli-decompressor|encoding_rs|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|sha2) '
+          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|webpki-roots|brotli-decompressor|encoding_rs|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|sha2) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

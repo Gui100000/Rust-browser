@@ -155,6 +155,33 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .drain_subscription_events_with(filter, |_| true)
     }
 
+    /// Non-destructively reads matching [`SubscriptionEvent`] items whose sequence number is
+    /// strictly greater than `*cursor`, advancing `*cursor` for the caller's session without
+    /// consuming events from other concurrent sessions.
+    ///
+    /// Suppresses all delivery while Zero-Token Sleep is active.
+    #[must_use]
+    pub fn read_subscription_events_since(
+        &self,
+        cursor: &mut u64,
+        filter: &SubscriptionFilter,
+    ) -> Vec<SubscriptionEvent> {
+        if !self.handoff.can_emit_agent_updates() {
+            return Vec::new();
+        }
+        self.services
+            .read_subscription_events_since_with(cursor, filter, |_| true)
+    }
+
+    /// Returns a shared handle to the event-driven [`crate::governance_core::SubscriptionEventNotifier`]
+    /// woken whenever subscription events are enqueued or cleared.
+    #[must_use]
+    pub fn subscription_event_notifier(
+        &self,
+    ) -> std::sync::Arc<crate::governance_core::SubscriptionEventNotifier> {
+        self.services.subscription_notifier()
+    }
+
     /// Navigates interactively on behalf of a human operator in [`ControlMode::HumanGui`]
     /// (or during human intervention).
     ///

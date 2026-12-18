@@ -491,13 +491,21 @@ fn http_payload_bounds_malformed_framing_content_type_and_crlf_injection() {
     let (status, _, _) = send_raw_http(addr, &dup_cl_req);
     assert_eq!(status, 400);
 
-    // 4. Transfer-Encoding: chunked rejected with 411 Length Required.
+    // 4. Unsupported non-chunked Transfer-Encoding rejected with 411 Length Required;
+    //    Transfer-Encoding: chunked is decoded (and fails with 400 when missing Mcp-Session-Id).
+    let gzip_te_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip\r\n\r\n",
+        addr.port()
+    );
+    let (status, _, _) = send_raw_http(addr, &gzip_te_req);
+    assert_eq!(status, 411);
+
     let chunked_req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         addr.port()
     );
     let (status, _, _) = send_raw_http(addr, &chunked_req);
-    assert_eq!(status, 411);
+    assert_eq!(status, 400);
 
     // 5. Oversized header block (> MAX_HTTP_HEADER_BYTES) and too many headers (> MAX_HTTP_HEADERS) -> 431.
     let huge_header_req = format!(
@@ -543,18 +551,22 @@ fn http_payload_bounds_malformed_framing_content_type_and_crlf_injection() {
         assert_eq!(status, 415, "Content-Type `{bad_ct}` must be rejected");
     }
 
-    // Valid Content-Type with charset parameter succeeds.
+    // Valid Content-Type with charset parameter succeeds (on initialize, returning Mcp-Session-Id).
+    let init_body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
     let charset_ct_req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{init_body}",
         addr.port(),
-        ping_body.len()
+        init_body.len()
     );
-    let (status, _, _) = send_raw_http(addr, &charset_ct_req);
+    let (status, init_headers, _) = send_raw_http(addr, &charset_ct_req);
     assert_eq!(status, 200);
+    let sid = header_value(&init_headers, "mcp-session-id")
+        .expect("initialize must assign Mcp-Session-Id")
+        .to_owned();
 
     // 7. Invalid JSON-RPC payloads & invalid UTF-8 fail closed cleanly.
     let bad_json_req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{not-json!",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{not-json!",
         addr.port()
     );
     let (status, _, body) = send_raw_http(addr, &bad_json_req);
@@ -564,7 +576,7 @@ fn http_payload_bounds_malformed_framing_content_type_and_crlf_injection() {
 
     let (status, _, body) = post_mcp_json(
         addr,
-        &[],
+        &[("Mcp-Session-Id", sid.as_str())],
         &json!({ "jsonrpc": "1.0", "id": 2, "method": "ping" }),
     );
     assert_eq!(status, 200);
@@ -573,7 +585,7 @@ fn http_payload_bounds_malformed_framing_content_type_and_crlf_injection() {
 
     let (status, _, body) = post_mcp_json(
         addr,
-        &[],
+        &[("Mcp-Session-Id", sid.as_str())],
         &json!({ "jsonrpc": "2.0", "id": 3, "method": "nonexistent/method" }),
     );
     assert_eq!(status, 200);
@@ -623,7 +635,7 @@ fn http_payload_bounds_malformed_framing_content_type_and_crlf_injection() {
     // Server remains healthy immediately after all malformed/adversarial inputs.
     let (status, _, _) = post_mcp_json(
         addr,
-        &[],
+        &[("Mcp-Session-Id", sid.as_str())],
         &json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }),
     );
     assert_eq!(status, 200);
@@ -681,9 +693,18 @@ fn http_trust_ceiling_clamps_external_clients_and_redacts_secrets() {
                 let _ = guard.resume_from_human(Some(ControlMode::AutonomousAgent));
             }
         }
-        let (status, _, body) = post_mcp_json(
+        let (init_status, init_headers, _) = post_mcp_json(
             addr,
             &[],
+            &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" }),
+        );
+        assert_eq!(init_status, 200);
+        let session_id = header_value(&init_headers, "mcp-session-id")
+            .expect("initialize assigns Mcp-Session-Id")
+            .to_owned();
+        let (status, _, body) = post_mcp_json(
+            addr,
+            &[("Mcp-Session-Id", session_id.as_str())],
             &json!({
                 "jsonrpc": "2.0",
                 "id": (idx + 1) as i64,
@@ -728,9 +749,18 @@ fn http_trust_ceiling_clamps_external_clients_and_redacts_secrets() {
     let raw_cookie = "session_cookie_secret_abcdef";
     let secret_method =
         format!("unknown?api_key={raw_api_key}&cookie={raw_cookie} Bearer {raw_bearer}");
-    let (status, _, body) = post_mcp_json(
+    let (init_status, init_headers, _) = post_mcp_json(
         addr,
         &[],
+        &json!({ "jsonrpc": "2.0", "id": 49, "method": "initialize" }),
+    );
+    assert_eq!(init_status, 200);
+    let sid = header_value(&init_headers, "mcp-session-id")
+        .expect("initialize assigns Mcp-Session-Id")
+        .to_owned();
+    let (status, _, body) = post_mcp_json(
+        addr,
+        &[("Mcp-Session-Id", sid.as_str())],
         &json!({ "jsonrpc": "2.0", "id": 50, "method": secret_method }),
     );
     assert_eq!(status, 200);
@@ -765,7 +795,7 @@ fn http_trust_ceiling_clamps_external_clients_and_redacts_secrets() {
     }
     let (status, _, body) = post_mcp_json(
         addr,
-        &[],
+        &[("Mcp-Session-Id", sid.as_str())],
         &json!({
             "jsonrpc": "2.0",
             "id": 51,
@@ -1726,7 +1756,7 @@ fn http_and_cdp_slowloris_cumulative_deadline_returns_408_and_recovers_pool() {
     let (status, _, _) = post_mcp_json(
         http_addr,
         &[],
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
     );
     assert_eq!(status, 200);
 
@@ -1992,16 +2022,35 @@ fn http_and_cdp_cross_port_loopback_origin_rejected_with_403() {
             .expect("bind HTTP server");
     let http_addr = http_handle.local_addr();
     let other_http_port = if http_addr.port() == 8080 { 8081 } else { 8080 };
+    let (init_status, init_headers, _) = post_mcp_json(
+        http_addr,
+        &[],
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" }),
+    );
+    assert_eq!(init_status, 200);
+    let session_id = header_value(&init_headers, "mcp-session-id")
+        .expect("initialize assigns Mcp-Session-Id")
+        .to_owned();
     let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
 
     // Omitted Origin (CLI clients) and exact bound-port loopback origins succeed.
-    assert_eq!(post_mcp_json(http_addr, &[], &ping).0, 200);
+    assert_eq!(
+        post_mcp_json(http_addr, &[("Mcp-Session-Id", session_id.as_str())], &ping).0,
+        200
+    );
     for allowed_origin in [
         format!("http://127.0.0.1:{}", http_addr.port()),
         format!("http://localhost:{}", http_addr.port()),
         format!("http://[::1]:{}", http_addr.port()),
     ] {
-        let (status, _, _) = post_mcp_json(http_addr, &[("Origin", &allowed_origin)], &ping);
+        let (status, _, _) = post_mcp_json(
+            http_addr,
+            &[
+                ("Origin", &allowed_origin),
+                ("Mcp-Session-Id", session_id.as_str()),
+            ],
+            &ping,
+        );
         assert_eq!(
             status, 200,
             "exact bound-port Origin `{allowed_origin}` must be allowed"

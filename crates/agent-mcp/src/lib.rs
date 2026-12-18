@@ -67,6 +67,9 @@ pub mod multi_agent_bridge;
 pub mod orchestrator;
 /// Protocol error types, request/response envelopes, and MCP/CDP/grounding trait boundaries.
 pub mod protocol;
+/// Opt-in Pure-Rust `rmcp` + `tokio` transport shell for stdio and Streamable-HTTP MCP servers.
+#[cfg(feature = "rmcp-transport")]
+pub mod rmcp_transport;
 /// Bounded, deterministic agent action checkpointing and human-directed rollback/restore.
 pub mod rollback;
 /// Browser-hosted structured session handoff workspace for looped AI agents.
@@ -83,14 +86,17 @@ pub use cdp_server::{
     CdpServer, CdpServerConfig, CdpServerError, CdpServerHandle, DEFAULT_CDP_WS_IDLE_TIMEOUT,
     DEFAULT_MAX_CDP_CONCURRENT_CONNECTIONS, HARD_MAX_CDP_FRAME_BYTES,
 };
-pub use governance_core::{CDP_PROTOCOL_VERSION, TabContextInspection, TabTargetSnapshot};
+pub use governance_core::{
+    CDP_PROTOCOL_VERSION, SubscriptionEventNotifier, TabContextInspection, TabTargetSnapshot,
+};
 pub use handoff_gate::{BoxFuture, HandoffGateEvent, HandoffWaitFuture, HandoffWaitGate};
 pub use http_transport::{
     DEFAULT_HTTP_SESSION_TTL, DEFAULT_MAX_HTTP_CONCURRENT_CONNECTIONS, DEFAULT_MAX_HTTP_SESSIONS,
     DEFAULT_SSE_KEEPALIVE_INTERVAL, HARD_MAX_HTTP_FRAME_BYTES, HARD_MAX_HTTP_SESSIONS,
-    HttpTransportError, McpHttpSession, McpSessionStore, OrchestratorHost, SessionCreateError,
-    StreamableHttpConfig, StreamableHttpHandle, StreamableHttpServer,
-    validate_loopback_host_header, validate_loopback_origin, validate_loopback_origin_for_port,
+    HttpTransportError, LaunchSecret, McpHttpSession, McpSessionStore, OrchestratorHost,
+    SessionCreateError, StreamableHttpConfig, StreamableHttpHandle, StreamableHttpServer,
+    validate_loopback_host_header, validate_loopback_host_header_for_port,
+    validate_loopback_origin, validate_loopback_origin_for_port,
 };
 pub use multi_agent_bridge::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
@@ -119,6 +125,11 @@ pub use protocol::{
     McpServerCapabilities, McpServerInfo, McpServerInterface, McpToolCall, McpToolDefinition,
     McpToolOutcome, McpToolResponse, McpToolsCapability, SubscriptionEvent, SubscriptionEventKind,
     SubscriptionFilter, SyncOrchestratorAsyncAdapter, mcp_tool_catalog,
+};
+#[cfg(feature = "rmcp-transport")]
+pub use rmcp_transport::{
+    HostRmcpTarget, RmcpDispatchTarget, RmcpStreamableHttpHandle, RmcpStreamableHttpServer,
+    rmcp_streamable_http_server_config, serve_rmcp_stdio, serve_rmcp_stdio_io,
 };
 pub use rollback::{
     ActionActor, ActionCheckpoint, ActionCheckpointId, ActionCheckpointSummary,

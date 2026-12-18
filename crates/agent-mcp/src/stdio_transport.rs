@@ -15,15 +15,12 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use browser_core::action_log::redact_action_log_text_cow;
-use browser_core::{ActorIdentity, TabId, TrustLevel};
+use browser_core::{ActorIdentity, TrustLevel};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::http_transport::OrchestratorHost;
-use crate::protocol::{
-    AgentError, ClientCapabilities, McpJsonRpcDispatcher, McpServerInfo, McpServerInterface,
-    McpToolCall, McpToolOutcome, redact_json_value,
-};
+use crate::protocol::{McpJsonRpcDispatcher, McpServerInfo, McpServerInterface};
 use crate::stdio_framing::{FrameReadOutcome, read_next_frame, write_frame};
 
 /// Default MCP protocol revision advertised during `initialize`.
@@ -38,7 +35,6 @@ pub const HARD_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// Wire framing format for JSON-RPC 2.0 messages over stdio.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,13 +359,12 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
 
         let request_id = id.unwrap_or(Value::Null);
         self.stats.requests_handled = self.stats.requests_handled.saturating_add(1);
-        let params = obj.get("params");
 
         match method {
-            "initialize" => Some(self.handle_initialize(request_id, params)),
-            "tools/call" => Some(self.handle_tools_call(request_id, params)),
-            "ping"
+            "initialize"
+            | "ping"
             | "tools/list"
+            | "tools/call"
             | "resources/list"
             | "resources/read"
             | "resources/templates/list"
@@ -393,13 +388,21 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
                 name: self.config.server_name.clone(),
                 version: self.config.server_version.clone(),
             })
+            .with_protocol_version(self.config.protocol_version.clone())
             .with_max_frame_bytes(self.config.effective_max_frame_bytes())
             .with_max_trust_level(self.config.effective_max_trust_level())
+            .with_bound_actor(self.config.bound_actor.clone())
             .with_legacy_dual_text_content(self.config.legacy_dual_text_content);
 
         match dispatcher.handle_raw_json_server(self.server, raw_line) {
             Some(response) => {
-                if response.error.is_some() {
+                let is_tool_error = response
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("isError"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if response.error.is_some() || is_tool_error {
                     self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
                 }
                 response.to_json_string().unwrap_or_else(|_| {
@@ -410,265 +413,6 @@ impl<'a, S: McpServerInterface> StdioMcpServer<'a, S> {
             None => encode_jsonrpc_error(Value::Null, -32603, "Internal error"),
         }
     }
-
-    fn handle_initialize(&mut self, request_id: Value, params: Option<&Value>) -> String {
-        if let Some(caps) = params.and_then(extract_client_capabilities) {
-            self.server.set_client_capabilities(caps);
-        }
-
-        encode_jsonrpc_result(
-            request_id,
-            json!({
-                "protocolVersion": self.config.protocol_version,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": false
-                    },
-                    "resources": {
-                        "subscribe": true,
-                        "listChanged": false
-                    },
-                    "subscriptions": {
-                        "listen": true
-                    },
-                    "elicitation": {
-                        "inputRequired": true,
-                        "credentialFormMode": false
-                    }
-                },
-                "serverInfo": {
-                    "name": self.config.server_name,
-                    "version": self.config.server_version
-                }
-            }),
-        )
-    }
-
-    fn handle_tools_call(&mut self, request_id: Value, params: Option<&Value>) -> String {
-        let tool_call = match parse_tools_call_params(
-            params,
-            self.config.effective_max_trust_level(),
-            self.config.bound_actor.as_ref(),
-        ) {
-            Ok(call) => call,
-            Err(message) => {
-                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                return encode_jsonrpc_error(request_id, JSONRPC_INVALID_PARAMS, &message);
-            }
-        };
-
-        match self.server.call_tool_v2(tool_call) {
-            Ok(outcome) => {
-                let is_error = matches!(&outcome, McpToolOutcome::Complete(resp) if !resp.success);
-                if is_error {
-                    self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                }
-                let mut structured = serde_json::to_value(&outcome)
-                    .unwrap_or_else(|_| json!({ "error": "failed to serialize MCP tool outcome" }));
-                if self.config.legacy_dual_text_content {
-                    redact_json_value(&mut structured);
-                    let text = serde_json::to_string(&structured)
-                        .unwrap_or_else(|_| "{\"error\":\"serialization failure\"}".to_owned());
-                    encode_jsonrpc_result_pre_redacted(
-                        request_id,
-                        json!({
-                            "content": [{
-                                "type": "text",
-                                "text": text,
-                            }],
-                            "structuredContent": structured,
-                            "isError": is_error,
-                        }),
-                    )
-                } else {
-                    let text = summarize_stdio_tool_outcome(&outcome);
-                    encode_jsonrpc_result(
-                        request_id,
-                        json!({
-                            "content": [{
-                                "type": "text",
-                                "text": text,
-                            }],
-                            "structuredContent": structured,
-                            "isError": is_error,
-                        }),
-                    )
-                }
-            }
-            Err(err) => {
-                self.stats.errors_returned = self.stats.errors_returned.saturating_add(1);
-                let error_code = agent_error_code(&err);
-                let message = err.to_string();
-                encode_jsonrpc_result(
-                    request_id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": message,
-                        }],
-                        "structuredContent": {
-                            "error_code": error_code,
-                            "message": message,
-                        },
-                        "isError": true,
-                    }),
-                )
-            }
-        }
-    }
-}
-
-fn capability_flag_enabled(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Bool(enabled)) => *enabled,
-        Some(Value::Object(_)) => true,
-        _ => false,
-    }
-}
-
-fn extract_client_capabilities(params: &Value) -> Option<ClientCapabilities> {
-    let caps = params.get("capabilities")?.as_object()?;
-    let supports_input_required = capability_flag_enabled(caps.get("inputRequired"))
-        || capability_flag_enabled(caps.get("supports_input_required"))
-        || capability_flag_enabled(
-            caps.get("experimental")
-                .and_then(Value::as_object)
-                .and_then(|exp| exp.get("inputRequired")),
-        );
-    let supports_subscriptions_listen =
-        capability_flag_enabled(
-            caps.get("subscriptions")
-                .and_then(Value::as_object)
-                .and_then(|sub| sub.get("listen")),
-        ) || capability_flag_enabled(caps.get("supports_subscriptions_listen"));
-
-    Some(ClientCapabilities {
-        supports_input_required,
-        supports_subscriptions_listen,
-    })
-}
-
-const fn actor_meets_trust_floor(actor: &ActorIdentity, effective_trust: TrustLevel) -> bool {
-    match actor {
-        ActorIdentity::Human => effective_trust as u8 >= TrustLevel::UserDirect as u8,
-        ActorIdentity::AutonomousAgent { .. } | ActorIdentity::HeadlessGrounding { .. } => {
-            effective_trust as u8 >= TrustLevel::ExternalToolOutput as u8
-        }
-        ActorIdentity::AnonymousUntrusted => false,
-    }
-}
-
-fn resolve_stdio_actor(
-    bound_actor: Option<&ActorIdentity>,
-    wire_actor: Option<ActorIdentity>,
-    effective_trust: TrustLevel,
-) -> Option<ActorIdentity> {
-    if let Some(configured) = bound_actor {
-        return actor_meets_trust_floor(configured, effective_trust).then(|| configured.clone());
-    }
-    match wire_actor {
-        Some(ActorIdentity::Human) if effective_trust >= TrustLevel::UserDirect => {
-            Some(ActorIdentity::Human)
-        }
-        _ => None,
-    }
-}
-
-fn parse_tools_call_params(
-    params: Option<&Value>,
-    max_trust_level: TrustLevel,
-    bound_actor: Option<&ActorIdentity>,
-) -> Result<McpToolCall, String> {
-    let Some(obj) = params.and_then(Value::as_object) else {
-        return Err("Invalid params: `params` must be a JSON object".to_owned());
-    };
-
-    let Some(name) = obj.get("name").and_then(Value::as_str) else {
-        return Err("Invalid params: `name` must be a non-empty string".to_owned());
-    };
-    if name.trim().is_empty() {
-        return Err("Invalid params: `name` must not be empty".to_owned());
-    }
-
-    let arguments = match obj.get("arguments") {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(val @ Value::Object(_)) => val.clone(),
-        Some(_) => {
-            return Err("Invalid params: `arguments` must be a JSON object".to_owned());
-        }
-    };
-
-    let effective_max_trust = clamp_wire_trust_ceiling(max_trust_level);
-    let requested_trust = match obj.get("trust") {
-        None | Some(Value::Null) => TrustLevel::UntrustedWebContent,
-        Some(val) => serde_json::from_value::<TrustLevel>(val.clone())
-            .map_err(|_| "Invalid params: invalid `trust` value".to_owned())?,
-    };
-    let effective_trust = requested_trust.min(effective_max_trust);
-
-    let tab_id = match obj.get("tab_id") {
-        None | Some(Value::Null) => None,
-        Some(val) => {
-            let raw = val
-                .as_u64()
-                .ok_or_else(|| "Invalid params: `tab_id` must be an unsigned integer".to_owned())?;
-            Some(TabId(raw))
-        }
-    };
-
-    let wire_actor = match obj.get("actor") {
-        None | Some(Value::Null) => None,
-        Some(val) => Some(
-            serde_json::from_value::<ActorIdentity>(val.clone())
-                .map_err(|_| "Invalid params: invalid `actor` descriptor".to_owned())?,
-        ),
-    };
-    let actor = resolve_stdio_actor(bound_actor, wire_actor, effective_trust);
-
-    let correlation_id = match obj.get("correlation_id") {
-        None | Some(Value::Null) => None,
-        Some(val) => {
-            let text = val
-                .as_str()
-                .ok_or_else(|| "Invalid params: `correlation_id` must be a string".to_owned())?;
-            Some(text.to_owned())
-        }
-    };
-
-    Ok(McpToolCall {
-        tool_name: name.to_owned(),
-        arguments,
-        trust: effective_trust,
-        tab_id,
-        actor,
-        correlation_id,
-    })
-}
-
-fn summarize_stdio_tool_outcome(outcome: &McpToolOutcome) -> String {
-    match outcome {
-        McpToolOutcome::Complete(resp) if resp.success => "ok".to_owned(),
-        McpToolOutcome::Complete(_) => "error".to_owned(),
-        McpToolOutcome::InputRequired { ticket, .. }
-        | McpToolOutcome::WaitingForHumanFallback { ticket } => ticket.local_ui_notice.clone(),
-    }
-}
-
-fn encode_jsonrpc_result(id: Value, mut result: Value) -> String {
-    redact_json_value(&mut result);
-    encode_jsonrpc_result_pre_redacted(id, result)
-}
-
-fn encode_jsonrpc_result_pre_redacted(id: Value, result: Value) -> String {
-    let envelope = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
-    serde_json::to_string(&envelope).unwrap_or_else(|_| {
-        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
-            .to_owned()
-    })
 }
 
 fn encode_jsonrpc_error(id: Value, code: i64, message: &str) -> String {
@@ -764,8 +508,10 @@ pub fn serve_stdio_host<R: BufRead, W: Write>(
             name: config.server_name.clone(),
             version: config.server_version.clone(),
         })
+        .with_protocol_version(config.protocol_version.clone())
         .with_max_frame_bytes(max_bytes)
         .with_max_trust_level(config.effective_max_trust_level())
+        .with_bound_actor(config.bound_actor.clone())
         .with_legacy_dual_text_content(config.legacy_dual_text_content);
 
     let mut stats = StdioTransportStats::default();
@@ -828,22 +574,4 @@ pub fn serve_stdio_host<R: BufRead, W: Write>(
     }
 
     Ok(stats)
-}
-
-const fn agent_error_code(err: &AgentError) -> &'static str {
-    match err {
-        AgentError::Core(_) => "core_error",
-        AgentError::Engine(_) => "engine_error",
-        AgentError::ZeroTokenSleepActive => "zero_token_sleep_active",
-        AgentError::CircuitBreakerTripped => "circuit_breaker_tripped",
-        AgentError::TaintDenied(_) => "taint_denied",
-        AgentError::HumanApprovalRequired(_) => "human_approval_required",
-        AgentError::NavigationBlocked(_) => "navigation_blocked",
-        AgentError::RightsOptOutBlocked { .. } => "rights_opt_out_blocked",
-        AgentError::HookBlocked(_) => "hook_blocked",
-        AgentError::Rollback(_) => "rollback_error",
-        AgentError::Bridge(_) => "bridge_error",
-        AgentError::SessionHandoff(_) => "session_handoff_error",
-        AgentError::Protocol(_) => "protocol_error",
-    }
 }

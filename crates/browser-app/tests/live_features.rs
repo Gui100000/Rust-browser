@@ -274,13 +274,13 @@ fn dual_live_transports_share_orchestrator_cleanly() {
     let mcp_addr = handles.mcp_http().expect("mcp handle").local_addr();
     let cdp_addr = handles.cdp().expect("cdp handle").local_addr();
 
-    let ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
-    let ping_req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
-        ping.len()
+    let init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize"}"#;
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init}",
+        init.len()
     );
-    let ping_resp = send_raw_http(mcp_addr, &ping_req);
-    assert!(ping_resp.starts_with("HTTP/1.1 200 OK"));
+    let init_resp = send_raw_http(mcp_addr, &init_req);
+    assert!(init_resp.starts_with("HTTP/1.1 200 OK"));
 
     let ver_req =
         format!("GET /json/version HTTP/1.1\r\nHost: {cdp_addr}\r\nConnection: close\r\n\r\n");

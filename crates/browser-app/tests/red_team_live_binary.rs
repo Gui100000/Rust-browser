@@ -302,6 +302,14 @@ fn http_status_code(response: &str) -> u16 {
         .unwrap_or_else(|| panic!("missing HTTP status line in response: {response:?}"))
 }
 
+fn http_header_value<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
 fn build_post_mcp(host: &str, extra_headers: &str, body: &str) -> Vec<u8> {
     format!(
         "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -720,13 +728,31 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
         400
     );
 
-    // Transfer-Encoding: chunked smuggling -> 411 Length Required
-    let chunked = format!(
+    // Transfer-Encoding + Content-Length request smuggling (RFC 9112 §6.3) -> 400 Bad Request
+    let te_cl_smuggle = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+    );
+    assert_eq!(
+        http_status_code(&send_raw_http(addr, te_cl_smuggle.as_bytes())),
+        400
+    );
+
+    // Unsupported / stacked Transfer-Encoding smuggling -> 411 Length Required
+    let stacked_te = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+    );
+    assert_eq!(
+        http_status_code(&send_raw_http(addr, stacked_te.as_bytes())),
+        411
+    );
+
+    // Empty Transfer-Encoding: chunked POST without Mcp-Session-Id -> 400 Bad Request
+    let empty_chunked = format!(
         "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     );
     assert_eq!(
-        http_status_code(&send_raw_http(addr, chunked.as_bytes())),
-        411
+        http_status_code(&send_raw_http(addr, empty_chunked.as_bytes())),
+        400
     );
 
     // Malformed request line & NUL byte injection -> 400
@@ -778,6 +804,26 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
         415
     );
 
+    // Establish a legitimate MCP session for post-initialize checks (2g, 2h, 2i).
+    // Missing Mcp-Session-Id on non-initialize requests must fail closed with 400 Bad Request.
+    let missing_session_resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", ping_body));
+    assert_eq!(
+        http_status_code(&missing_session_resp),
+        400,
+        "non-initialize POST without Mcp-Session-Id must return 400, got: {missing_session_resp}"
+    );
+    let init_body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
+    let init_resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", init_body));
+    assert_eq!(
+        http_status_code(&init_resp),
+        200,
+        "initialize must return 200, got: {init_resp}"
+    );
+    let session_id = http_header_value(&init_resp, "mcp-session-id")
+        .expect("initialize response must assign Mcp-Session-Id")
+        .to_owned();
+    let session_hdr = format!("Mcp-Session-Id: {session_id}\r\n");
+
     // 2g. Slow / half-open connections must not block legitimate concurrent requests.
     let mut slow_sockets = Vec::new();
     for _ in 0..2 {
@@ -786,7 +832,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
         let _ = s.flush();
         slow_sockets.push(s);
     }
-    let valid_ping = send_raw_http(addr, &build_post_mcp(&valid_host, "", ping_body));
+    let valid_ping = send_raw_http(addr, &build_post_mcp(&valid_host, &session_hdr, ping_body));
     assert_eq!(http_status_code(&valid_ping), 200);
     assert!(valid_ping.contains(r#""result":{}"#));
     drop(slow_sockets);
@@ -795,9 +841,10 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
     let mut burst_handles = Vec::new();
     for idx in 0..24 {
         let host_clone = valid_host.clone();
+        let session_hdr_clone = session_hdr.clone();
         burst_handles.push(thread::spawn(move || {
             let body = format!(r#"{{"jsonrpc":"2.0","id":{idx},"method":"ping"}}"#);
-            let req = build_post_mcp(&host_clone, "", &body);
+            let req = build_post_mcp(&host_clone, &session_hdr_clone, &body);
             let resp = send_raw_http(addr, &req);
             if resp.is_empty() {
                 return 0u16;
@@ -847,7 +894,10 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
     ];
 
     for hostile_body in &hostile_http_bodies {
-        let resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", hostile_body));
+        let resp = send_raw_http(
+            addr,
+            &build_post_mcp(&valid_host, &session_hdr, hostile_body),
+        );
         assert_no_secret_leakage(&resp, "mcp-http response");
         assert!(
             !resp.contains(r#""outcome":"executed""#),

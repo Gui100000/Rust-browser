@@ -24,6 +24,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `ocr` | Yes | Forwards `file-normalizer/ocr` (`ocrs` Pure-Rust OCR). |
 | `vector-render` | No | Forwards `web-engine/vector-render` (`vello_cpu` + `parley` vector viewport rasterization). |
 | `wasmi` | No | Forwards `web-engine/wasmi` and `agent-mcp/wasmi` (Pure-Rust Wasm/WASI sandbox). |
+| `rmcp-transport` | No | Forwards `agent-mcp/rmcp-transport` (opt-in Pure-Rust `rmcp` + `tokio` async MCP stdio and Streamable-HTTP transport shell). |
 | `adblock` | No | Forwards `web-engine/adblock` (isolated `MPL-2.0` content blocker). |
 | `accesskit` | No | Forwards `browser-ui/accesskit` (`AccessKitBridge` native accessibility tree). |
 | `gui-wgpu` | No | Forwards `browser-ui/gui-wgpu` and enables the `desktop_host` module (`wgpu`/`egui`/`winit` desktop window). |

@@ -659,16 +659,51 @@ impl PureRustHttpFetcher {
         Ok(resolved)
     }
 
-    fn connect_validated_tcp(
+    pub(super) fn connect_validated_tcp(
         &self,
         addrs: &[SocketAddr],
         redacted_url: &str,
         cancellation: Option<&FetchCancellation>,
     ) -> Result<(TcpStream, IpAddr), HttpFetchError> {
-        let mut last_err: Option<std::io::Error> = None;
+        self.connect_validated_tcp_with(
+            addrs,
+            redacted_url,
+            cancellation,
+            TcpStream::connect_timeout,
+        )
+    }
+
+    pub(super) fn connect_validated_tcp_with<F>(
+        &self,
+        addrs: &[SocketAddr],
+        redacted_url: &str,
+        cancellation: Option<&FetchCancellation>,
+        mut connector: F,
+    ) -> Result<(TcpStream, IpAddr), HttpFetchError>
+    where
+        F: FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+    {
+        check_cancelled(cancellation, redacted_url)?;
+        let deadline = Instant::now().checked_add(self.limits.connect_timeout);
+        let mut last_err: Option<io::Error> = None;
+
         for addr in addrs {
             check_cancelled(cancellation, redacted_url)?;
-            match TcpStream::connect_timeout(addr, self.limits.connect_timeout) {
+            let attempt_timeout = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        last_err.get_or_insert_with(|| {
+                            io::Error::new(io::ErrorKind::TimedOut, "TCP connect deadline expired")
+                        });
+                        break;
+                    }
+                    remaining
+                }
+                None => self.limits.connect_timeout,
+            };
+
+            match connector(addr, attempt_timeout) {
                 Ok(stream) => {
                     check_cancelled(cancellation, redacted_url)?;
                     self.apply_socket_timeouts(&stream, redacted_url)?;
@@ -677,10 +712,14 @@ impl PureRustHttpFetcher {
                 Err(err) => {
                     check_cancelled(cancellation, redacted_url)?;
                     last_err = Some(err);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
                 }
             }
         }
 
+        check_cancelled(cancellation, redacted_url)?;
         let reason = last_err.map_or_else(
             || "no validated addresses available".to_owned(),
             |e| format!("TCP connect failed: {e}"),

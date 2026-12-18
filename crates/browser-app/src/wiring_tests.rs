@@ -1177,3 +1177,171 @@ fn clear_browsing_data_preserves_live_media_query_preferences() {
         );
     }
 }
+
+#[cfg(feature = "adblock")]
+#[test]
+fn adblock_feature_blocks_ads_toggles_live_and_survives_clear_browsing_data() {
+    struct CountingAdFetcher {
+        fetched_urls: Mutex<Vec<String>>,
+    }
+
+    impl CountingAdFetcher {
+        fn new() -> Self {
+            Self {
+                fetched_urls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fetched_urls(&self) -> Vec<String> {
+            self.fetched_urls
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl HttpFetcher for CountingAdFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            if let Ok(mut guard) = self.fetched_urls.lock() {
+                guard.push(request.url.clone());
+            }
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_owned(), "text/html".to_owned());
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(request.url.clone(), 200, headers),
+                body: b"<html><title>Loaded</title><body>ok</body></html>".to_vec(),
+            })
+        }
+    }
+
+    let ad_url = "https://ads.doubleclick.net/pagead/js/adsbygoogle.js";
+    let ok_url = "https://example.org/article";
+
+    let fetcher = Arc::new(CountingAdFetcher::new());
+    let mut app = make_test_app();
+    assert!(
+        app.ui().adblock_available(),
+        "adblock_available() must be true when compiled with --features adblock"
+    );
+    app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+    // 1. Enable Ad & Tracker Blocker via BrowserApp::update_settings -> ad URL fails closed with 0 fetches.
+    let mut enabled_settings = app.settings().clone();
+    enabled_settings.adblock_enabled = true;
+    app.update_settings(enabled_settings)
+        .expect("enabling adblock_enabled must succeed");
+
+    let blocked = app.web_engine_mut().navigate(ad_url);
+    assert!(
+        matches!(blocked, Err(WebEngineError::NavigationFailed { .. })),
+        "ad URL must be blocked when adblock_enabled is true"
+    );
+    assert!(
+        fetcher.fetched_urls().is_empty(),
+        "blocked ad URL must not trigger any network fetch"
+    );
+
+    // Non-ad URLs continue to load normally.
+    app.web_engine_mut()
+        .navigate(ok_url)
+        .expect("normal page must not be blocked");
+    assert!(
+        fetcher.fetched_urls().iter().any(|u| u == ok_url),
+        "allowed page URL must be fetched"
+    );
+
+    // 2. Disable Ad & Tracker Blocker live -> ad URL loads without restarting.
+    let mut disabled_settings = app.settings().clone();
+    disabled_settings.adblock_enabled = false;
+    app.update_settings(disabled_settings)
+        .expect("disabling adblock_enabled must succeed");
+    app.web_engine_mut()
+        .navigate(ad_url)
+        .expect("ad URL must load when adblock_enabled is toggled off");
+    assert!(
+        fetcher.fetched_urls().iter().any(|u| u == ad_url),
+        "ad URL must be fetched when adblock_enabled is false"
+    );
+
+    // 3. Re-enable and clear_browsing_data -> rebuilt engine retains shared AdblockContentBlocker.
+    let mut reenabled_settings = app.settings().clone();
+    reenabled_settings.adblock_enabled = true;
+    app.update_settings(reenabled_settings)
+        .expect("re-enabling adblock_enabled must succeed");
+    app.clear_browsing_data(ClearBrowsingDataScope::all());
+    let count_before_clear_nav = fetcher.fetched_urls().len();
+
+    let blocked_after_clear = app.web_engine_mut().navigate(ad_url);
+    assert!(
+        matches!(
+            blocked_after_clear,
+            Err(WebEngineError::NavigationFailed { .. })
+        ),
+        "ad URL must remain blocked after clear_browsing_data"
+    );
+    assert_eq!(
+        fetcher.fetched_urls().len(),
+        count_before_clear_nav,
+        "blocked ad URL after clear_browsing_data must not trigger any network fetch"
+    );
+
+    // 4. Mobile FFI host target (Android) also wires the shared blocker via build_web_engine.
+    let mobile_config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        privacy: PrivacyConfig {
+            adblock_enabled: true,
+            ..PrivacyConfig::default()
+        },
+        ..BrowserConfig::default()
+    };
+    let mut mobile_app = BrowserApp::new(
+        AppHostTarget::Android,
+        mobile_config,
+        ViewportSize::new(390, 844, 3.0),
+    );
+    assert!(mobile_app.ui().adblock_available());
+    let mobile_fetcher = Arc::new(CountingAdFetcher::new());
+    mobile_app.with_http_fetcher(Arc::clone(&mobile_fetcher) as Arc<dyn HttpFetcher>);
+    let mobile_blocked = mobile_app.web_engine_mut().navigate(ad_url);
+    assert!(matches!(
+        mobile_blocked,
+        Err(WebEngineError::NavigationFailed { .. })
+    ));
+    assert!(mobile_fetcher.fetched_urls().is_empty());
+}
+
+#[cfg(not(feature = "adblock"))]
+#[test]
+fn non_adblock_build_reports_unavailable_accepts_config_and_audits_enable_request() {
+    // Existing config.toml files with adblock_enabled = true must still parse and validate cleanly.
+    let parsed = BrowserConfig::from_toml("[privacy]\nadblock_enabled = true\n")
+        .expect("config.toml with adblock_enabled = true must remain valid in non-adblock builds");
+    assert!(parsed.privacy.adblock_enabled);
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        parsed,
+        ViewportSize::new(1280, 800, 1.0),
+    );
+    assert!(
+        !app.ui().adblock_available(),
+        "adblock_available() must be false when compiled without --features adblock"
+    );
+
+    let mut settings = app.settings().clone();
+    settings.adblock_enabled = true;
+    app.update_settings(settings)
+        .expect("update_settings must not fail on existing adblock_enabled = true config");
+    assert!(
+        !app.ui().adblock_available(),
+        "adblock_available() must remain false after update_settings"
+    );
+
+    let records = app.audit_sink().snapshot();
+    assert!(
+        records.iter().any(|record| {
+            matches!(record.outcome, AuditOutcome::Denied { ref reason } if reason.contains("Ad & Tracker Blocker"))
+        }),
+        "non-adblock build must record a clear diagnostic/audit notice when adblock_enabled = true is requested"
+    );
+}

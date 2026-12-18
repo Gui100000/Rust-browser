@@ -2300,3 +2300,121 @@ fn wgpu_egui_host_handle_theme_changed_updates_shell_and_invokes_callback() {
     assert!(!shell.resolved_dark_mode());
     assert_eq!(observed, vec![true, false]);
 }
+
+#[test]
+fn settings_drawer_disables_adblock_checkbox_when_unavailable_and_enables_when_available() {
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = sample_desktop_shell();
+    assert!(
+        !shell.adblock_available(),
+        "HeadlessUiShell must default adblock_available to false"
+    );
+    host.drawer_state_mut().settings_open = true;
+
+    let (mut unavailable_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    unavailable_out.textures_delta.clear();
+    let mut unavailable_texts = Vec::new();
+    collect_text_shapes(&unavailable_out.shapes, &mut unavailable_texts);
+    assert!(
+        unavailable_texts
+            .iter()
+            .any(|t| t.galley.text() == "Ad & Tracker Blocker"),
+        "Settings drawer must still display the Ad & Tracker Blocker label"
+    );
+    assert!(
+        unavailable_texts
+            .iter()
+            .any(|t| t.galley.text() == "Ad & Tracker Blocker is unavailable in this build."),
+        "Settings drawer must display plain-language helper text when adblock is unavailable"
+    );
+
+    // Clicking the disabled Ad & Tracker Blocker checkbox must not emit UpdateSettings.
+    let checkbox_shape = unavailable_texts
+        .iter()
+        .find(|t| t.galley.text() == "Ad & Tracker Blocker")
+        .expect("Ad & Tracker Blocker text shape must exist");
+    let click_pos = egui::pos2(checkbox_shape.pos.x + 8.0, checkbox_shape.pos.y + 6.0);
+    let mut click_down = desktop_raw_input(1280.0, 800.0);
+    click_down.events.push(egui::Event::PointerMoved(click_pos));
+    click_down.events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut down_out, down_res) = host.render_chrome_frame(&mut shell, click_down);
+    down_out.textures_delta.clear();
+    let mut click_up = desktop_raw_input(1280.0, 800.0);
+    click_up.events.push(egui::Event::PointerMoved(click_pos));
+    click_up.events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut up_out, up_res) = host.render_chrome_frame(&mut shell, click_up);
+    up_out.textures_delta.clear();
+    assert!(
+        down_res.actions.is_empty() && up_res.actions.is_empty(),
+        "disabled Ad & Tracker Blocker checkbox must not emit UpdateSettings"
+    );
+
+    // When adblock is available, helper text disappears and clicking toggles adblock_enabled.
+    shell.set_adblock_available(true);
+    assert!(shell.adblock_available());
+    let (mut available_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    available_out.textures_delta.clear();
+    let mut available_texts = Vec::new();
+    collect_text_shapes(&available_out.shapes, &mut available_texts);
+    assert!(
+        !available_texts
+            .iter()
+            .any(|t| t.galley.text().contains("unavailable in this build")),
+        "unavailable helper text must not appear when adblock_available is true"
+    );
+
+    let initial_adblock = shell.settings().adblock_enabled;
+    let enabled_shape = available_texts
+        .iter()
+        .find(|t| t.galley.text() == "Ad & Tracker Blocker")
+        .expect("Ad & Tracker Blocker text shape must exist");
+    let enabled_pos = egui::pos2(enabled_shape.pos.x + 8.0, enabled_shape.pos.y + 6.0);
+    let mut enable_down = desktop_raw_input(1280.0, 800.0);
+    enable_down
+        .events
+        .push(egui::Event::PointerMoved(enabled_pos));
+    enable_down.events.push(egui::Event::PointerButton {
+        pos: enabled_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut enable_down_out, _) = host.render_chrome_frame(&mut shell, enable_down);
+    enable_down_out.textures_delta.clear();
+    let mut enable_up = desktop_raw_input(1280.0, 800.0);
+    enable_up
+        .events
+        .push(egui::Event::PointerMoved(enabled_pos));
+    enable_up.events.push(egui::Event::PointerButton {
+        pos: enabled_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut enable_up_out, enable_up_res) = host.render_chrome_frame(&mut shell, enable_up);
+    enable_up_out.textures_delta.clear();
+    assert_eq!(
+        shell.settings().adblock_enabled,
+        !initial_adblock,
+        "enabled Ad & Tracker Blocker checkbox must toggle settings.adblock_enabled"
+    );
+    assert!(
+        enable_up_res
+            .actions
+            .iter()
+            .any(|a| matches!(a, ChromeRenderAction::UpdateSettings(_))),
+        "toggling enabled Ad & Tracker Blocker checkbox must emit ChromeRenderAction::UpdateSettings"
+    );
+}

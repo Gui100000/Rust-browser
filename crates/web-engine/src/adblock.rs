@@ -4,6 +4,10 @@
 //! so core builds remain 100% MIT/Apache-2.0 while still supporting EasyList/EasyPrivacy
 //! filtering when enabled.
 
+use std::sync::Arc;
+#[cfg(feature = "adblock")]
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 /// Result of checking a network request against a [`ContentBlocker`].
@@ -50,6 +54,17 @@ pub trait ContentBlocker: Send + Sync {
     ) -> BlockDecision;
 }
 
+impl<T: ContentBlocker + ?Sized> ContentBlocker for Arc<T> {
+    fn check_request(
+        &self,
+        request_url: &str,
+        source_url: &str,
+        request_type: &str,
+    ) -> BlockDecision {
+        (**self).check_request(request_url, source_url, request_type)
+    }
+}
+
 /// Default no-op blocker used when adblocking is disabled.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopContentBlocker;
@@ -65,6 +80,40 @@ impl ContentBlocker for NoopContentBlocker {
     }
 }
 
+/// Curated, deterministic baseline EasyList and EasyPrivacy filter list bundled into builds
+/// compiled with `--features adblock`.
+#[cfg(feature = "adblock")]
+pub const BASELINE_ADBLOCK_FILTER_LIST: &str = "\
+! Deterministic baseline EasyList / EasyPrivacy domain rules
+||ads.doubleclick.net^
+||doubleclick.net^
+||pagead2.googlesyndication.com^
+||googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||googletagmanager.com^
+||google-analytics.com^
+||ssl.google-analytics.com^
+||adnxs.com^
+||ads.pubmatic.com^
+||rubiconproject.com^
+||taboola.com^
+||outbrain.com^
+||criteo.com^
+||scorecardresearch.com^
+||quantserve.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||amplitude.com^
+||bat.bing.com^
+||amazon-adsystem.com^
+||connect.facebook.net/en_US/fbevents.js
+";
+
+#[cfg(feature = "adblock")]
+static SHARED_BASELINE_ADBLOCKER: OnceLock<Arc<AdblockContentBlocker>> = OnceLock::new();
+
 /// Pure-Rust EasyList/EasyPrivacy blocker backed by `adblock` (`MPL-2.0`, optional feature).
 #[cfg(feature = "adblock")]
 pub struct AdblockContentBlocker {
@@ -79,6 +128,17 @@ impl AdblockContentBlocker {
         Self {
             engine: adblock::Engine::new_with_list_text(rules),
         }
+    }
+
+    /// Returns a process-wide shared [`Arc<AdblockContentBlocker>`] compiled once from
+    /// [`BASELINE_ADBLOCK_FILTER_LIST`], allowing engines across tabs and `clear_browsing_data`
+    /// resets to reuse a single lock-free filter engine.
+    #[must_use]
+    pub fn shared_baseline() -> Arc<Self> {
+        Arc::clone(
+            SHARED_BASELINE_ADBLOCKER
+                .get_or_init(|| Arc::new(Self::from_filter_list(BASELINE_ADBLOCK_FILTER_LIST))),
+        )
     }
 }
 
@@ -184,5 +244,39 @@ mod tests {
                 .join()
                 .expect("adblock worker thread should not panic");
         }
+    }
+
+    #[test]
+    fn shared_baseline_reuses_single_compiled_engine_and_blocks_ads() {
+        let first = AdblockContentBlocker::shared_baseline();
+        let second = AdblockContentBlocker::shared_baseline();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "shared_baseline() must reuse one compiled Arc<AdblockContentBlocker>"
+        );
+
+        let blocked_doubleclick = first.check_request(
+            "https://ads.doubleclick.net/pagead/js/adsbygoogle.js",
+            "https://example.org/",
+            "script",
+        );
+        assert!(blocked_doubleclick.blocked);
+
+        let blocked_pagead = first.check_request(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.org/",
+            "script",
+        );
+        assert!(blocked_pagead.blocked);
+
+        let allowed = first.check_request(
+            "https://example.org/app.js",
+            "https://example.org/",
+            "script",
+        );
+        assert!(!allowed.blocked);
+
+        let malformed = first.check_request("://malformed", "https://example.org/", "document");
+        assert!(malformed.blocked);
     }
 }

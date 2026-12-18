@@ -324,25 +324,22 @@ impl BrowserApp {
     }
 
     /// Closes a tab by ID, tears down its isolated runtime context in
-    /// [`agent_mcp::SharedStateOrchestrator`], synchronizes [`web_engine::PureRustWebEngine`] to
-    /// the newly active tab (or resets cleanly to `about:blank` when closing the last open tab),
-    /// and synchronizes the UI tab tree and URL bar.
-    pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
+    /// [`agent_mcp::SharedStateOrchestrator`], updates the UI tab strip immediately, resets
+    /// cleanly to `about:blank` when closing the last open tab, and returns
+    /// `Ok(Some((fallback_tab_id, url)))` only when the active tab changed to another tab that
+    /// still needs its web engine synchronized.
+    pub(crate) fn close_tab_deferring_network_sync(
+        &mut self,
+        id: TabId,
+    ) -> Result<Option<(TabId, String)>, CoreError> {
         let previous_active = self.tabs.active_tab().map(|tab| tab.id);
         self.tabs.close_tab(id)?;
         let _ = self.orchestrator.close_tab(id);
-        if let Some((active_id, url)) = self.tabs.active_tab().map(|tab| (tab.id, tab.url.clone()))
+        let pending_sync = if let Some((active_id, url)) =
+            self.tabs.active_tab().map(|tab| (tab.id, tab.url.clone()))
         {
             let _ = self.orchestrator.set_active_tab(active_id);
-            if let Ok(final_url) = self.sync_engine_to_url(&url)
-                && !final_url.is_empty()
-                && final_url != url
-            {
-                let _ = self.tabs.update_tab_url(active_id, &final_url);
-            }
-            if previous_active != Some(active_id) {
-                self.sync_viewport_accessibility_if_needed();
-            }
+            (previous_active != Some(active_id)).then_some((active_id, url))
         } else {
             if self.sync_engine_to_url("about:blank").is_err() {
                 self.orchestrator
@@ -350,10 +347,38 @@ impl BrowserApp {
                     .load_html("about:blank", BLANK_DOCUMENT_HTML);
             }
             self.sync_viewport_accessibility_if_needed();
-        }
+            None
+        };
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
+        Ok(pending_sync)
+    }
+
+    /// Synchronizes [`web_engine::PureRustWebEngine`] locally for a fallback tab selected after
+    /// closing the previously active tab, updating the tab URL on redirect and refreshing the
+    /// viewport accessibility tree and UI shell state.
+    pub(crate) fn sync_closed_tab_fallback_locally(&mut self, active_id: TabId, url: &str) {
+        if let Ok(final_url) = self.sync_engine_to_url(url)
+            && !final_url.is_empty()
+            && final_url != url
+        {
+            let _ = self.tabs.update_tab_url(active_id, &final_url);
+        }
+        self.sync_viewport_accessibility_if_needed();
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+        self.sync_active_tab_navigation_state();
+        self.sync_active_tab_context_panel();
+    }
+
+    /// Closes a tab by ID, tears down its isolated runtime context in
+    /// [`agent_mcp::SharedStateOrchestrator`], synchronizes [`web_engine::PureRustWebEngine`] to
+    /// the newly active tab (or resets cleanly to `about:blank` when closing the last open tab),
+    /// and synchronizes the UI tab tree and URL bar.
+    pub fn close_tab(&mut self, id: TabId) -> Result<(), CoreError> {
+        if let Some((active_id, url)) = self.close_tab_deferring_network_sync(id)? {
+            self.sync_closed_tab_fallback_locally(active_id, &url);
+        }
         Ok(())
     }
 

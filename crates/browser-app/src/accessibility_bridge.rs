@@ -11,6 +11,25 @@ use web_engine::{AriaLive, AriaRole, DomMutation, NodeId, SemanticGraph, WebEngi
 
 use crate::BrowserApp;
 
+/// Outcome of classifying and applying the local portion of a viewport node activation or
+/// accessibility action without executing blocking network I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewportActivationOutcome {
+    /// Target node was missing, disabled, hidden, or ineligible for the requested action.
+    NoOp,
+    /// Local DOM mutation, focus change, or scroll completed synchronously.
+    LocalUpdate,
+    /// Activated a link node targeting an `http://`, `https://`, or `about:` URL whose navigation
+    /// should be dispatched by the caller.
+    PendingLinkNavigation { url: String },
+}
+
+fn is_supported_viewport_link_href(trimmed: &str) -> bool {
+    (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+        || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("about:"))
+}
+
 impl BrowserApp {
     /// Projects `graph` into a [`ViewportAccessibilitySubtree`] with scrolled viewport-relative
     /// and window-coordinate bounds translated for the active [`ResponsiveLayout`] and mounts it
@@ -41,24 +60,19 @@ impl BrowserApp {
         self.mount_semantic_graph_accessibility(&graph);
     }
 
-    /// Executes an assistive-technology activation (`Click` / `ActivateViewportNode`) on the
-    /// engine-local `node_id` inside [`web_engine::PureRustWebEngine`], then refreshes the
-    /// projected [`ViewportAccessibilitySubtree`].
-    ///
-    /// - Links with an `http://`, `https://`, or `about:` `href` navigate the active tab.
-    /// - Checkboxes/radios toggle `aria-checked`.
-    /// - Expandable controls toggle `aria-expanded`; tabs toggle `aria-selected`.
-    /// - Other interactive buttons toggle `aria-pressed` (or record `data-activated="true"`).
-    ///
-    /// Returns `true` when the node existed and was enabled/visible, or `false` otherwise.
-    pub fn execute_viewport_node_activation(&mut self, node_id: u64) -> bool {
+    /// Classifies a viewport node activation on `node_id` into a no-op, a synchronous local DOM
+    /// mutation, or a deferred link navigation URL without performing blocking network I/O.
+    pub(crate) fn activate_viewport_node_deferring_navigation(
+        &mut self,
+        node_id: u64,
+    ) -> ViewportActivationOutcome {
         let graph = self.orchestrator.engine().extract_semantic_graph();
         let Some(node) = graph.nodes.get(&NodeId(node_id)) else {
-            return false;
+            return ViewportActivationOutcome::NoOp;
         };
         let states = node.aria_states();
         if states.disabled || states.hidden {
-            return false;
+            return ViewportActivationOutcome::NoOp;
         }
         let role = node.role.clone();
         let href = node.attributes.get("href").cloned();
@@ -72,13 +86,10 @@ impl BrowserApp {
             && let Some(raw_href) = href
         {
             let trimmed = raw_href.trim();
-            if trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("about:")
-            {
-                let _ = self.navigate_active_tab(trimmed);
-                self.sync_viewport_accessibility();
-                return true;
+            if is_supported_viewport_link_href(trimmed) {
+                return ViewportActivationOutcome::PendingLinkNavigation {
+                    url: trimmed.to_owned(),
+                };
             }
         }
 
@@ -142,17 +153,16 @@ impl BrowserApp {
             .engine_mut()
             .apply_mutations(vec![mutation]);
         self.sync_viewport_accessibility();
-        true
+        ViewportActivationOutcome::LocalUpdate
     }
 
-    /// Executes an assistive-technology [`AccessibilityActionKind`] on the engine-local `node_id`
-    /// inside [`web_engine::PureRustWebEngine`], then refreshes the projected
-    /// [`ViewportAccessibilitySubtree`].
-    pub fn execute_viewport_accessibility_action(
+    /// Classifies and executes the local portion of an assistive-technology
+    /// [`AccessibilityActionKind`] on `node_id`, deferring link navigation URLs to the caller.
+    pub(crate) fn perform_viewport_accessibility_action_deferring_navigation(
         &mut self,
         node_id: u64,
         action: AccessibilityActionKind,
-    ) -> bool {
+    ) -> ViewportActivationOutcome {
         match action {
             AccessibilityActionKind::Focus => {
                 let can_focus = self
@@ -161,12 +171,14 @@ impl BrowserApp {
                     .and_then(|sub| sub.nodes.get(&node_id))
                     .is_some_and(ViewportAccessibilityNode::can_receive_focus);
                 if !can_focus {
-                    return false;
+                    return ViewportActivationOutcome::NoOp;
                 }
                 self.ui.set_focus(ChromeFocusTarget::ViewportNode(node_id));
-                true
+                ViewportActivationOutcome::LocalUpdate
             }
-            AccessibilityActionKind::Click => self.execute_viewport_node_activation(node_id),
+            AccessibilityActionKind::Click => {
+                self.activate_viewport_node_deferring_navigation(node_id)
+            }
             AccessibilityActionKind::SetValue { value } => {
                 let exists_and_enabled = {
                     let graph = self.orchestrator.engine().extract_semantic_graph();
@@ -176,7 +188,7 @@ impl BrowserApp {
                     })
                 };
                 if !exists_and_enabled {
-                    return false;
+                    return ViewportActivationOutcome::NoOp;
                 }
                 let _diff = self.orchestrator.engine_mut().apply_mutations(vec![
                     DomMutation::SetAttribute {
@@ -186,13 +198,13 @@ impl BrowserApp {
                     },
                 ]);
                 self.sync_viewport_accessibility();
-                true
+                ViewportActivationOutcome::LocalUpdate
             }
             AccessibilityActionKind::ScrollIntoView => {
                 let target_bounds = {
                     let graph = self.orchestrator.engine().extract_semantic_graph();
                     let Some(node) = graph.nodes.get(&NodeId(node_id)) else {
-                        return false;
+                        return ViewportActivationOutcome::NoOp;
                     };
                     node.bounds
                 };
@@ -212,6 +224,47 @@ impl BrowserApp {
                         let _ = self.orchestrator.engine_mut().scroll_by(delta_x, delta_y);
                     }
                 }
+                self.sync_viewport_accessibility();
+                ViewportActivationOutcome::LocalUpdate
+            }
+        }
+    }
+
+    /// Executes an assistive-technology activation (`Click` / `ActivateViewportNode`) on the
+    /// engine-local `node_id` inside [`web_engine::PureRustWebEngine`], then refreshes the
+    /// projected [`ViewportAccessibilitySubtree`].
+    ///
+    /// - Links with an `http://`, `https://`, or `about:` `href` navigate the active tab.
+    /// - Checkboxes/radios toggle `aria-checked`.
+    /// - Expandable controls toggle `aria-expanded`; tabs toggle `aria-selected`.
+    /// - Other interactive buttons toggle `aria-pressed` (or record `data-activated="true"`).
+    ///
+    /// Returns `true` when the node existed and was enabled/visible, or `false` otherwise.
+    pub fn execute_viewport_node_activation(&mut self, node_id: u64) -> bool {
+        match self.activate_viewport_node_deferring_navigation(node_id) {
+            ViewportActivationOutcome::NoOp => false,
+            ViewportActivationOutcome::LocalUpdate => true,
+            ViewportActivationOutcome::PendingLinkNavigation { url } => {
+                let _ = self.navigate_active_tab(&url);
+                self.sync_viewport_accessibility();
+                true
+            }
+        }
+    }
+
+    /// Executes an assistive-technology [`AccessibilityActionKind`] on the engine-local `node_id`
+    /// inside [`web_engine::PureRustWebEngine`], then refreshes the projected
+    /// [`ViewportAccessibilitySubtree`].
+    pub fn execute_viewport_accessibility_action(
+        &mut self,
+        node_id: u64,
+        action: AccessibilityActionKind,
+    ) -> bool {
+        match self.perform_viewport_accessibility_action_deferring_navigation(node_id, action) {
+            ViewportActivationOutcome::NoOp => false,
+            ViewportActivationOutcome::LocalUpdate => true,
+            ViewportActivationOutcome::PendingLinkNavigation { url } => {
+                let _ = self.navigate_active_tab(&url);
                 self.sync_viewport_accessibility();
                 true
             }

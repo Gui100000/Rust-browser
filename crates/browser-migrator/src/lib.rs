@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bookmark_budget;
 /// Feature-gated desktop local browser profile discovery, validation, and scraping.
 #[cfg(feature = "desktop-profiles")]
 pub mod desktop;

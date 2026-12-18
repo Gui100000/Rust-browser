@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use browser_core::config::validate_safe_url;
 use browser_core::redact_url_query_secrets;
 
+use crate::bookmark_budget::ExtractedBookmarkBudget;
 use crate::portable::{MigrationError, PortableBookmark, PortableMigrationBundle};
 use crate::sqlite_reader::{MAX_SQLITE_DB_BYTES, SqliteReader};
 
@@ -16,7 +17,6 @@ use super::path_policy::{
 };
 
 const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
-const MAX_EXTRACTED_BOOKMARKS: usize = 100_000;
 
 const ALL_DESKTOP_BROWSERS: [DesktopBrowserKind; 7] = [
     DesktopBrowserKind::Chrome,
@@ -185,14 +185,23 @@ impl LocalDesktopProfileScraper {
         }
     }
 
-    fn parse_chromium_bookmarks_json(raw: &[u8]) -> Result<Vec<PortableBookmark>, MigrationError> {
+    pub(super) fn parse_chromium_bookmarks_json(
+        raw: &[u8],
+    ) -> Result<Vec<PortableBookmark>, MigrationError> {
         let value: serde_json::Value = serde_json::from_slice(raw).map_err(|err| {
             MigrationError::Validation(format!("failed to parse Chromium Bookmarks JSON: {err}"))
         })?;
         let mut bookmarks = Vec::new();
+        let mut budget = ExtractedBookmarkBudget::new();
         if let Some(roots) = value.get("roots").and_then(serde_json::Value::as_object) {
             for (root_name, node) in roots {
-                collect_chromium_bookmark_nodes(node, Some(root_name), 0, &mut bookmarks)?;
+                collect_chromium_bookmark_nodes(
+                    node,
+                    Some(root_name),
+                    0,
+                    &mut budget,
+                    &mut bookmarks,
+                )?;
             }
         }
         Ok(bookmarks)
@@ -203,6 +212,7 @@ fn collect_chromium_bookmark_nodes(
     node: &serde_json::Value,
     folder: Option<&str>,
     depth: usize,
+    budget: &mut ExtractedBookmarkBudget,
     out: &mut Vec<PortableBookmark>,
 ) -> Result<(), MigrationError> {
     if depth > MAX_BOOKMARK_TREE_DEPTH {
@@ -222,21 +232,23 @@ fn collect_chromium_bookmark_nodes(
     match node_type {
         Some("url") => {
             if let Some(url) = obj.get("url").and_then(serde_json::Value::as_str) {
-                if out.len() >= MAX_EXTRACTED_BOOKMARKS {
-                    return Err(MigrationError::Validation(format!(
-                        "Chromium Bookmarks exceeds maximum supported count of {MAX_EXTRACTED_BOOKMARKS}"
-                    )));
-                }
                 validate_safe_url(url).map_err(|err| {
                     MigrationError::Validation(format!("disallowed Chromium bookmark URL: {err}"))
                 })?;
                 let safe_url = redact_url_query_secrets(url);
+                let title_str = if name.is_empty() {
+                    safe_url.as_str()
+                } else {
+                    name
+                };
+                budget.reserve(
+                    "Chromium Bookmarks",
+                    title_str.len(),
+                    safe_url.len(),
+                    folder.map_or(0, str::len),
+                )?;
                 out.push(PortableBookmark {
-                    title: if name.is_empty() {
-                        safe_url.clone()
-                    } else {
-                        name.to_owned()
-                    },
+                    title: title_str.to_owned(),
                     url: safe_url,
                     folder: folder.map(str::to_owned),
                 });
@@ -244,9 +256,12 @@ fn collect_chromium_bookmark_nodes(
         }
         Some("folder") | None => {
             let next_folder = if name.is_empty() { folder } else { Some(name) };
+            if let Some(folder_name) = next_folder {
+                budget.check_folder_len("Chromium Bookmarks", folder_name.len())?;
+            }
             if let Some(children) = obj.get("children").and_then(serde_json::Value::as_array) {
                 for child in children {
-                    collect_chromium_bookmark_nodes(child, next_folder, depth + 1, out)?;
+                    collect_chromium_bookmark_nodes(child, next_folder, depth + 1, budget, out)?;
                 }
             }
         }
@@ -334,8 +349,11 @@ impl DesktopProfileScraper for LocalDesktopProfileScraper {
                     wal_buf.as_ref().map(SensitiveProfileBuffer::as_bytes),
                 )?;
                 bundle.history = reader.extract_gecko_history()?;
-                if let Ok(bookmarks) = reader.extract_gecko_bookmarks() {
-                    bundle.bookmarks = bookmarks;
+                match reader.extract_gecko_bookmarks() {
+                    Ok(bookmarks) => bundle.bookmarks = bookmarks,
+                    Err(MigrationError::Validation(msg))
+                        if msg.contains("table 'moz_bookmarks' not found") => {}
+                    Err(err) => return Err(err),
                 }
             }
             DesktopBrowserKind::Safari => {

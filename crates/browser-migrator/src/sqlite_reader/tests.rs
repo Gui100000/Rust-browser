@@ -394,3 +394,228 @@ fn sqlite_reader_wal_supports_big_endian_checksums_and_rejects_corrupt_headers()
         Err(MigrationError::Validation(_))
     ));
 }
+
+fn build_gecko_bookmarks_db(
+    page_size: usize,
+    places_rows: &[(i64, Vec<SqliteValue>)],
+    bookmark_rows: &[(i64, Vec<SqliteValue>)],
+) -> Vec<u8> {
+    let schema = vec![
+        (
+            1,
+            vec![
+                SqliteValue::Text("table".to_owned()),
+                SqliteValue::Text("moz_places".to_owned()),
+                SqliteValue::Text("moz_places".to_owned()),
+                SqliteValue::Int(2),
+                SqliteValue::Text(
+                    "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url LONGVARCHAR, title LONGVARCHAR)"
+                        .to_owned(),
+                ),
+            ],
+        ),
+        (
+            2,
+            vec![
+                SqliteValue::Text("table".to_owned()),
+                SqliteValue::Text("moz_bookmarks".to_owned()),
+                SqliteValue::Text("moz_bookmarks".to_owned()),
+                SqliteValue::Int(3),
+                SqliteValue::Text(
+                    "CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title LONGVARCHAR)"
+                        .to_owned(),
+                ),
+            ],
+        ),
+    ];
+    let places_page = build_leaf_table_page(page_size, false, places_rows);
+    let bookmarks_page = build_leaf_table_page(page_size, false, bookmark_rows);
+    build_test_db(page_size, &schema, &[places_page, bookmarks_page])
+}
+
+#[test]
+fn gecko_bookmarks_reject_oom_amplification_and_oversized_fields() {
+    use crate::bookmark_budget::{MAX_FOLDER_NAME_BYTES, MAX_TITLE_BYTES};
+
+    // 1. Oversized folder name is rejected without leaking raw folder text.
+    let big_folder = "G".repeat(MAX_FOLDER_NAME_BYTES + 32);
+    let db_big_folder = build_gecko_bookmarks_db(
+        16_384,
+        &[(
+            1,
+            vec![
+                SqliteValue::Int(1),
+                SqliteValue::Text("https://example.org/".to_owned()),
+                SqliteValue::Text("Ok".to_owned()),
+            ],
+        )],
+        &[
+            (
+                10,
+                vec![
+                    SqliteValue::Int(10),
+                    SqliteValue::Int(2),
+                    SqliteValue::Null,
+                    SqliteValue::Int(1),
+                    SqliteValue::Int(0),
+                    SqliteValue::Text(big_folder),
+                ],
+            ),
+            (
+                11,
+                vec![
+                    SqliteValue::Int(11),
+                    SqliteValue::Int(1),
+                    SqliteValue::Int(1),
+                    SqliteValue::Int(10),
+                    SqliteValue::Int(0),
+                    SqliteValue::Text("Bm".to_owned()),
+                ],
+            ),
+        ],
+    );
+    let err = SqliteReader::open_bytes(&db_big_folder)
+        .expect("open db")
+        .extract_gecko_bookmarks()
+        .expect_err("oversized Gecko folder must be rejected");
+    assert!(matches!(err, MigrationError::Validation(_)));
+    assert!(!err.to_string().contains("GGGGGGGG"));
+
+    // 2. Oversized title is rejected without leaking raw title text.
+    let big_title = "T".repeat(MAX_TITLE_BYTES + 32);
+    let db_big_title = build_gecko_bookmarks_db(
+        16_384,
+        &[(
+            1,
+            vec![
+                SqliteValue::Int(1),
+                SqliteValue::Text("https://example.org/".to_owned()),
+                SqliteValue::Text(big_title),
+            ],
+        )],
+        &[(
+            11,
+            vec![
+                SqliteValue::Int(11),
+                SqliteValue::Int(1),
+                SqliteValue::Int(1),
+                SqliteValue::Int(1),
+                SqliteValue::Int(0),
+                SqliteValue::Null,
+            ],
+        )],
+    );
+    let title_err = SqliteReader::open_bytes(&db_big_title)
+        .expect("open db")
+        .extract_gecko_bookmarks()
+        .expect_err("oversized Gecko title must be rejected");
+    assert!(matches!(title_err, MigrationError::Validation(_)));
+    assert!(!title_err.to_string().contains("TTTTTTTT"));
+
+    // 3. Join OOM amplification: ~1,000 bookmark rows referencing one large place + folder
+    // exceeds MAX_EXTRACTED_BOOKMARK_BYTES (10 MiB) and fails fast with PayloadTooLarge.
+    let shared_url = format!("https://example.org/{}", "u".repeat(3_500));
+    let shared_title = "t".repeat(MAX_TITLE_BYTES);
+    let shared_folder = "f".repeat(MAX_FOLDER_NAME_BYTES);
+
+    let mut bm_rows = Vec::with_capacity(1_050);
+    bm_rows.push((
+        10,
+        vec![
+            SqliteValue::Int(10),
+            SqliteValue::Int(2),
+            SqliteValue::Null,
+            SqliteValue::Int(1),
+            SqliteValue::Int(0),
+            SqliteValue::Text(shared_folder),
+        ],
+    ));
+    for i in 0..1_020_i64 {
+        let id = 100 + i;
+        bm_rows.push((
+            id,
+            vec![
+                SqliteValue::Int(id),
+                SqliteValue::Int(1),
+                SqliteValue::Int(1),
+                SqliteValue::Int(10),
+                SqliteValue::Int(i),
+                SqliteValue::Null,
+            ],
+        ));
+    }
+
+    let amp_db = build_gecko_bookmarks_db(
+        65_536,
+        &[(
+            1,
+            vec![
+                SqliteValue::Int(1),
+                SqliteValue::Text(shared_url),
+                SqliteValue::Text(shared_title),
+            ],
+        )],
+        &bm_rows,
+    );
+    let amp_err = SqliteReader::open_bytes(&amp_db)
+        .expect("open amplified db")
+        .extract_gecko_bookmarks()
+        .expect_err("amplified Gecko bookmarks must fail fast");
+    assert!(matches!(amp_err, MigrationError::PayloadTooLarge { .. }));
+}
+
+#[test]
+fn gecko_bookmarks_redact_shared_place_id_and_ignore_unreferenced_places() {
+    let places_rows = vec![
+        (
+            1,
+            vec![
+                SqliteValue::Int(1),
+                SqliteValue::Text(
+                    "https://example.org/cb?access_token=gho_shared123&page=1#id_token=jwt_shared456"
+                        .to_owned(),
+                ),
+                SqliteValue::Text("Shared Place".to_owned()),
+            ],
+        ),
+        // Unreferenced moz_places row with a disallowed scheme must not break bookmark extraction.
+        (
+            2,
+            vec![
+                SqliteValue::Int(2),
+                SqliteValue::Text("javascript:alert(1)".to_owned()),
+                SqliteValue::Text("Unreferenced".to_owned()),
+            ],
+        ),
+    ];
+    let mut bm_rows = Vec::new();
+    for i in 0..50_i64 {
+        let id = 10 + i;
+        bm_rows.push((
+            id,
+            vec![
+                SqliteValue::Int(id),
+                SqliteValue::Int(1),
+                SqliteValue::Int(1),
+                SqliteValue::Int(1),
+                SqliteValue::Int(i),
+                SqliteValue::Text(format!("Bookmark {i}")),
+            ],
+        ));
+    }
+
+    let db = build_gecko_bookmarks_db(16_384, &places_rows, &bm_rows);
+    let bookmarks = SqliteReader::open_bytes(&db)
+        .expect("open db")
+        .extract_gecko_bookmarks()
+        .expect("extract gecko bookmarks");
+
+    assert_eq!(bookmarks.len(), 50);
+    for bm in &bookmarks {
+        assert!(!bm.url.contains("gho_shared123"));
+        assert!(!bm.url.contains("jwt_shared456"));
+        assert!(bm.url.contains("access_token=[REDACTED]"));
+        assert!(bm.url.contains("id_token=[REDACTED]"));
+        assert!(bm.url.contains("page=1"));
+    }
+}

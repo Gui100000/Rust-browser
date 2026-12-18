@@ -668,3 +668,51 @@ fn local_desktop_profile_scraper_discovers_real_profiles_enforces_auth_and_extra
 
     let _ = std::fs::remove_dir_all(&temp_home);
 }
+
+#[test]
+fn chromium_bookmarks_json_rejects_oversized_folder_title_and_oom_amplification() {
+    use crate::bookmark_budget::{
+        MAX_EXTRACTED_BOOKMARK_BYTES, MAX_FOLDER_NAME_BYTES, MAX_TITLE_BYTES,
+    };
+
+    // 1. Oversized folder name is rejected before cloning into children and does not leak raw name.
+    let big_folder = "X".repeat(MAX_FOLDER_NAME_BYTES + 32);
+    let oversized_folder_json = format!(
+        r#"{{"roots":{{"bookmark_bar":{{"type":"folder","name":"{big_folder}","children":[{{"type":"url","name":"Ok","url":"https://example.org/"}}]}}}}}}"#
+    );
+    let err =
+        LocalDesktopProfileScraper::parse_chromium_bookmarks_json(oversized_folder_json.as_bytes())
+            .expect_err("oversized Chromium folder name must be rejected");
+    assert!(matches!(err, MigrationError::Validation(_)));
+    assert!(!err.to_string().contains("XXXXXXXX"));
+
+    // 2. Oversized title is rejected without leaking raw title.
+    let big_title = "Y".repeat(MAX_TITLE_BYTES + 32);
+    let oversized_title_json = format!(
+        r#"{{"roots":{{"bookmark_bar":{{"type":"folder","name":"Bar","children":[{{"type":"url","name":"{big_title}","url":"https://example.org/"}}]}}}}}}"#
+    );
+    let title_err =
+        LocalDesktopProfileScraper::parse_chromium_bookmarks_json(oversized_title_json.as_bytes())
+            .expect_err("oversized Chromium title must be rejected");
+    assert!(matches!(title_err, MigrationError::Validation(_)));
+    assert!(!title_err.to_string().contains("YYYYYYYY"));
+
+    // 3. OOM amplification: many small URL entries sharing one MAX_FOLDER_NAME_BYTES folder
+    // exceeds MAX_EXTRACTED_BOOKMARK_BYTES and fails fast with PayloadTooLarge.
+    let amp_folder = "F".repeat(MAX_FOLDER_NAME_BYTES);
+    let count = (MAX_EXTRACTED_BOOKMARK_BYTES / MAX_FOLDER_NAME_BYTES) + 50;
+    let mut json = format!(
+        r#"{{"roots":{{"bookmark_bar":{{"type":"folder","name":"{amp_folder}","children":["#
+    );
+    for i in 0..count {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(r#"{"type":"url","name":"a","url":"https://e.co/"}"#);
+    }
+    json.push_str("]}}}");
+
+    let amp_err = LocalDesktopProfileScraper::parse_chromium_bookmarks_json(json.as_bytes())
+        .expect_err("amplified Chromium Bookmarks JSON must fail fast");
+    assert!(matches!(amp_err, MigrationError::PayloadTooLarge { .. }));
+}

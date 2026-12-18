@@ -33,6 +33,7 @@ use crate::wasm::WasmiRuntime;
 use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 
 use super::policy::{ValidatedTarget, escape_html};
+use super::robots_cache::{RobotsTxtCache, shared_robots_txt_cache};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
     SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
@@ -127,6 +128,7 @@ pub struct PureRustWebEngine {
     adblock_enabled: bool,
     navigation_policy: EngineNavigationPolicy,
     http_fetcher: Option<Box<dyn HttpFetcher>>,
+    robots_txt_cache: RobotsTxtCache,
     last_page_metadata: Option<FetchedPageMetadata>,
     viewport_recorder: ViewportRecorder,
     active_granular_video: Option<GranularVideoRequest>,
@@ -192,6 +194,7 @@ impl PureRustWebEngine {
             adblock_enabled: true,
             navigation_policy: EngineNavigationPolicy::default(),
             http_fetcher: None,
+            robots_txt_cache: RobotsTxtCache::new(),
             last_page_metadata: None,
             viewport_recorder: ViewportRecorder::new(),
             active_granular_video: None,
@@ -273,12 +276,29 @@ impl PureRustWebEngine {
     /// state.
     ///
     /// Checks `cancellation` before fetching the document, before fetching `robots.txt`, and after
-    /// `robots.txt` completes.
+    /// `robots.txt` completes. Origin `robots.txt` lookups are cached with a bounded per-origin
+    /// TTL (positive and shorter negative TTLs); cancelled lookups are never cached.
     pub fn fetch_remote_document_cancellable(
         fetcher: &dyn HttpFetcher,
         navigation_policy: &EngineNavigationPolicy,
         url: &str,
         cancellation: &FetchCancellation,
+    ) -> Result<(String, FetchedPageMetadata), EngineError> {
+        Self::fetch_remote_document_cancellable_inner(
+            fetcher,
+            navigation_policy,
+            url,
+            cancellation,
+            None,
+        )
+    }
+
+    fn fetch_remote_document_cancellable_inner(
+        fetcher: &dyn HttpFetcher,
+        navigation_policy: &EngineNavigationPolicy,
+        url: &str,
+        cancellation: &FetchCancellation,
+        mut local_cache: Option<&mut RobotsTxtCache>,
     ) -> Result<(String, FetchedPageMetadata), EngineError> {
         let validated_url = validate_network_target(navigation_policy, url)?;
         if cancellation.is_cancelled() {
@@ -301,19 +321,54 @@ impl PureRustWebEngine {
             return Err(cancelled_navigation_error(&validated_final_url));
         }
 
-        // Best-effort fetch of origin `robots.txt` for publisher rights & crawler opt-out metadata.
+        // Best-effort cached fetch of origin `robots.txt` for publisher rights & crawler opt-out.
         let mut robots_txt = None;
         if let Some(robots_url) = origin_robots_txt_url(&response.metadata.final_url) {
-            match fetcher.get_cancellable(&robots_url, cancellation) {
-                Ok(robots_resp) => {
-                    if robots_resp.metadata.status_code == 200 {
-                        robots_txt = Some(robots_resp.decode_body_text());
+            let cached_entry = match local_cache.as_deref_mut() {
+                Some(cache) => cache.get(&robots_url),
+                None => {
+                    let mut guard = match shared_robots_txt_cache().lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.get(&robots_url)
+                }
+            };
+            if let Some(cached) = cached_entry {
+                robots_txt = cached;
+            } else {
+                match fetcher.get_cancellable(&robots_url, cancellation) {
+                    Ok(robots_resp) => {
+                        if cancellation.is_cancelled() {
+                            return Err(cancelled_navigation_error(&validated_final_url));
+                        }
+                        let cached_value = if robots_resp.metadata.status_code == 200 {
+                            let body = robots_resp.decode_body_text();
+                            robots_txt = Some(body.clone());
+                            Some(body)
+                        } else {
+                            None
+                        };
+                        match local_cache {
+                            Some(cache) => cache.insert(robots_url, cached_value),
+                            None => {
+                                let mut guard = match shared_robots_txt_cache().lock() {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                guard.insert(robots_url, cached_value);
+                            }
+                        }
+                    }
+                    Err(HttpFetchError::Cancelled { .. }) => {
+                        return Err(cancelled_navigation_error(&validated_final_url));
+                    }
+                    Err(_) => {
+                        if cancellation.is_cancelled() {
+                            return Err(cancelled_navigation_error(&validated_final_url));
+                        }
                     }
                 }
-                Err(HttpFetchError::Cancelled { .. }) => {
-                    return Err(cancelled_navigation_error(&validated_final_url));
-                }
-                Err(_) => {}
             }
         }
         if cancellation.is_cancelled() {
@@ -372,13 +427,28 @@ impl PureRustWebEngine {
                 reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
             });
         };
-        let (html, page_metadata) = Self::fetch_remote_document_cancellable(
+        let (html, page_metadata) = Self::fetch_remote_document_cancellable_inner(
             fetcher,
             &self.navigation_policy,
             &validated_url,
             &FetchCancellation::new(),
+            Some(&mut self.robots_txt_cache),
         )?;
         self.commit_fetched_page(&validated_url, &html, page_metadata)
+    }
+
+    /// Test-only helper configuring custom `robots.txt` cache TTLs and entry cap on this engine.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_robots_txt_cache_config(
+        mut self,
+        positive_ttl: std::time::Duration,
+        negative_ttl: std::time::Duration,
+        max_entries: usize,
+    ) -> Self {
+        self.robots_txt_cache =
+            RobotsTxtCache::with_config(positive_ttl, negative_ttl, max_entries);
+        self
     }
 
     /// Configures a custom [`ContentBlocker`] (e.g., `AdblockContentBlocker` when `adblock` feature is enabled).

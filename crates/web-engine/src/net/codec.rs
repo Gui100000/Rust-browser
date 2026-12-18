@@ -8,13 +8,57 @@ use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use super::url_util::ParsedHttpUrl;
 use super::{DEFAULT_ACCEPT_LANGUAGE, HttpFetchError, HttpFetchLimits, HttpMethod};
 
-/// Raw parsed HTTP/1.1 response head (status code, backwards-compatible map, and wire-ordered
-/// raw headers preserving duplicates such as multiple `Set-Cookie` headers).
+/// Raw parsed HTTP/1.1 response head (HTTP/1.1 flag, status code, backwards-compatible map, and
+/// wire-ordered raw headers preserving duplicates such as multiple `Set-Cookie` headers).
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedResponseHead {
+    pub(crate) is_http_1_1: bool,
     pub(crate) status_code: u16,
     pub(crate) headers: BTreeMap<String, String>,
     pub(crate) raw_headers: Vec<(String, String)>,
+}
+
+/// Outcome of reading an HTTP/1.1 response while retaining ownership of the underlying stream for
+/// potential keep-alive pooling.
+pub(crate) struct ReadResponseOutcome<R> {
+    pub(crate) head: ParsedResponseHead,
+    pub(crate) body: Vec<u8>,
+    pub(crate) reader: R,
+    /// `true` only when the exchange used HTTP/1.1, used explicit framing (never EOF-delimited or
+    /// `101 Switching Protocols`), neither request nor response requested `Connection: close`, and
+    /// zero unread trailing bytes remained in the reader buffer.
+    pub(crate) reusable: bool,
+}
+
+/// Failure from [`read_http1_response_with_stream`] carrying whether any response bytes had
+/// already arrived from the peer before the error occurred.
+#[derive(Debug)]
+pub(crate) struct ReadResponseError {
+    pub(crate) error: HttpFetchError,
+    pub(crate) received_any_bytes: bool,
+}
+
+/// Returns `true` if any `Connection` header in `headers` contains the `close` token
+/// (case-insensitive, comma-delimited).
+pub(crate) fn request_headers_connection_close(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .any(|(_, v)| connection_value_has_close(v))
+}
+
+fn raw_headers_connection_close(raw_headers: &[(String, String)]) -> bool {
+    raw_headers
+        .iter()
+        .filter(|(k, _)| k == "connection")
+        .any(|(_, v)| connection_value_has_close(v))
+}
+
+fn connection_value_has_close(value: &str) -> bool {
+    value
+        .split(',')
+        .map(str::trim)
+        .any(|token| token.eq_ignore_ascii_case("close"))
 }
 
 /// Validates request headers and `User-Agent` for CRLF/NUL/forbidden characters before opening
@@ -150,7 +194,7 @@ pub(crate) fn write_http1_request<W: Write>(
         request_buf.push_str("Accept-Encoding: gzip, deflate\r\n");
     }
     if !has_connection {
-        request_buf.push_str("Connection: close\r\n");
+        request_buf.push_str("Connection: keep-alive\r\n");
     }
     request_buf.push_str("\r\n");
 
@@ -209,24 +253,52 @@ fn write_all_two_slices<W: Write>(
 pub(crate) const MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Reads and parses an HTTP/1.1 response head and bounded, optionally decompressed body.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_http1_response<R: Read>(
     reader: R,
     method: HttpMethod,
     redacted_url: &str,
     limits: &HttpFetchLimits,
 ) -> Result<(ParsedResponseHead, Vec<u8>), HttpFetchError> {
+    read_http1_response_with_stream(reader, method, redacted_url, limits, false)
+        .map(|outcome| (outcome.head, outcome.body))
+        .map_err(|err| err.error)
+}
+
+/// Reads and parses an HTTP/1.1 response head and bounded, optionally decompressed body while
+/// returning the underlying `reader` and strict keep-alive reuse eligibility.
+pub(crate) fn read_http1_response_with_stream<R: Read>(
+    reader: R,
+    method: HttpMethod,
+    redacted_url: &str,
+    limits: &HttpFetchLimits,
+    request_connection_close: bool,
+) -> Result<ReadResponseOutcome<R>, ReadResponseError> {
     let mut buf_reader = BufReader::new(reader);
+    let mut received_any_bytes = false;
     let mut interim_count = 0usize;
     let head = loop {
-        let parsed = read_response_head(&mut buf_reader, redacted_url, limits)?;
+        let parsed = read_response_head(
+            &mut buf_reader,
+            redacted_url,
+            limits,
+            &mut received_any_bytes,
+        )
+        .map_err(|error| ReadResponseError {
+            error,
+            received_any_bytes,
+        })?;
         if (100..200).contains(&parsed.status_code) && parsed.status_code != 101 {
             interim_count += 1;
             if interim_count > MAX_INTERIM_RESPONSES {
-                return Err(HttpFetchError::ProtocolError {
-                    redacted_url: redacted_url.to_owned(),
-                    reason: format!(
-                        "exceeded maximum interim 1xx responses ({MAX_INTERIM_RESPONSES})"
-                    ),
+                return Err(ReadResponseError {
+                    error: HttpFetchError::ProtocolError {
+                        redacted_url: redacted_url.to_owned(),
+                        reason: format!(
+                            "exceeded maximum interim 1xx responses ({MAX_INTERIM_RESPONSES})"
+                        ),
+                    },
+                    received_any_bytes,
                 });
             }
             continue;
@@ -242,7 +314,18 @@ pub(crate) fn read_http1_response<R: Read>(
         || head.status_code == 304;
 
     if no_body {
-        return Ok((head, Vec::new()));
+        let explicit_bodyless = head.status_code != 101;
+        let reusable = head.is_http_1_1
+            && explicit_bodyless
+            && !request_connection_close
+            && !raw_headers_connection_close(&head.raw_headers)
+            && buf_reader.buffer().is_empty();
+        return Ok(ReadResponseOutcome {
+            head,
+            body: Vec::new(),
+            reader: buf_reader.into_inner(),
+            reusable,
+        });
     }
 
     let is_chunked = head
@@ -250,19 +333,43 @@ pub(crate) fn read_http1_response<R: Read>(
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
-    let raw_body = if is_chunked {
-        read_chunked_body(&mut buf_reader, redacted_url, limits.max_body_bytes)?
+    let (raw_body, explicit_clean_framing) = if is_chunked {
+        read_chunked_body(&mut buf_reader, redacted_url, limits.max_body_bytes).map_err(
+            |error| ReadResponseError {
+                error,
+                received_any_bytes,
+            },
+        )?
     } else if let Some(cl_val) = head.headers.get("content-length") {
-        let declared_len = parse_content_length(cl_val, redacted_url)?;
+        let declared_len =
+            parse_content_length(cl_val, redacted_url).map_err(|error| ReadResponseError {
+                error,
+                received_any_bytes,
+            })?;
         if declared_len > limits.max_body_bytes {
-            return Err(HttpFetchError::ResponseTooLarge {
-                redacted_url: redacted_url.to_owned(),
-                limit_bytes: limits.max_body_bytes,
+            return Err(ReadResponseError {
+                error: HttpFetchError::ResponseTooLarge {
+                    redacted_url: redacted_url.to_owned(),
+                    limit_bytes: limits.max_body_bytes,
+                },
+                received_any_bytes,
             });
         }
-        read_exact_bounded(&mut buf_reader, declared_len, redacted_url)?
+        let bytes =
+            read_exact_bounded(&mut buf_reader, declared_len, redacted_url).map_err(|error| {
+                ReadResponseError {
+                    error,
+                    received_any_bytes,
+                }
+            })?;
+        (bytes, true)
     } else {
-        read_eof_bounded(&mut buf_reader, redacted_url, limits.max_body_bytes)?
+        let bytes = read_eof_bounded(&mut buf_reader, redacted_url, limits.max_body_bytes)
+            .map_err(|error| ReadResponseError {
+                error,
+                received_any_bytes,
+            })?;
+        (bytes, false)
     };
 
     let body = if raw_body.is_empty() {
@@ -274,7 +381,11 @@ pub(crate) fn read_http1_response<R: Read>(
                 enc,
                 redacted_url,
                 limits.max_body_bytes,
-            )? {
+            )
+            .map_err(|error| ReadResponseError {
+                error,
+                received_any_bytes,
+            })? {
                 Cow::Borrowed(_) => raw_body,
                 Cow::Owned(decoded) => decoded,
             },
@@ -282,13 +393,25 @@ pub(crate) fn read_http1_response<R: Read>(
         }
     };
 
-    Ok((head, body))
+    let reusable = head.is_http_1_1
+        && explicit_clean_framing
+        && !request_connection_close
+        && !raw_headers_connection_close(&head.raw_headers)
+        && buf_reader.buffer().is_empty();
+
+    Ok(ReadResponseOutcome {
+        head,
+        body,
+        reader: buf_reader.into_inner(),
+        reusable,
+    })
 }
 
 fn read_response_head<R: BufRead>(
     reader: &mut R,
     redacted_url: &str,
     limits: &HttpFetchLimits,
+    received_any_bytes: &mut bool,
 ) -> Result<ParsedResponseHead, HttpFetchError> {
     let mut total_bytes = 0usize;
     let status_line = read_bounded_line(
@@ -296,8 +419,9 @@ fn read_response_head<R: BufRead>(
         limits.max_header_bytes,
         &mut total_bytes,
         redacted_url,
+        Some(received_any_bytes),
     )?;
-    let status_code = parse_status_line(&status_line, redacted_url)?;
+    let (is_http_1_1, status_code) = parse_status_line(&status_line, redacted_url)?;
 
     let mut headers = BTreeMap::new();
     let mut raw_headers = Vec::new();
@@ -309,6 +433,7 @@ fn read_response_head<R: BufRead>(
             limits.max_header_bytes,
             &mut total_bytes,
             redacted_url,
+            Some(received_any_bytes),
         )?;
         if line.is_empty() {
             break;
@@ -357,6 +482,7 @@ fn read_response_head<R: BufRead>(
     }
 
     Ok(ParsedResponseHead {
+        is_http_1_1,
         status_code,
         headers,
         raw_headers,
@@ -368,6 +494,7 @@ fn read_bounded_line<R: BufRead>(
     max_total_bytes: usize,
     total_bytes: &mut usize,
     redacted_url: &str,
+    mut received_any_bytes: Option<&mut bool>,
 ) -> Result<String, HttpFetchError> {
     let mut line_bytes = Vec::new();
     loop {
@@ -380,6 +507,9 @@ fn read_bounded_line<R: BufRead>(
                 redacted_url: redacted_url.to_owned(),
                 reason: "unexpected EOF while reading HTTP response headers".to_owned(),
             });
+        }
+        if let Some(flag) = received_any_bytes.as_deref_mut() {
+            *flag = true;
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let chunk = &available[..=pos];
@@ -412,7 +542,7 @@ fn read_bounded_line<R: BufRead>(
     Ok(String::from_utf8_lossy(&line_bytes).into_owned())
 }
 
-fn parse_status_line(line: &str, redacted_url: &str) -> Result<u16, HttpFetchError> {
+fn parse_status_line(line: &str, redacted_url: &str) -> Result<(bool, u16), HttpFetchError> {
     let mut parts = line.split_whitespace();
     let Some(version) = parts.next() else {
         return Err(HttpFetchError::ProtocolError {
@@ -426,6 +556,7 @@ fn parse_status_line(line: &str, redacted_url: &str) -> Result<u16, HttpFetchErr
             reason: "unsupported HTTP response version".to_owned(),
         });
     }
+    let is_http_1_1 = version == "HTTP/1.1";
     let Some(code_str) = parts.next() else {
         return Err(HttpFetchError::ProtocolError {
             redacted_url: redacted_url.to_owned(),
@@ -444,7 +575,7 @@ fn parse_status_line(line: &str, redacted_url: &str) -> Result<u16, HttpFetchErr
             reason: "HTTP status code out of valid range".to_owned(),
         });
     }
-    Ok(status_code)
+    Ok((is_http_1_1, status_code))
 }
 
 fn parse_content_length(value: &str, redacted_url: &str) -> Result<usize, HttpFetchError> {
@@ -553,13 +684,14 @@ fn read_chunked_body<R: BufRead>(
     reader: &mut R,
     redacted_url: &str,
     max_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFetchError> {
+) -> Result<(Vec<u8>, bool), HttpFetchError> {
     const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
     const MAX_TRAILER_BYTES: usize = 64 * 1024;
 
     let mut body = Vec::new();
     let max_chunks = max_body_bytes.max(1024);
     let mut chunk_count = 0usize;
+    let mut clean_termination = true;
 
     loop {
         chunk_count += 1;
@@ -575,6 +707,7 @@ fn read_chunked_body<R: BufRead>(
             MAX_CHUNK_SIZE_LINE_BYTES,
             &mut line_bytes,
             redacted_url,
+            None,
         )?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size =
@@ -586,22 +719,30 @@ fn read_chunked_body<R: BufRead>(
         if chunk_size == 0 {
             // Consume optional trailer lines until empty line. If the server closes the socket
             // (or TLS without `close_notify`) immediately after `0\r\n`, the chunked payload is
-            // already complete so treat EOF here as clean termination.
+            // already complete so treat EOF here as termination, but mark the connection as not
+            // cleanly reusable for keep-alive pooling.
             let mut trailer_bytes = 0usize;
             loop {
-                match read_bounded_line(reader, MAX_TRAILER_BYTES, &mut trailer_bytes, redacted_url)
-                {
+                match read_bounded_line(
+                    reader,
+                    MAX_TRAILER_BYTES,
+                    &mut trailer_bytes,
+                    redacted_url,
+                    None,
+                ) {
                     Ok(trailer) if trailer.is_empty() => break,
                     Ok(_) => {}
                     Err(HttpFetchError::ProtocolError { ref reason, .. })
                         if reason.contains("unexpected EOF") =>
                     {
+                        clean_termination = false;
                         break;
                     }
                     Err(HttpFetchError::Io { ref reason, .. })
                         if reason.contains("unexpected end of file")
                             || reason.contains("UnexpectedEof") =>
                     {
+                        clean_termination = false;
                         break;
                     }
                     Err(err) => return Err(err),
@@ -635,7 +776,7 @@ fn read_chunked_body<R: BufRead>(
         }
     }
 
-    Ok(body)
+    Ok((body, clean_termination))
 }
 
 /// Maximum number of stacked `Content-Encoding` tokens accepted in a single HTTP response

@@ -25,7 +25,8 @@ fn gzip_compress(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Spawns a single-use or multi-request local HTTP/1.1 loopback server on an ephemeral port.
+/// Spawns a single-use or multi-request local HTTP/1.1 loopback server on an ephemeral port
+/// (closing each accepted TCP socket after one response per RFC 9112 §9.6).
 fn spawn_mock_server<F>(max_requests: usize, handler: F) -> (String, thread::JoinHandle<()>)
 where
     F: Fn(&str) -> Vec<u8> + Send + 'static,
@@ -43,7 +44,21 @@ where
             let mut req_buf = [0u8; 4096];
             let n = stream.read(&mut req_buf).unwrap_or(0);
             let req_text = String::from_utf8_lossy(&req_buf[..n]);
-            let response_bytes = handler(&req_text);
+            let mut response_bytes = handler(&req_text);
+            // Because this test harness closes the TCP socket after a single response, advertise
+            // `Connection: close` when the handler did not specify a `Connection` header so
+            // HTTP/1.1 keep-alive clients do not race with immediate socket teardown.
+            if let Some(header_end) = response_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_lower =
+                    String::from_utf8_lossy(&response_bytes[..header_end]).to_ascii_lowercase();
+                if !head_lower.contains("\r\nconnection:") {
+                    let mut patched = Vec::with_capacity(response_bytes.len() + 19);
+                    patched.extend_from_slice(&response_bytes[..header_end]);
+                    patched.extend_from_slice(b"\r\nConnection: close");
+                    patched.extend_from_slice(&response_bytes[header_end..]);
+                    response_bytes = patched;
+                }
+            }
             let _ = stream.write_all(&response_bytes);
             let _ = stream.flush();
         }
@@ -2635,4 +2650,676 @@ fn content_encoding_cumulative_byte_budget_rejects_multi_layer_expansion() {
         ),
         "expected ResponseTooLarge with cumulative limit 1024, got {err3:?}"
     );
+}
+
+#[test]
+fn robots_txt_cache_hits_on_consecutive_fetch_and_load_url_and_expires_after_ttl() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::HttpResponse;
+    use super::HttpResponseMetadata;
+
+    struct CountingRobotsFetcher {
+        robots_status: u16,
+        robots_body: String,
+        robots_hits: Arc<AtomicUsize>,
+        doc_hits: Arc<AtomicUsize>,
+    }
+
+    impl HttpFetcher for CountingRobotsFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            if request.url.ends_with("/robots.txt") {
+                self.robots_hits.fetch_add(1, Ordering::SeqCst);
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".to_owned(), "text/plain".to_owned());
+                return Ok(HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        request.url.clone(),
+                        self.robots_status,
+                        headers,
+                    ),
+                    body: self.robots_body.as_bytes().to_vec(),
+                });
+            }
+            self.doc_hits.fetch_add(1, Ordering::SeqCst);
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            );
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(request.url.clone(), 200, headers),
+                body: b"<html><head><title>Cached</title></head><body><p>ok</p></body></html>"
+                    .to_vec(),
+            })
+        }
+    }
+
+    // 1. Positive 200 caching + TTL expiration.
+    let robots_hits = Arc::new(AtomicUsize::new(0));
+    let doc_hits = Arc::new(AtomicUsize::new(0));
+    let fetcher = CountingRobotsFetcher {
+        robots_status: 200,
+        robots_body: "User-agent: *\nDisallow: /private\n".to_owned(),
+        robots_hits: Arc::clone(&robots_hits),
+        doc_hits: Arc::clone(&doc_hits),
+    };
+    let mut engine = PureRustWebEngine::new()
+        .with_http_fetcher(Box::new(fetcher))
+        .with_robots_txt_cache_config(Duration::from_millis(60), Duration::from_millis(20), 4);
+
+    let meta1 = engine
+        .fetch_and_load_url("https://robots-pos-test.example/a")
+        .expect("first fetch should succeed");
+    let meta2 = engine
+        .fetch_and_load_url("https://robots-pos-test.example/b")
+        .expect("second fetch should succeed");
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        robots_hits.load(Ordering::SeqCst),
+        1,
+        "second same-origin navigation must reuse cached robots.txt"
+    );
+    assert_eq!(meta1.robots_txt, meta2.robots_txt);
+    assert_eq!(
+        meta1.robots_txt.as_deref(),
+        Some("User-agent: *\nDisallow: /private\n")
+    );
+
+    thread::sleep(Duration::from_millis(75));
+    let meta3 = engine
+        .fetch_and_load_url("https://robots-pos-test.example/c")
+        .expect("third fetch after TTL expiry should succeed");
+    assert_eq!(
+        robots_hits.load(Ordering::SeqCst),
+        2,
+        "expired robots.txt cache entry must trigger a fresh fetch"
+    );
+    assert_eq!(meta3.robots_txt, meta1.robots_txt);
+
+    // 2. Negative 404 caching with shorter negative TTL.
+    let neg_robots_hits = Arc::new(AtomicUsize::new(0));
+    let neg_doc_hits = Arc::new(AtomicUsize::new(0));
+    let neg_fetcher = CountingRobotsFetcher {
+        robots_status: 404,
+        robots_body: "Not Found".to_owned(),
+        robots_hits: Arc::clone(&neg_robots_hits),
+        doc_hits: Arc::clone(&neg_doc_hits),
+    };
+    let mut neg_engine = PureRustWebEngine::new()
+        .with_http_fetcher(Box::new(neg_fetcher))
+        .with_robots_txt_cache_config(Duration::from_secs(60), Duration::from_millis(40), 4);
+
+    let n1 = neg_engine
+        .fetch_and_load_url("https://robots-neg-test.example/a")
+        .expect("first negative robots fetch should succeed");
+    let n2 = neg_engine
+        .fetch_and_load_url("https://robots-neg-test.example/b")
+        .expect("second negative robots fetch should hit negative cache");
+    assert_eq!(n1.robots_txt, None);
+    assert_eq!(n2.robots_txt, None);
+    assert_eq!(
+        neg_robots_hits.load(Ordering::SeqCst),
+        1,
+        "404 robots.txt outcome must be negatively cached"
+    );
+
+    thread::sleep(Duration::from_millis(55));
+    let _ = neg_engine
+        .fetch_and_load_url("https://robots-neg-test.example/c")
+        .expect("fetch after negative TTL expiry should succeed");
+    assert_eq!(
+        neg_robots_hits.load(Ordering::SeqCst),
+        2,
+        "expired negative robots.txt entry must trigger a fresh fetch"
+    );
+}
+
+#[test]
+fn robots_txt_cache_hits_on_fetch_remote_document_cancellable_and_never_caches_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::{FetchCancellation, HttpResponse, HttpResponseMetadata};
+
+    struct CancelOnceRobotsFetcher {
+        cancel_first_robots: AtomicBool,
+        robots_hits: Arc<AtomicUsize>,
+    }
+
+    impl HttpFetcher for CancelOnceRobotsFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            self.fetch_cancellable(request, &FetchCancellation::new())
+        }
+
+        fn fetch_cancellable(
+            &self,
+            request: &HttpRequest,
+            cancellation: &FetchCancellation,
+        ) -> Result<HttpResponse, HttpFetchError> {
+            if request.url.ends_with("/robots.txt") {
+                self.robots_hits.fetch_add(1, Ordering::SeqCst);
+                if self.cancel_first_robots.swap(false, Ordering::SeqCst) {
+                    cancellation.cancel();
+                    return Err(HttpFetchError::Cancelled {
+                        redacted_url: redact_url_for_error(&request.url),
+                    });
+                }
+                let mut headers = BTreeMap::new();
+                headers.insert("content-type".to_owned(), "text/plain".to_owned());
+                return Ok(HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(request.url.clone(), 200, headers),
+                    body: b"User-agent: *\nAllow: /\n".to_vec(),
+                });
+            }
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            );
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(request.url.clone(), 200, headers),
+                body: b"<html><head><title>Static</title></head><body>ok</body></html>".to_vec(),
+            })
+        }
+    }
+
+    let robots_hits = Arc::new(AtomicUsize::new(0));
+    let fetcher = CancelOnceRobotsFetcher {
+        cancel_first_robots: AtomicBool::new(true),
+        robots_hits: Arc::clone(&robots_hits),
+    };
+    let policy = EngineNavigationPolicy::default();
+
+    // First call cancels during robots.txt: must fail and MUST NOT populate cache.
+    let cancel1 = FetchCancellation::new();
+    let err = PureRustWebEngine::fetch_remote_document_cancellable(
+        &fetcher,
+        &policy,
+        "https://robots-cancellable-unique.example/page1",
+        &cancel1,
+    )
+    .expect_err("cancelled robots.txt lookup must abort navigation");
+    assert!(err.to_string().contains("cancelled"));
+    assert_eq!(robots_hits.load(Ordering::SeqCst), 1);
+
+    // Second call to the same origin must fetch robots.txt fresh (since cancel was never cached).
+    let cancel2 = FetchCancellation::new();
+    let (_, meta2) = PureRustWebEngine::fetch_remote_document_cancellable(
+        &fetcher,
+        &policy,
+        "https://robots-cancellable-unique.example/page2",
+        &cancel2,
+    )
+    .expect("uncancelled fetch should succeed");
+    assert_eq!(robots_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        meta2.robots_txt.as_deref(),
+        Some("User-agent: *\nAllow: /\n")
+    );
+
+    // Third call to the same origin must hit the shared robots.txt cache without another fetch.
+    let cancel3 = FetchCancellation::new();
+    let (_, meta3) = PureRustWebEngine::fetch_remote_document_cancellable(
+        &fetcher,
+        &policy,
+        "https://robots-cancellable-unique.example/page3",
+        &cancel3,
+    )
+    .expect("cached fetch should succeed");
+    assert_eq!(
+        robots_hits.load(Ordering::SeqCst),
+        2,
+        "consecutive fetch_remote_document_cancellable calls must reuse cached robots.txt"
+    );
+    assert_eq!(meta3.robots_txt, meta2.robots_txt);
+}
+
+#[test]
+fn http1_keep_alive_pool_reuses_single_tcp_connection_and_defaults_keep_alive_header() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::codec::write_http1_request;
+    use super::url_util::ParsedHttpUrl;
+    use super::{DEFAULT_USER_AGENT, HttpMethod};
+
+    // 1. Verify write_http1_request defaults to `Connection: keep-alive` when omitted, and
+    //    honors explicit `Connection: close`.
+    let parsed = ParsedHttpUrl::parse("http://example.org/keepalive").expect("valid URL");
+    let mut wire_default = Vec::new();
+    write_http1_request(
+        &mut wire_default,
+        HttpMethod::Get,
+        &parsed,
+        DEFAULT_USER_AGENT,
+        &BTreeMap::new(),
+        None,
+        1024,
+    )
+    .expect("default request should serialize");
+    let wire_default_str = String::from_utf8(wire_default).expect("utf8");
+    assert!(
+        wire_default_str.contains("Connection: keep-alive\r\n"),
+        "expected default Connection: keep-alive header, got:\n{wire_default_str}"
+    );
+
+    let mut close_headers = BTreeMap::new();
+    close_headers.insert("Connection".to_owned(), "close".to_owned());
+    let mut wire_close = Vec::new();
+    write_http1_request(
+        &mut wire_close,
+        HttpMethod::Get,
+        &parsed,
+        DEFAULT_USER_AGENT,
+        &close_headers,
+        None,
+        1024,
+    )
+    .expect("explicit close request should serialize");
+    let wire_close_str = String::from_utf8(wire_close).expect("utf8");
+    assert!(wire_close_str.contains("Connection: close\r\n"));
+    assert!(!wire_close_str.contains("Connection: keep-alive\r\n"));
+
+    // 2. Persistent keep-alive HTTP/1.1 loopback server: 3 sequential GETs reuse 1 TCP socket.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let requests_srv = Arc::clone(&requests);
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept single keep-alive socket");
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+
+        for idx in 0..3 {
+            let mut saw_keep_alive = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).expect("read request line");
+                assert!(n > 0, "unexpected EOF on request {idx}");
+                if line.to_ascii_lowercase().starts_with("connection:")
+                    && line.to_ascii_lowercase().contains("keep-alive")
+                {
+                    saw_keep_alive = true;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            assert!(
+                saw_keep_alive,
+                "client must advertise Connection: keep-alive"
+            );
+            requests_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = match idx {
+                0 => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst".to_vec(),
+                1 => {
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecond\r\n0\r\n\r\n"
+                        .to_vec()
+                }
+                _ => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+            };
+            writer.write_all(&resp).expect("write response");
+            writer.flush().expect("flush response");
+        }
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let r1 = fetcher.get(&format!("{base}/one")).expect("req 1");
+    assert_eq!(r1.body_text_lossy(), "first");
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+
+    let r2 = fetcher.get(&format!("{base}/two")).expect("req 2");
+    assert_eq!(r2.body_text_lossy(), "second");
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+
+    let r3 = fetcher.get(&format!("{base}/three")).expect("req 3");
+    assert_eq!(r3.metadata.status_code, 204);
+    assert!(r3.body.is_empty());
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+
+    server.join().expect("server thread finished");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all 3 sequential same-origin requests must reuse a single TCP connection"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn http1_keep_alive_pool_retries_stale_socket_for_get_and_head_but_not_post_put_delete() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::HttpMethod;
+
+    // Helper: server accepts conn 1, serves GET /prime (keep-alive), waits for the 2nd request on
+    // conn 1 and drops conn 1 without responding (simulating a mid-flight idle-timeout close).
+    // If `expect_retry` is true, it also accepts conn 2 and serves 200 OK.
+    fn run_stale_socket_case(method: HttpMethod, expect_retry: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            // Connection 1: serve prime GET, then accept 2nd request bytes and drop socket.
+            let (stream1, _) = listener.accept().expect("accept conn 1");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = stream1.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut writer1 = stream1.try_clone().expect("clone stream1");
+            let mut reader1 = BufReader::new(stream1);
+            loop {
+                let mut line = String::new();
+                let n = reader1.read_line(&mut line).expect("read prime");
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            writer1
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nprime")
+                .expect("write prime");
+            writer1.flush().expect("flush prime");
+
+            // Read the start of the 2nd request on conn 1, then drop conn 1 with zero response bytes.
+            let mut line2 = String::new();
+            let _ = reader1.read_line(&mut line2);
+            drop(writer1);
+            drop(reader1);
+
+            if expect_retry {
+                let (stream2, _) = listener.accept().expect("accept retry conn 2");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream2.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut writer2 = stream2.try_clone().expect("clone stream2");
+                let mut reader2 = BufReader::new(stream2);
+                loop {
+                    let mut line = String::new();
+                    let n = reader2.read_line(&mut line).expect("read retry req");
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let resp = if method == HttpMethod::Head {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nretried"
+                        .to_vec()
+                };
+                writer2.write_all(&resp).expect("write retry resp");
+                writer2.flush().expect("flush retry resp");
+            }
+        });
+
+        let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let prime = fetcher.get(&format!("{base}/prime")).expect("prime GET");
+        assert_eq!(prime.body_text_lossy(), "prime");
+        assert_eq!(fetcher.pooled_connection_count(), 1);
+
+        let req = match method {
+            HttpMethod::Get => HttpRequest::get(format!("{base}/target")),
+            HttpMethod::Head => HttpRequest::head(format!("{base}/target")),
+            HttpMethod::Post => HttpRequest::post(format!("{base}/target"), "text/plain", b"x"),
+            HttpMethod::Put => HttpRequest::put(format!("{base}/target"), "text/plain", b"x"),
+            HttpMethod::Delete => HttpRequest::delete(format!("{base}/target")),
+        };
+
+        let result = fetcher.fetch(&req);
+        server.join().expect("server thread finished");
+
+        if expect_retry {
+            let resp =
+                result.expect("idempotent GET/HEAD must retry transparently on stale socket");
+            assert_eq!(resp.metadata.status_code, 200);
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(
+                result.is_err(),
+                "non-idempotent {method:?} must NOT blindly retry after write on broken pooled socket"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    run_stale_socket_case(HttpMethod::Get, true);
+    run_stale_socket_case(HttpMethod::Head, true);
+    run_stale_socket_case(HttpMethod::Post, false);
+    run_stale_socket_case(HttpMethod::Put, false);
+    run_stale_socket_case(HttpMethod::Delete, false);
+}
+
+#[test]
+fn http1_keep_alive_codec_reuse_rules_and_pool_idle_expiry() {
+    use std::io::Cursor;
+
+    use super::HttpMethod;
+    use super::codec::read_http1_response_with_stream;
+
+    let limits = HttpFetchLimits::default();
+    let url = "http://example.org/reuse";
+
+    // Reusable cases: HTTP/1.1 + explicit framing + no close + no trailing bytes.
+    let cl_ok = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("CL response");
+    assert!(cl_ok.reusable);
+
+    let chunked_ok = read_http1_response_with_stream(
+        Cursor::new(
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"[..],
+        ),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("chunked response");
+    assert!(chunked_ok.reusable);
+
+    let head_ok = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n"[..]),
+        HttpMethod::Head,
+        url,
+        &limits,
+        false,
+    )
+    .expect("HEAD response");
+    assert!(head_ok.reusable);
+
+    // Non-reusable cases:
+    let req_close = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        true,
+    )
+    .expect("request close");
+    assert!(!req_close.reusable);
+
+    let resp_close = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("response close");
+    assert!(!resp_close.reusable);
+
+    let http10 = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("HTTP/1.0 response");
+    assert!(!http10.reusable);
+
+    let eof_body = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\n\r\neof-delimited"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("EOF response");
+    assert!(!eof_body.reusable);
+
+    let switching_101 = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("101 response");
+    assert!(!switching_101.reusable);
+
+    let trailing_bytes = read_http1_response_with_stream(
+        Cursor::new(&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA"[..]),
+        HttpMethod::Get,
+        url,
+        &limits,
+        false,
+    )
+    .expect("trailing bytes response");
+    assert!(!trailing_bytes.reusable);
+
+    // Pool idle expiration: socket expires after short idle timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle expiry listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let _ = stream.flush();
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    });
+    let fetcher = PureRustHttpFetcher::new()
+        .with_allow_loopback_for_tests(true)
+        .with_connection_pool_config(2, 4, Duration::from_millis(30));
+    let _ = fetcher
+        .get(&format!("http://127.0.0.1:{}/a", addr.port()))
+        .expect("req");
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+    thread::sleep(Duration::from_millis(45));
+    assert_eq!(fetcher.pooled_connection_count(), 0);
+    let _ = done_tx.send(());
+    handle.join().expect("server thread");
+}
+
+#[test]
+fn http1_keep_alive_pool_rejects_ssrf_before_checkout_and_cleans_up_on_cancellation() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    use super::FetchCancellation;
+
+    // 1. Prime pool on loopback, then verify SSRF-blocked target is rejected BEFORE pool checkout
+    //    and leaves the pooled entry untouched.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let (second_req_tx, second_req_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept keep-alive socket");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+
+        // Request 1: respond immediately with keep-alive.
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read req 1");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        writer
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("write resp 1");
+        writer.flush().expect("flush resp 1");
+
+        // Request 2 (reused socket): read headers, signal test thread, then hold until released.
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let _ = second_req_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let r1 = fetcher.get(&format!("{base}/prime")).expect("prime GET");
+    assert_eq!(r1.body_text_lossy(), "ok");
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+
+    // SSRF-blocked target must fail closed BEFORE any pool checkout or socket open.
+    let ssrf_err = fetcher
+        .get("http://169.254.169.254/latest/meta-data/")
+        .expect_err("metadata IP must be blocked by SSRF policy");
+    assert!(matches!(ssrf_err, HttpFetchError::SsrfBlocked { .. }));
+    assert_eq!(fetcher.pooled_connection_count(), 1);
+
+    // Strict default policy (loopback disabled) must also block loopback before checkout.
+    let strict_fetcher = PureRustHttpFetcher::new();
+    let strict_err = strict_fetcher
+        .get(&format!("{base}/prime"))
+        .expect_err("loopback must be blocked by default SSRF policy");
+    assert!(matches!(strict_err, HttpFetchError::SsrfBlocked { .. }));
+
+    // 2. Cancelling an in-flight request on the reused pooled socket must abort with Cancelled
+    //    and NEVER return the cancelled socket to the pool.
+    let cancel = FetchCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        let _ = second_req_rx.recv_timeout(Duration::from_secs(2));
+        cancel_trigger.cancel();
+    });
+
+    let cancel_err = fetcher
+        .get_cancellable(&format!("{base}/hang"), &cancel)
+        .expect_err("cancelled in-flight pooled request must abort");
+    assert!(
+        matches!(cancel_err, HttpFetchError::Cancelled { .. }),
+        "expected HttpFetchError::Cancelled, got {cancel_err:?}"
+    );
+    assert_eq!(
+        fetcher.pooled_connection_count(),
+        0,
+        "cancelled socket must be closed and never returned to the pool"
+    );
+
+    let _ = release_tx.send(());
+    canceller.join().expect("canceller thread");
+    server.join().expect("server thread");
 }

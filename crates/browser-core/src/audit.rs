@@ -1088,28 +1088,25 @@ mod tests {
 
         let constructed_json = constructed.to_json_line();
         let constructed_dbg = format!("{constructed:?}");
-        for secret in [
-            jwt,
-            "eyJhbGciOiJIUzI1NiJ9",
-            sk_key,
-            sk_ant,
-            sk_proj,
-            ghp_key,
-            gh_pat,
-            xoxb_key,
-            aiza_key,
-            oauth_val,
-            aws_val,
-            sess_val,
+        for (label, value) in [
+            ("jwt", jwt),
+            ("jwt_header", "eyJhbGciOiJIUzI1NiJ9"),
+            ("sk_key", sk_key),
+            ("sk_ant", sk_ant),
+            ("sk_proj", sk_proj),
+            ("ghp_key", ghp_key),
+            ("gh_pat", gh_pat),
+            ("xoxb_key", xoxb_key),
+            ("aiza_key", aiza_key),
+            ("oauth_val", oauth_val),
+            ("aws_val", aws_val),
+            ("sess_val", sess_val),
         ] {
             assert!(
-                !constructed_json.contains(secret),
-                "to_json_line leaked `{secret}` in `{constructed_json}`"
+                !constructed_json.contains(value),
+                "to_json_line leaked {label}"
             );
-            assert!(
-                !constructed_dbg.contains(secret),
-                "Debug leaked `{secret}` in `{constructed_dbg}`"
-            );
+            assert!(!constructed_dbg.contains(value), "Debug leaked {label}");
         }
 
         // Verify post-construction mutation is still scrubbed by redacted(), to_json_line(), and Debug
@@ -1139,13 +1136,24 @@ mod tests {
         let scrubbed = mutated_grounding.redacted();
         let scrubbed_json = scrubbed.to_json_line();
 
-        for output in [&raw_json, &raw_dbg, &scrubbed_json] {
-            for secret in [
-                jwt, sk_key, ghp_key, xoxb_key, aiza_key, oauth_val, aws_val, sess_val,
+        for (output_label, output) in [
+            ("raw_json", &raw_json),
+            ("raw_dbg", &raw_dbg),
+            ("scrubbed_json", &scrubbed_json),
+        ] {
+            for (label, value) in [
+                ("jwt", jwt),
+                ("sk_key", sk_key),
+                ("ghp_key", ghp_key),
+                ("xoxb_key", xoxb_key),
+                ("aiza_key", aiza_key),
+                ("oauth_val", oauth_val),
+                ("aws_val", aws_val),
+                ("sess_val", sess_val),
             ] {
                 assert!(
-                    !output.contains(secret),
-                    "mutated record leaked `{secret}` in `{output}`"
+                    !output.contains(value),
+                    "mutated record ({output_label}) leaked {label}"
                 );
             }
             assert!(output.contains("[REDACTED]"));

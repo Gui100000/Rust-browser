@@ -1582,25 +1582,19 @@ mod tests {
 
         let jsonl = sink.export_jsonl().expect("export_jsonl");
         let debug_dump = format!("{snap:?}");
-        for secret in [
-            jwt,
-            "eyJhbGciOiJIUzI1NiJ9",
-            "sigSecret98765",
-            sk_secret,
-            ghp_secret,
-            xoxb_secret,
-            aiza_secret,
-            oauth_val,
-            sess_val,
+        for (label, value) in [
+            ("jwt", jwt),
+            ("jwt_header", "eyJhbGciOiJIUzI1NiJ9"),
+            ("jwt_sig", "sigSecret98765"),
+            ("sk_secret", sk_secret),
+            ("ghp_secret", ghp_secret),
+            ("xoxb_secret", xoxb_secret),
+            ("aiza_secret", aiza_secret),
+            ("oauth_val", oauth_val),
+            ("sess_val", sess_val),
         ] {
-            assert!(
-                !jsonl.contains(secret),
-                "export_jsonl leaked secret `{secret}` in `{jsonl}`"
-            );
-            assert!(
-                !debug_dump.contains(secret),
-                "Debug leaked secret `{secret}` in `{debug_dump}`"
-            );
+            assert!(!jsonl.contains(value), "export_jsonl leaked {label}");
+            assert!(!debug_dump.contains(value), "Debug leaked {label}");
         }
         assert!(jsonl.contains("[REDACTED]"));
 

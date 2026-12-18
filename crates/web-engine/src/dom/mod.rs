@@ -40,6 +40,7 @@ use self::css::{
 };
 use self::media::truncate_utf8;
 use self::parser::ArenaTreeSink;
+use self::style::InheritedStyle;
 
 /// Index into [`DomDocument::nodes`].
 pub type DomNodeId = usize;
@@ -488,28 +489,19 @@ impl DomDocument {
         selector_index: &SelectorIndex,
         prev_element_siblings: &[Option<DomNodeId>],
     ) {
-        let mut stack: Vec<(DomNodeId, ComputedStyle, f32, usize)> = vec![(
+        let mut stack: Vec<(DomNodeId, InheritedStyle, f32, usize)> = vec![(
             root_id,
-            root_parent_style.clone(),
+            InheritedStyle::from_computed(root_parent_style),
             DEFAULT_ROOT_FONT_SIZE_PX,
             0,
         )];
         let mut matched: Vec<(u32, usize)> = Vec::new();
+        let mut important_sheet_decls: Vec<(&str, &str)> = Vec::new();
 
-        while let Some((node_id, parent_style, root_font_size_px, depth)) = stack.pop() {
-            let parent_font_size_px = parent_style.font_size.unwrap_or(DEFAULT_ROOT_FONT_SIZE_PX);
-            let parent_font_weight = parent_style.font_weight;
-            let mut style = ComputedStyle {
-                display: CssDisplay::Block,
-                visibility_hidden: parent_style.visibility_hidden,
-                white_space: parent_style.white_space,
-                font_family: parent_style.font_family.clone(),
-                color: parent_style.color,
-                font_size: parent_style.font_size,
-                font_weight: parent_style.font_weight,
-                text_align: parent_style.text_align,
-                ..ComputedStyle::default()
-            };
+        while let Some((node_id, inherited, root_font_size_px, depth)) = stack.pop() {
+            let parent_font_size_px = inherited.font_size.unwrap_or(DEFAULT_ROOT_FONT_SIZE_PX);
+            let parent_font_weight = inherited.font_weight;
+            let mut style = inherited.into_computed();
             let mut next_root_font_size_px = root_font_size_px;
 
             if let Some(DomNode {
@@ -527,6 +519,7 @@ impl DomDocument {
                     .attr("style")
                     .map(|raw| parse_css_declarations(truncate_utf8(raw, MAX_INLINE_STYLE_BYTES)));
 
+                important_sheet_decls.clear();
                 if !rules.is_empty() {
                     matched.clear();
                     self.collect_matching_rules(
@@ -539,11 +532,13 @@ impl DomDocument {
                     matched.sort_unstable_by_key(|&(spec, order)| (spec, order));
                     for &(_, order) in &matched {
                         for (prop, val) in &rules[order].declarations {
-                            let (_, is_important) = split_important_value(val);
-                            if !is_important {
+                            let (clean_val, is_important) = split_important_value(val);
+                            if is_important {
+                                important_sheet_decls.push((prop.as_str(), clean_val));
+                            } else {
                                 apply_css_declaration(
                                     prop,
-                                    val,
+                                    clean_val,
                                     &mut style,
                                     parent_font_size_px,
                                     root_font_size_px,
@@ -555,13 +550,16 @@ impl DomDocument {
                 }
 
                 // Normal inline `style="..."` overrides normal stylesheet declarations.
+                let mut important_inline_decls: Vec<(&str, &str)> = Vec::new();
                 if let Some(ref decls) = inline_decls {
                     for (prop, val) in decls {
-                        let (_, is_important) = split_important_value(val);
-                        if !is_important {
+                        let (clean_val, is_important) = split_important_value(val);
+                        if is_important {
+                            important_inline_decls.push((prop.as_str(), clean_val));
+                        } else {
                             apply_css_declaration(
                                 prop,
-                                val,
+                                clean_val,
                                 &mut style,
                                 parent_font_size_px,
                                 root_font_size_px,
@@ -572,39 +570,27 @@ impl DomDocument {
                 }
 
                 // `!important` stylesheet declarations override normal inline styles.
-                if !rules.is_empty() {
-                    for &(_, order) in &matched {
-                        for (prop, val) in &rules[order].declarations {
-                            let (_, is_important) = split_important_value(val);
-                            if is_important {
-                                apply_css_declaration(
-                                    prop,
-                                    val,
-                                    &mut style,
-                                    parent_font_size_px,
-                                    root_font_size_px,
-                                    parent_font_weight,
-                                );
-                            }
-                        }
-                    }
+                for &(prop, clean_val) in &important_sheet_decls {
+                    apply_css_declaration(
+                        prop,
+                        clean_val,
+                        &mut style,
+                        parent_font_size_px,
+                        root_font_size_px,
+                        parent_font_weight,
+                    );
                 }
 
                 // `!important` inline declarations have the highest author precedence.
-                if let Some(ref decls) = inline_decls {
-                    for (prop, val) in decls {
-                        let (_, is_important) = split_important_value(val);
-                        if is_important {
-                            apply_css_declaration(
-                                prop,
-                                val,
-                                &mut style,
-                                parent_font_size_px,
-                                root_font_size_px,
-                                parent_font_weight,
-                            );
-                        }
-                    }
+                for &(prop, clean_val) in &important_inline_decls {
+                    apply_css_declaration(
+                        prop,
+                        clean_val,
+                        &mut style,
+                        parent_font_size_px,
+                        root_font_size_px,
+                        parent_font_weight,
+                    );
                 }
 
                 if el.tag_name == "html"
@@ -615,10 +601,24 @@ impl DomDocument {
             }
 
             if let Some(node) = self.nodes.get_mut(node_id) {
-                if depth < MAX_DOM_DEPTH {
-                    for &child in node.children.iter().rev() {
-                        stack.push((child, style.clone(), next_root_font_size_px, depth + 1));
+                if depth < MAX_DOM_DEPTH
+                    && let Some((&first_child, rest_children)) = node.children.split_first()
+                {
+                    let child_inherited = InheritedStyle::from_computed(&style);
+                    for &child in rest_children.iter().rev() {
+                        stack.push((
+                            child,
+                            child_inherited.clone(),
+                            next_root_font_size_px,
+                            depth + 1,
+                        ));
                     }
+                    stack.push((
+                        first_child,
+                        child_inherited,
+                        next_root_font_size_px,
+                        depth + 1,
+                    ));
                 }
                 node.computed_style = style;
             }
@@ -850,4 +850,182 @@ fn is_exact_copy_block_element(tag_name: &str) -> bool {
             | "tr"
             | "ul"
     )
+}
+
+#[cfg(test)]
+mod cascade_perf_tests {
+    use super::*;
+
+    fn style_by_id<'a>(doc: &'a DomDocument, id: &str) -> &'a ComputedStyle {
+        &doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(id)))
+            .expect("element id must exist")
+            .computed_style
+    }
+
+    #[test]
+    fn cascade_level_4_important_precedence_preserved() {
+        let html = r##"<!doctype html>
+<html>
+<head>
+<style>
+  #n1 { color: #111111; }
+  #n2 { color: #111111; }
+  #n3 { color: #222222 !IMPORTANT; }
+  #n4 { color: #222222 ! important; }
+  .override { color: #333333 !important; }
+</style>
+</head>
+<body>
+  <div id="n1">normal sheet</div>
+  <div id="n2" style="color: #444444;">normal inline wins over normal sheet</div>
+  <div id="n3" style="color: #444444;">important sheet wins over normal inline</div>
+  <div id="n4" class="override" style="color: #555555 ! ImPoRtAnT;">important inline wins</div>
+</body>
+</html>"##;
+        let doc = DomDocument::parse_html(html);
+        assert_eq!(
+            style_by_id(&doc, "n1").color,
+            Some([0x11, 0x11, 0x11, 0xFF])
+        );
+        assert_eq!(
+            style_by_id(&doc, "n2").color,
+            Some([0x44, 0x44, 0x44, 0xFF])
+        );
+        assert_eq!(
+            style_by_id(&doc, "n3").color,
+            Some([0x22, 0x22, 0x22, 0xFF])
+        );
+        assert_eq!(
+            style_by_id(&doc, "n4").color,
+            Some([0x55, 0x55, 0x55, 0xFF])
+        );
+    }
+
+    #[test]
+    fn computed_style_inheritance_propagates_only_seven_inherited_fields() {
+        let parent = ComputedStyle {
+            display: CssDisplay::Grid,
+            visibility_hidden: true,
+            white_space: CssWhiteSpace::PreWrap,
+            font_family: Some("JetBrains Mono, monospace".to_owned()),
+            width_px: Some(640.0),
+            height_px: Some(320.0),
+            flex_direction_row: false,
+            padding_px: 16.0,
+            margin_px: 8.0,
+            color: Some([0x12, 0x34, 0x56, 0xFF]),
+            background_color: Some([0xFF, 0x00, 0x00, 0xFF]),
+            border_color: Some([0x00, 0xFF, 0x00, 0xFF]),
+            border_width: 2.0,
+            border_radius: 6.0,
+            font_size: Some(20.0),
+            font_weight: 700,
+            text_align: CssTextAlign::Center,
+            opacity: 0.5,
+            position: CssPosition::Absolute,
+            top_px: Some(10.0),
+            right_px: Some(20.0),
+            bottom_px: Some(30.0),
+            left_px: Some(40.0),
+            gap_px: 12.0,
+            row_gap_px: Some(14.0),
+            column_gap_px: Some(18.0),
+            grid_template_columns: Some("repeat(3, minmax(180px, 1fr))".to_owned()),
+            padding_top_px: Some(4.0),
+            padding_right_px: Some(5.0),
+            padding_bottom_px: Some(6.0),
+            padding_left_px: Some(7.0),
+            margin_top_px: Some(1.0),
+            margin_right_px: Some(2.0),
+            margin_bottom_px: Some(3.0),
+            margin_left_px: Some(4.0),
+        };
+
+        let child = parent.inherit_from();
+        assert_eq!(child.visibility_hidden, parent.visibility_hidden);
+        assert_eq!(child.white_space, parent.white_space);
+        assert_eq!(child.font_family, parent.font_family);
+        assert_eq!(child.color, parent.color);
+        assert_eq!(child.font_size, parent.font_size);
+        assert_eq!(child.font_weight, parent.font_weight);
+        assert_eq!(child.text_align, parent.text_align);
+
+        // Non-inherited fields must remain at defaults.
+        let defaults = ComputedStyle::default();
+        assert_eq!(child.display, defaults.display);
+        assert_eq!(child.grid_template_columns, None);
+        assert_eq!(child.background_color, None);
+        assert_eq!(child.border_color, None);
+        assert_eq!(child.padding_px, defaults.padding_px);
+        assert_eq!(child.width_px, None);
+        assert_eq!(child.height_px, None);
+        assert_eq!(child.position, CssPosition::Static);
+        assert_eq!(child.opacity, defaults.opacity);
+
+        // End-to-end DOM cascade verifies the same 7-field isolation.
+        let html = r##"<!doctype html>
+<html><head><style>
+  #parent {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    background-color: #ff0000;
+    padding: 20px;
+    color: #123456;
+    font-family: monospace;
+    font-size: 18px;
+    font-weight: 700;
+    text-align: right;
+    white-space: pre-wrap;
+    visibility: hidden;
+  }
+</style></head>
+<body><div id="parent"><div id="child">text</div></div></body></html>"##;
+        let doc = DomDocument::parse_html(html);
+        let child_style = style_by_id(&doc, "child");
+        assert!(child_style.visibility_hidden);
+        assert_eq!(child_style.white_space, CssWhiteSpace::PreWrap);
+        assert_eq!(child_style.font_family.as_deref(), Some("monospace"));
+        assert_eq!(child_style.color, Some([0x12, 0x34, 0x56, 0xFF]));
+        assert_eq!(child_style.font_size, Some(18.0));
+        assert_eq!(child_style.font_weight, 700);
+        assert_eq!(child_style.text_align, CssTextAlign::Right);
+        assert_eq!(child_style.grid_template_columns, None);
+        assert_eq!(child_style.background_color, None);
+        assert_eq!(child_style.padding_px, 0.0);
+    }
+
+    #[test]
+    fn sibling_combinators_match_across_mixed_text_and_comment_nodes() {
+        let mut items = String::new();
+        for i in 0..120 {
+            items.push_str(&format!(
+                "<!-- comment {i} --> text {i} <div id=\"item-{i}\" class=\"row\">Item {i}</div>"
+            ));
+        }
+        let html = format!(
+            r##"<!doctype html>
+<html><head><style>
+  .lead + .row {{ color: #aa0000; }}
+  .lead ~ .row {{ font-weight: 700; }}
+</style></head>
+<body>
+  <div id="lead" class="lead">Lead</div>
+  <!-- comment between lead and first row -->
+  interstitial text
+  {items}
+</body></html>"##
+        );
+        let doc = DomDocument::parse_html(&html);
+        // First row matches both `+` and `~` despite intervening comment and text nodes.
+        let first = style_by_id(&doc, "item-0");
+        assert_eq!(first.color, Some([0xAA, 0x00, 0x00, 0xFF]));
+        assert_eq!(first.font_weight, 700);
+
+        // Subsequent rows match `~` but not `+`.
+        let last = style_by_id(&doc, "item-119");
+        assert_eq!(last.color, None);
+        assert_eq!(last.font_weight, 700);
+    }
 }

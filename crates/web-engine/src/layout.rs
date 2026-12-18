@@ -5,6 +5,8 @@
 //! deterministic Pure-Rust block/inline flow layout when built with `--no-default-features`.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "layout")]
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -416,6 +418,12 @@ fn intrinsic_size(
     let char_width = font_size * if style.font_weight >= 600 { 0.60 } else { 0.56 };
     let line_height = font_size * 1.4;
     let is_out_of_flow = matches!(style.position, CssPosition::Absolute | CssPosition::Fixed);
+    let visible_text: std::cell::OnceCell<String> = std::cell::OnceCell::new();
+    let get_visible_text = || -> &str {
+        visible_text
+            .get_or_init(|| doc.collect_visible_text(node_id))
+            .as_str()
+    };
 
     let default_w = style
         .width_px
@@ -424,21 +432,11 @@ fn intrinsic_size(
         .unwrap_or_else(|| match &node.data {
             DomNodeData::Element(el) => match el.tag_name.as_str() {
                 "button" => {
-                    let chars = doc
-                        .collect_visible_text(node_id)
-                        .trim()
-                        .chars()
-                        .count()
-                        .max(4) as f32;
+                    let chars = get_visible_text().trim().chars().count().max(4) as f32;
                     (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
                 }
                 "a" => {
-                    let chars = doc
-                        .collect_visible_text(node_id)
-                        .trim()
-                        .chars()
-                        .count()
-                        .max(4) as f32;
+                    let chars = get_visible_text().trim().chars().count().max(4) as f32;
                     (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
                 }
                 "input" | "select" => (220.0 * font_scale).min(max_width),
@@ -447,12 +445,7 @@ fn intrinsic_size(
                 _ if is_out_of_flow => {
                     // Shrink-to-fit width for out-of-flow positioned badges/overlays so they do
                     // not span 100% of their containing block and collide with in-flow headings.
-                    let chars = doc
-                        .collect_visible_text(node_id)
-                        .trim()
-                        .chars()
-                        .count()
-                        .max(1) as f32;
+                    let chars = get_visible_text().trim().chars().count().max(1) as f32;
                     (chars * char_width + pad_x + (8.0 * font_scale)).min(max_width)
                 }
                 _ => max_width,
@@ -472,8 +465,8 @@ fn intrinsic_size(
                         "h2" => 34.0 * font_scale,
                         _ => 28.0 * font_scale,
                     };
-                    let text = doc.collect_visible_text(node_id);
-                    let trimmed = truncate_node_text(&text);
+                    let text = get_visible_text();
+                    let trimmed = truncate_node_text(text);
                     if trimmed.is_empty() {
                         min_h + pad_y
                     } else {
@@ -483,8 +476,8 @@ fn intrinsic_size(
                     }
                 }
                 "button" => {
-                    let text = doc.collect_visible_text(node_id);
-                    let trimmed = truncate_node_text(&text);
+                    let text = get_visible_text();
+                    let trimmed = truncate_node_text(text);
                     let inner_w = (default_w - pad_x).max(char_width);
                     let lines = estimate_wrapped_lines(trimmed, inner_w, char_width);
                     let wrapped_h = lines * line_height + pad_y + (4.0 * font_scale);
@@ -499,8 +492,8 @@ fn intrinsic_size(
                     .max(96.0 * font_scale + css_pad_v * 2.0)
                     .max(WCAG_MIN_CONTROL_HEIGHT_PX),
                 "a" => {
-                    let text = doc.collect_visible_text(node_id);
-                    let trimmed = truncate_node_text(&text);
+                    let text = get_visible_text();
+                    let trimmed = truncate_node_text(text);
                     let inner_w = (default_w - pad_x).max(char_width);
                     let lines = estimate_wrapped_lines(trimmed, inner_w, char_width);
                     let wrapped_h = lines * line_height + pad_y + (4.0 * font_scale);
@@ -510,14 +503,14 @@ fn intrinsic_size(
                 }
                 "img" => parse_img_dimension(el.attr("height"), 120.0),
                 "pre" => {
-                    let text = doc.collect_visible_text(node_id);
+                    let text = get_visible_text();
                     let inner_w = (default_w - pad_x).max(char_width);
-                    let lines = estimate_wrapped_lines(&text, inner_w, char_width);
+                    let lines = estimate_wrapped_lines(text, inner_w, char_width);
                     lines * line_height + pad_y + (4.0 * font_scale)
                 }
                 _ => {
-                    let text = doc.collect_visible_text(node_id);
-                    let trimmed = truncate_node_text(&text);
+                    let text = get_visible_text();
+                    let trimmed = truncate_node_text(text);
                     if trimmed.is_empty() {
                         0.0
                     } else {
@@ -560,6 +553,7 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
     let mut grid_item_widths: Vec<Option<f32>> = vec![None; doc.nodes.len()];
     let mut abs_top_clearance: Vec<f32> = vec![0.0; doc.nodes.len()];
     let mut mixed_inline_blocks: Vec<bool> = vec![false; doc.nodes.len()];
+    let mut intrinsic_cache: HashMap<(DomNodeId, u32), (f32, f32)> = HashMap::new();
 
     let body_id = doc.body_or_root();
 
@@ -630,7 +624,11 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
                 CssPosition::Absolute | CssPosition::Fixed
             ) {
                 if let Some(top_px) = cnode.computed_style.top_px {
-                    let (_, badge_h) = intrinsic_size(doc, cid, child_avail_w, viewport.font_scale);
+                    let (_, badge_h) = *intrinsic_cache
+                        .entry((cid, child_avail_w.to_bits()))
+                        .or_insert_with(|| {
+                            intrinsic_size(doc, cid, child_avail_w, viewport.font_scale)
+                        });
                     let badge_bottom = top_px + badge_h + 4.0;
                     if badge_bottom > pad_t {
                         required_top_clearance = required_top_clearance.max(badge_bottom);
@@ -758,7 +756,10 @@ fn compute_taffy_layout(doc: &DomDocument, viewport: LayoutViewport) -> LayoutBo
         }
 
         if child_taffy_ids.is_empty() {
-            let (w, h) = intrinsic_size(doc, dom_id, node_avail_w, viewport.font_scale);
+            let (w, h) = intrinsic_cache
+                .get(&(dom_id, node_avail_w.to_bits()))
+                .copied()
+                .unwrap_or_else(|| intrinsic_size(doc, dom_id, node_avail_w, viewport.font_scale));
             let final_w = grid_item_widths.get(dom_id).copied().flatten().unwrap_or(w);
             style.size = Size {
                 width: Dimension::length(final_w),
@@ -1613,6 +1614,105 @@ mod tests {
         assert!(
             pt1.y + pt1.height <= pt2.y && pt2.y + pt2.height <= pt3.y,
             "Phone collapsed grid tiles must stack cleanly without overlap: pt1={pt1:?}, pt2={pt2:?}, pt3={pt3:?}"
+        );
+    }
+
+    #[test]
+    fn intrinsic_size_and_cached_positioned_badges_preserve_control_and_fixed_geometry() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+<style>
+  .card { position: relative; padding: 8px; }
+  .badge-abs { position: absolute; top: 4px; right: 4px; }
+  .badge-fixed { position: fixed; top: 6px; left: 6px; }
+  .btn { padding: 6px 12px; }
+</style>
+</head>
+<body>
+  <div id="card" class="card">
+    <span id="abs" class="badge-abs">NEW</span>
+    <span id="fixed" class="badge-fixed">PINNED</span>
+    <h2 id="heading">Control Parity</h2>
+    <button id="btn" class="btn">Submit Order</button>
+    <a id="link" href="https://example.com">Read Documentation</a>
+    <pre id="code">fn main() {
+    println!("hi");
+}</pre>
+  </div>
+</body>
+</html>"#;
+        let doc = crate::dom::DomDocument::parse_html(html);
+        let bounds = compute_layout(&doc, 1280, 800);
+
+        let find_box = |id: &str| {
+            let node_id = doc
+                .nodes
+                .iter()
+                .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(id)))
+                .expect("element id must exist")
+                .id;
+            bounds[&node_id]
+        };
+
+        let abs = find_box("abs");
+        let fixed = find_box("fixed");
+        let heading = find_box("heading");
+        let btn = find_box("btn");
+        let link = find_box("link");
+        let code = find_box("code");
+
+        assert!(abs.width > 0.0 && abs.height > 0.0);
+        assert!(fixed.width > 0.0 && fixed.height > 0.0);
+        assert!(
+            abs.y + abs.height <= heading.y && fixed.y + fixed.height <= heading.y,
+            "Top-positioned badges must clear in-flow heading: abs={abs:?}, fixed={fixed:?}, heading={heading:?}"
+        );
+        assert!(btn.height >= WCAG_MIN_CONTROL_HEIGHT_PX && btn.width > 40.0);
+        assert!(link.height >= WCAG_MIN_CONTROL_HEIGHT_PX && link.width > 40.0);
+        assert!(
+            code.height >= 40.0,
+            "multi-line <pre> must size vertically: {code:?}"
+        );
+    }
+
+    #[test]
+    fn styled_wide_sibling_and_badge_document_cascade_and_layout_regression() {
+        let mut cards = String::new();
+        for i in 0..90 {
+            cards.push_str(&format!(
+                r#"<!-- card {i} --><article class="tile"><span class="badge">B{i}</span><h3>Card {i}</h3><button>Action {i}</button><a href="https://example.com/{i}">Details {i}</a></article>"#
+            ));
+        }
+        let html = format!(
+            r##"<!doctype html>
+<html><head><style>
+  .grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 12px; color: #222222; font-family: sans-serif; }}
+  .tile {{ position: relative; padding: 10px; background-color: #f8f8f8; }}
+  .tile + .tile {{ border-width: 1px; }}
+  .tile ~ .tile {{ color: #111111 !IMPORTANT; }}
+  .badge {{ position: absolute; top: 4px; right: 4px; }}
+</style></head>
+<body><section class="grid">{cards}</section></body></html>"##
+        );
+
+        let start = std::time::Instant::now();
+        let doc = crate::dom::DomDocument::parse_html(&html);
+        let style_elapsed = start.elapsed();
+
+        let layout_start = std::time::Instant::now();
+        let bounds = compute_layout(&doc, 1280, 800);
+        let layout_elapsed = layout_start.elapsed();
+
+        assert!(
+            bounds.len() >= 90 * 4,
+            "expected layout bounds for all cards and controls, got {}",
+            bounds.len()
+        );
+        // Generous sanity bound so debug/CI runs stay rock-solid while catching quadratic regressions.
+        assert!(
+            style_elapsed.as_secs() < 5 && layout_elapsed.as_secs() < 5,
+            "style/layout regression: style={style_elapsed:?}, layout={layout_elapsed:?}"
         );
     }
 }

@@ -10,7 +10,8 @@ use browser_core::{CoreError, ExecutionMode, TabId, TabManager, TabState, redact
 use browser_ui::{BrowserControlCommand, HeadlessUiShell, WgpuHostProxy};
 use web_engine::net::FetchCancellation;
 use web_engine::{
-    EngineError, EngineNavigationPolicy, FetchedPageMetadata, HttpFetcher, PureRustWebEngine,
+    ContentBlocker, EngineError, EngineNavigationPolicy, FetchedPageMetadata,
+    FetchedSubresourceBundle, HttpFetcher, PureRustWebEngine, SubresourceBudget,
 };
 
 use crate::BrowserApp;
@@ -49,15 +50,20 @@ struct BackgroundFetchRequest {
     requested_url: String,
     fetcher: Arc<dyn HttpFetcher>,
     navigation_policy: EngineNavigationPolicy,
+    content_blocker: Option<Arc<dyn ContentBlocker>>,
+    subresource_budget: SubresourceBudget,
     cancellation: FetchCancellation,
     wakeup_proxy: Option<WgpuHostProxy>,
 }
 
+struct CompletedBackgroundFetch {
+    html: String,
+    metadata: FetchedPageMetadata,
+    subresources: FetchedSubresourceBundle,
+}
+
 enum BackgroundFetchOutcome {
-    Completed {
-        html: String,
-        metadata: FetchedPageMetadata,
-    },
+    Completed(Box<CompletedBackgroundFetch>),
     Cancelled,
     Failed(EngineError),
 }
@@ -85,14 +91,20 @@ fn execute_background_fetch(
     let outcome = if req.cancellation.is_cancelled() {
         BackgroundFetchOutcome::Cancelled
     } else {
-        match PureRustWebEngine::fetch_remote_document_cancellable(
+        match PureRustWebEngine::fetch_remote_document_with_subresources_cancellable(
             req.fetcher.as_ref(),
             &req.navigation_policy,
+            req.content_blocker.as_deref(),
             &req.requested_url,
             &req.cancellation,
+            req.subresource_budget,
         ) {
-            Ok((html, metadata)) if !req.cancellation.is_cancelled() => {
-                BackgroundFetchOutcome::Completed { html, metadata }
+            Ok((html, metadata, subresources)) if !req.cancellation.is_cancelled() => {
+                BackgroundFetchOutcome::Completed(Box::new(CompletedBackgroundFetch {
+                    html,
+                    metadata,
+                    subresources,
+                }))
             }
             Ok(_) => BackgroundFetchOutcome::Cancelled,
             Err(_) if req.cancellation.is_cancelled() => BackgroundFetchOutcome::Cancelled,
@@ -333,6 +345,7 @@ impl BackgroundNavigationCoordinator {
             .any(|req| req.kind == BackgroundNavigationKind::SelectTab)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &mut self,
         tab_id: TabId,
@@ -340,6 +353,8 @@ impl BackgroundNavigationCoordinator {
         requested_url: String,
         fetcher: Arc<dyn HttpFetcher>,
         navigation_policy: EngineNavigationPolicy,
+        content_blocker: Option<Arc<dyn ContentBlocker>>,
+        subresource_budget: SubresourceBudget,
         wakeup_proxy: Option<WgpuHostProxy>,
     ) -> Result<Vec<TabId>, BackgroundEnqueueError> {
         if self.workers.is_empty() {
@@ -360,6 +375,8 @@ impl BackgroundNavigationCoordinator {
             requested_url,
             fetcher,
             navigation_policy,
+            content_blocker,
+            subresource_budget,
             cancellation: cancellation.clone(),
             wakeup_proxy,
         };
@@ -449,12 +466,18 @@ impl BackgroundNavigationCoordinator {
                         &core_err,
                     ));
                 }
-                BackgroundFetchOutcome::Completed { html, metadata } => {
+                BackgroundFetchOutcome::Completed(completed) => {
+                    let CompletedBackgroundFetch {
+                        html,
+                        metadata,
+                        subresources,
+                    } = *completed;
                     match app.commit_background_page(
                         result.tab_id,
                         &result.requested_url,
                         &html,
                         metadata,
+                        subresources,
                     ) {
                         Ok(final_url) => {
                             let finish_res = match result.kind {
@@ -592,12 +615,16 @@ pub(crate) fn try_dispatch_background_navigation(
         return Ok(false);
     };
     let navigation_policy = app.web_engine().navigation_policy().clone();
+    let content_blocker = app.web_engine().active_content_blocker();
+    let subresource_budget = app.web_engine().subresource_budget();
     match coordinator.enqueue(
         tab_id,
         kind,
         validated_url,
         fetcher,
         navigation_policy,
+        content_blocker,
+        subresource_budget,
         host_proxy.cloned(),
     ) {
         Ok(cancelled_tabs) => {

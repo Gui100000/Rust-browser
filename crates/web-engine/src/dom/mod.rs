@@ -7,6 +7,7 @@ mod css;
 mod media;
 mod mutation;
 mod parser;
+mod resources;
 mod style;
 mod values;
 
@@ -28,6 +29,7 @@ pub use self::media::{
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
 };
 pub use self::mutation::{apply_dom_mutation, apply_dom_mutations};
+pub use self::resources::{DocumentResources, ImageResource, ScriptResource, StylesheetResource};
 pub use self::style::{
     ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
     DEFAULT_FONT_WEIGHT, DEFAULT_OPACITY, NodeVisualStyle,
@@ -40,6 +42,7 @@ use self::css::{
 };
 use self::media::truncate_utf8;
 use self::parser::ArenaTreeSink;
+use self::resources::{collect_document_resources, merge_fetched_stylesheets};
 use self::style::InheritedStyle;
 
 /// Index into [`DomDocument::nodes`].
@@ -153,10 +156,14 @@ pub struct DomDocument {
     pub root: DomNodeId,
     /// Flat arena storage of all parsed [`DomNode`] instances.
     pub nodes: Vec<DomNode>,
-    /// Raw CSS text collected from `<style>` elements.
+    /// Raw CSS text collected from `<style>` elements (and any injected external stylesheets).
     pub stylesheets: Vec<String>,
     /// Raw JavaScript source text collected from inline `<script>` elements.
     pub scripts: Vec<String>,
+    /// Ordered stylesheet, script, and image references discovered during HTML parsing.
+    pub resources: DocumentResources,
+    /// Intrinsic `(width, height)` pixel dimensions attached to `<img>` nodes from fetched assets.
+    pub image_intrinsic_sizes: BTreeMap<DomNodeId, (u32, u32)>,
     /// Non-fatal HTML5 parse errors reported by `html5ever`.
     pub parse_errors: Vec<String>,
 }
@@ -180,6 +187,27 @@ impl DomDocument {
         doc.collect_styles_and_scripts();
         doc.compute_styles_with_media(media);
         doc
+    }
+
+    /// Parses an HTML document string solely to extract its ordered [`DocumentResources`]
+    /// (external stylesheets, scripts, and images) without running the CSS cascade.
+    #[must_use]
+    pub fn discover_resources(html: &str) -> DocumentResources {
+        let sink = ArenaTreeSink::new();
+        let mut doc = parse_document(sink, Default::default())
+            .from_utf8()
+            .one(html.as_bytes());
+        doc.collect_styles_and_scripts();
+        doc.resources
+    }
+
+    /// Rebuilds [`Self::stylesheets`] in exact document order by interleaving inline `<style>`
+    /// blocks with fetched external stylesheet CSS keyed by [`DomNodeId`].
+    pub fn apply_fetched_stylesheets(&mut self, external_css: &BTreeMap<DomNodeId, String>) {
+        if external_css.is_empty() {
+            return;
+        }
+        self.stylesheets = merge_fetched_stylesheets(&self.resources, external_css);
     }
 
     /// Returns a node by ID.
@@ -394,43 +422,10 @@ impl DomDocument {
     }
 
     fn collect_styles_and_scripts(&mut self) {
-        let mut styles = Vec::new();
-        let mut scripts = Vec::new();
-        for node in &self.nodes {
-            if let DomNodeData::Element(el) = &node.data {
-                if el.tag_name == "style" {
-                    let mut css = String::new();
-                    for &c in &node.children {
-                        if let Some(DomNode {
-                            data: DomNodeData::Text(t),
-                            ..
-                        }) = self.nodes.get(c)
-                        {
-                            css.push_str(t);
-                        }
-                    }
-                    if !css.trim().is_empty() {
-                        styles.push(css);
-                    }
-                } else if el.tag_name == "script" {
-                    let mut js = String::new();
-                    for &c in &node.children {
-                        if let Some(DomNode {
-                            data: DomNodeData::Text(t),
-                            ..
-                        }) = self.nodes.get(c)
-                        {
-                            js.push_str(t);
-                        }
-                    }
-                    if !js.trim().is_empty() {
-                        scripts.push(js);
-                    }
-                }
-            }
-        }
+        let (styles, scripts, resources) = collect_document_resources(self);
         self.stylesheets = styles;
         self.scripts = scripts;
+        self.resources = resources;
     }
 
     /// Recomputes CSS styles across the entire document with `@media` rules evaluated against

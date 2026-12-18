@@ -22,6 +22,7 @@ use crate::backend::{DomMutation, EngineError, MutationJournal};
 use crate::semantic::NodeId;
 
 const WORKER_CHANNEL_BOUND: usize = 16;
+const WORKER_THREAD_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const DROP_JOIN_GRACE_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 struct PendingMutationQueue {
@@ -391,6 +392,7 @@ fn spawn_worker(
 
     let spawned = thread::Builder::new()
         .name("boa-js-worker".to_owned())
+        .stack_size(WORKER_THREAD_STACK_SIZE_BYTES)
         .spawn(move || {
             let _guard = WorkerDoneGuard {
                 done_tx,

@@ -391,3 +391,97 @@ fn desktop_browser_app_wires_subprocess_js_runtime_and_preserves_across_clear_br
 
     let _ = std::fs::remove_file(&sentinel_path);
 }
+
+#[test]
+fn desktop_live_navigation_executes_load_time_scripts_in_subprocess_and_recovers_from_runaway_script()
+ {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use browser_app::{AppHostTarget, BrowserApp};
+    use browser_core::{BrowserConfig, ViewportSize};
+    use web_engine::{
+        DomNodeData, HttpFetcher, HttpResponse, HttpResponseMetadata, InMemoryHttpFetcher,
+    };
+
+    let fetcher = Arc::new(
+        InMemoryHttpFetcher::new()
+            .with_html(
+                "https://live-subproc.example/app",
+                r#"<!doctype html>
+<html>
+<head>
+  <title>Subprocess Live</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/init.js"></script>
+  <script>let acc = 0; while (true) { acc += 1; }</script>
+  <script>document.setText(2, "Recovered In Subprocess");</script>
+</head>
+<body>
+  <h1 id="status">Initial</h1>
+</body>
+</html>"#,
+                BTreeMap::new(),
+            )
+            .with_response(
+                "https://live-subproc.example/style.css",
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        "https://live-subproc.example/style.css".to_owned(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"#status { color: #336699; }".to_vec(),
+                },
+            )
+            .with_response(
+                "https://live-subproc.example/init.js",
+                HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        "https://live-subproc.example/init.js".to_owned(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: b"globalThis.booted = true;".to_vec(),
+                },
+            ),
+    );
+
+    let viewport = ViewportSize::new(1280, 720, 1.0);
+    let mut app = BrowserApp::new(AppHostTarget::Desktop, BrowserConfig::default(), viewport)
+        .with_js_worker_executable(browser_app_bin());
+    app.with_http_fetcher(fetcher as Arc<dyn HttpFetcher>);
+
+    app.open_tab("https://live-subproc.example/app")
+        .expect("live navigation with runaway script must succeed without crashing host");
+
+    // External stylesheet applied.
+    let status_node = app
+        .web_engine()
+        .dom()
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("status")))
+        .expect("status heading must exist");
+    assert_eq!(
+        status_node.computed_style.color,
+        Some([0x33, 0x66, 0x99, 0xFF])
+    );
+
+    // Runaway script hit the subprocess watchdog and recorded a non-fatal diagnostic.
+    let diags = app.web_engine().diagnostics();
+    assert!(
+        diags.iter().any(|d| d.feature == "inline-script[1]"),
+        "expected non-fatal diagnostic for runaway script, got {diags:?}"
+    );
+
+    // Subsequent script respawned the subprocess worker cleanly and mutated the DOM.
+    let graph = app.web_engine().extract_semantic_graph();
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|n| n.text == "Recovered In Subprocess"),
+        "script after runaway watchdog recovery must still execute and update SemanticGraph"
+    );
+}

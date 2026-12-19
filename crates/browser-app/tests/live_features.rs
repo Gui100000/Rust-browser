@@ -667,7 +667,8 @@ fn launch_secret_resolution_owner_only_file_and_authenticated_transports() {
     use browser_app::{
         LAUNCH_SECRET_ENV_VAR, LaunchSecretSource, default_cdp_server_config_with_secret,
         default_mcp_http_config_with_secret, format_launch_secret_stderr_notice,
-        resolve_launch_secret_from_env_value, write_runtime_launch_secret_file,
+        format_loopback_auth_stderr_notice, resolve_launch_secret_from_env_value,
+        runtime_auth_file_path, write_runtime_launch_secret_file,
     };
 
     // 1. Auto-generated default secret produces 256-bit hex token.
@@ -727,7 +728,12 @@ fn launch_secret_resolution_owner_only_file_and_authenticated_transports() {
 
         // Plain-language stderr notice includes file path + Authorization: Bearer + env var,
         // and never leaks the raw secret token.
-        let notice = format_launch_secret_stderr_notice(LaunchSecretSource::Generated, Some(&path));
+        assert_eq!(path, runtime_auth_file_path(&dir));
+        let notice = format_loopback_auth_stderr_notice(false, Some(&path));
+        assert_eq!(
+            notice,
+            format_launch_secret_stderr_notice(LaunchSecretSource::Generated, Some(&path))
+        );
         assert!(notice.contains(&path.display().to_string()));
         assert!(notice.contains("Authorization: Bearer"));
         assert!(notice.contains(LAUNCH_SECRET_ENV_VAR));
@@ -735,6 +741,20 @@ fn launch_secret_resolution_owner_only_file_and_authenticated_transports() {
             !notice.contains(generated.secret.as_str()),
             "stderr notice must never print the raw bearer token"
         );
+
+        let generated_no_path_notice = format_loopback_auth_stderr_notice(false, None);
+        assert!(generated_no_path_notice.contains("Authorization: Bearer"));
+        assert!(generated_no_path_notice.contains(LAUNCH_SECRET_ENV_VAR));
+        assert!(!generated_no_path_notice.contains(generated.secret.as_str()));
+
+        let env_notice = format_loopback_auth_stderr_notice(true, None);
+        assert_eq!(
+            env_notice,
+            format_launch_secret_stderr_notice(LaunchSecretSource::Environment, None)
+        );
+        assert!(env_notice.contains("Authorization: Bearer"));
+        assert!(env_notice.contains(LAUNCH_SECRET_ENV_VAR));
+        assert!(!env_notice.contains(from_env.secret.as_str()));
         path
     };
     assert!(

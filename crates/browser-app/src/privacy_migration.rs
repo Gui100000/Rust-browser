@@ -76,6 +76,7 @@ impl BrowserApp {
             );
             let _ = self.orchestrator.replace_engine(replacement);
             self.ui.sync_compatibility_notices(Vec::new());
+            self.clear_viewport_accessibility_fingerprint();
         }
 
         self.ui.sync_tabs(&self.tabs.list_tabs());

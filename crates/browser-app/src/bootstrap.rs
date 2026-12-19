@@ -370,6 +370,7 @@ impl BrowserApp {
             inspectable_files: BTreeMap::new(),
             inspector_entry_seq: 0,
             capture_buffers: crate::media_and_metadata::CaptureBufferRegistry::default(),
+            viewport_accessibility_fingerprint: None,
         };
         app.sync_active_tab_navigation_state();
         app.sync_active_tab_context_panel();

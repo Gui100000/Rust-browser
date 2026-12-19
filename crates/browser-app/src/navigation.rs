@@ -95,10 +95,18 @@ impl BrowserApp {
             || self.ui.viewport_accessibility().is_some()
     }
 
-    pub(crate) fn sync_viewport_accessibility_if_needed(&mut self) {
-        if self.should_sync_viewport_accessibility() {
-            self.sync_viewport_accessibility();
+    pub(crate) fn sync_viewport_accessibility_if_needed(&mut self) -> bool {
+        if !self.should_sync_viewport_accessibility() {
+            return false;
         }
+        if self.ui.viewport_accessibility().is_some()
+            && self.viewport_accessibility_fingerprint.as_ref()
+                == Some(&self.compute_viewport_accessibility_fingerprint())
+        {
+            return false;
+        }
+        self.sync_viewport_accessibility();
+        true
     }
 
     /// Drives [`agent_mcp::SharedStateOrchestrator::navigate_human`] for `tab_id` when `url` is

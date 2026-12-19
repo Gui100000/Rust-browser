@@ -98,6 +98,7 @@ impl BrowserApp {
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
         self.sync_web_engine_accessibility_media_preferences();
+        self.sync_viewport_accessibility_after_layout_or_media_change();
         self.persist_config()
     }
 
@@ -480,6 +481,7 @@ impl BrowserApp {
             ExecutionMode::Headless => {
                 self.ui.sync_handoff(self.orchestrator.handoff().state());
                 self.ui.detach_accessibility_adapter();
+                self.clear_viewport_accessibility_fingerprint();
                 let _ = self
                     .host_bridge
                     .request_mode_transition(ExecutionMode::Headless, current_viewport);

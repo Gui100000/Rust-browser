@@ -25,10 +25,13 @@ use browser_core::{
     StoragePartitionId, TabId, TabManager, TabState, TrustLevel, ViewportSize,
     register_builtin_modern_web_guidance,
 };
-use browser_ui::{PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, UiShell};
+use browser_ui::{
+    HeadlessUiShell, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, UiShell,
+};
 use file_normalizer::UniversalNormalizer;
 use web_engine::{
     AsyncPureRustWebEngineFactory, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    WebEngineBackend,
 };
 
 use crate::{AppHostTarget, BrowserApp};
@@ -228,10 +231,14 @@ impl BrowserAppSession {
         let snapshots = self.async_orchestrator.tab_targets_snapshot();
         let handoff_state = self.active_async_handoff_state();
         let waiting_for_human = matches!(handoff_state, HandoffState::WaitingForHuman { .. });
-        if let Ok(mut app) = self.app.lock() {
-            app.reconcile_from_snapshots(&snapshots, handoff_state);
+        let state_changed = self
+            .app
+            .lock()
+            .map(|mut app| app.reconcile_from_snapshots(&snapshots, handoff_state))
+            .unwrap_or(false);
+        if state_changed || waiting_for_human {
+            self.notify_wakeup(waiting_for_human);
         }
-        self.notify_wakeup(waiting_for_human);
     }
 
     /// Registers or clears the event-driven GUI wake-up callback invoked after background
@@ -275,7 +282,7 @@ impl BrowserAppSession {
         config: StdioTransportConfig,
     ) -> Result<StdioTransportStats, io::Error> {
         serve_stdio_with_handler(reader, writer, config, |payload, cfg, stats| {
-            let (response, waiting_for_human) = {
+            let (response, waiting_for_human, should_wakeup) = {
                 let Ok(mut app) = self.app.lock() else {
                     stats.errors_returned = stats.errors_returned.saturating_add(1);
                     return Some(
@@ -283,6 +290,7 @@ impl BrowserAppSession {
                             .to_owned(),
                     );
                 };
+                let frame_hash_before = app.orchestrator().engine().viewport_frame_hash();
                 let mut server = StdioMcpServer::new(app.orchestrator_mut(), cfg.clone());
                 let response = server.handle_json_line(payload);
                 let frame_stats = server.stats();
@@ -298,14 +306,18 @@ impl BrowserAppSession {
                 stats.oversized_frames_rejected = stats
                     .oversized_frames_rejected
                     .saturating_add(frame_stats.oversized_frames_rejected);
-                app.reconcile_from_orchestrator();
+                let frame_hash_after = app.orchestrator().engine().viewport_frame_hash();
+                let reconciled = app.reconcile_from_orchestrator();
                 let waiting = matches!(
                     app.orchestrator().handoff().state(),
                     HandoffState::WaitingForHuman { .. }
                 );
-                (response, waiting)
+                let should_wakeup = reconciled || frame_hash_after != frame_hash_before || waiting;
+                (response, waiting, should_wakeup)
             };
-            self.notify_wakeup(waiting_for_human);
+            if should_wakeup {
+                self.notify_wakeup(waiting_for_human);
+            }
             response
         })
     }
@@ -484,6 +496,23 @@ impl OrchestratorHost for BrowserAppSession {
     }
 }
 
+fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
+    let sw = shell.handoff_switch();
+    match state {
+        HandoffState::Active { mode } => !sw.waiting_for_human && sw.active_mode == mode,
+        HandoffState::WaitingForHuman {
+            reason,
+            previous_mode,
+            token_emissions_suspended,
+        } => {
+            sw.waiting_for_human
+                && sw.waiting_reason == Some(reason)
+                && sw.active_mode == previous_mode
+                && sw.zero_token_sleep_active == token_emissions_suspended
+        }
+    }
+}
+
 impl BrowserApp {
     /// Consumes this [`BrowserApp`] and wraps it in an `Arc<BrowserAppSession>` suitable for
     /// sharing across live loopback MCP HTTP, CDP, MCP stdio, and desktop GUI without dropping
@@ -496,34 +525,43 @@ impl BrowserApp {
     /// Reconciles tab, URL, active-tab, and handoff mutations performed on
     /// [`agent_mcp::SharedStateOrchestrator`] back into [`crate::BrowserTabManager`] (committing
     /// directly to `RedbTabManager` when attached) and [`browser_ui::HeadlessUiShell`].
-    pub(crate) fn reconcile_from_orchestrator(&mut self) {
+    ///
+    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
+    pub(crate) fn reconcile_from_orchestrator(&mut self) -> bool {
         let snapshots = self.orchestrator.tab_targets_snapshot();
         let handoff_state = self.orchestrator.handoff().state();
-        self.reconcile_from_snapshots(&snapshots, handoff_state);
+        self.reconcile_from_snapshots(&snapshots, handoff_state)
     }
 
     /// Reconciles a point-in-time slice of [`TabTargetSnapshot`] entries and active
     /// [`HandoffState`] (from either the sync or async orchestrator) back into
     /// [`crate::BrowserTabManager`] and [`browser_ui::HeadlessUiShell`].
+    ///
+    /// Reads `self.tabs.list_tabs()` at most once on steady-state no-op requests and skips
+    /// redundant UI panel, handoff, and accessibility rebuilds when nothing changed.
+    ///
+    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
     pub(crate) fn reconcile_from_snapshots(
         &mut self,
         snapshots: &[TabTargetSnapshot],
         handoff_state: HandoffState,
-    ) {
+    ) -> bool {
+        let current_tabs = self.tabs.list_tabs();
         let mut active_orch_tab: Option<TabId> = None;
         let mut orch_ids = BTreeSet::new();
+        let mut tabs_changed = false;
 
         for snap in snapshots {
             orch_ids.insert(snap.tab_id);
             if snap.active {
                 active_orch_tab = Some(snap.tab_id);
             }
-            if let Some(existing) = self.tabs.get_tab(snap.tab_id) {
-                if !snap.url.is_empty()
-                    && existing.url != snap.url
-                    && self.tabs.navigate_tab(snap.tab_id, &snap.url).is_err()
-                {
-                    let _ = self.tabs.update_tab_url(snap.tab_id, &snap.url);
+            if let Some(existing) = current_tabs.iter().find(|tab| tab.id == snap.tab_id) {
+                if !snap.url.is_empty() && existing.url != snap.url {
+                    if self.tabs.navigate_tab(snap.tab_id, &snap.url).is_err() {
+                        let _ = self.tabs.update_tab_url(snap.tab_id, &snap.url);
+                    }
+                    tabs_changed = true;
                 }
             } else {
                 let initial_url = if snap.url.is_empty() {
@@ -531,43 +569,52 @@ impl BrowserApp {
                 } else {
                     snap.url.as_str()
                 };
-                if let Ok(new_id) = self.tabs.create_tab(initial_url)
-                    && new_id != snap.tab_id
-                {
-                    self.orchestrator.register_tab(new_id);
+                if let Ok(new_id) = self.tabs.create_tab(initial_url) {
+                    if new_id != snap.tab_id {
+                        self.orchestrator.register_tab(new_id);
+                    }
+                    tabs_changed = true;
                 }
             }
         }
 
-        let stale_ids: Vec<TabId> = self
-            .tabs
-            .list_tabs()
-            .into_iter()
-            .filter(|tab| !orch_ids.contains(&tab.id))
-            .map(|tab| tab.id)
-            .collect();
-        for stale_id in stale_ids {
-            let _ = self.tabs.close_tab(stale_id);
+        for tab in &current_tabs {
+            if !orch_ids.contains(&tab.id) && self.tabs.close_tab(tab.id).is_ok() {
+                tabs_changed = true;
+            }
         }
 
         if let Some(active_id) = active_orch_tab
             && self.tabs.active_tab().map(|t| t.id) != Some(active_id)
             && self.tabs.get_tab(active_id).is_some()
+            && self.tabs.activate_tab(active_id).is_ok()
         {
-            let _ = self.tabs.activate_tab(active_id);
+            tabs_changed = true;
         }
 
-        self.ui.sync_handoff(handoff_state);
+        let mut handoff_changed = false;
+        if !handoff_switch_matches_state(&self.ui, handoff_state) {
+            self.ui.sync_handoff(handoff_state);
+            handoff_changed = true;
+        }
         match handoff_state {
             HandoffState::WaitingForHuman { reason, .. } => {
-                if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
-                    let _ = self
+                if let Some(active_tab) = self.tabs.active_tab()
+                    && active_tab.state != TabState::WaitingForHuman
+                {
+                    let active_id = active_tab.id;
+                    if self
                         .tabs
-                        .set_tab_state(active_id, TabState::WaitingForHuman);
+                        .set_tab_state(active_id, TabState::WaitingForHuman)
+                        .is_ok()
+                    {
+                        tabs_changed = true;
+                    }
                 }
                 if self.ui.active_safety_prompt().is_none() {
                     self.ui
                         .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                    handoff_changed = true;
                 }
             }
             HandoffState::Active { .. } => {
@@ -575,15 +622,202 @@ impl BrowserApp {
                     && active_tab.state == TabState::WaitingForHuman
                 {
                     let active_id = active_tab.id;
-                    let _ = self.tabs.set_tab_state(active_id, TabState::Ready);
+                    if self.tabs.set_tab_state(active_id, TabState::Ready).is_ok() {
+                        tabs_changed = true;
+                    }
                 }
             }
         }
 
-        self.ui.sync_tabs(&self.tabs.list_tabs());
-        self.sync_active_tab_navigation_state();
-        self.sync_active_tab_context_panel();
-        self.sync_compatibility_notices();
-        self.sync_viewport_accessibility_if_needed();
+        if tabs_changed {
+            let updated_tabs = self.tabs.list_tabs();
+            self.ui.sync_tabs(&updated_tabs);
+            self.sync_active_tab_navigation_state();
+            self.sync_active_tab_context_panel();
+            self.sync_compatibility_notices();
+        }
+
+        let accessibility_changed = self.sync_viewport_accessibility_if_needed();
+        tabs_changed || handoff_changed || accessibility_changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agent_mcp::{CdpCommand, JsonRpcFraming, McpJsonRpcDispatcher, OrchestratorHost};
+    use browser_core::{
+        BrowserConfig, ControlMode, ExecutionMode, HandoffReason, TabManager, TrustLevel,
+        ViewportSize,
+    };
+    use browser_ui::RecordingAccessibilityBridge;
+
+    use crate::{AppHostTarget, BrowserApp, default_mcp_stdio_config};
+
+    #[test]
+    fn read_only_mcp_stdio_http_and_cdp_calls_skip_rebuilds_announcements_and_wakeups() {
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.orchestrator_mut()
+            .switch_control_mode(ControlMode::Collaborative);
+        app.reconcile_from_orchestrator();
+        let bridge = RecordingAccessibilityBridge::new();
+        app.ui_mut()
+            .set_accessibility_bridge(Box::new(bridge.clone()));
+        app.ui_mut().attach_accessibility_adapter();
+        app.web_engine_mut().load_html(
+            "https://steady.example/page",
+            "<html><head><title>Steady</title></head><body><h1>Steady State</h1></body></html>",
+        );
+        app.sync_viewport_accessibility();
+
+        // Ensure steady-state reconcile is a no-op before wrapping into a live session.
+        assert!(!app.reconcile_from_orchestrator());
+        let initial_publishes = bridge.snapshots().len();
+        let initial_subtree = app.ui().viewport_accessibility().cloned();
+
+        let session = app.into_live_session();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
+        let waiting_wakeups = Arc::new(AtomicUsize::new(0));
+        let waiting_cb = Arc::clone(&waiting_wakeups);
+        session.set_wakeup_callback(Some(Arc::new(move |reason| {
+            wakeups_cb.fetch_add(1, Ordering::SeqCst);
+            if reason.waiting_for_human {
+                waiting_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+
+        // 1. Consecutive read-only MCP stdio calls (initialize, ping, tools/list).
+        let stdio_input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n"
+        );
+        let mut stdio_out = Vec::new();
+        let stats = session
+            .serve_mcp_stdio(
+                Cursor::new(stdio_input.as_bytes()),
+                &mut stdio_out,
+                default_mcp_stdio_config(JsonRpcFraming::NewlineDelimited),
+            )
+            .expect("stdio read-only calls should succeed");
+        assert_eq!(stats.requests_handled, 3);
+        assert_eq!(
+            bridge.snapshots().len(),
+            initial_publishes,
+            "read-only MCP stdio calls must not rebuild accessibility or emit duplicate handoff announcements"
+        );
+        assert_eq!(
+            wakeups.load(Ordering::SeqCst),
+            0,
+            "read-only MCP stdio calls must not trigger needless GUI wakeups"
+        );
+
+        // 2. Consecutive read-only MCP HTTP calls via dispatch_mcp_json_sync.
+        let dispatcher = McpJsonRpcDispatcher::new();
+        let ping_resp = session
+            .dispatch_mcp_json_sync(
+                &dispatcher,
+                r#"{"jsonrpc":"2.0","id":10,"method":"ping","params":{}}"#,
+            )
+            .expect("host should handle ping");
+        assert!(ping_resp.is_some());
+        let list_resp = session
+            .dispatch_mcp_json_sync(
+                &dispatcher,
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#,
+            )
+            .expect("host should handle tools/list");
+        assert!(list_resp.is_some());
+        assert_eq!(
+            bridge.snapshots().len(),
+            initial_publishes,
+            "read-only MCP HTTP calls must not rebuild accessibility or emit duplicate announcements"
+        );
+        assert_eq!(
+            wakeups.load(Ordering::SeqCst),
+            0,
+            "read-only MCP HTTP calls must not trigger needless GUI wakeups"
+        );
+
+        // 3. Consecutive read-only CDP calls via dispatch_cdp (DOM.getDocument).
+        for id in [20, 21] {
+            let cdp_resp = session
+                .dispatch_cdp(CdpCommand {
+                    id,
+                    method: "DOM.getDocument".to_owned(),
+                    params: Default::default(),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                    actor: None,
+                    correlation_id: None,
+                })
+                .expect("host should handle CDP command");
+            assert!(cdp_resp.is_ok(), "DOM.getDocument should succeed");
+        }
+        assert_eq!(
+            bridge.snapshots().len(),
+            initial_publishes,
+            "read-only CDP calls must not rebuild accessibility or emit duplicate announcements"
+        );
+        assert_eq!(
+            wakeups.load(Ordering::SeqCst),
+            0,
+            "read-only CDP calls must not trigger needless GUI wakeups"
+        );
+        {
+            let guard = session.app().lock().expect("lock app");
+            assert_eq!(
+                guard.ui().viewport_accessibility(),
+                initial_subtree.as_ref(),
+                "mounted ViewportAccessibilitySubtree must remain unchanged across read-only calls"
+            );
+        }
+
+        // 4. Transitioning into WaitingForHuman must invalidate the fingerprint, update UI,
+        //    and trigger a GUI wakeup with waiting_for_human = true.
+        let active_tab = session
+            .app()
+            .lock()
+            .expect("lock app")
+            .tabs()
+            .active_tab()
+            .expect("active tab")
+            .id;
+        {
+            let mut guard = session.app().lock().expect("lock app");
+            guard.orchestrator_mut().trigger_human_handoff(
+                active_tab,
+                HandoffReason::ManualEmergencyStop,
+                "operator approval needed",
+            );
+        }
+        let mut stdio_out_after_handoff = Vec::new();
+        let _ = session
+            .serve_mcp_stdio(
+                Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"ping\",\"params\":{}}\n"),
+                &mut stdio_out_after_handoff,
+                default_mcp_stdio_config(JsonRpcFraming::NewlineDelimited),
+            )
+            .expect("stdio ping during handoff should succeed");
+        assert!(
+            bridge.snapshots().len() > initial_publishes,
+            "handoff transition must update UI and remount accessibility immediately"
+        );
+        assert!(
+            waiting_wakeups.load(Ordering::SeqCst) >= 1,
+            "WaitingForHuman must trigger GUI wakeup"
+        );
     }
 }

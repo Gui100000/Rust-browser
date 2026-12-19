@@ -698,13 +698,13 @@ impl FetchCancellation {
     /// Returns `true` if [`Self::cancel`] has been called on this handle or any clone of it.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
+        self.inner.cancelled.load(Ordering::SeqCst)
     }
 
     /// Marks the request cancelled and shuts down every currently registered [`TcpStream`] in both
     /// directions so concurrent blocking socket reads/writes unblock immediately.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.cancelled.store(true, Ordering::SeqCst);
         #[cfg(feature = "net")]
         self.inner.notify.notify_waiters();
         let streams = {
@@ -723,7 +723,8 @@ impl FetchCancellation {
     #[cfg(feature = "net")]
     pub(crate) async fn cancelled_async(&self) {
         loop {
-            let notified = self.inner.notify.notified();
+            let mut notified = std::pin::pin!(self.inner.notify.notified());
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }

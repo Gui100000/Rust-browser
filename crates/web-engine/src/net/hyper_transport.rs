@@ -709,6 +709,12 @@ async fn execute_on_conn(
                         retryable_before_response: false,
                     })?;
 
+            check_cancelled(cancellation, &redacted).map_err(|error| AttemptFailure {
+                error,
+                before_send: false,
+                retryable_before_response: false,
+            })?;
+
             if resp_reusable && !request_connection_close {
                 pool.checkin_h1(
                     PoolKey {

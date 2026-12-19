@@ -17,7 +17,7 @@ use super::{
     execute_handoff_load, execute_handoff_save, execute_inspect_file_metadata,
     execute_pre_auth_check, execute_tab_context_inspect, parse_bridge_inspect_arguments,
     parse_bridge_register_arguments, parse_bridge_send_arguments, parse_optional_auth_message_arg,
-    parse_terminal_command_arguments, parse_wasi_tool_arguments, redacted_terminal_command_summary,
+    parse_terminal_command_arguments, redacted_terminal_command_summary,
 };
 
 impl GovernanceCore {
@@ -51,6 +51,22 @@ impl GovernanceCore {
                         trigger_handoff: None,
                     };
                 };
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.evaluate_download_gate(
+                    services,
+                    &validated,
+                    call.trust,
+                    tab_id,
+                    actor,
+                    correlation_id,
+                ) {
+                    return SansIoToolOutcome::Reject {
+                        error,
+                        trigger_handoff,
+                    };
+                }
                 let filename = call
                     .arguments
                     .get("filename")
@@ -176,202 +192,30 @@ impl GovernanceCore {
                 })
             }
             "request_byok_credential" | "use_byok_key" => {
-                let Some(raw_provider) = call
-                    .arguments
-                    .get("provider")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return SansIoToolOutcome::Reject {
-                        error: AgentError::Protocol(format!(
-                            "{} requires string argument `provider`",
-                            call.tool_name
-                        )),
-                        trigger_handoff: None,
-                    };
-                };
-                let provider_id = match LlmProviderId::new(raw_provider) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        return SansIoToolOutcome::Reject {
-                            error: AgentError::Core(err),
-                            trigger_handoff: None,
-                        };
-                    }
-                };
-                let provider_ref = match self.resolve_byok_provider(&provider_id) {
-                    Ok(r) => r,
-                    Err(error) => {
-                        return SansIoToolOutcome::Reject {
-                            error,
-                            trigger_handoff: None,
-                        };
-                    }
-                };
-                services.record_audit(
-                    actor.clone(),
-                    call.trust,
-                    correlation_id,
-                    Some(tab_id),
-                    AuditEventKind::SensitiveAction,
-                    AuditOutcome::Allowed,
-                    format!(
-                        "BYOK vault credential access authorized for provider `{}` (handle={})",
-                        provider_ref.provider, provider_ref.key_handle
-                    ),
-                );
-                SansIoToolOutcome::Response(McpToolResponse {
-                    success: true,
-                    payload: json!({
-                        "authorized": true,
-                        "provider": provider_ref.provider.as_str(),
-                        "key_handle": provider_ref.key_handle.as_str(),
-                        "endpoint_url": provider_ref.endpoint_url,
-                        "enabled": true,
-                        "secret_exposed": false,
-                    }),
-                })
+                self.execute_byok_tool(services, tab_id, call, actor, correlation_id)
             }
             "run_wasi_tool" => {
-                let (request, limits) = match parse_wasi_tool_arguments(&call.arguments, call.trust)
-                {
-                    Ok(v) => v,
-                    Err(error) => {
-                        return SansIoToolOutcome::Reject {
-                            error,
-                            trigger_handoff: None,
-                        };
-                    }
-                };
-                let redacted_module_id = redact_sensitive_text(&request.module_id);
-                let decision = match self.sandbox_policy.evaluate_wasi(
+                let agent_message =
+                    match parse_optional_auth_message_arg(&call.arguments, "agent_message") {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            return SansIoToolOutcome::Reject {
+                                error,
+                                trigger_handoff: None,
+                            };
+                        }
+                    };
+                Self::execute_wasi_tool_unlocked(
+                    services,
+                    self.wasi_sandbox.as_ref(),
+                    self.sandbox_policy,
                     self.device_form_factor,
-                    &request,
-                    &limits,
-                ) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        return SansIoToolOutcome::Reject {
-                            error: AgentError::Core(err),
-                            trigger_handoff: None,
-                        };
-                    }
-                };
-                match decision {
-                    SandboxDecision::Allow => {
-                        let result =
-                            match self.wasi_sandbox.execute_wasi(&request, &limits).map_err(
-                                |err| match err {
-                                    CoreError::TaintBlocked(reason) => {
-                                        AgentError::TaintDenied(reason)
-                                    }
-                                    CoreError::WaitingForHuman => AgentError::HumanApprovalRequired(
-                                        format!(
-                                            "WASI sandbox `{redacted_module_id}` requires human approval"
-                                        ),
-                                    ),
-                                    other => AgentError::Core(other),
-                                },
-                            ) {
-                                Ok(res) => res,
-                                Err(error) => {
-                                    return SansIoToolOutcome::Reject {
-                                        error,
-                                        trigger_handoff: None,
-                                    };
-                                }
-                            };
-                        services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(tab_id),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::Allowed,
-                            format!(
-                                "WASI module `{redacted_module_id}` executed on {:?} (exit_code={}, fuel_consumed={}, truncated={})",
-                                self.device_form_factor,
-                                result.exit_code,
-                                result.fuel_consumed,
-                                result.truncated
-                            ),
-                        );
-                        SansIoToolOutcome::Response(McpToolResponse {
-                            success: true,
-                            payload: json!({
-                                "tab_id": tab_id,
-                                "module_id": request.module_id,
-                                "stdout": result.stdout,
-                                "stderr": result.stderr,
-                                "exit_code": result.exit_code,
-                                "fuel_consumed": result.fuel_consumed,
-                                "truncated": result.truncated,
-                                "trust": TrustLevel::ExternalToolOutput,
-                            }),
-                        })
-                    }
-                    SandboxDecision::RequireHumanApproval { reason } => {
-                        let agent_message =
-                            match parse_optional_auth_message_arg(&call.arguments, "agent_message")
-                            {
-                                Ok(msg) => msg,
-                                Err(error) => {
-                                    return SansIoToolOutcome::Reject {
-                                        error,
-                                        trigger_handoff: None,
-                                    };
-                                }
-                            };
-                        let prompt = format!(
-                            "Human approval required for WASI tool `{redacted_module_id}`: {reason}"
-                        );
-                        let audit_summary = match agent_message.as_deref() {
-                            Some(msg) if !msg.is_empty() => format!(
-                                "WASI module `{redacted_module_id}` paused for human approval: {reason} (agent_message={})",
-                                redact_sensitive_text(msg)
-                            ),
-                            _ => format!(
-                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
-                            ),
-                        };
-                        services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(tab_id),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::HumanApprovalRequired,
-                            audit_summary,
-                        );
-                        SansIoToolOutcome::Reject {
-                            error: AgentError::HumanApprovalRequired(reason),
-                            trigger_handoff: Some(HandoffTriggerRequest {
-                                tab_id,
-                                reason: HandoffReason::UserRequested,
-                                prompt,
-                                actor: Some(actor.clone()),
-                                correlation_id: correlation_id.map(str::to_owned),
-                                agent_message,
-                            }),
-                        }
-                    }
-                    SandboxDecision::Deny { reason } => {
-                        services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(tab_id),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::Denied {
-                                reason: reason.clone(),
-                            },
-                            format!("WASI module `{redacted_module_id}` denied: {reason}"),
-                        );
-                        SansIoToolOutcome::Reject {
-                            error: AgentError::TaintDenied(reason),
-                            trigger_handoff: None,
-                        }
-                    }
-                }
+                    tab_id,
+                    call,
+                    actor,
+                    correlation_id,
+                    agent_message,
+                )
             }
             "run_terminal_command" => {
                 // Un-bypassable security invariant: terminal sandboxing and HITL promotion gates
@@ -458,6 +302,28 @@ impl GovernanceCore {
                             return SansIoToolOutcome::Reject {
                                 error: AgentError::TaintDenied(reason),
                                 trigger_handoff: None,
+                            };
+                        }
+                        // Evaluate pre-authorization policy (rejecting risk-ceiling violations),
+                        // while preserving mandatory HITL `TerminalApprovalToken` enforcement even
+                        // when a grant matches.
+                        let term_origin = format!("terminal://{}", request.program.trim());
+                        if let GateOutcome::Reject {
+                            error: AgentError::TaintDenied(reason),
+                            trigger_handoff,
+                        } = self.evaluate_pre_authorization(
+                            services,
+                            &term_origin,
+                            "run_terminal_command",
+                            ActionSensitivity::PaymentOrDestructive,
+                            call.trust,
+                            tab_id,
+                            actor,
+                            correlation_id,
+                        ) {
+                            return SansIoToolOutcome::Reject {
+                                error: AgentError::TaintDenied(reason),
+                                trigger_handoff,
                             };
                         }
                         let prompt =
@@ -927,6 +793,22 @@ impl GovernanceCore {
 
         match self.resolve_byok_provider(provider) {
             Ok(provider_ref) => {
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.verify_byok_vault_key_present(
+                    services,
+                    &provider_ref,
+                    trust,
+                    tab_id,
+                    actor,
+                    None,
+                ) {
+                    return GateOutcome::Reject {
+                        error,
+                        trigger_handoff,
+                    };
+                }
                 services.record_audit(
                     actor.clone(),
                     trust,

@@ -785,24 +785,31 @@ pub(crate) fn execute_exact_copy_text(
         };
     };
 
-    if doc.stats.char_count > config.max_inline_chars
-        && caller_trust < TrustLevel::UserDirect
-        && let GateOutcome::Reject {
+    if doc.stats.char_count > config.max_inline_chars && caller_trust < TrustLevel::UserDirect {
+        let origin = doc
+            .source_uri
+            .as_deref()
+            .map(super::extract_origin)
+            .filter(|o| !o.is_empty())
+            .unwrap_or_else(|| "local://export".to_owned());
+        if let GateOutcome::Reject {
             error,
             trigger_handoff,
-        } = core.evaluate_taint_policy(
+        } = core.evaluate_taint_and_pre_auth(
             services,
-            caller_trust,
+            &origin,
+            "exact_copy_text",
             ActionSensitivity::LocalFileUpload,
+            caller_trust,
             tab_id,
             actor,
             correlation_id,
-        )
-    {
-        return SansIoToolOutcome::Reject {
-            error,
-            trigger_handoff,
-        };
+        ) {
+            return SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff,
+            };
+        }
     }
 
     let (payload, handoff_artifacts) = match prepare_exact_copy_document_inner(

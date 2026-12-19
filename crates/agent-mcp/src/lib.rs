@@ -99,7 +99,7 @@ pub use http_transport::{
     validate_loopback_origin, validate_loopback_origin_for_port,
 };
 pub use multi_agent_bridge::{
-    BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
+    BridgeBanPersistenceBackend, BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest,
     DEFAULT_MAX_CONSECUTIVE_AGENT_TURNS, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_MAX_PENDING_PER_CHANNEL, HARD_MAX_HISTORY_MESSAGES, HumanInspectionPolicy,
     HumanInterventionAction, HumanInterventionOutcome, LiveInspectionSnapshot,
@@ -139,9 +139,10 @@ pub use rollback::{
 };
 pub use session_handoff::{
     DEFAULT_MAX_HANDOFF_PACKETS, HANDOFF_PACKET_SCHEMA_VERSION, HARD_MAX_HANDOFF_PACKETS,
-    HandoffArtifactRef, HandoffPacket, HandoffTabContext, LOOPED_AGENT_HANDOFF_SKILL_MD,
-    MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN, MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS,
-    SessionHandoffError, SessionHandoffId, SessionHandoffWorkspace, render_handoff_packet_markdown,
+    HandoffArtifactRef, HandoffPacket, HandoffPersistenceBackend, HandoffTabContext,
+    LOOPED_AGENT_HANDOFF_SKILL_MD, MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_ID_LEN,
+    MAX_HANDOFF_LIST_ITEMS, MAX_HANDOFF_TABS, SessionHandoffError, SessionHandoffId,
+    SessionHandoffWorkspace, render_handoff_packet_markdown,
 };
 pub use stdio_transport::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MCP_PROTOCOL_VERSION, HARD_MAX_FRAME_BYTES, JsonRpcFraming,

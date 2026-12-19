@@ -786,6 +786,31 @@ impl<V: ApiKeyVault, F: TaintFirewall> TaintGuardedVault<V, F> {
     }
 }
 
+/// Object-safe verifier for checking live BYOK key presence without exposing secret material.
+///
+/// Implemented for [`TaintGuardedVault`] so orchestration crates (such as `agent-mcp`) can verify
+/// that a requested BYOK credential handle actually exists in the host vault while keeping
+/// `secret_exposed: false` and enforcing [`TaintFirewall`] fail-closed invariants.
+pub trait ByokCredentialVerifier: Send + Sync {
+    /// Checks whether `handle` is currently present in the backing vault under `trust` without
+    /// returning or exposing raw secret bytes.
+    fn verify_key_present(
+        &self,
+        trust: TrustLevel,
+        handle: &VaultKeyHandle,
+    ) -> Result<VaultAccessOutcome<bool>, CoreError>;
+}
+
+impl<V: ApiKeyVault, F: TaintFirewall> ByokCredentialVerifier for TaintGuardedVault<V, F> {
+    fn verify_key_present(
+        &self,
+        trust: TrustLevel,
+        handle: &VaultKeyHandle,
+    ) -> Result<VaultAccessOutcome<bool>, CoreError> {
+        self.contains_key(trust, handle)
+    }
+}
+
 #[cfg(test)]
 #[path = "vault_tests.rs"]
 mod tests;

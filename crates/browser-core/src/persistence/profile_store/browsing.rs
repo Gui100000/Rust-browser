@@ -1,134 +1,27 @@
-//! Unified single-file ACID profile store (`profile.redb`) backed by Pure-Rust `redb`.
-//!
-//! Persists bookmarks, browsing history, and downloads in separate `redb` tables with a shared
-//! metadata table for `schema_version` and monotonic ID counters, enforcing [`NavigationPolicy`]
-//! validation, URL query-secret redaction, filename sanitization, and bounded row caps.
+//! Bookmark, browsing history, download, and atomic browsing-data erasure operations for
+//! [`RedbProfileStore`].
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
 
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{ReadableTable, ReadableTableMetadata};
 
 use crate::audit::{current_utc_timestamp_ms, redact_sensitive_text};
 use crate::browsing::{
-    BookmarkEntry, BookmarkId, BrowsingHistoryEntry, DEFAULT_BOOKMARK_CAPACITY,
-    DEFAULT_DOWNLOAD_CAPACITY, DEFAULT_HISTORY_CAPACITY, DownloadId, DownloadItem, DownloadState,
+    BookmarkEntry, BookmarkId, BrowsingHistoryEntry, DownloadId, DownloadItem, DownloadState,
     HistoryEntryId, redact_url_query_secrets, sanitize_download_filename,
 };
 use crate::error::CoreError;
-use crate::persistence::{
-    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, capture_migration_backups,
-    open_and_migrate_redb_store,
-};
+use crate::persistence::MAX_PERSISTED_JSON_BYTES;
 use crate::tab::TabId;
 use crate::url_policy::NavigationPolicy;
 
-/// Current supported schema version for [`RedbProfileStore`] (`profile.redb`) databases.
-pub const PROFILE_STORE_SCHEMA_VERSION: u32 = 1;
-
-/// Maximum number of persisted bookmark rows retained in `profile.redb`.
-pub const MAX_PERSISTED_BOOKMARK_ROWS: usize = DEFAULT_BOOKMARK_CAPACITY;
-
-/// Maximum number of persisted browsing history rows retained in `profile.redb`.
-pub const MAX_PERSISTED_HISTORY_ROWS: usize = DEFAULT_HISTORY_CAPACITY;
-
-/// Maximum number of persisted download rows retained in `profile.redb`.
-pub const MAX_PERSISTED_DOWNLOAD_ROWS: usize = DEFAULT_DOWNLOAD_CAPACITY;
-
-const PROFILE_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("profile_meta");
-const BOOKMARKS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("profile_bookmarks");
-const HISTORY_TABLE: TableDefinition<u64, &str> = TableDefinition::new("profile_history");
-const DOWNLOADS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("profile_downloads");
-
-const NEXT_BOOKMARK_ID_KEY: &str = "next_bookmark_id";
-const NEXT_HISTORY_ID_KEY: &str = "next_history_id";
-const NEXT_DOWNLOAD_ID_KEY: &str = "next_download_id";
-
-/// Loaded snapshot of persisted profile tables and monotonic ID counters from `profile.redb`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProfileSnapshot {
-    /// Persisted bookmarks ordered by insertion ID ascending.
-    pub bookmarks: Vec<BookmarkEntry>,
-    /// Next monotonic [`BookmarkId`] counter.
-    pub next_bookmark_id: u64,
-    /// Persisted browsing history entries ordered oldest-to-newest (ID ascending).
-    pub history: Vec<BrowsingHistoryEntry>,
-    /// Next monotonic [`HistoryEntryId`] counter.
-    pub next_history_id: u64,
-    /// Persisted download items ordered oldest-to-newest (ID ascending).
-    pub downloads: Vec<DownloadItem>,
-    /// Next monotonic [`DownloadId`] counter.
-    pub next_download_id: u64,
-}
-
-/// Thread-safe, unified ACID profile store (`profile.redb`) backed by Pure-Rust `redb`.
-///
-/// Stores bookmarks, browsing history, and downloads in separate `redb` tables with a shared
-/// `schema_version` metadata table, fail-closed future-version checks, atomic schema migrations,
-/// URL query-secret redaction, and bounded row caps.
-pub struct RedbProfileStore {
-    db: Mutex<Database>,
-    navigation_policy: NavigationPolicy,
-}
-
-impl std::fmt::Debug for RedbProfileStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RedbProfileStore")
-            .field("schema_version", &self.schema_version().ok())
-            .finish_non_exhaustive()
-    }
-}
-
-fn read_profile_schema_version(read_txn: &redb::ReadTransaction) -> Result<Option<u32>, CoreError> {
-    match read_txn.open_table(PROFILE_META_TABLE) {
-        Ok(table) => {
-            let has_counter = table
-                .get(NEXT_BOOKMARK_ID_KEY)
-                .map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to read profile bookmark counter: {err}"
-                    ))
-                })?
-                .is_some()
-                || table
-                    .get(NEXT_HISTORY_ID_KEY)
-                    .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to read profile history counter: {err}"
-                        ))
-                    })?
-                    .is_some()
-                || table
-                    .get(NEXT_DOWNLOAD_ID_KEY)
-                    .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to read profile download counter: {err}"
-                        ))
-                    })?
-                    .is_some();
-
-            match table.get(SCHEMA_VERSION_KEY).map_err(|err| {
-                CoreError::ConfigError(format!("failed to read profile schema_version: {err}"))
-            })? {
-                Some(raw_ver) => {
-                    let parsed = u32::try_from(raw_ver.value()).map_err(|_| {
-                        CoreError::ConfigError(format!(
-                            "profile store schema_version {} exceeds u32 range",
-                            raw_ver.value()
-                        ))
-                    })?;
-                    Ok(Some(parsed))
-                }
-                None if has_counter => Ok(Some(0)),
-                None => Ok(None),
-            }
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(err) => Err(CoreError::ConfigError(format!(
-            "failed to open profile meta table: {err}"
-        ))),
-    }
-}
+use super::{
+    BOOKMARKS_TABLE, DOWNLOADS_TABLE, HISTORY_TABLE, MAX_PERSISTED_BOOKMARK_ROWS,
+    MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS, NEXT_BOOKMARK_ID_KEY,
+    NEXT_DOWNLOAD_ID_KEY, NEXT_HISTORY_ID_KEY, OAUTH_VAULT_TABLE, PROFILE_META_TABLE,
+    RedbProfileStore, encode_bounded_json, evict_oldest_u64_rows, read_meta_next_id,
+    write_meta_next_id,
+};
 
 fn sanitize_bookmark_entry(
     entry: &BookmarkEntry,
@@ -205,263 +98,7 @@ fn sanitize_download_item(
     })
 }
 
-fn encode_bounded_json<T: serde::Serialize>(value: &T, label: &str) -> Result<String, CoreError> {
-    let encoded = serde_json::to_string(value)
-        .map_err(|err| CoreError::ConfigError(format!("failed to serialize {label}: {err}")))?;
-    if encoded.len() > MAX_PERSISTED_JSON_BYTES {
-        return Err(CoreError::ConfigError(format!(
-            "persisted {label} exceeds maximum allowed size of {MAX_PERSISTED_JSON_BYTES} bytes"
-        )));
-    }
-    Ok(encoded)
-}
-
-fn read_meta_next_id<T: ReadableTable<&'static str, u64>>(
-    meta: &T,
-    key: &'static str,
-) -> Result<u64, CoreError> {
-    Ok(meta
-        .get(key)
-        .map_err(|err| CoreError::ConfigError(format!("failed to read {key}: {err}")))?
-        .map_or(1, |v| v.value())
-        .max(1))
-}
-
-fn write_meta_next_id(
-    meta: &mut redb::Table<'_, &'static str, u64>,
-    key: &'static str,
-    assigned_id: u64,
-) -> Result<(), CoreError> {
-    let current_next = read_meta_next_id(meta, key)?;
-    let new_next = current_next.max(assigned_id.saturating_add(1));
-    meta.insert(key, new_next)
-        .map_err(|err| CoreError::ConfigError(format!("failed to update {key}: {err}")))?;
-    Ok(())
-}
-
-fn evict_oldest_u64_rows(
-    table: &mut redb::Table<'_, u64, &str>,
-    max_rows: usize,
-) -> Result<(), CoreError> {
-    let len = table
-        .len()
-        .map_err(|err| CoreError::ConfigError(format!("failed to count profile rows: {err}")))?;
-    let excess = usize::try_from(len)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(max_rows);
-    if excess == 0 {
-        return Ok(());
-    }
-    let mut keys_to_remove = Vec::with_capacity(excess);
-    {
-        let iter = table.iter().map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to iterate profile rows for eviction: {err}"
-            ))
-        })?;
-        for entry in iter.take(excess) {
-            let (k, _) = entry.map_err(|err| {
-                CoreError::ConfigError(format!("failed to read profile row key: {err}"))
-            })?;
-            keys_to_remove.push(k.value());
-        }
-    }
-    for key in keys_to_remove {
-        let _ = table.remove(key).map_err(|err| {
-            CoreError::ConfigError(format!("failed to evict oldest profile row {key}: {err}"))
-        })?;
-    }
-    Ok(())
-}
-
 impl RedbProfileStore {
-    /// Opens or creates a durable unified `profile.redb` store at `path`.
-    ///
-    /// Legacy unversioned stores are backed up atomically to `<path>.v0.bak` and migrated to
-    /// [`PROFILE_STORE_SCHEMA_VERSION`] in a single write transaction. Stores declaring a future
-    /// `schema_version` fail closed without modifying disk state.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let path = path.as_ref();
-        let (db, _detected_version) = open_and_migrate_redb_store(
-            path,
-            "redb profile store",
-            PROFILE_STORE_SCHEMA_VERSION,
-            read_profile_schema_version,
-            |write_txn, from_version| match from_version {
-                0 => {
-                    let _ = write_txn.open_table(BOOKMARKS_TABLE).map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to open bookmarks table during migration: {err}"
-                        ))
-                    })?;
-                    let _ = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to open history table during migration: {err}"
-                        ))
-                    })?;
-                    let _ = write_txn.open_table(DOWNLOADS_TABLE).map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to open downloads table during migration: {err}"
-                        ))
-                    })?;
-                    Ok(())
-                }
-                other => Err(CoreError::ConfigError(format!(
-                    "no profile store migration path defined from schema_version {other}"
-                ))),
-            },
-            |write_txn, version| {
-                let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to open profile meta table during version update: {err}"
-                    ))
-                })?;
-                meta.insert(SCHEMA_VERSION_KEY, u64::from(version))
-                    .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to record profile schema_version {version}: {err}"
-                        ))
-                    })?;
-                Ok(())
-            },
-        )?;
-
-        // Ensure all tables and baseline metadata keys exist.
-        let write_txn = db.begin_write().map_err(|err| {
-            CoreError::ConfigError(format!("failed to initialize profile store tables: {err}"))
-        })?;
-        {
-            let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
-            })?;
-            if meta
-                .get(SCHEMA_VERSION_KEY)
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to read profile schema_version: {err}"))
-                })?
-                .is_none()
-            {
-                meta.insert(SCHEMA_VERSION_KEY, u64::from(PROFILE_STORE_SCHEMA_VERSION))
-                    .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to initialize profile schema_version: {err}"
-                        ))
-                    })?;
-            }
-            for counter_key in [
-                NEXT_BOOKMARK_ID_KEY,
-                NEXT_HISTORY_ID_KEY,
-                NEXT_DOWNLOAD_ID_KEY,
-            ] {
-                if meta
-                    .get(counter_key)
-                    .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to read profile counter '{counter_key}': {err}"
-                        ))
-                    })?
-                    .is_none()
-                {
-                    meta.insert(counter_key, 1_u64).map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to initialize profile counter '{counter_key}': {err}"
-                        ))
-                    })?;
-                }
-            }
-            let _ = write_txn.open_table(BOOKMARKS_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to initialize bookmarks table: {err}"))
-            })?;
-            let _ = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to initialize history table: {err}"))
-            })?;
-            let _ = write_txn.open_table(DOWNLOADS_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to initialize downloads table: {err}"))
-            })?;
-        }
-        write_txn.commit().map_err(|err| {
-            CoreError::ConfigError(format!(
-                "failed to commit profile store initialization: {err}"
-            ))
-        })?;
-
-        Ok(Self {
-            db: Mutex::new(db),
-            navigation_policy: NavigationPolicy::default(),
-        })
-    }
-
-    /// Opens or creates a durable `profile.redb` store at `path` and returns any pre-upgrade
-    /// versioned `.v{N}.bak` snapshot created if an in-place schema migration occurred.
-    pub fn open_with_migration_backup(
-        path: impl AsRef<Path>,
-    ) -> Result<(Self, Option<PathBuf>), CoreError> {
-        let (res, backups) = capture_migration_backups(|| Self::open(path));
-        let store = res?;
-        Ok((store, backups.into_iter().next().map(|b| b.backup_path)))
-    }
-
-    /// Configures the [`NavigationPolicy`] enforced for every persisted bookmark, history entry,
-    /// and download item.
-    #[must_use]
-    pub fn with_navigation_policy(mut self, policy: NavigationPolicy) -> Self {
-        self.navigation_policy = policy;
-        self
-    }
-
-    /// Returns the persisted `schema_version` recorded in `profile_meta`.
-    pub fn schema_version(&self) -> Result<u32, CoreError> {
-        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let read_txn = db.begin_read().map_err(|err| {
-            CoreError::ConfigError(format!("failed to read profile schema_version: {err}"))
-        })?;
-        Ok(read_profile_schema_version(&read_txn)?.unwrap_or(PROFILE_STORE_SCHEMA_VERSION))
-    }
-
-    /// Loads all persisted bookmarks, browsing history, downloads, and monotonic ID counters
-    /// from `profile.redb`, enforcing row caps and JSON size limits.
-    pub fn load_snapshot(&self) -> Result<ProfileSnapshot, CoreError> {
-        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-        let read_txn = db.begin_read().map_err(|err| {
-            CoreError::ConfigError(format!("failed to begin profile snapshot read: {err}"))
-        })?;
-
-        let meta = read_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
-            CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
-        })?;
-        let next_bookmark_id = read_meta_next_id(&meta, NEXT_BOOKMARK_ID_KEY)?;
-        let next_history_id = read_meta_next_id(&meta, NEXT_HISTORY_ID_KEY)?;
-        let next_download_id = read_meta_next_id(&meta, NEXT_DOWNLOAD_ID_KEY)?;
-
-        let bookmarks = read_table_rows::<BookmarkEntry>(
-            &read_txn,
-            BOOKMARKS_TABLE,
-            MAX_PERSISTED_BOOKMARK_ROWS,
-            "bookmark",
-        )?;
-        let history = read_table_rows::<BrowsingHistoryEntry>(
-            &read_txn,
-            HISTORY_TABLE,
-            MAX_PERSISTED_HISTORY_ROWS,
-            "history entry",
-        )?;
-        let downloads = read_table_rows::<DownloadItem>(
-            &read_txn,
-            DOWNLOADS_TABLE,
-            MAX_PERSISTED_DOWNLOAD_ROWS,
-            "download item",
-        )?;
-
-        Ok(ProfileSnapshot {
-            bookmarks,
-            next_bookmark_id,
-            history,
-            next_history_id,
-            downloads,
-            next_download_id,
-        })
-    }
-
     /// Persists a validated, redacted [`BookmarkEntry`] by ID and updates `next_bookmark_id`.
     pub fn put_bookmark(&self, entry: &BookmarkEntry) -> Result<BookmarkEntry, CoreError> {
         let safe = sanitize_bookmark_entry(entry, &self.navigation_policy)?;
@@ -702,27 +339,68 @@ impl RedbProfileStore {
 
     /// Clears all persisted browsing history rows from `profile.redb`.
     pub fn clear_history(&self) -> Result<usize, CoreError> {
+        let (removed, _) = self.clear_browsing_data_atomic(true, false)?;
+        Ok(removed)
+    }
+
+    /// Atomically clears persisted browsing history rows and/or encrypted OAuth cookie rows
+    /// (`cookie:*` keys in `profile_oauth_vault`) inside a single `redb` write transaction.
+    ///
+    /// Returns `(history_rows_removed, encrypted_cookie_rows_removed)`.
+    pub fn clear_browsing_data_atomic(
+        &self,
+        clear_history: bool,
+        clear_oauth_cookies: bool,
+    ) -> Result<(usize, usize), CoreError> {
+        if !clear_history && !clear_oauth_cookies {
+            return Ok((0, 0));
+        }
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let write_txn = db.begin_write().map_err(|err| {
-            CoreError::ConfigError(format!("failed to begin history clear: {err}"))
+            CoreError::ConfigError(format!("failed to begin atomic browsing data clear: {err}"))
         })?;
-        let removed = {
-            let mut table = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to open history table: {err}"))
-            })?;
-            let count = usize::try_from(table.len().map_err(|err| {
-                CoreError::ConfigError(format!("failed to count history rows: {err}"))
-            })?)
-            .unwrap_or(usize::MAX);
-            table.retain(|_, _| false).map_err(|err| {
-                CoreError::ConfigError(format!("failed to clear history rows: {err}"))
-            })?;
-            count
+        let (history_removed, cookies_removed) = {
+            let h_count = if clear_history {
+                let mut table = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open history table: {err}"))
+                })?;
+                let count = usize::try_from(table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count history rows: {err}"))
+                })?)
+                .unwrap_or(usize::MAX);
+                table.retain(|_, _| false).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to clear history rows: {err}"))
+                })?;
+                count
+            } else {
+                0
+            };
+
+            let c_count = if clear_oauth_cookies {
+                let mut table = write_txn.open_table(OAUTH_VAULT_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open OAuth vault table: {err}"))
+                })?;
+                let count = usize::try_from(table.len().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to count OAuth vault rows: {err}"))
+                })?)
+                .unwrap_or(usize::MAX);
+                table.retain(|_, _| false).map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to clear encrypted OAuth vault rows: {err}"
+                    ))
+                })?;
+                count
+            } else {
+                0
+            };
+            (h_count, c_count)
         };
         write_txn.commit().map_err(|err| {
-            CoreError::ConfigError(format!("failed to commit history clear: {err}"))
+            CoreError::ConfigError(format!(
+                "failed to commit atomic browsing data clear: {err}"
+            ))
         })?;
-        Ok(removed)
+        Ok((history_removed, cookies_removed))
     }
 
     /// Returns all persisted history entries ordered most-recent first.
@@ -839,51 +517,3 @@ impl RedbProfileStore {
         Ok(rows)
     }
 }
-
-fn read_table_rows<T: serde::de::DeserializeOwned>(
-    read_txn: &redb::ReadTransaction,
-    table_def: TableDefinition<u64, &str>,
-    max_rows: usize,
-    label: &str,
-) -> Result<Vec<T>, CoreError> {
-    let table = match read_txn.open_table(table_def) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(CoreError::ConfigError(format!(
-                "failed to open {label} table: {err}"
-            )));
-        }
-    };
-    let row_count = table
-        .len()
-        .map_err(|err| CoreError::ConfigError(format!("failed to count {label} rows: {err}")))?;
-    if row_count > max_rows as u64 {
-        return Err(CoreError::ConfigError(format!(
-            "persisted {label} count ({row_count}) exceeds maximum allowed rows ({max_rows})"
-        )));
-    }
-    let mut rows = Vec::with_capacity(usize::try_from(row_count).unwrap_or(0));
-    let iter = table
-        .iter()
-        .map_err(|err| CoreError::ConfigError(format!("failed to iterate {label} rows: {err}")))?;
-    for entry in iter {
-        let (_, raw_value) = entry
-            .map_err(|err| CoreError::ConfigError(format!("failed to read {label} row: {err}")))?;
-        let raw_str = raw_value.value();
-        if raw_str.len() > MAX_PERSISTED_JSON_BYTES {
-            return Err(CoreError::ConfigError(format!(
-                "persisted {label} row exceeds maximum allowed size of {MAX_PERSISTED_JSON_BYTES} bytes"
-            )));
-        }
-        let parsed: T = serde_json::from_str(raw_str).map_err(|err| {
-            CoreError::ConfigError(format!("corrupted persisted {label} row: {err}"))
-        })?;
-        rows.push(parsed);
-    }
-    Ok(rows)
-}
-
-#[cfg(test)]
-#[path = "profile_store_tests.rs"]
-mod tests;

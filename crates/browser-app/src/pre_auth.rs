@@ -204,6 +204,8 @@ impl BrowserApp {
         client_secret: SecretOAuthClientSecret,
     ) -> Result<VaultAccessOutcome<()>, CoreError> {
         self.guard_oauth_vault(trust, |vault| {
+            #[cfg(feature = "persistence")]
+            self.persist_oauth_client_if_attached(&registration, &client_secret)?;
             vault.register_oauth_client(registration, client_secret)
         })
     }
@@ -221,6 +223,8 @@ impl BrowserApp {
         value: SecretCookieValue,
     ) -> Result<VaultAccessOutcome<()>, CoreError> {
         self.guard_oauth_vault(trust, |vault| {
+            #[cfg(feature = "persistence")]
+            self.persist_authorized_cookie_if_attached(&metadata, &value)?;
             vault.store_authorized_cookie(metadata, value)
         })
     }

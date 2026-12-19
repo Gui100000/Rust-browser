@@ -1,6 +1,6 @@
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent, TabId, TrustLevel,
-    redact_sensitive_text,
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent,
+    TabId, TrustLevel, redact_sensitive_text,
 };
 use serde_json::{Value, json};
 use web_engine::{RenderedFrame, SemanticGraph};
@@ -75,17 +75,50 @@ impl GovernanceCore {
         };
 
         let sensitivity = classify_cdp_method(command.method.as_str());
+        let gate_outcome = if sensitivity == ActionSensitivity::ReadOnly {
+            self.evaluate_taint_policy(
+                services,
+                command.trust,
+                sensitivity,
+                tab_id,
+                actor,
+                correlation_id,
+            )
+        } else {
+            let origin = match validated_nav_url.as_ref() {
+                Some(validated) => {
+                    let extracted = extract_origin(validated.as_str());
+                    if extracted.is_empty() {
+                        "about:blank".to_owned()
+                    } else {
+                        extracted
+                    }
+                }
+                None => {
+                    let extracted = extract_origin(current_tab_url);
+                    if extracted.is_empty() {
+                        "about:blank".to_owned()
+                    } else {
+                        extracted
+                    }
+                }
+            };
+            self.evaluate_taint_and_pre_auth(
+                services,
+                &origin,
+                command.method.as_str(),
+                sensitivity,
+                command.trust,
+                tab_id,
+                actor,
+                correlation_id,
+            )
+        };
         if let GateOutcome::Reject {
             error,
             trigger_handoff,
-        } = self.evaluate_taint_policy(
-            services,
-            command.trust,
-            sensitivity,
-            tab_id,
-            actor,
-            correlation_id,
-        ) {
+        } = gate_outcome
+        {
             return GateOutcome::Reject {
                 error,
                 trigger_handoff,

@@ -46,6 +46,7 @@ pub(super) struct BridgeState {
 pub struct MultiAgentBridge {
     state: Mutex<BridgeState>,
     audit_sink: Mutex<Arc<dyn AuditSink>>,
+    pub(super) ban_persistence: Mutex<Option<Arc<dyn super::BridgeBanPersistenceBackend>>>,
 }
 
 impl fmt::Debug for MultiAgentBridge {
@@ -94,6 +95,7 @@ impl MultiAgentBridge {
                 next_sequence_id: 1,
             }),
             audit_sink: Mutex::new(audit_sink),
+            ban_persistence: Mutex::new(None),
         }
     }
 
@@ -684,9 +686,10 @@ impl MultiAgentBridge {
                     .insert(sender.participant_id.clone(), reason.clone());
                 let err = BridgeError::ParticipantPermanentlyBanned {
                     participant_id: sender.participant_id.clone(),
-                    reason,
+                    reason: reason.clone(),
                 };
                 drop(state);
+                self.persist_ban(&sender.participant_id, &reason);
                 let summary = format!(
                     "bridge permanently banned and evicted spamming participant `{}` ({}) on channel `{}`",
                     sender.participant_id,

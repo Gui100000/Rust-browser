@@ -14,6 +14,11 @@ use browser_core::redact_url_query_secrets;
 
 use self::crypto::{ZeroizingString, decrypt_envelope_to_json, encrypt_plaintext_json};
 
+pub use self::crypto::{
+    ZeroizingVaultPayload, generate_vault_master_secret_hex, seal_authorized_cookie_record,
+    seal_oauth_client_record, seal_vault_payload, unseal_authorized_cookie_record,
+    unseal_oauth_client_record, unseal_vault_payload,
+};
 pub use self::types::{
     EncryptedPortableBundle, ExportSelection, MigrationError, PortableBookmark,
     PortableHistoryEntry, PortableMigrationBundle, PortableSettings,

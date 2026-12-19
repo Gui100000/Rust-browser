@@ -1,5 +1,7 @@
 use super::*;
+use crate::browsing::DownloadState;
 use crate::persistence::open_or_create_redb_database;
+use crate::tab::TabId;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 

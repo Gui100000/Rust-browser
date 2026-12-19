@@ -216,6 +216,24 @@ fn encode_bounded_json<T: serde::Serialize>(value: &T, label: &str) -> Result<St
     Ok(encoded)
 }
 
+fn read_meta_next_id(meta: &redb::Table<'_, &str, u64>, key: &str) -> Result<u64, CoreError> {
+    Ok(meta
+        .get(key)
+        .map_err(|err| CoreError::ConfigError(format!("failed to read {key}: {err}")))?
+        .map_or(1, |v| v.value())
+        .max(1))
+}
+
+fn write_meta_next_id(
+    meta: &mut redb::Table<'_, &str, u64>,
+    key: &str,
+    next_id: u64,
+) -> Result<(), CoreError> {
+    meta.insert(key, next_id)
+        .map_err(|err| CoreError::ConfigError(format!("failed to update {key}: {err}")))?;
+    Ok(())
+}
+
 fn evict_oldest_u64_rows(
     table: &mut redb::Table<'_, u64, &str>,
     max_rows: usize,
@@ -550,16 +568,12 @@ impl RedbProfileStore {
             let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
             })?;
-            let current_next = meta
-                .get(NEXT_BOOKMARK_ID_KEY)
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to read next_bookmark_id: {err}"))
-                })?
-                .map_or(1, |v| v.value());
-            let new_next = current_next.max(safe.id.0.saturating_add(1));
-            meta.insert(NEXT_BOOKMARK_ID_KEY, new_next).map_err(|err| {
-                CoreError::ConfigError(format!("failed to update next_bookmark_id: {err}"))
-            })?;
+            let current_next = read_meta_next_id(&meta, NEXT_BOOKMARK_ID_KEY)?;
+            write_meta_next_id(
+                &mut meta,
+                NEXT_BOOKMARK_ID_KEY,
+                current_next.max(safe.id.0.saturating_add(1)),
+            )?;
         }
         write_txn.commit().map_err(|err| {
             CoreError::ConfigError(format!("failed to commit bookmark write: {err}"))
@@ -567,7 +581,8 @@ impl RedbProfileStore {
         Ok(safe)
     }
 
-    /// Adds or updates a bookmark directly in `profile.redb`.
+    /// Adds or updates a bookmark directly in `profile.redb` within a single atomic write
+    /// transaction.
     pub fn upsert_bookmark(
         &self,
         url: impl Into<String>,
@@ -587,23 +602,70 @@ impl RedbProfileStore {
             &self.navigation_policy,
         )?;
 
-        let snapshot = self.load_snapshot()?;
-        if let Some(mut existing) = snapshot
-            .bookmarks
-            .into_iter()
-            .find(|entry| entry.url == candidate.url)
-        {
-            existing.title = candidate.title;
-            existing.folder = candidate.folder;
-            existing.updated_at_ms = now;
-            return self.put_bookmark(&existing);
-        }
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let write_txn = db.begin_write().map_err(|err| {
+            CoreError::ConfigError(format!("failed to begin bookmark upsert: {err}"))
+        })?;
+        let saved = {
+            let mut table = write_txn.open_table(BOOKMARKS_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open bookmarks table: {err}"))
+            })?;
+            let mut existing_match: Option<BookmarkEntry> = None;
+            {
+                let iter = table.iter().map_err(|err| {
+                    CoreError::ConfigError(format!("failed to iterate bookmarks: {err}"))
+                })?;
+                for row in iter {
+                    let (_, val) = row.map_err(|err| {
+                        CoreError::ConfigError(format!("failed to read bookmark row: {err}"))
+                    })?;
+                    let parsed: BookmarkEntry =
+                        serde_json::from_str(val.value()).map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to deserialize bookmark row: {err}"
+                            ))
+                        })?;
+                    if parsed.url == candidate.url {
+                        existing_match = Some(parsed);
+                        break;
+                    }
+                }
+            }
 
-        let entry = BookmarkEntry {
-            id: BookmarkId(snapshot.next_bookmark_id.max(1)),
-            ..candidate
+            let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
+            })?;
+            let current_next = read_meta_next_id(&meta, NEXT_BOOKMARK_ID_KEY)?;
+
+            let entry = if let Some(mut existing) = existing_match {
+                existing.title = candidate.title;
+                existing.folder = candidate.folder;
+                existing.updated_at_ms = now;
+                existing
+            } else {
+                BookmarkEntry {
+                    id: BookmarkId(current_next),
+                    ..candidate
+                }
+            };
+
+            let encoded = encode_bounded_json(&entry, "bookmark")?;
+            table.insert(entry.id.0, encoded.as_str()).map_err(|err| {
+                CoreError::ConfigError(format!("failed to write bookmark: {err}"))
+            })?;
+            evict_oldest_u64_rows(&mut table, MAX_PERSISTED_BOOKMARK_ROWS)?;
+
+            write_meta_next_id(
+                &mut meta,
+                NEXT_BOOKMARK_ID_KEY,
+                current_next.max(entry.id.0.saturating_add(1)),
+            )?;
+            entry
         };
-        self.put_bookmark(&entry)
+        write_txn.commit().map_err(|err| {
+            CoreError::ConfigError(format!("failed to commit bookmark upsert: {err}"))
+        })?;
+        Ok(saved)
     }
 
     /// Removes a persisted bookmark by [`BookmarkId`]. Returns `true` if a row was removed.
@@ -655,16 +717,12 @@ impl RedbProfileStore {
             let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
             })?;
-            let current_next = meta
-                .get(NEXT_HISTORY_ID_KEY)
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to read next_history_id: {err}"))
-                })?
-                .map_or(1, |v| v.value());
-            let new_next = current_next.max(safe.id.0.saturating_add(1));
-            meta.insert(NEXT_HISTORY_ID_KEY, new_next).map_err(|err| {
-                CoreError::ConfigError(format!("failed to update next_history_id: {err}"))
-            })?;
+            let current_next = read_meta_next_id(&meta, NEXT_HISTORY_ID_KEY)?;
+            write_meta_next_id(
+                &mut meta,
+                NEXT_HISTORY_ID_KEY,
+                current_next.max(safe.id.0.saturating_add(1)),
+            )?;
         }
         write_txn.commit().map_err(|err| {
             CoreError::ConfigError(format!("failed to commit history write: {err}"))
@@ -672,22 +730,50 @@ impl RedbProfileStore {
         Ok(safe)
     }
 
-    /// Records a new browsing history visit directly in `profile.redb`.
+    /// Records a new browsing history visit directly in `profile.redb` within a single atomic
+    /// write transaction.
     pub fn record_history_visit(
         &self,
         url: impl Into<String>,
         title: impl Into<String>,
         tab_id: Option<TabId>,
     ) -> Result<BrowsingHistoryEntry, CoreError> {
-        let next_id = self.load_snapshot()?.next_history_id.max(1);
-        let entry = BrowsingHistoryEntry {
-            id: HistoryEntryId(next_id),
-            url: url.into(),
-            title: title.into(),
-            visited_at_ms: current_utc_timestamp_ms(),
-            tab_id,
-        };
-        self.put_history_entry(&entry)
+        let mut safe = sanitize_history_entry(
+            &BrowsingHistoryEntry {
+                id: HistoryEntryId(0),
+                url: url.into(),
+                title: title.into(),
+                visited_at_ms: current_utc_timestamp_ms(),
+                tab_id,
+            },
+            &self.navigation_policy,
+        )?;
+
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let write_txn = db.begin_write().map_err(|err| {
+            CoreError::ConfigError(format!("failed to begin history write: {err}"))
+        })?;
+        {
+            let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
+            })?;
+            let next_id = read_meta_next_id(&meta, NEXT_HISTORY_ID_KEY)?;
+            safe.id = HistoryEntryId(next_id);
+            let encoded = encode_bounded_json(&safe, "history entry")?;
+
+            let mut table = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open history table: {err}"))
+            })?;
+            table
+                .insert(next_id, encoded.as_str())
+                .map_err(|err| CoreError::ConfigError(format!("failed to write history: {err}")))?;
+            evict_oldest_u64_rows(&mut table, MAX_PERSISTED_HISTORY_ROWS)?;
+            write_meta_next_id(&mut meta, NEXT_HISTORY_ID_KEY, next_id.saturating_add(1))?;
+        }
+        write_txn.commit().map_err(|err| {
+            CoreError::ConfigError(format!("failed to commit history write: {err}"))
+        })?;
+        Ok(safe)
     }
 
     /// Removes a persisted history entry by [`HistoryEntryId`]. Returns `true` if removed.
@@ -763,16 +849,12 @@ impl RedbProfileStore {
             let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
                 CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
             })?;
-            let current_next = meta
-                .get(NEXT_DOWNLOAD_ID_KEY)
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to read next_download_id: {err}"))
-                })?
-                .map_or(1, |v| v.value());
-            let new_next = current_next.max(safe.id.0.saturating_add(1));
-            meta.insert(NEXT_DOWNLOAD_ID_KEY, new_next).map_err(|err| {
-                CoreError::ConfigError(format!("failed to update next_download_id: {err}"))
-            })?;
+            let current_next = read_meta_next_id(&meta, NEXT_DOWNLOAD_ID_KEY)?;
+            write_meta_next_id(
+                &mut meta,
+                NEXT_DOWNLOAD_ID_KEY,
+                current_next.max(safe.id.0.saturating_add(1)),
+            )?;
         }
         write_txn.commit().map_err(|err| {
             CoreError::ConfigError(format!("failed to commit download write: {err}"))
@@ -780,25 +862,53 @@ impl RedbProfileStore {
         Ok(safe)
     }
 
-    /// Registers a new download directly in `profile.redb`.
+    /// Registers a new download directly in `profile.redb` within a single atomic write
+    /// transaction.
     pub fn register_download(
         &self,
         url: impl Into<String>,
         filename: impl Into<String>,
         mime_type: Option<String>,
     ) -> Result<DownloadItem, CoreError> {
-        let next_id = self.load_snapshot()?.next_download_id.max(1);
         let now = current_utc_timestamp_ms();
-        let item = DownloadItem {
-            id: DownloadId(next_id),
-            url: url.into(),
-            filename: filename.into(),
-            mime_type,
-            state: DownloadState::Pending,
-            started_at_ms: now,
-            updated_at_ms: now,
-        };
-        self.put_download_item(&item)
+        let mut safe = sanitize_download_item(
+            &DownloadItem {
+                id: DownloadId(0),
+                url: url.into(),
+                filename: filename.into(),
+                mime_type,
+                state: DownloadState::Pending,
+                started_at_ms: now,
+                updated_at_ms: now,
+            },
+            &self.navigation_policy,
+        )?;
+
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let write_txn = db.begin_write().map_err(|err| {
+            CoreError::ConfigError(format!("failed to begin download write: {err}"))
+        })?;
+        {
+            let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open profile meta table: {err}"))
+            })?;
+            let next_id = read_meta_next_id(&meta, NEXT_DOWNLOAD_ID_KEY)?;
+            safe.id = DownloadId(next_id);
+            let encoded = encode_bounded_json(&safe, "download item")?;
+
+            let mut table = write_txn.open_table(DOWNLOADS_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open downloads table: {err}"))
+            })?;
+            table.insert(next_id, encoded.as_str()).map_err(|err| {
+                CoreError::ConfigError(format!("failed to write download: {err}"))
+            })?;
+            evict_oldest_u64_rows(&mut table, MAX_PERSISTED_DOWNLOAD_ROWS)?;
+            write_meta_next_id(&mut meta, NEXT_DOWNLOAD_ID_KEY, next_id.saturating_add(1))?;
+        }
+        write_txn.commit().map_err(|err| {
+            CoreError::ConfigError(format!("failed to commit download write: {err}"))
+        })?;
+        Ok(safe)
     }
 
     /// Removes a persisted download item by [`DownloadId`]. Returns `true` if removed.

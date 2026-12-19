@@ -149,3 +149,88 @@ fn open_with_profile_non_strict_falls_back_to_memory_under_lock_contention() {
     drop(app1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn open_with_profile_preserves_earlier_migration_backups_on_mid_bootstrap_failure() {
+    let dir = temp_profile_dir("mid-bootstrap-fail");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create profile dir");
+
+    // Seed a legacy unversioned (v0) config.toml so config migration runs and creates a v0 backup.
+    let config_path = dir.join("config.toml");
+    fs::write(
+        &config_path,
+        "default_homepage = \"https://www.rust-lang.org\"\n",
+    )
+    .expect("write legacy config.toml");
+
+    // Corrupt profile.redb so opening the final store fails mid-bootstrap after config.toml
+    // has already migrated.
+    let profile_path = dir.join("profile.redb");
+    fs::write(&profile_path, b"not-a-valid-redb-database").expect("write corrupt profile.redb");
+
+    let viewport = ViewportSize::new(1280, 720, 1.0);
+    let opts = ProfileBootstrapOptions {
+        strict_lock: true,
+        require_persistence: true,
+        offline: true,
+        session_id: "mid-fail".to_owned(),
+        ensure_initial_tab: true,
+        ..ProfileBootstrapOptions::default()
+    };
+
+    let err = match BrowserApp::open_with_profile(AppHostTarget::Desktop, &dir, viewport, &opts) {
+        Ok(_) => panic!("corrupt profile.redb must fail bootstrap"),
+        Err(err) => err,
+    };
+    let expected_backup = browser_core::config_store::versioned_backup_path_for(&config_path, 0);
+    assert!(
+        expected_backup.exists(),
+        "config.toml v0 backup must exist on disk"
+    );
+    assert!(
+        err.migrated_backups
+            .contains(&(config_path.clone(), expected_backup)),
+        "ProfileBootstrapError must preserve earlier config.toml migration backup for rollback; got {:?}",
+        err.migrated_backups
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_with_profile_fresh_tabs_and_contended_profile_still_ensures_initial_tab() {
+    use browser_core::{RedbProfileStore, TabManager as _};
+
+    let dir = temp_profile_dir("contended-profile-initial-tab");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create profile dir");
+
+    // Hold a lock ONLY on profile.redb while tabs.redb is fresh/empty.
+    let held_profile = RedbProfileStore::open(dir.join("profile.redb")).expect("lock profile.redb");
+
+    let viewport = ViewportSize::new(1280, 720, 1.0);
+    let opts = ProfileBootstrapOptions {
+        strict_lock: false,
+        require_persistence: true,
+        offline: true,
+        session_id: "contended-profile".to_owned(),
+        ensure_initial_tab: true,
+        ..ProfileBootstrapOptions::default()
+    };
+
+    let (app, report) =
+        BrowserApp::open_with_profile(AppHostTarget::Desktop, &dir, viewport, &opts)
+            .expect("non-strict open should succeed with in-memory profile fallback");
+    assert!(!report.persistence_attached);
+    assert!(!report.warnings.is_empty());
+    assert_eq!(
+        app.tabs().list_tabs().len(),
+        1,
+        "ensure_initial_tab must still open an initial tab when profile.redb hits lock contention"
+    );
+
+    drop(app);
+    drop(held_profile);
+    let _ = fs::remove_dir_all(&dir);
+}

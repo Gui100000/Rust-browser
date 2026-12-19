@@ -63,9 +63,10 @@ class AndroidProfilePersistenceTest {
     }
 
     @Test
-    fun restoredTabsFromProfileSkipDefaultHomepageAndPreserveRestoredUrl() {
+    fun restoredTabsFromProfileSkipDefaultHomepageAndReloadOverLiveTls() {
         val fakeBridge = FakeBrowserBridge().apply {
             seedRestoredTab("https://www.rust-lang.org/")
+            enableExperimentalTlsResult = BrowserFfiBridge.FFI_OK
         }
         MainActivity.testBridgeFactory = { fakeBridge }
         MainActivity.testExecutorFactory = { DirectExecutorService() }
@@ -78,9 +79,59 @@ class AndroidProfilePersistenceTest {
             "Restored profile tabs must not be overwritten with DEFAULT_HOME_URL",
             fakeBridge.submittedOmniboxInputs.isEmpty()
         )
+        assertEquals(
+            "Restored non-blank tabs must reload once live TLS is enabled",
+            listOf(1L),
+            fakeBridge.reloadedTabIds.toList()
+        )
         assertEquals("https://www.rust-lang.org/", activity.activeTabUrlForTesting)
         assertEquals("https://www.rust-lang.org/", activity.urlInput.text.toString())
         assertEquals("Tabs (1)", activity.tabSwitcherButton.text.toString())
+
+        controller.destroy()
+    }
+
+    @Test
+    fun restoredTabsOfflinePreserveUrlWithoutTriggeringTlsReload() {
+        val fakeBridge = FakeBrowserBridge().apply {
+            seedRestoredTab("https://www.rust-lang.org/")
+            enableExperimentalTlsResult = BrowserFfiBridge.FFI_ERR_POLICY_DENIED
+        }
+        MainActivity.testBridgeFactory = { fakeBridge }
+        MainActivity.testExecutorFactory = { DirectExecutorService() }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        assertEquals(1L, fakeBridge.tabCount())
+        assertTrue(fakeBridge.submittedOmniboxInputs.isEmpty())
+        assertTrue(
+            "Offline restored tabs must not trigger live TLS reload",
+            fakeBridge.reloadedTabIds.isEmpty()
+        )
+        assertEquals("https://www.rust-lang.org/", activity.activeTabUrlForTesting)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun fallbackCreateWithDefaultAboutBlankTabStillLoadsDefaultHomeUrl() {
+        val fakeBridge = FakeBrowserBridge().apply {
+            createWithProfileResult = false
+            createDefaultBlankTabOnCreate = true
+        }
+        MainActivity.testBridgeFactory = { fakeBridge }
+        MainActivity.testExecutorFactory = { DirectExecutorService() }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        assertEquals(
+            "Fallback about:blank tab from bridge.create() must still load DEFAULT_HOME_URL",
+            listOf(DEFAULT_ANDROID_HOME_URL),
+            fakeBridge.submittedOmniboxInputs.toList()
+        )
+        assertEquals(DEFAULT_ANDROID_HOME_URL, activity.activeTabUrlForTesting)
 
         controller.destroy()
     }

@@ -703,14 +703,15 @@ impl BrowserApp {
     /// `tabs.redb`, and `profile.redb`) using the shared target-agnostic profile bootstrap.
     ///
     /// # Errors
-    /// Returns [`browser_core::CoreError`] if `profile_dir` fails validation, `config.toml` cannot
-    /// be loaded or migrated, or a required persistent store fails to open.
+    /// Returns [`crate::ProfileBootstrapError`] if `profile_dir` fails validation, `config.toml`
+    /// cannot be loaded or migrated, or a required persistent store fails to open, while
+    /// preserving any pre-migration backups already created earlier in the bootstrap sequence.
     pub fn open_with_profile(
         host_target: AppHostTarget,
         profile_dir: impl AsRef<Path>,
         viewport: ViewportSize,
         options: &crate::ProfileBootstrapOptions,
-    ) -> Result<(Self, crate::ProfileBootstrapReport), browser_core::CoreError> {
+    ) -> Result<(Self, crate::ProfileBootstrapReport), crate::ProfileBootstrapError> {
         crate::profile_init::open_with_profile(host_target, profile_dir.as_ref(), viewport, options)
     }
 

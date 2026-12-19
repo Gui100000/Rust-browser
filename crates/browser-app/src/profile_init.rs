@@ -4,6 +4,7 @@
 //! (`crates/browser-app-ffi/src/lifecycle.rs`) so `config.toml`, `audit.redb`, `tabs.redb`, and
 //! `profile.redb` share one validated, lock-resilient initialization path.
 
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "persistence")]
@@ -73,6 +74,42 @@ pub struct ProfileBootstrapReport {
     pub persistence_attached: bool,
     /// Non-fatal operational notices (for example, lock-contention fallback to RAM stores).
     pub warnings: Vec<String>,
+}
+
+/// Error returned by [`BrowserApp::open_with_profile`] that preserves any pre-migration
+/// `(target_path, backup_path)` backups already created before the failure occurred so callers
+/// (such as desktop upgrade rollback tracking) can still record them before exiting.
+#[derive(Debug)]
+pub struct ProfileBootstrapError {
+    /// Underlying [`CoreError`] that aborted profile bootstrap.
+    pub error: CoreError,
+    /// Pre-upgrade `(target_path, backup_path)` pairs already created by earlier steps (for
+    /// example, `config.toml`, `audit.redb`, or `tabs.redb`) before the later failure.
+    pub migrated_backups: Vec<(PathBuf, PathBuf)>,
+}
+
+impl ProfileBootstrapError {
+    /// Creates a new [`ProfileBootstrapError`] with the given underlying error and captured
+    /// pre-migration backups.
+    #[must_use]
+    pub const fn new(error: CoreError, migrated_backups: Vec<(PathBuf, PathBuf)>) -> Self {
+        Self {
+            error,
+            migrated_backups,
+        }
+    }
+}
+
+impl fmt::Display for ProfileBootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ProfileBootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 const fn is_bidi_or_control_char(ch: char) -> bool {
@@ -151,23 +188,34 @@ pub(crate) fn open_with_profile(
     profile_dir: &Path,
     viewport: ViewportSize,
     options: &ProfileBootstrapOptions,
-) -> Result<(BrowserApp, ProfileBootstrapReport), CoreError> {
-    validate_profile_dir(profile_dir)?;
+) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
+    validate_profile_dir(profile_dir).map_err(|err| ProfileBootstrapError::new(err, Vec::new()))?;
 
     #[cfg(not(feature = "persistence"))]
     if options.require_persistence {
-        return Err(CoreError::ConfigError(
-            "durable profile persistence (tabs.redb, audit.redb, profile.redb) requires the `persistence` Cargo feature"
-                .to_owned(),
+        return Err(ProfileBootstrapError::new(
+            CoreError::ConfigError(
+                "durable profile persistence (tabs.redb, audit.redb, profile.redb) requires the `persistence` Cargo feature"
+                    .to_owned(),
+            ),
+            Vec::new(),
         ));
     }
 
-    browser_core::secure_fs::ensure_private_dir(profile_dir, "profile directory")
-        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+    browser_core::secure_fs::ensure_private_dir(profile_dir, "profile directory").map_err(
+        |err| ProfileBootstrapError::new(CoreError::ConfigError(err.to_string()), Vec::new()),
+    )?;
 
     let config_path = profile_dir.join("config.toml");
     let config_file_existed = config_path.exists();
-    let cfg_report = BrowserConfig::load_or_migrate_file(&config_path)?;
+    let cfg_report = BrowserConfig::load_or_migrate_file(&config_path)
+        .map_err(|err| ProfileBootstrapError::new(err, Vec::new()))?;
+    let mut partial_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if cfg_report.migrated
+        && let Some(ref backup) = cfg_report.backup_path
+    {
+        partial_backups.push((config_path.clone(), backup.clone()));
+    }
     let mut config = cfg_report.config;
     if let Some(mode) = options.execution_mode_override {
         config.execution_mode = mode;
@@ -206,17 +254,24 @@ pub(crate) fn open_with_profile(
                     &mut warnings,
                 )
             });
-        let backups = captured_backups
+        let backups: Vec<(PathBuf, PathBuf)> = captured_backups
             .into_iter()
             .map(|b| (b.target_path, b.backup_path))
             .collect();
-        let (wired_app, attached) = attach_res?;
+        let (wired_app, attached) = match attach_res {
+            Ok(wired) => wired,
+            Err(err) => {
+                partial_backups.extend(backups);
+                return Err(ProfileBootstrapError::new(err, partial_backups));
+            }
+        };
         app = wired_app;
         (backups, attached)
     };
 
     #[cfg(not(feature = "persistence"))]
     let (store_backups, persistence_attached) = {
+        let _ = &partial_backups;
         warnings.push(
             "durable profile persistence (tabs.redb, audit.redb, profile.redb) is disabled because this build was compiled without the `persistence` feature"
                 .to_owned(),
@@ -319,6 +374,16 @@ fn attach_all_redb_stores(
     };
     app = app.with_attached_redb_tab_manager(tab_manager);
 
+    if options.ensure_initial_tab && app.tabs().list_tabs().is_empty() {
+        let startup_url = config
+            .navigation
+            .validate_url(&config.default_homepage)
+            .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
+        if app.open_tab_without_engine_sync(&startup_url).is_err() {
+            let _ = app.open_tab_without_engine_sync("about:blank");
+        }
+    }
+
     let Some(profile_store) = open_store_with_retry(
         "profile browsing store",
         profile_path,
@@ -330,16 +395,6 @@ fn attach_all_redb_stores(
         return Ok((app, false));
     };
     app = app.with_attached_redb_profile_store(profile_store)?;
-
-    if options.ensure_initial_tab && app.tabs().list_tabs().is_empty() {
-        let startup_url = config
-            .navigation
-            .validate_url(&config.default_homepage)
-            .map_or_else(|_| "about:blank".to_owned(), |v| v.into_inner());
-        if app.open_tab_without_engine_sync(&startup_url).is_err() {
-            let _ = app.open_tab_without_engine_sync("about:blank");
-        }
-    }
 
     Ok((app, true))
 }

@@ -222,10 +222,17 @@ class MainActivity : Activity() {
         syncSystemMediaPreferences()
         reportViewportGeometry()
         val explicitStartupUrl = resolveExplicitStartupUrl()
+        val restoredActiveUrl = if (bridge.tabCount() > 0L) activeTabUrlFromBridge() else null
+        val hasRestoredNonBlankTab = restoredActiveUrl != null &&
+            !restoredActiveUrl.equals("about:blank", ignoreCase = true)
         if (explicitStartupUrl != null) {
             loadInitialStartupTab(explicitStartupUrl)
-        } else if (bridge.tabCount() > 0L) {
-            scheduleViewportRefresh(eventMessage = null, showBanner = false)
+        } else if (hasRestoredNonBlankTab) {
+            if (isLiveTlsActive) {
+                performReloadActiveTab()
+            } else {
+                scheduleViewportRefresh(eventMessage = null, showBanner = false)
+            }
         } else {
             loadInitialStartupTab(DEFAULT_HOME_URL)
         }
@@ -1038,6 +1045,16 @@ class MainActivity : Activity() {
             return intentData
         }
         return null
+    }
+
+    private fun activeTabUrlFromBridge(): String? {
+        val raw = bridge.activeTabJson() ?: return null
+        return try {
+            val url = JSONObject(raw).optString("url", "").trim()
+            url.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun loadInitialStartupTab(url: String) {

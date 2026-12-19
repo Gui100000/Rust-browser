@@ -115,7 +115,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 - Expanded auto-labeler path rules with an Android release category (PR #425), refreshed `repo-state.json`/`CHANGELOG.md` to PR #428 (PR #430), expanded label validator and post-merge orchestrator watched paths in CI workflows (PR #429), and hardened `repo-metadata-sync` with a URL reachability guard and drift summary (PR #435).
-- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` covering PRs #435–#437 (PR #438).
+- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` covering PRs #435–#437 (PR #438), and refreshed to `main@6eb722da` covering PRs #438–#442 (PR #443).
 
 ### Fixed
 
@@ -139,7 +139,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Bounded Markdown heading bytes with cached heading tokenization in `file-normalizer` (PR #390), and bounded bookmark extraction memory while eliminating quadratic HTML scans in `browser-migrator` (PR #393).
 - Fixed `web-engine` and `browser-app` navigation & HTTP ergonomics: added blanket `Arc`/`Box` `HttpFetcher` impls forwarding `fetch_cancellable` (PR #401), replaced detached navigation threads with a bounded worker pool and shared TCP connect deadline (PR #403), and offloaded desktop `CloseTab` fallback and viewport link navigations (PR #411).
 - Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412), and fixed scroll-aware captures, modal scroll gating, and CPU RGBA caps across `web-engine` and `browser-ui` (PR #418).
-- Refreshed `repo-state.json`/`CHANGELOG.md` to PR #442 (PR #443), fixed the indented `python3` heredoc in the Windows prerelease publish step (PR #444), and wired Android experimental TLS, plain-language offline notice, and AI Agent viewport parity (PR #445).
+- Fixed an indented `python3` heredoc in the Windows prerelease publish step (`.github/workflows/prerelease-windows-android.yml`; PR #444).
+- Wired Android experimental Pure-Rust TLS (`browser_app_enable_experimental_tls` JNI/FFI bridge), added plain-language offline notices (`AndroidUiFormatters.kt`), and restored AI Agent viewport parity across `android/`, `browser-app-ffi`, `web-engine`, and `.github/workflows/prerelease-windows-android.yml` (PR #445).
 
 ### Security
 

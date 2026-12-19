@@ -321,10 +321,10 @@ jobs:
           ### Pure-Rust & Dependency Hygiene Reminder
 
           This PR modifies `Cargo.toml`, `Cargo.lock`, or `deny.toml`. Please verify:
-          - **100% Pure Rust:** No C/C++ `-sys` crates or FFI traps (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`).
+          - **100% Pure Rust:** No banned C/C++ `-sys` crates, FFI traps, or `wasmtime` (`openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, `wasmtime-wasi`).
           - **Dependency Hygiene:** Workspace crates use `default-features = false` with explicit Pure-Rust features.
-          - **License Governance:** All crates satisfy `deny.toml` permissive license rules (`MIT`/`Apache-2.0`/etc., with `MPL-2.0` strictly isolated to `adblock`/`symphonia` exceptions).
-          - **Cross-Device Portability:** `--no-default-features` checks pass for `browser-migrator`, `web-engine`, `file-normalizer`, and `browser-app`.
+          - **License Governance:** All crates satisfy `deny.toml` permissive license rules (`MIT`/`Apache-2.0`/etc., with `MPL-2.0` strictly isolated to `adblock`/`cssparser`/`dtoa-short`/`symphonia*` exceptions).
+          - **Cross-Device Portability:** `--no-default-features` checks pass for all 9 workspace crates (`browser-core`, `web-engine`, `file-normalizer`, `agent-mcp`, `browser-migrator`, `media-describer`, `browser-ui`, `browser-app`, and `browser-app-ffi`).
           EOF
           )"
 

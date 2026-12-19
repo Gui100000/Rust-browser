@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #442 (`6eb722da`, covering PRs #284–#442); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #445 (`b1a9db81`, covering PRs #284–#445); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -139,6 +139,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Bounded Markdown heading bytes with cached heading tokenization in `file-normalizer` (PR #390), and bounded bookmark extraction memory while eliminating quadratic HTML scans in `browser-migrator` (PR #393).
 - Fixed `web-engine` and `browser-app` navigation & HTTP ergonomics: added blanket `Arc`/`Box` `HttpFetcher` impls forwarding `fetch_cancellable` (PR #401), replaced detached navigation threads with a bounded worker pool and shared TCP connect deadline (PR #403), and offloaded desktop `CloseTab` fallback and viewport link navigations (PR #411).
 - Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412), and fixed scroll-aware captures, modal scroll gating, and CPU RGBA caps across `web-engine` and `browser-ui` (PR #418).
+- Refreshed `repo-state.json`/`CHANGELOG.md` to PR #442 (PR #443), fixed the indented `python3` heredoc in the Windows prerelease publish step (PR #444), and wired Android experimental TLS, plain-language offline notice, and AI Agent viewport parity (PR #445).
 
 ### Security
 

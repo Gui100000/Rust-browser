@@ -53,6 +53,7 @@ changelog:
         - ci
         - dependencies
         - chore
+        - codespaces
         - auto-merge
     - title: Other Changes
       labels:

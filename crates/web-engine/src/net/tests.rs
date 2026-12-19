@@ -4145,3 +4145,40 @@ fn net_cookie_store_psl_supercookies_prefixes_and_asctime_expires() {
         Some("future_asctime=alive".to_owned())
     );
 }
+
+#[cfg(feature = "net")]
+#[test]
+fn fetch_cancellation_cancelled_async_never_loses_concurrent_wakeup() {
+    use std::sync::{Arc, Barrier};
+
+    use super::FetchCancellation;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build tokio runtime");
+
+    for iter in 0..250 {
+        let cancel = FetchCancellation::new();
+        let cancel_bg = cancel.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_bg = Arc::clone(&barrier);
+
+        let canceller = thread::spawn(move || {
+            barrier_bg.wait();
+            cancel_bg.cancel();
+        });
+
+        rt.block_on(async {
+            barrier.wait();
+            tokio::time::timeout(Duration::from_secs(2), cancel.cancelled_async())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("cancelled_async lost concurrent wakeup on iteration {iter}")
+                });
+        });
+
+        canceller.join().expect("canceller thread finished");
+        assert!(cancel.is_cancelled());
+    }
+}

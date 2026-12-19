@@ -266,19 +266,7 @@ fn aria_states_additive_fields_round_trip_backward_compat_and_merkle_hashing() {
     assert_eq!(pm.pressed, None);
     assert!(pm.pressed_mixed);
 
-    // 3. Backward-compatible JSON deserialization without additive fields.
-    let legacy_json = r#"{"checked":true,"required":true}"#;
-    let decoded: AriaStates =
-        serde_json::from_str(legacy_json).expect("legacy AriaStates JSON must deserialize");
-    assert_eq!(decoded.checked, Some(true));
-    assert!(decoded.required);
-    assert!(!decoded.checked_mixed);
-    assert_eq!(decoded.pressed, None);
-    assert!(!decoded.pressed_mixed);
-    assert_eq!(decoded.current, None);
-    assert_eq!(decoded.invalid, None);
-
-    // 4. SemanticNode::set_aria_states + Merkle diff invalidation.
+    // 3. SemanticNode::set_aria_states + Merkle diff invalidation.
     let mut base = SemanticGraph::new("https://example.org/states", "States");
     let node = SemanticNode::new(NodeId(1), AriaRole::CheckBox, "Select all").with_aria_states(
         &AriaStates {
@@ -331,4 +319,19 @@ fn aria_states_additive_fields_round_trip_backward_compat_and_merkle_hashing() {
     assert_eq!(round_tripped.checked, None);
     assert_eq!(round_tripped.current.as_deref(), Some("step"));
     assert_eq!(round_tripped.invalid.as_deref(), Some("grammar"));
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn aria_states_legacy_json_deserializes_with_default_additive_fields() {
+    let legacy_json = r#"{"checked":true,"required":true}"#;
+    let decoded: AriaStates =
+        serde_json::from_str(legacy_json).expect("legacy AriaStates JSON must deserialize");
+    assert_eq!(decoded.checked, Some(true));
+    assert!(decoded.required);
+    assert!(!decoded.checked_mixed);
+    assert_eq!(decoded.pressed, None);
+    assert!(!decoded.pressed_mixed);
+    assert_eq!(decoded.current, None);
+    assert_eq!(decoded.invalid, None);
 }

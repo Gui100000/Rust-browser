@@ -68,7 +68,11 @@ pub const REQUIRED_BANNED_CRATES: &[&str] = &[
     "wasmtime-wasi",
 ];
 
-const MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES: &[&str] = &["serde_json"];
+// Optional in one workspace crate but already an unconditional (direct or transitive)
+// dependency of another workspace crate's `--no-default-features` graph (e.g. `url` via
+// `file-normalizer -> ammonia`). Per-crate exclusion for `web-engine` is still enforced
+// separately in `.github/workflows/ci.yml`.
+const MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES: &[&str] = &["serde_json", "url"];
 
 #[derive(Debug, Clone)]
 pub struct AuditOptions {

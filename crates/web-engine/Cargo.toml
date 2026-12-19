@@ -21,9 +21,25 @@ layout = ["dep:taffy"]
 wasmi = ["dep:wasmi"]
 # Opt-in Pure-Rust anti-aliased vector & shaped text rasterizer (excluded from --no-default-features).
 vector-render = ["dep:vello_cpu", "dep:parley"]
-# Opt-in 100% Pure-Rust HTTPS/TLS transport, Brotli decompression, and charset decoding
-# (ADR 0005: rustls without ring/aws-lc-rs).
-net = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots", "dep:brotli-decompressor", "dep:encoding_rs"]
+# Opt-in 100% Pure-Rust HTTPS/TLS + HTTP/2 transport, WHATWG URL, RFC 6265 PSL cookies,
+# Brotli decompression, and charset decoding (ADR 0005: rustls without ring/aws-lc-rs).
+net = [
+    "dep:rustls",
+    "dep:rustls-rustcrypto",
+    "dep:webpki-roots",
+    "dep:brotli-decompressor",
+    "dep:encoding_rs",
+    "dep:hyper",
+    "dep:h2",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:bytes",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:url",
+    "dep:cookie_store",
+    "dep:psl",
+]
 # MPL-2.0 adblock-rust is strictly isolated behind this optional feature flag.
 adblock = ["dep:adblock"]
 
@@ -46,6 +62,16 @@ rustls-rustcrypto = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 brotli-decompressor = { workspace = true, optional = true }
 encoding_rs = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+h2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+cookie_store = { workspace = true, optional = true }
+psl = { workspace = true, optional = true }
 
 [lints]
 workspace = true

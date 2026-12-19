@@ -16,16 +16,18 @@ use rustls::crypto::CryptoProvider;
 use crate::backend::EngineNavigationPolicy;
 use crate::backend::policy::ValidatedTarget;
 
+#[cfg(not(feature = "net"))]
 use super::codec::{
     ReadResponseError, read_http1_response_with_stream, request_headers_connection_close,
     write_http1_request,
 };
 use super::cookies::{CookieJar, current_epoch_secs};
+#[cfg(feature = "net")]
+use super::hyper_transport::{HyperConnectionPool, execute_hyper_hop};
+#[cfg(not(feature = "net"))]
 use super::pool::{ConnectionPool, PoolKey, PooledTransport};
 #[cfg(feature = "net")]
-use super::tls::{
-    build_pure_rust_tls_config, connect_tls_stream, default_pure_rust_crypto_provider,
-};
+use super::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 use super::url_util::{HttpScheme, ParsedHttpUrl};
 use super::{
     DEFAULT_USER_AGENT, FetchCancellation, HttpFetchError, HttpFetchLimits, HttpFetcher,
@@ -47,7 +49,12 @@ pub struct PureRustHttpFetcher {
     user_agent: String,
     cookie_jar: Option<Arc<CookieJar>>,
     allow_cross_origin_body_redirects: bool,
+    #[cfg(not(feature = "net"))]
     connection_pool: ConnectionPool,
+    #[cfg(feature = "net")]
+    hyper_pool: HyperConnectionPool,
+    #[cfg(feature = "net")]
+    runtime: OnceLock<Result<tokio::runtime::Runtime, String>>,
     #[cfg(feature = "net")]
     tls_provider: Arc<CryptoProvider>,
     #[cfg(feature = "net")]
@@ -83,22 +90,25 @@ impl Default for PureRustHttpFetcher {
     }
 }
 
-struct RawHopResponse {
-    status_code: u16,
-    headers: BTreeMap<String, String>,
-    raw_headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(super) struct RawHopResponse {
+    pub(super) status_code: u16,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) raw_headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
 }
 
+#[cfg(not(feature = "net"))]
 struct HopAttemptError {
     error: HttpFetchError,
     retryable_before_response: bool,
 }
 
+#[cfg(not(feature = "net"))]
 struct ActiveStreamGuard<'a> {
     cancellation: Option<(&'a FetchCancellation, u64)>,
 }
 
+#[cfg(not(feature = "net"))]
 impl Drop for ActiveStreamGuard<'_> {
     fn drop(&mut self) {
         if let Some((cancel, token)) = self.cancellation {
@@ -115,10 +125,12 @@ impl Drop for ActiveStreamGuard<'_> {
 /// already blocked inside synchronous `recv()`/`send()`, so slicing socket timeouts into short
 /// cooperative intervals ensures cancellation unblocks promptly (<200ms) on all platforms while
 /// enforcing the overall read/write deadline.
+#[cfg_attr(feature = "net", allow(dead_code))]
 const CANCELLATION_POLL_SLICE: Duration = Duration::from_millis(25);
 
 /// Minimum non-zero socket timeout slice passed to `set_read_timeout`/`set_write_timeout` so
 /// sub-millisecond remaining budgets never become `0` (which Winsock treats as infinite).
+#[cfg_attr(feature = "net", allow(dead_code))]
 const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
 
 /// Builds the I/O error returned by [`CancellableTcpStream`] when cancellation is observed.
@@ -126,6 +138,7 @@ const MIN_POLL_SLICE: Duration = Duration::from_millis(1);
 /// Must NEVER use [`io::ErrorKind::Interrupted`]: Rust's `std::io` helpers (`Write::write_all`,
 /// `Read::read_exact`, `Read::read_to_end`, `BufRead::read_until`) automatically retry
 /// `Interrupted` in an unbounded loop, which would spin at 100% CPU forever on cancellation.
+#[cfg_attr(feature = "net", allow(dead_code))]
 fn cancelled_io_error() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP request cancelled")
 }
@@ -137,6 +150,7 @@ fn cancelled_io_error() -> io::Error {
 /// are sliced into [`CANCELLATION_POLL_SLICE`] intervals clamped to the remaining hop deadline,
 /// retrying `WouldBlock` / `TimedOut` / `Interrupted` until data arrives, cancellation is
 /// observed, or the overall deadline expires.
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(super) struct CancellableTcpStream<'a> {
     stream: TcpStream,
     cancellation: Option<&'a FetchCancellation>,
@@ -146,6 +160,7 @@ pub(super) struct CancellableTcpStream<'a> {
     current_write_timeout: Option<Duration>,
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 impl<'a> CancellableTcpStream<'a> {
     pub(super) fn new(
         stream: TcpStream,
@@ -164,6 +179,7 @@ impl<'a> CancellableTcpStream<'a> {
         }
     }
 
+    #[cfg(not(feature = "net"))]
     fn into_inner(self) -> TcpStream {
         self.stream
     }
@@ -392,7 +408,12 @@ impl PureRustHttpFetcher {
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             cookie_jar: None,
             allow_cross_origin_body_redirects: false,
+            #[cfg(not(feature = "net"))]
             connection_pool: ConnectionPool::new(),
+            #[cfg(feature = "net")]
+            hyper_pool: HyperConnectionPool::new(),
+            #[cfg(feature = "net")]
+            runtime: OnceLock::new(),
             #[cfg(feature = "net")]
             tls_provider: default_pure_rust_crypto_provider(),
             #[cfg(feature = "net")]
@@ -526,8 +547,16 @@ impl PureRustHttpFetcher {
         max_total_idle: usize,
         idle_timeout: Duration,
     ) -> Self {
-        self.connection_pool =
-            ConnectionPool::with_config(max_idle_per_key, max_total_idle, idle_timeout);
+        #[cfg(not(feature = "net"))]
+        {
+            self.connection_pool =
+                ConnectionPool::with_config(max_idle_per_key, max_total_idle, idle_timeout);
+        }
+        #[cfg(feature = "net")]
+        {
+            self.hyper_pool =
+                HyperConnectionPool::with_config(max_idle_per_key, max_total_idle, idle_timeout);
+        }
         self
     }
 
@@ -535,7 +564,56 @@ impl PureRustHttpFetcher {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn pooled_connection_count(&self) -> usize {
-        self.connection_pool.idle_len()
+        #[cfg(not(feature = "net"))]
+        {
+            self.connection_pool.idle_len()
+        }
+        #[cfg(feature = "net")]
+        {
+            self.hyper_pool.idle_len()
+        }
+    }
+
+    #[cfg(feature = "net")]
+    fn net_runtime(&self, redacted_url: &str) -> Result<&tokio::runtime::Runtime, HttpFetchError> {
+        let res = self.runtime.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_io()
+                .enable_time()
+                .thread_name("web-engine-net")
+                .build()
+                .map_err(|err| err.to_string())
+        });
+        match res {
+            Ok(rt) => Ok(rt),
+            Err(reason) => Err(HttpFetchError::Io {
+                redacted_url: redacted_url.to_owned(),
+                reason: format!("failed to initialize async HTTP runtime: {reason}"),
+            }),
+        }
+    }
+
+    #[cfg(feature = "net")]
+    fn block_on_net<F, T>(&self, redacted_url: &str, fut: F) -> Result<T, HttpFetchError>
+    where
+        F: std::future::Future<Output = Result<T, HttpFetchError>> + Send,
+        T: Send,
+    {
+        let rt = self.net_runtime(redacted_url)?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| rt.block_on(fut))
+                    .join()
+                    .map_err(|_| HttpFetchError::Io {
+                        redacted_url: redacted_url.to_owned(),
+                        reason: "async HTTP bridge thread panicked".to_owned(),
+                    })?
+            })
+        } else {
+            rt.block_on(fut)
+        }
     }
 
     fn validate_url_policy(&self, parsed: &ParsedHttpUrl) -> Result<(), HttpFetchError> {
@@ -659,6 +737,7 @@ impl PureRustHttpFetcher {
         Ok(resolved)
     }
 
+    #[cfg_attr(feature = "net", allow(dead_code))]
     pub(super) fn connect_validated_tcp(
         &self,
         addrs: &[SocketAddr],
@@ -673,6 +752,7 @@ impl PureRustHttpFetcher {
         )
     }
 
+    #[cfg_attr(feature = "net", allow(dead_code))]
     pub(super) fn connect_validated_tcp_with<F>(
         &self,
         addrs: &[SocketAddr],
@@ -730,6 +810,7 @@ impl PureRustHttpFetcher {
         })
     }
 
+    #[cfg_attr(feature = "net", allow(dead_code))]
     fn apply_socket_timeouts(
         &self,
         stream: &TcpStream,
@@ -750,6 +831,7 @@ impl PureRustHttpFetcher {
         Ok(())
     }
 
+    #[cfg(not(feature = "net"))]
     fn open_fresh_transport(
         &self,
         parsed: &ParsedHttpUrl,
@@ -761,14 +843,6 @@ impl PureRustHttpFetcher {
             self.connect_validated_tcp(addrs, redacted, cancellation)?;
         match parsed.scheme {
             HttpScheme::Http => Ok((PooledTransport::Http(tcp_stream), resolved_ip)),
-            #[cfg(feature = "net")]
-            HttpScheme::Https => {
-                let tls_config = self.tls_client_config()?;
-                let tls_stream =
-                    connect_tls_stream(tcp_stream, &parsed.host, redacted, tls_config)?;
-                Ok((PooledTransport::Https(Box::new(tls_stream)), resolved_ip))
-            }
-            #[cfg(not(feature = "net"))]
             HttpScheme::Https => Err(HttpFetchError::TlsFeatureDisabled {
                 redacted_url: redacted.to_owned(),
             }),
@@ -799,12 +873,64 @@ impl PureRustHttpFetcher {
         self.validate_url_policy(parsed)?;
         let addrs = self.resolve_and_validate_addrs(parsed, cancellation)?;
 
-        if let Some((pooled_transport, resolved_ip)) =
-            self.connection_pool
-                .checkout(parsed.scheme, &parsed.host, parsed.port, &addrs)
+        #[cfg(feature = "net")]
         {
+            let tls_config = if parsed.scheme == HttpScheme::Https {
+                Some(self.tls_client_config()?)
+            } else {
+                None
+            };
+            self.block_on_net(
+                &redacted,
+                execute_hyper_hop(
+                    &self.hyper_pool,
+                    method,
+                    parsed,
+                    &addrs,
+                    &self.user_agent,
+                    headers,
+                    body,
+                    &self.limits,
+                    tls_config,
+                    cancellation,
+                ),
+            )
+        }
+
+        #[cfg(not(feature = "net"))]
+        {
+            if let Some((pooled_transport, resolved_ip)) =
+                self.connection_pool
+                    .checkout(parsed.scheme, &parsed.host, parsed.port, &addrs)
+            {
+                match self.execute_transport_attempt(
+                    pooled_transport,
+                    resolved_ip,
+                    method,
+                    parsed,
+                    headers,
+                    body,
+                    cancellation,
+                ) {
+                    Ok(resp) => return Ok(resp),
+                    Err(attempt_err) => {
+                        check_cancelled(cancellation, &redacted)?;
+                        // Retry once on a fresh connection when an idempotent GET/HEAD fails on a
+                        // reused pooled socket before any response bytes arrive. Never blindly retry
+                        // non-idempotent POST/PUT/DELETE after write.
+                        if !(attempt_err.retryable_before_response
+                            && matches!(method, HttpMethod::Get | HttpMethod::Head))
+                        {
+                            return Err(attempt_err.error);
+                        }
+                    }
+                }
+            }
+
+            let (fresh_transport, resolved_ip) =
+                self.open_fresh_transport(parsed, &addrs, &redacted, cancellation)?;
             match self.execute_transport_attempt(
-                pooled_transport,
+                fresh_transport,
                 resolved_ip,
                 method,
                 parsed,
@@ -812,40 +938,16 @@ impl PureRustHttpFetcher {
                 body,
                 cancellation,
             ) {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => Ok(resp),
                 Err(attempt_err) => {
                     check_cancelled(cancellation, &redacted)?;
-                    // Retry once on a fresh connection when an idempotent GET/HEAD fails on a
-                    // reused pooled socket before any response bytes arrive. Never blindly retry
-                    // non-idempotent POST/PUT/DELETE after write.
-                    if !(attempt_err.retryable_before_response
-                        && matches!(method, HttpMethod::Get | HttpMethod::Head))
-                    {
-                        return Err(attempt_err.error);
-                    }
+                    Err(attempt_err.error)
                 }
-            }
-        }
-
-        let (fresh_transport, resolved_ip) =
-            self.open_fresh_transport(parsed, &addrs, &redacted, cancellation)?;
-        match self.execute_transport_attempt(
-            fresh_transport,
-            resolved_ip,
-            method,
-            parsed,
-            headers,
-            body,
-            cancellation,
-        ) {
-            Ok(resp) => Ok(resp),
-            Err(attempt_err) => {
-                check_cancelled(cancellation, &redacted)?;
-                Err(attempt_err.error)
             }
         }
     }
 
+    #[cfg(not(feature = "net"))]
     #[allow(clippy::too_many_arguments)]
     fn execute_transport_attempt(
         &self,
@@ -894,16 +996,6 @@ impl PureRustHttpFetcher {
                 req_close,
                 cancellation,
             ),
-            #[cfg(feature = "net")]
-            PooledTransport::Https(tls_stream) => self.execute_https_hop(
-                *tls_stream,
-                method,
-                parsed,
-                headers,
-                body,
-                req_close,
-                cancellation,
-            ),
         };
 
         // Always unregister the active stream BEFORE checking cancellation or returning the socket
@@ -933,6 +1025,7 @@ impl PureRustHttpFetcher {
         }
     }
 
+    #[cfg(not(feature = "net"))]
     #[allow(clippy::too_many_arguments)]
     fn execute_http_hop(
         &self,
@@ -985,73 +1078,6 @@ impl PureRustHttpFetcher {
         let reusable_transport = outcome
             .reusable
             .then(|| PooledTransport::Http(outcome.reader.into_inner()));
-        Ok((
-            RawHopResponse {
-                status_code: outcome.head.status_code,
-                headers: outcome.head.headers,
-                raw_headers: outcome.head.raw_headers,
-                body: outcome.body,
-            },
-            reusable_transport,
-        ))
-    }
-
-    #[cfg(feature = "net")]
-    #[allow(clippy::too_many_arguments)]
-    fn execute_https_hop(
-        &self,
-        tls_stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
-        method: HttpMethod,
-        parsed: &ParsedHttpUrl,
-        headers: &BTreeMap<String, String>,
-        body: Option<&[u8]>,
-        request_connection_close: bool,
-        cancellation: Option<&FetchCancellation>,
-    ) -> Result<(RawHopResponse, Option<PooledTransport>), HopAttemptError> {
-        let redacted = parsed.redacted();
-        let rustls::StreamOwned { conn, sock } = tls_stream;
-        let cancellable = CancellableTcpStream::new(
-            sock,
-            cancellation,
-            self.limits.read_timeout,
-            self.limits.write_timeout,
-        );
-        let mut tls_stream = rustls::StreamOwned::new(conn, cancellable);
-        if let Err(error) = write_http1_request(
-            &mut tls_stream,
-            method,
-            parsed,
-            &self.user_agent,
-            headers,
-            body,
-            self.limits.max_body_bytes,
-        ) {
-            let retryable = matches!(error, HttpFetchError::Io { .. });
-            return Err(HopAttemptError {
-                error,
-                retryable_before_response: retryable,
-            });
-        }
-        let outcome = read_http1_response_with_stream(
-            tls_stream,
-            method,
-            &redacted,
-            &self.limits,
-            request_connection_close,
-        )
-        .map_err(
-            |ReadResponseError {
-                 error,
-                 received_any_bytes,
-             }| HopAttemptError {
-                error,
-                retryable_before_response: !received_any_bytes,
-            },
-        )?;
-        let reusable_transport = outcome.reusable.then(|| {
-            let rustls::StreamOwned { conn, sock } = outcome.reader;
-            PooledTransport::Https(Box::new(rustls::StreamOwned::new(conn, sock.into_inner())))
-        });
         Ok((
             RawHopResponse {
                 status_code: outcome.head.status_code,

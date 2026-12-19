@@ -1,5 +1,6 @@
 //! Strict HTTP/HTTPS URL parsing, redirect resolution, and credential/secret redaction.
 
+#[cfg(not(feature = "net"))]
 use std::net::Ipv6Addr;
 
 use super::HttpFetchError;
@@ -117,22 +118,39 @@ impl ParsedHttpUrl {
             });
         }
 
-        let (host, is_ipv6_literal, port, has_explicit_port) =
-            parse_authority(authority, scheme.default_port())?;
+        let (host, is_ipv6_literal, port, has_explicit_port, request_target) = {
+            #[cfg(feature = "net")]
+            {
+                let _ = tail;
+                parse_with_whatwg_url(trimmed, scheme)?
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                let (host, is_ipv6_literal, port, has_explicit_port) =
+                    parse_authority(authority, scheme.default_port())?;
 
-        // Strip any `#fragment` from the request target.
-        let without_fragment = match tail.find('#') {
-            Some(idx) => &tail[..idx],
-            None => tail,
-        };
-        let request_target = if without_fragment.is_empty() {
-            "/".to_owned()
-        } else if without_fragment.starts_with('?') {
-            format!("/{without_fragment}")
-        } else if without_fragment.starts_with('/') {
-            without_fragment.to_owned()
-        } else {
-            format!("/{without_fragment}")
+                // Strip any `#fragment` from the request target.
+                let without_fragment = match tail.find('#') {
+                    Some(idx) => &tail[..idx],
+                    None => tail,
+                };
+                let request_target = if without_fragment.is_empty() {
+                    "/".to_owned()
+                } else if without_fragment.starts_with('?') {
+                    format!("/{without_fragment}")
+                } else if without_fragment.starts_with('/') {
+                    without_fragment.to_owned()
+                } else {
+                    format!("/{without_fragment}")
+                };
+                (
+                    host,
+                    is_ipv6_literal,
+                    port,
+                    has_explicit_port,
+                    request_target,
+                )
+            }
         };
 
         let authority_formatted = format_authority(&host, is_ipv6_literal, port, scheme);
@@ -230,44 +248,130 @@ impl ParsedHttpUrl {
             return Self::parse(&combined);
         }
 
-        let origin = format!(
-            "{}://{}",
-            self.scheme.as_str(),
-            format_authority(&self.host, self.is_ipv6_literal, self.port, self.scheme)
-        );
-
-        // Root-relative path (`/new/path`).
-        if loc.starts_with('/') {
-            let normalized = normalize_target_dot_segments(loc);
-            return Self::parse(&format!("{origin}{normalized}"));
+        #[cfg(feature = "net")]
+        {
+            let base =
+                url::Url::parse(&self.canonical_url).map_err(|err| HttpFetchError::InvalidUrl {
+                    redacted_url: self.redacted(),
+                    reason: format!("invalid base URL: {err}"),
+                })?;
+            let joined = base
+                .join(loc)
+                .map_err(|err| HttpFetchError::InvalidRedirect {
+                    redacted_url: self.redacted(),
+                    reason: format!("invalid redirect Location: {err}"),
+                })?;
+            Self::parse(joined.as_str())
         }
 
-        // Query-only relative reference (`?foo=bar`).
-        if loc.starts_with('?') {
+        #[cfg(not(feature = "net"))]
+        {
+            let origin = format!(
+                "{}://{}",
+                self.scheme.as_str(),
+                format_authority(&self.host, self.is_ipv6_literal, self.port, self.scheme)
+            );
+
+            // Root-relative path (`/new/path`).
+            if loc.starts_with('/') {
+                let normalized = normalize_target_dot_segments(loc);
+                return Self::parse(&format!("{origin}{normalized}"));
+            }
+
+            // Query-only relative reference (`?foo=bar`).
+            if loc.starts_with('?') {
+                let base_path = match self.request_target.find('?') {
+                    Some(idx) => &self.request_target[..idx],
+                    None => self.request_target.as_str(),
+                };
+                return Self::parse(&format!("{origin}{base_path}{loc}"));
+            }
+
+            // Directory-relative reference (`next.html`, `./a`, `../b`).
             let base_path = match self.request_target.find('?') {
                 Some(idx) => &self.request_target[..idx],
                 None => self.request_target.as_str(),
             };
-            return Self::parse(&format!("{origin}{base_path}{loc}"));
+            let dir = match base_path.rfind('/') {
+                Some(idx) => &base_path[..=idx],
+                None => "/",
+            };
+            let merged = format!("{dir}{loc}");
+            let normalized = normalize_target_dot_segments(&merged);
+            Self::parse(&format!("{origin}{normalized}"))
         }
-
-        // Directory-relative reference (`next.html`, `./a`, `../b`).
-        let base_path = match self.request_target.find('?') {
-            Some(idx) => &self.request_target[..idx],
-            None => self.request_target.as_str(),
-        };
-        let dir = match base_path.rfind('/') {
-            Some(idx) => &base_path[..=idx],
-            None => "/",
-        };
-        let merged = format!("{dir}{loc}");
-        let normalized = normalize_target_dot_segments(&merged);
-        Self::parse(&format!("{origin}{normalized}"))
     }
+}
+
+#[cfg(feature = "net")]
+fn parse_with_whatwg_url(
+    raw: &str,
+    scheme: HttpScheme,
+) -> Result<(String, bool, u16, bool, String), HttpFetchError> {
+    let parsed = url::Url::parse(raw).map_err(|err| HttpFetchError::InvalidUrl {
+        redacted_url: "<redacted>".to_owned(),
+        reason: format!("invalid URL: {err}"),
+    })?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HttpFetchError::InvalidUrl {
+            redacted_url: "<redacted>".to_owned(),
+            reason: "URL authority must not contain credentials/userinfo".to_owned(),
+        });
+    }
+
+    let (host, is_ipv6_literal) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            if domain.is_empty() || domain.trim_end_matches('.').is_empty() {
+                return Err(HttpFetchError::InvalidUrl {
+                    redacted_url: "<redacted>".to_owned(),
+                    reason: "URL has an empty host".to_owned(),
+                });
+            }
+            (domain.to_owned(), false)
+        }
+        Some(url::Host::Ipv4(ipv4)) => (ipv4.to_string(), false),
+        Some(url::Host::Ipv6(ipv6)) => (ipv6.to_string(), true),
+        None => {
+            return Err(HttpFetchError::InvalidUrl {
+                redacted_url: "<redacted>".to_owned(),
+                reason: "URL is missing a host".to_owned(),
+            });
+        }
+    };
+
+    let has_explicit_port = parsed.port().is_some();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or_else(|| scheme.default_port());
+    if port == 0 {
+        return Err(HttpFetchError::InvalidUrl {
+            redacted_url: "<redacted>".to_owned(),
+            reason: "URL port must be non-zero".to_owned(),
+        });
+    }
+
+    let mut request_target = parsed.path().to_owned();
+    if request_target.is_empty() {
+        request_target.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        request_target.push('?');
+        request_target.push_str(query);
+    }
+
+    Ok((
+        host,
+        is_ipv6_literal,
+        port,
+        has_explicit_port,
+        request_target,
+    ))
 }
 
 /// Normalizes `.` and `..` path segments in a request target while preserving any `?query` and
 /// `#fragment` suffix per RFC 3986 §5.2.4.
+#[cfg(not(feature = "net"))]
 fn normalize_target_dot_segments(target: &str) -> String {
     let split_idx = target.find(['?', '#']).unwrap_or(target.len());
     let path = &target[..split_idx];
@@ -295,6 +399,7 @@ fn normalize_target_dot_segments(target: &str) -> String {
     out
 }
 
+#[cfg(not(feature = "net"))]
 fn parse_authority(
     authority: &str,
     default_port: u16,
@@ -354,6 +459,7 @@ fn parse_authority(
     Ok((host, false, port, has_explicit_port))
 }
 
+#[cfg(not(feature = "net"))]
 fn parse_port(port_str: &str) -> Result<u16, HttpFetchError> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(HttpFetchError::InvalidUrl {

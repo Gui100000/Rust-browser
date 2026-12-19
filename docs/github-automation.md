@@ -195,6 +195,30 @@ Triggers on a daily `schedule` (`0 6 * * *` UTC) and manual `workflow_dispatch` 
 - **`cargo-deny` (`timeout-minutes: 15`):** Runs `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` to catch newly published advisories even when commits pause.
 - **`cargo-audit` (`contents: read`, `issues: write`, `timeout-minutes: 15`):** Runs `rustsec/audit-check@v2` and automatically labels open `RUSTSEC-YYYY-NNNN` advisory issues with `security` and `needs-triage` (unless already triaged).
 
+### 20. `pr-check-control.yml` — Authorized PR Check Control
+Provides end-to-end operator and Stitch automation control over Pull Request checks and workflow runs with top-level `contents: read`, job-level `contents: read` + `actions: write` + `checks: write` + `statuses: write` + `pull-requests: write`, `timeout-minutes: 10`, per-PR serialized `concurrency` (`cancel-in-progress: false`), zero `actions/checkout` steps (never checks out fork PR code), and SHA-pinned Node 24 `actions/github-script@v9`.
+
+- **Triggers:**
+  - **Manual (`workflow_dispatch`):** Run via **Actions -> PR Check Control -> Run workflow** with inputs `pr_number`, `action`, `target_type`, `target_name`, `conclusion`, `target_id`, `reason`, `dry_run`, and `post_pr_comment`.
+  - **Programmatic (`repository_dispatch`):** Trigger with `event_type: "pr-check-control"` and matching fields in `client_payload` for Stitch or authorized API automation.
+  - **PR Slash Command (`issue_comment` `created`):** Guarded to PR comments starting with `/pr-check <action> [target=<name>] [type=<type>] [conclusion=<conclusion>] [id=<numeric_id>] [dry-run=<true|false>] [comment=<true|false>] [reason=<text>]`, parsed strictly in JavaScript with zero shell interpolation.
+- **Strict Actor Authorization:** Before performing any mutation, verifies live collaborator permissions via `repos.getCollaboratorPermissionLevel` and requires `admin`, `maintain`, or `write` access (explicitly allowing trusted automation bots `google-labs-stitch[bot]` and `github-actions[bot]` only on authenticated `workflow_dispatch` / `repository_dispatch` events). Fork contributors and read-only actors are rejected fail-closed.
+- **Supported Actions:**
+
+| Action | Default Target | Behavior & GitHub API Semantics |
+| --- | --- | --- |
+| `unblock` | `CI Required Gate` (`check-run`) | Posts an authorized passing (`success`) check run and/or commit status override on the PR head SHA. |
+| `reevaluate-gate` | `CI Required Gate` (`check-run`) | Inspects all latest upstream check runs on the PR head SHA and posts `success` if all upstream checks are `success`/`skipped`/`neutral`, or `failure` with a breakdown table otherwise. |
+| `rerun-failed` | `*` (`workflow-run`) | Reruns failed jobs (`reRunWorkflowFailedJobs`) on matching failed/cancelled completed workflow runs for the PR head SHA (or a specific `target_id`). |
+| `rerun-all` | `*` (`workflow-run`) | Reruns full matching completed workflow runs (`reRunWorkflow`) for the PR head SHA (latest run per workflow unless `target_id` is set). |
+| `block` | `CI Required Gate` (`check-run`) | Posts a blocking/failing check run (`failure` / `action_required` / `cancelled`) and/or commit status on the PR head SHA (or cancels active runs when `target_type=workflow-run`). |
+| `cancel` | `*` (`workflow-run`) | Cancels active (`queued`, `waiting`, `in_progress`, `requested`, `pending`) workflow runs linked to the PR. |
+| `delete` | `*` (`workflow-run`) | Deletes matching completed workflow runs via `deleteWorkflowRun` (`target_name=stale` deletes only superseded runs while keeping the newest per workflow; active runs must be cancelled first). When `target_type` is `check-run`/`commit-status`/`both`, transparently applies `dismiss` semantics since GitHub REST API does not support deleting check runs or commit statuses. |
+| `dismiss` | `CI Required Gate` (`check-run`) | Posts a superseding `neutral`/`skipped` check run and/or cleared commit status (`success` state, matching GitHub Commit Status API constraints) with full operator audit metadata. |
+| `modify` | `CI Required Gate` (`check-run`) | Updates an existing check run in-place via `checks.update` (falling back to a superseding `checks.create` when owned by another GitHub App or workflow run) and/or updates a commit status. |
+
+- **Audit Trail:** Every run writes a structured Markdown table of planned (`dry_run: true`) or executed mutations to `$GITHUB_STEP_SUMMARY` and optionally posts the audit summary on the PR when `post_pr_comment` is `true` (default on `/pr-check` comments).
+
 ---
 
 ## Repository Hygiene & Community Health Files

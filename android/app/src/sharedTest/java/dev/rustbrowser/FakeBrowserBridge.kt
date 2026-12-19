@@ -49,6 +49,12 @@ internal class FakeBrowserBridge : BrowserBridge {
     var handoffModeCode: Int = BrowserFfiBridge.HANDOFF_HUMAN
     var emergencyStopTriggered: Boolean = false
     var statusBadge: String = ""
+    var enableExperimentalTlsResult: Int = BrowserFfiBridge.FFI_OK
+    var liveTlsActive: Boolean = false
+    var tlsProviderProfile: String = "PureRustOfflineDefault"
+    var tlsBuildChannel: String = "non_production"
+    val enableExperimentalTlsCalls = CopyOnWriteArrayList<Boolean>()
+    private var a11yRevision: Long = 1L
 
     /** Interactive link hit-regions registered for webpage touch hit-testing. */
     val webpageLinks = CopyOnWriteArrayList<WebpageLinkRegion>()
@@ -88,6 +94,23 @@ internal class FakeBrowserBridge : BrowserBridge {
 
     override fun close() {
         destroy()
+    }
+
+    override fun enableExperimentalTls(explicitNonProductionOptIn: Boolean): Int = synchronized(lock) {
+        if (!initialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        enableExperimentalTlsCalls.add(explicitNonProductionOptIn)
+        if (!explicitNonProductionOptIn) {
+            return BrowserFfiBridge.FFI_ERR_POLICY_DENIED
+        }
+        val status = enableExperimentalTlsResult
+        if (status == BrowserFfiBridge.FFI_OK) {
+            liveTlsActive = true
+            tlsProviderProfile = "PureRustRustCryptoExperimental"
+        } else {
+            liveTlsActive = false
+            tlsProviderProfile = "PureRustOfflineDefault"
+        }
+        status
     }
 
     override fun hotSwapMode(executionMode: Int): Int = synchronized(lock) {
@@ -312,14 +335,67 @@ internal class FakeBrowserBridge : BrowserBridge {
         lastA11yRevision: Long
     ): String = synchronized(lock) {
         val active = activeTabLocked()
+        val executionModeName = if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS) {
+            "headless"
+        } else {
+            "gui"
+        }
+        val a11yUnchanged = includeA11y && lastA11yRevision == a11yRevision && lastA11yRevision > 0L
         val root = JSONObject()
             .put("tab_count", tabs.size.toLong())
             .put("can_go_back", active != null && active.historyIndex > 0)
             .put("can_go_forward", active != null && active.historyIndex + 1 < active.history.size)
             .put("is_loading", false)
+            .put("execution_mode", executionModeName)
+            .put(
+                "network",
+                JSONObject()
+                    .put("has_http_fetcher", liveTlsActive)
+                    .put("live_tls_active", liveTlsActive)
+                    .put("tls_provider_profile", tlsProviderProfile)
+                    .put("tls_build_channel", tlsBuildChannel)
+            )
             .put("handoff", handoffJsonLocked())
-            .put("a11y_revision", 1L)
-            .put("a11y_unchanged", true)
+            .put("a11y_revision", a11yRevision)
+            .put("a11y_unchanged", a11yUnchanged)
+
+        if (includeA11y && !a11yUnchanged) {
+            val nodesObj = JSONObject()
+                .put(
+                    "1",
+                    JSONObject()
+                        .put("role", "heading")
+                        .put("name", active?.title ?: "Rust Browser")
+                        .put("focusable", false)
+                        .put("viewport_bounds", JSONObject().put("x", 16).put("y", 16).put("width", 280).put("height", 32))
+                )
+                .put(
+                    "2",
+                    JSONObject()
+                        .put("role", "link")
+                        .put("name", "Learn Rust")
+                        .put("focusable", true)
+                        .put("viewport_bounds", JSONObject().put("x", 16).put("y", 64).put("width", 180).put("height", 48))
+                )
+                .put(
+                    "3",
+                    JSONObject()
+                        .put("role", "button")
+                        .put("name", "Search")
+                        .put("focusable", true)
+                        .put("viewport_bounds", JSONObject().put("x", 16).put("y", 124).put("width", 140).put("height", 48))
+                )
+            root.put(
+                "accessibility",
+                JSONObject().put(
+                    "viewport_subtree",
+                    JSONObject()
+                        .put("title", active?.title ?: "Rust Browser")
+                        .put("root_ids", JSONArray().put(1L).put(2L).put(3L))
+                        .put("nodes", nodesObj)
+                )
+            )
+        }
 
         if (active != null) {
             root.put(

@@ -15,6 +15,8 @@ internal const val FFI_STATUS_ERR_TAB_NOT_FOUND = 5
 internal const val FFI_STATUS_ERR_SERIALIZATION = 6
 internal const val FFI_STATUS_ERR_INTERNAL = 7
 internal const val FFI_STATUS_ERR_NAVIGATION_FAILED = 8
+internal const val FFI_STATUS_ERR_POLICY_DENIED = 9
+internal const val FFI_STATUS_ERR_FEATURE_DISABLED = 10
 internal const val FFI_STATUS_ERR_PANIC = 255
 
 internal const val BOTTOM_BAR_MIN_TOUCH_DP = 48
@@ -58,8 +60,55 @@ internal fun formatFfiStatusMessage(code: Int): String = when (code) {
     FFI_STATUS_ERR_SERIALIZATION -> "Couldn't read the latest page information. Please try again."
     FFI_STATUS_ERR_INTERNAL -> "Something went wrong inside the browser. Please try again."
     FFI_STATUS_ERR_NAVIGATION_FAILED -> "Unable to load page. Check your connection or select Reload."
+    FFI_STATUS_ERR_POLICY_DENIED -> "Offline mode: Live HTTPS is disabled by this build's security policy."
+    FFI_STATUS_ERR_FEATURE_DISABLED -> "Offline mode: Live HTTPS networking is not included in this build."
     FFI_STATUS_ERR_PANIC -> "The browser ran into an unexpected problem. Please try again."
     else -> "Something went wrong. Please try again."
+}
+
+/**
+ * Returns a plain-language offline/TLS-policy notice when live networking is unavailable,
+ * or `null` when live HTTPS networking is active.
+ */
+internal fun formatOfflineTlsNotice(tlsStatus: Int, liveTlsActive: Boolean): String? {
+    if (liveTlsActive) return null
+    return when (tlsStatus) {
+        FFI_STATUS_ERR_POLICY_DENIED ->
+            "Offline mode: Live HTTPS is disabled by this build's TLS policy. Local pages remain available."
+        FFI_STATUS_ERR_FEATURE_DISABLED ->
+            "Offline mode: Live networking is not included in this build. Local pages remain available."
+        FFI_STATUS_OK -> null
+        else ->
+            "Offline mode: Live HTTPS networking is unavailable. Local pages remain available."
+    }
+}
+
+/**
+ * Formats the primary AI Agent mode status line shown in `agentModePanel`.
+ */
+internal fun formatAgentModeStatus(
+    executionMode: String,
+    liveTlsActive: Boolean
+): String {
+    val modeLabel = if (executionMode.equals("gui", ignoreCase = true)) "GUI" else "Headless"
+    val netLabel = if (liveTlsActive) "Live TLS" else "Offline"
+    return "AI Agent • $modeLabel • $netLabel"
+}
+
+/**
+ * Formats the compact semantic snapshot summary shown in AI Agent mode.
+ */
+internal fun formatAgentSemanticSummary(
+    totalNodes: Int,
+    interactiveNodes: Int
+): String {
+    val safeTotal = totalNodes.coerceAtLeast(0)
+    val safeInteractive = interactiveNodes.coerceIn(0, safeTotal)
+    return if (safeTotal == 0) {
+        "Semantic tree: ready (0 elements)"
+    } else {
+        "Semantic tree: $safeTotal elements ($safeInteractive interactive)"
+    }
 }
 
 /**

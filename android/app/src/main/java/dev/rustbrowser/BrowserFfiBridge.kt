@@ -53,6 +53,13 @@ class BrowserFfiBridge : BrowserBridge {
         destroy()
     }
 
+    override fun enableExperimentalTls(explicitNonProductionOptIn: Boolean): Int =
+        synchronized(ffiLock) {
+            val handle = nativeHandle
+            if (handle == 0L) return FFI_ERR_NULL_POINTER
+            nativeEnableExperimentalTls(handle, explicitNonProductionOptIn)
+        }
+
     override fun hotSwapMode(executionMode: Int): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return FFI_ERR_NULL_POINTER
@@ -275,6 +282,10 @@ class BrowserFfiBridge : BrowserBridge {
     ): Long
 
     private external fun nativeDestroy(handle: Long): Int
+    private external fun nativeEnableExperimentalTls(
+        handle: Long,
+        explicitNonProductionOptIn: Boolean
+    ): Int
     private external fun nativeHotSwapMode(handle: Long, executionMode: Int): Int
     private external fun nativeUpdateViewportGeometryJson(
         handle: Long,
@@ -403,6 +414,8 @@ class BrowserFfiBridge : BrowserBridge {
         const val FFI_ERR_SERIALIZATION = 6
         const val FFI_ERR_INTERNAL = 7
         const val FFI_ERR_NAVIGATION_FAILED = 8
+        const val FFI_ERR_POLICY_DENIED = 9
+        const val FFI_ERR_FEATURE_DISABLED = 10
         const val FFI_ERR_PANIC = 255
 
         /**
@@ -419,6 +432,8 @@ class BrowserFfiBridge : BrowserBridge {
             FFI_ERR_SERIALIZATION -> "ERR_SERIALIZATION"
             FFI_ERR_INTERNAL -> "ERR_INTERNAL"
             FFI_ERR_NAVIGATION_FAILED -> "ERR_NAVIGATION_FAILED"
+            FFI_ERR_POLICY_DENIED -> "ERR_POLICY_DENIED"
+            FFI_ERR_FEATURE_DISABLED -> "ERR_FEATURE_DISABLED"
             FFI_ERR_PANIC -> "ERR_PANIC"
             else -> "ERR_UNKNOWN($code)"
         }

@@ -280,6 +280,18 @@ pub unsafe extern "C" fn browser_app_ui_snapshot_json(
             "can_emit_agent_updates": handoff.can_emit_agent_updates(),
         });
 
+        let execution_mode = match handle_ref.app.config().execution_mode {
+            browser_core::ExecutionMode::Headless => "headless",
+            browser_core::ExecutionMode::Gui => "gui",
+        };
+        let tls_profile = handle_ref.app.tls_provider_profile();
+        let network_payload = json!({
+            "has_http_fetcher": handle_ref.app.has_http_fetcher(),
+            "live_tls_active": tls_profile.live_tls_active(),
+            "tls_provider_profile": tls_profile.provider_name(),
+            "tls_build_channel": handle_ref.app.tls_build_channel().as_str(),
+        });
+
         let current_revision = handle_ref.accessibility_snapshot_revision;
         let a11y_unchanged = last_a11y_revision != 0 && current_revision == last_a11y_revision;
         let should_serialize_a11y = include_a11y != 0 && !a11y_unchanged;
@@ -290,7 +302,9 @@ pub unsafe extern "C" fn browser_app_ui_snapshot_json(
         payload.insert("can_go_back".to_owned(), json!(can_go_back));
         payload.insert("can_go_forward".to_owned(), json!(can_go_forward));
         payload.insert("is_loading".to_owned(), json!(is_loading));
+        payload.insert("execution_mode".to_owned(), json!(execution_mode));
         payload.insert("handoff".to_owned(), handoff_payload);
+        payload.insert("network".to_owned(), network_payload);
         payload.insert("a11y_revision".to_owned(), json!(current_revision));
         payload.insert("a11y_unchanged".to_owned(), json!(a11y_unchanged));
 

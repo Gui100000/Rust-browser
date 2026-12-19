@@ -137,6 +137,25 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeDestroy(
 }
 
 JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jboolean explicit_non_production_opt_in
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_enable_experimental_tls(
+        ptr,
+        explicit_non_production_opt_in ? 1u : 0u
+    );
+}
+
+JNIEXPORT jint JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeHotSwapMode(
     JNIEnv *env,
     jobject thiz,

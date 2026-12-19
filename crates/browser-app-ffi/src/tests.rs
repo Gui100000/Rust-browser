@@ -2118,3 +2118,157 @@ fn browser_app_enable_experimental_tls_enforces_adr_0005_fail_closed_guard() {
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn ui_snapshot_exposes_network_tls_state_and_ai_mode_renders_distinct_som_frame() {
+    use browser_app::TlsBuildChannel;
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                360,
+                640,
+                2.0,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+
+    // Load a rich HTML page with interactive controls so Human GUI vs AI Agent Headless
+    // rendering visibly differ when Set-of-Mark overlays are active in AI Agent mode.
+    unsafe { &mut *handle }.app.web_engine_mut().load_html(
+        "https://example.org/app",
+        r#"<html>
+            <head><title>Interactive App</title></head>
+            <body style="background: #ffffff;">
+                <main style="width: 360px; height: 480px;">
+                    <h1>Welcome</h1>
+                    <a href="https://example.org/docs" style="display: block; width: 160px; height: 44px;">Docs</a>
+                    <button style="display: block; width: 160px; height: 48px;">Continue</button>
+                </main>
+            </body>
+        </html>"#,
+    );
+
+    // Verify ui_snapshot_json exposes execution_mode and network TLS status before activation.
+    let mut snapshot_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { crate::browser_app_ui_snapshot_json(handle, 0, 0, 0, &mut snapshot_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let snapshot_before: serde_json::Value = serde_json::from_str(
+        unsafe { CStr::from_ptr(snapshot_ptr) }
+            .to_str()
+            .expect("valid utf8"),
+    )
+    .expect("valid json");
+    assert_eq!(
+        unsafe { browser_app_string_free(snapshot_ptr) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(snapshot_before["execution_mode"], "gui");
+    assert_eq!(snapshot_before["network"]["live_tls_active"], false);
+    assert_eq!(
+        snapshot_before["network"]["tls_provider_profile"],
+        "pure-rust-offline-default"
+    );
+
+    // Enable experimental TLS in NonProduction channel and verify snapshot updates under `--features net`.
+    unsafe { &mut *handle }.set_tls_build_channel_for_testing(TlsBuildChannel::NonProduction);
+    let tls_status = unsafe { crate::browser_app_enable_experimental_tls(handle, 1) };
+    let mut snapshot_after_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { crate::browser_app_ui_snapshot_json(handle, 0, 0, 0, &mut snapshot_after_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let snapshot_after: serde_json::Value = serde_json::from_str(
+        unsafe { CStr::from_ptr(snapshot_after_ptr) }
+            .to_str()
+            .expect("valid utf8"),
+    )
+    .expect("valid json");
+    assert_eq!(
+        unsafe { browser_app_string_free(snapshot_after_ptr) },
+        FfiStatus::Ok as i32
+    );
+    #[cfg(feature = "net")]
+    {
+        assert_eq!(tls_status, FfiStatus::Ok as i32);
+        assert_eq!(snapshot_after["network"]["live_tls_active"], true);
+        assert_eq!(
+            snapshot_after["network"]["tls_provider_profile"],
+            "pure-rust-rustcrypto-experimental"
+        );
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        assert_eq!(tls_status, FfiStatus::FeatureDisabled as i32);
+        assert_eq!(snapshot_after["network"]["live_tls_active"], false);
+    }
+
+    // Render RGBA frame in Human GUI mode.
+    let mut human_ptr: *mut u8 = ptr::null_mut();
+    let mut human_len: usize = 0;
+    let mut human_w: u32 = 0;
+    let mut human_h: u32 = 0;
+    assert_eq!(
+        unsafe {
+            crate::browser_app_render_viewport_rgba(
+                handle,
+                320,
+                320,
+                &mut human_ptr,
+                &mut human_len,
+                &mut human_w,
+                &mut human_h,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let human_bytes = unsafe { std::slice::from_raw_parts(human_ptr, human_len) }.to_vec();
+    assert_eq!(
+        unsafe { crate::browser_app_bytes_free(human_ptr, human_len) },
+        FfiStatus::Ok as i32
+    );
+
+    // Hot-swap to Headless AI Agent mode and render again.
+    assert_eq!(
+        unsafe { browser_app_hot_swap_mode(handle, BROWSER_APP_MODE_HEADLESS) },
+        FfiStatus::Ok as i32
+    );
+    let mut ai_ptr: *mut u8 = ptr::null_mut();
+    let mut ai_len: usize = 0;
+    let mut ai_w: u32 = 0;
+    let mut ai_h: u32 = 0;
+    assert_eq!(
+        unsafe {
+            crate::browser_app_render_viewport_rgba(
+                handle,
+                320,
+                320,
+                &mut ai_ptr,
+                &mut ai_len,
+                &mut ai_w,
+                &mut ai_h,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let ai_bytes = unsafe { std::slice::from_raw_parts(ai_ptr, ai_len) }.to_vec();
+    assert_eq!(
+        unsafe { crate::browser_app_bytes_free(ai_ptr, ai_len) },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!((human_w, human_h), (ai_w, ai_h));
+    assert_ne!(
+        human_bytes, ai_bytes,
+        "AI Agent Headless mode must render Set-of-Mark overlays distinct from Human GUI mode"
+    );
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

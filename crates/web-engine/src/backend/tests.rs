@@ -2488,3 +2488,38 @@ fn pure_rust_engine_same_url_load_html_resets_3x_zoom_while_flush_mutations_pres
     let (final_max_x, _) = engine.max_scroll_offset();
     assert!(final_max_x.abs() < 0.01);
 }
+
+#[test]
+fn pure_rust_engine_offline_navigation_renders_styled_plain_language_notice() {
+    let mut engine = PureRustWebEngine::new();
+    let url = "https://www.google.com/search?q=wikipedia&lang=<en>";
+    engine
+        .navigate(url)
+        .expect("offline fallback navigation should succeed");
+
+    assert_eq!(engine.current_url(), url);
+    let graph = engine.extract_semantic_graph();
+    assert_eq!(
+        graph.title,
+        "Page: https://www.google.com/search?q=wikipedia&lang=<en>"
+    );
+    assert!(
+        graph
+            .nodes
+            .values()
+            .any(|node| node.text.contains("Offline Mode")),
+        "offline fallback should display a clear Offline Mode heading"
+    );
+    assert!(
+        graph.nodes.values().any(|node| node
+            .text
+            .contains("live HTTPS networking is currently offline")),
+        "offline fallback should explain in plain language why live page graphics are unavailable"
+    );
+    assert!(
+        graph.nodes.values().any(|node| node
+            .text
+            .contains("https://www.google.com/search?q=wikipedia&lang=<en>")),
+        "offline fallback should display the escaped requested URL"
+    );
+}

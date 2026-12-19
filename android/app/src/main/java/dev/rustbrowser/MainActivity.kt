@@ -107,6 +107,10 @@ class MainActivity : Activity() {
         private set
     internal lateinit var agentModeStatusText: TextView
         private set
+    internal lateinit var agentSemanticSummaryText: TextView
+        private set
+    internal lateinit var agentInspectButton: Button
+        private set
     internal lateinit var agentRefreshButton: Button
         private set
     internal lateinit var agentTakeControlButton: Button
@@ -132,6 +136,17 @@ class MainActivity : Activity() {
     private var isNightModeActive: Boolean = false
     private var lastStatusBannerIsError: Boolean = false
 
+    @Volatile
+    private var experimentalTlsStatus: Int = BrowserFfiBridge.FFI_ERR_POLICY_DENIED
+
+    @Volatile
+    private var isLiveTlsActive: Boolean = false
+
+    @Volatile
+    private var offlineStatusNotice: String? = null
+
+    private var lastSemanticNodes: List<AccessibleViewportView.VirtualA11yNode> = emptyList()
+
     internal val activeTabUrlForTesting: String
         get() = activeTabUrl
 
@@ -140,6 +155,12 @@ class MainActivity : Activity() {
 
     internal val currentViewportZoomForTesting: Float
         get() = currentViewportZoom
+
+    internal val experimentalTlsStatusForTesting: Int
+        get() = experimentalTlsStatus
+
+    internal val offlineStatusNoticeForTesting: String?
+        get() = offlineStatusNotice
 
     internal fun triggerViewportRefreshForTesting(eventMessage: String? = null, showBanner: Boolean = false) {
         scheduleViewportRefresh(eventMessage, showBanner)
@@ -177,6 +198,17 @@ class MainActivity : Activity() {
                 errorMessage = STARTUP_ENGINE_ERROR_MESSAGE
             )
             return
+        }
+
+        // ADR 0005 fail-closed TLS opt-in: non-production/prerelease builds with `feature = "net"`
+        // activate experimental Pure-Rust TLS; production release builds fail closed with
+        // FFI_ERR_POLICY_DENIED and remain offline with an explicit plain-language notice.
+        val tlsStatus = bridge.enableExperimentalTls(explicitNonProductionOptIn = true)
+        experimentalTlsStatus = tlsStatus
+        isLiveTlsActive = tlsStatus == BrowserFfiBridge.FFI_OK
+        offlineStatusNotice = formatOfflineTlsNotice(tlsStatus, isLiveTlsActive)
+        offlineStatusNotice?.let { notice ->
+            showStatusBanner(notice, isError = false)
         }
 
         syncSystemMediaPreferences()
@@ -431,19 +463,23 @@ class MainActivity : Activity() {
             )
         )
 
-        // Dedicated AI Agent mode control & activity strip (visible only in AI Agent mode)
+        // Dedicated AI Agent mode control & live semantic state strip (visible only in AI Agent mode)
         agentModePanel = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             visibility = View.GONE
         }
+        val agentTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         agentModeStatusText = TextView(this).apply {
-            text = "AI Agent Active • Headless"
+            text = formatAgentModeStatus("headless", isLiveTlsActive)
             contentDescription = "AI Agent automation status"
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 2
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(Color.WHITE)
         }
         agentRefreshButton = Button(this).apply {
@@ -476,13 +512,13 @@ class MainActivity : Activity() {
                 setControlMode(enableAiMode = false)
             }
         }
-        agentModePanel.addView(
+        agentTopRow.addView(
             agentModeStatusText,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dpToPx(6)
             }
         )
-        agentModePanel.addView(
+        agentTopRow.addView(
             agentRefreshButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -491,12 +527,69 @@ class MainActivity : Activity() {
                 marginEnd = dpToPx(6)
             }
         )
-        agentModePanel.addView(
+        agentTopRow.addView(
             agentTakeControlButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dpToPx(36)
             )
+        )
+        agentModePanel.addView(
+            agentTopRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val agentSemanticRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        agentSemanticSummaryText = TextView(this).apply {
+            text = formatAgentSemanticSummary(0, 0)
+            contentDescription = "AI Agent live semantic snapshot summary"
+            textSize = 11f
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(palette.aiHintText)
+        }
+        agentInspectButton = Button(this).apply {
+            text = "Inspect"
+            contentDescription = "Inspect live AI Agent semantic snapshot and page elements"
+            textSize = 11f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isAllCaps = false
+            setSingleLine(true)
+            minHeight = dpToPx(36)
+            minWidth = dpToPx(60)
+            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            stateListAnimator = null
+            setOnClickListener {
+                showAgentSemanticSnapshotDialog()
+            }
+        }
+        agentSemanticRow.addView(
+            agentSemanticSummaryText,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        agentSemanticRow.addView(
+            agentInspectButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dpToPx(36)
+            )
+        )
+        agentModePanel.addView(
+            agentSemanticRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpToPx(4)
+            }
         )
         rootLayout.addView(
             agentModePanel,
@@ -681,6 +774,10 @@ class MainActivity : Activity() {
             agentModePanel.visibility = View.VISIBLE
             agentModePanel.setBackgroundColor(palette.aiTopBg)
             agentModeStatusText.setTextColor(Color.WHITE)
+            agentSemanticSummaryText.setTextColor(palette.aiHintText)
+            agentInspectButton.setTextColor(Color.WHITE)
+            agentInspectButton.background =
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14))
             agentRefreshButton.setTextColor(Color.WHITE)
             agentRefreshButton.background =
                 makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14))
@@ -714,6 +811,7 @@ class MainActivity : Activity() {
             applyStatusBannerColors(palette, lastStatusBannerIsError)
         }
         viewportSurface.applyNightMode(isNightModeActive)
+        viewportSurface.setAiAgentMode(isAiMode)
         applySystemBarAppearance(palette, isAiMode)
     }
 
@@ -946,7 +1044,7 @@ class MainActivity : Activity() {
             } else {
                 null
             }
-            val uiSnapshot = captureUiSnapshot()
+            val uiSnapshot = captureUiSnapshot(forceA11yRefresh = enableAiMode)
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
                     currentExecutionMode = targetMode
@@ -1658,6 +1756,71 @@ class MainActivity : Activity() {
             .show()
     }
 
+    internal fun showAgentSemanticSnapshotDialog(): AlertDialog {
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val activeUrl = activeTabUrl.ifBlank { urlInput.text.toString().trim().ifBlank { "about:blank" } }
+        val modeDesc = if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS || isAiModeActive) {
+            "AI Agent (Headless + Set-of-Mark)"
+        } else {
+            "Human (GUI)"
+        }
+        val netDesc = if (isLiveTlsActive) {
+            "Live Pure-Rust Experimental TLS"
+        } else {
+            offlineStatusNotice ?: "Offline Mode (ADR 0005)"
+        }
+        val nodes = lastSemanticNodes
+        val interactiveCount = nodes.count { it.clickable || it.editable || it.focusable }
+        val bodyText = buildString {
+            appendLine("Mode: $modeDesc")
+            appendLine("URL: $activeUrl")
+            appendLine("Network: $netDesc")
+            appendLine("Semantic nodes: ${nodes.size} ($interactiveCount interactive)")
+            appendLine()
+            if (nodes.isEmpty()) {
+                appendLine("No semantic elements extracted yet. Select Refresh after loading a page.")
+            } else {
+                appendLine("Extracted elements:")
+                nodes.take(30).forEachIndexed { idx, node ->
+                    val label = node.label.ifBlank { node.value.orEmpty().ifBlank { "(unnamed)" } }
+                    val marker = if (node.clickable || node.editable) "*" else "-"
+                    appendLine("${idx + 1}. $marker [${node.role}] $label")
+                }
+                if (nodes.size > 30) {
+                    appendLine("... and ${nodes.size - 30} more elements")
+                }
+            }
+        }.trimEnd()
+
+        val textView = TextView(this).apply {
+            tag = AGENT_SNAPSHOT_BODY_TAG
+            text = bodyText
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(palette.inkPrimary)
+            setTextIsSelectable(true)
+            setPadding(dpToPx(14), dpToPx(12), dpToPx(14), dpToPx(12))
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(palette.rootSurface)
+            addView(
+                textView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        return AlertDialog.Builder(this)
+            .setTitle("AI Agent Semantic Snapshot")
+            .setView(scroll)
+            .setPositiveButton("Refresh") { _, _ ->
+                scheduleViewportRefresh("AI Agent snapshot refreshed", showBanner = false)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun switchToTab(tabId: Long) {
         resetViewportZoomState()
         viewportSurface.setOverlayState(loading = true, errorMessage = null)
@@ -1771,6 +1934,9 @@ class MainActivity : Activity() {
         val canGoBack: Boolean,
         val canGoForward: Boolean,
         val isLoading: Boolean,
+        val executionMode: String,
+        val hasNetworkInfo: Boolean,
+        val liveTlsActive: Boolean,
         val handoffMode: Int,
         val handoffSummary: String,
         val emergencyStopTriggered: Boolean,
@@ -1787,6 +1953,9 @@ class MainActivity : Activity() {
         var canGoBack = false
         var canGoForward = false
         var isLoading = false
+        var executionMode = if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS) "headless" else "gui"
+        var hasNetworkInfo = false
+        var liveTlsActive = isLiveTlsActive
         var handoffMode = BrowserFfiBridge.HANDOFF_HUMAN
         var handoffSummary = "HUMAN"
         var emergencyStopTriggered = false
@@ -1795,8 +1964,9 @@ class MainActivity : Activity() {
         var parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot? = null
 
         val isA11yActive = viewportSurface.isAccessibilityActive()
+        val needsAgentSemanticTree = isAiModeActive || currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS
         val request = uiSnapshotRevisionTracker.nextRequest(
-            isAccessibilityActive = isA11yActive,
+            isAccessibilityActive = isA11yActive || needsAgentSemanticTree,
             forceA11yRefresh = forceA11yRefresh
         )
 
@@ -1814,6 +1984,15 @@ class MainActivity : Activity() {
                 canGoBack = root.optBoolean("can_go_back", false)
                 canGoForward = root.optBoolean("can_go_forward", false)
                 isLoading = root.optBoolean("is_loading", false)
+                if (root.has("execution_mode")) {
+                    executionMode = root.optString("execution_mode", executionMode)
+                }
+                val networkObj = root.optJSONObject("network")
+                if (networkObj != null) {
+                    hasNetworkInfo = true
+                    liveTlsActive = networkObj.optBoolean("live_tls_active", false) ||
+                        networkObj.optBoolean("has_http_fetcher", false)
+                }
                 val active = root.optJSONObject("active_tab")
                 if (active != null) {
                     resolvedActiveTabId = active.optLong("id", -1L)
@@ -1863,6 +2042,9 @@ class MainActivity : Activity() {
             canGoBack = canGoBack,
             canGoForward = canGoForward,
             isLoading = isLoading,
+            executionMode = executionMode,
+            hasNetworkInfo = hasNetworkInfo,
+            liveTlsActive = liveTlsActive,
             handoffMode = handoffMode,
             handoffSummary = handoffSummary,
             emergencyStopTriggered = emergencyStopTriggered,
@@ -1886,6 +2068,14 @@ class MainActivity : Activity() {
             urlInput.setText(snapshot.activeTabUrl)
         }
 
+        if (snapshot.hasNetworkInfo) {
+            isLiveTlsActive = snapshot.liveTlsActive
+            offlineStatusNotice = formatOfflineTlsNotice(experimentalTlsStatus, isLiveTlsActive)
+        }
+        if (snapshot.parsedA11ySnapshot != null) {
+            lastSemanticNodes = snapshot.parsedA11ySnapshot.virtualNodes.values.toList()
+        }
+
         tabSwitcherButton.text = formatTabCounterLabel(snapshot.tabCount)
         tabSwitcherButton.contentDescription = formatTabCounterContentDescription(snapshot.tabCount)
         if (snapshot.emergencyStopTriggered) {
@@ -1895,7 +2085,12 @@ class MainActivity : Activity() {
             currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS
         applyModeChromeStyling(isAiMode = isAiMode)
         if (isAiMode) {
-            agentModeStatusText.text = "AI Agent Active • Headless"
+            agentModeStatusText.text = formatAgentModeStatus(snapshot.executionMode, isLiveTlsActive)
+            val interactiveCount = lastSemanticNodes.count { it.clickable || it.editable || it.focusable }
+            agentSemanticSummaryText.text = formatAgentSemanticSummary(
+                totalNodes = lastSemanticNodes.size,
+                interactiveNodes = interactiveCount
+            )
         }
 
         backButton.isEnabled = snapshot.canGoBack
@@ -1911,10 +2106,15 @@ class MainActivity : Activity() {
             "Navigate to URL or reload active tab"
         }
 
+        val persistentOfflineNotice = offlineStatusNotice
         if (showBanner && !eventMessage.isNullOrBlank()) {
             showStatusBanner(eventMessage, isError = isError)
         } else if (!isError && !preserveExistingBanner) {
-            hideStatusBanner()
+            if (!persistentOfflineNotice.isNullOrBlank()) {
+                showStatusBanner(persistentOfflineNotice, isError = false)
+            } else {
+                hideStatusBanner()
+            }
         }
 
         val activeUrl = snapshot.activeTabUrl.ifEmpty { urlInput.text.toString().trim() }
@@ -1956,6 +2156,7 @@ class MainActivity : Activity() {
         internal const val EXTRA_STARTUP_URL = "dev.rustbrowser.EXTRA_STARTUP_URL"
         internal const val LEGAL_DOCUMENT_SCROLL_TAG = "legal_document_scroll"
         internal const val LEGAL_DOCUMENT_BODY_TAG = "legal_document_body"
+        internal const val AGENT_SNAPSHOT_BODY_TAG = "agent_snapshot_body"
 
         @Volatile
         internal var testStartupUrlOverride: String? = null

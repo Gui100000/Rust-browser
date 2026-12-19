@@ -27,6 +27,8 @@
 #include "browser_app_ffi.h"
 
 /* Declarations of JNI entrypoints compiled from android/app/src/main/cpp/browser_jni.c */
+JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+    JNIEnv *env, jobject thiz, jlong handle, jboolean explicit_non_production_opt_in);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUpdateViewportGeometryJson(
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jfloat device_pixel_ratio,
     jint safe_top, jint safe_right, jint safe_bottom, jint safe_left, jint orientation);
@@ -55,6 +57,10 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderV
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jintArray out_dimensions);
 
 /* ---- Mock FFI state ---- */
+
+static int32_t g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
+static int g_enable_experimental_tls_calls = 0;
+static uint32_t g_last_enable_experimental_tls_opt_in = 0;
 
 static int32_t g_open_tab_status = BROWSER_APP_FFI_OK;
 static uint64_t g_open_tab_id = 0;
@@ -152,6 +158,10 @@ static void set_mock_json_payload(const char *payload) {
 
 static void reset_mocks(void) {
     static const char kDefaultUrl[] = "https://example.com";
+
+    g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
+    g_enable_experimental_tls_calls = 0;
+    g_last_enable_experimental_tls_opt_in = 0;
 
     g_open_tab_status = BROWSER_APP_FFI_OK;
     g_open_tab_id = 0;
@@ -353,6 +363,14 @@ int32_t browser_app_create(
     return BROWSER_APP_FFI_ERR_INTERNAL;
 }
 int32_t browser_app_destroy(BrowserAppHandle *handle) { (void)handle; return BROWSER_APP_FFI_OK; }
+int32_t browser_app_enable_experimental_tls(
+    BrowserAppHandle *handle, uint32_t explicit_non_production_opt_in
+) {
+    (void)handle;
+    g_enable_experimental_tls_calls++;
+    g_last_enable_experimental_tls_opt_in = explicit_non_production_opt_in;
+    return g_enable_experimental_tls_status;
+}
 int32_t browser_app_hot_swap_mode(BrowserAppHandle *handle, uint32_t execution_mode) {
     (void)handle; (void)execution_mode; return BROWSER_APP_FFI_OK;
 }
@@ -994,6 +1012,38 @@ static void test_ui_snapshot_json(JNIEnv *env, jlong handle) {
     assert(g_jni_called_with_pending_exception == 0);
 }
 
+static void test_enable_experimental_tls(JNIEnv *env, jlong handle) {
+    /* NULL handle fails closed without calling FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+        env, NULL, 0, JNI_TRUE) == BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_enable_experimental_tls_calls == 0);
+
+    /* Explicit non-production opt-in forwards 1u and propagates OK. */
+    reset_mocks();
+    g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+        env, NULL, handle, JNI_TRUE) == BROWSER_APP_FFI_OK);
+    assert(g_enable_experimental_tls_calls == 1);
+    assert(g_last_enable_experimental_tls_opt_in == 1u);
+
+    /* False opt-in forwards 0u and propagates PolicyDenied. */
+    reset_mocks();
+    g_enable_experimental_tls_status = BROWSER_APP_FFI_ERR_POLICY_DENIED;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+        env, NULL, handle, JNI_FALSE) == BROWSER_APP_FFI_ERR_POLICY_DENIED);
+    assert(g_enable_experimental_tls_calls == 1);
+    assert(g_last_enable_experimental_tls_opt_in == 0u);
+
+    /* FeatureDisabled status propagates cleanly. */
+    reset_mocks();
+    g_enable_experimental_tls_status = BROWSER_APP_FFI_ERR_FEATURE_DISABLED;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
+        env, NULL, handle, JNI_TRUE) == BROWSER_APP_FFI_ERR_FEATURE_DISABLED);
+    assert(g_enable_experimental_tls_calls == 1);
+    assert(g_last_enable_experimental_tls_opt_in == 1u);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1017,6 +1067,7 @@ int main(void) {
     test_render_viewport_jni_exception_guards(env, handle);
     test_unsigned_ffi_output_upper_bounds(env, handle);
     test_ui_snapshot_json(env, handle);
+    test_enable_experimental_tls(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

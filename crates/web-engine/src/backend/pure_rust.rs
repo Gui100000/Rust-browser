@@ -818,12 +818,19 @@ impl WebEngineBackend for PureRustWebEngine {
                     return Ok(());
                 }
 
-                // For remote URLs when no network fetcher is injected yet, initialize a minimal
-                // document shell at `url` with HTML-escaped text so untrusted URLs cannot inject
-                // DOM elements into `SemanticGraph`.
+                // For remote URLs when no network fetcher is attached (offline default / ADR 0005
+                // TLS guard), render a styled, plain-language offline notice with HTML-escaped URL
+                // text instead of a blank page showing only the raw URL/query string.
                 let escaped = escape_html(&validated_url);
                 let fallback_html = format!(
-                    "<html><head><title>Page: {escaped}</title></head><body><main><h1>{escaped}</h1></main></body></html>"
+                    "<html><head><title>Page: {escaped}</title></head>\
+                     <body style=\"background-color: #f4f6fb; color: #111827; padding: 16px;\">\
+                     <main style=\"background-color: #ffffff; border: 1px solid #cbd5e1; padding: 16px;\">\
+                     <h1 style=\"color: #1e1b4b;\">Offline Mode — Live Networking Unavailable</h1>\
+                     <p>This page could not be fetched because live HTTPS networking is currently offline or disabled by TLS policy (ADR 0005).</p>\
+                     <p>Requested address: {escaped}</p>\
+                     <p>Use a non-production build with experimental Pure-Rust TLS enabled, or open a local document to continue browsing.</p>\
+                     </main></body></html>"
                 );
                 self.load_html(&validated_url, &fallback_html);
                 self.last_page_metadata = None;

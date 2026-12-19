@@ -20,6 +20,7 @@ pub(crate) struct ParsedResponseHead {
 
 /// Outcome of reading an HTTP/1.1 response while retaining ownership of the underlying stream for
 /// potential keep-alive pooling.
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(crate) struct ReadResponseOutcome<R> {
     pub(crate) head: ParsedResponseHead,
     pub(crate) body: Vec<u8>,
@@ -33,6 +34,7 @@ pub(crate) struct ReadResponseOutcome<R> {
 /// Failure from [`read_http1_response_with_stream`] carrying whether any response bytes had
 /// already arrived from the peer before the error occurred.
 #[derive(Debug)]
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(crate) struct ReadResponseError {
     pub(crate) error: HttpFetchError,
     pub(crate) received_any_bytes: bool,
@@ -92,6 +94,7 @@ pub(crate) fn validate_request_headers(
 
 /// Writes an HTTP/1.1 request (with optional bounded body) to `writer`, rejecting CRLF header
 /// injection and request smuggling headers.
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(crate) fn write_http1_request<W: Write>(
     writer: &mut W,
     method: HttpMethod,
@@ -212,6 +215,7 @@ pub(crate) fn write_http1_request<W: Write>(
     Ok(())
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 fn write_all_two_slices<W: Write>(
     writer: &mut W,
     mut first: &[u8],

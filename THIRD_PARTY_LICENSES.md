@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `679`
+- **Total Third-Party Crates:** `688`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,10 +48,10 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 291 |
-| `MIT` | 133 |
+| `MIT OR Apache-2.0` | 295 |
+| `MIT` | 137 |
 | `Apache-2.0 OR MIT` | 86 |
-| `MIT/Apache-2.0` | 28 |
+| `MIT/Apache-2.0` | 29 |
 | `Unicode-3.0` | 22 |
 | `Apache-2.0` | 21 |
 | `MPL-2.0` | 18 |
@@ -184,6 +184,8 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `concurrent-queue` | `2.5.0` | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/concurrent-queue](https://github.com/smol-rs/concurrent-queue) |
 | `const-oid` | `0.10.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | [https://codeberg.org/cesarb/constant_time_eq](https://codeberg.org/cesarb/constant_time_eq) |
+| `cookie` | `0.18.4` | `MIT OR Apache-2.0` | [https://github.com/SergioBenitez/cookie-rs](https://github.com/SergioBenitez/cookie-rs) |
+| `cookie_store` | `0.22.1` | `MIT OR Apache-2.0` | [https://github.com/pfernie/cookie_store](https://github.com/pfernie/cookie_store) |
 | `core-foundation` | `0.10.1` | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
 | `core-foundation` | `0.9.4` | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
@@ -319,6 +321,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `gpu-allocator` | `0.28.0` | `MIT OR Apache-2.0` | [https://github.com/Traverse-Research/gpu-allocator](https://github.com/Traverse-Research/gpu-allocator) |
 | `group` | `0.14.0` | `MIT/Apache-2.0` | [https://github.com/zkcrypto/group](https://github.com/zkcrypto/group) |
 | `guillotiere` | `0.7.0` | `MIT/Apache-2.0` | [https://github.com/nical/guillotiere](https://github.com/nical/guillotiere) |
+| `h2` | `0.4.21` | `MIT` | [https://github.com/hyperium/h2](https://github.com/hyperium/h2) |
 | `half` | `2.7.1` | `MIT OR Apache-2.0` | [https://github.com/VoidStarKat/half-rs](https://github.com/VoidStarKat/half-rs) |
 | `harfrust` | `0.15.0` | `MIT` | [https://github.com/harfbuzz/harfrust](https://github.com/harfbuzz/harfrust) |
 | `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/hashbrown](https://github.com/rust-lang/hashbrown) |
@@ -335,7 +338,9 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `http` | `1.6.0` | `MIT OR Apache-2.0` | [https://github.com/hyperium/http](https://github.com/hyperium/http) |
 | `http-body` | `1.1.0` | `MIT` | [https://github.com/hyperium/http-body](https://github.com/hyperium/http-body) |
 | `http-body-util` | `0.1.5` | `MIT` | [https://github.com/hyperium/http-body](https://github.com/hyperium/http-body) |
+| `httparse` | `1.10.1` | `MIT OR Apache-2.0` | [https://github.com/seanmonstar/httparse](https://github.com/seanmonstar/httparse) |
 | `hybrid-array` | `0.4.16` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hybrid-array](https://github.com/RustCrypto/hybrid-array) |
+| `hyper` | `1.13.1` | `MIT` | [https://github.com/hyperium/hyper](https://github.com/hyperium/hyper) |
 | `icu_collections` | `2.3.0` | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `icu_locale_core` | `2.4.0` | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `icu_locale_fallback` | `2.3.0` | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
@@ -490,6 +495,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `profiling` | `1.0.18` | `MIT OR Apache-2.0` | [https://github.com/aclysma/profiling](https://github.com/aclysma/profiling) |
 | `psl` | `2.1.279` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl](https://github.com/addr-rs/psl) |
 | `psl-types` | `2.0.11` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl-types](https://github.com/addr-rs/psl-types) |
+| `publicsuffix` | `2.3.0` | `MIT/Apache-2.0` | [https://github.com/rushmorem/publicsuffix](https://github.com/rushmorem/publicsuffix) |
 | `pulldown-cmark` | `0.13.6` | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
 | `pulldown-cmark-escape` | `0.11.0` | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
 | `pulp` | `0.22.3` | `MIT` | [https://github.com/sarah-quinones/pulp/](https://github.com/sarah-quinones/pulp/) |
@@ -644,6 +650,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `tokenizers` | `0.23.2` | `Apache-2.0` | [https://github.com/huggingface/tokenizers](https://github.com/huggingface/tokenizers) |
 | `tokio` | `1.54.2` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-macros` | `2.7.2` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
+| `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | [https://github.com/rustls/tokio-rustls](https://github.com/rustls/tokio-rustls) |
 | `tokio-stream` | `0.1.19` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-util` | `0.7.20` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `toml` | `1.2.3+spec-1.1.0` | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
@@ -655,6 +662,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `tracing` | `0.1.45` | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-attributes` | `0.1.32` | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-core` | `0.1.37` | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
+| `try-lock` | `0.2.5` | `MIT` | [https://github.com/seanmonstar/try-lock](https://github.com/seanmonstar/try-lock) |
 | `type-map` | `0.5.1` | `MIT/Apache-2.0` | [https://github.com/kardeiz/type-map](https://github.com/kardeiz/type-map) |
 | `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | [https://github.com/chipsenkbeil/typed-path](https://github.com/chipsenkbeil/typed-path) |
 | `typeid` | `1.0.3` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/typeid](https://github.com/dtolnay/typeid) |
@@ -684,6 +692,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `vello_cpu` | `0.4.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
 | `vello_cpu` | `0.5.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | [https://github.com/SergioBenitez/version_check](https://github.com/SergioBenitez/version_check) |
+| `want` | `0.3.2` | `MIT` | [https://github.com/seanmonstar/want](https://github.com/seanmonstar/want) |
 | `wasmi` | `2.0.6` | `MIT/Apache-2.0` | [https://github.com/wasmi-labs/wasmi](https://github.com/wasmi-labs/wasmi) |
 | `wasmi_collections` | `2.0.6` | `MIT/Apache-2.0` | [https://github.com/wasmi-labs/wasmi](https://github.com/wasmi-labs/wasmi) |
 | `wasmi_core` | `2.0.6` | `MIT/Apache-2.0` | [https://github.com/wasmi-labs/wasmi](https://github.com/wasmi-labs/wasmi) |

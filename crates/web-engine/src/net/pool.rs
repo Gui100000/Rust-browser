@@ -31,6 +31,7 @@ pub(super) struct PoolKey {
 }
 
 /// An idle keep-alive transport stored in [`ConnectionPool`].
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(super) enum PooledTransport {
     /// Plaintext HTTP/1.1 TCP stream.
     Http(TcpStream),
@@ -39,6 +40,7 @@ pub(super) enum PooledTransport {
     Https(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 impl PooledTransport {
     /// Returns a reference to the underlying [`TcpStream`].
     pub(super) fn tcp_stream(&self) -> &TcpStream {
@@ -79,12 +81,14 @@ impl PooledTransport {
     }
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 struct IdleConnection {
     transport: PooledTransport,
     idle_since: Instant,
     seq: u64,
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 struct PoolInner {
     queues: HashMap<PoolKey, VecDeque<IdleConnection>>,
     total_idle: usize,
@@ -94,6 +98,7 @@ struct PoolInner {
     idle_timeout: Duration,
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 impl PoolInner {
     fn evict_expired(&mut self, now: Instant) {
         let timeout = self.idle_timeout;
@@ -132,6 +137,7 @@ impl PoolInner {
 }
 
 /// Thread-safe bounded idle HTTP/1.1 keep-alive connection pool.
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(super) struct ConnectionPool {
     inner: Mutex<PoolInner>,
 }
@@ -142,6 +148,7 @@ impl Default for ConnectionPool {
     }
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 impl ConnectionPool {
     /// Creates a new [`ConnectionPool`] with default capacity and idle expiration bounds.
     pub(super) fn new() -> Self {

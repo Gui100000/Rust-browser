@@ -495,6 +495,185 @@ fn parse_set_cookie(
         return None;
     }
 
+    #[cfg(feature = "net")]
+    {
+        parse_set_cookie_with_cookie_store(url, host_lower, host_is_ip, raw_header, now_epoch_secs)
+    }
+
+    #[cfg(not(feature = "net"))]
+    {
+        parse_set_cookie_minimal(url, host_lower, host_is_ip, raw_header, now_epoch_secs)
+    }
+}
+
+#[cfg(feature = "net")]
+fn has_invalid_trailing_dot_domain_attr(raw_header: &str) -> bool {
+    for part in raw_header.split(';').skip(1) {
+        let trimmed = part.trim();
+        let Some((attr_name, attr_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if attr_name.trim().eq_ignore_ascii_case("domain") {
+            let val = attr_val.trim();
+            if val.ends_with('.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "net")]
+fn parse_set_cookie_with_cookie_store(
+    url: &ParsedHttpUrl,
+    host_lower: &str,
+    host_is_ip: bool,
+    raw_header: &str,
+    now_epoch_secs: i64,
+) -> Option<StoredCookie> {
+    use cookie_store::{Cookie as StoreCookie, CookieDomain, CookieExpiration, RawCookie};
+
+    if has_invalid_trailing_dot_domain_attr(raw_header) {
+        return None;
+    }
+
+    let raw_cookie = RawCookie::parse(raw_header).ok()?;
+    let name = raw_cookie.name().trim();
+    let value = raw_cookie.value().trim();
+    if name.is_empty() || !is_valid_cookie_name(name) {
+        return None;
+    }
+
+    let req_url = url::Url::parse(&url.canonical_url).ok()?;
+
+    // Validate explicit Domain attribute strictly (trailing dot, single-label, IP literal,
+    // full Public Suffix List via `psl`, and RFC 6265 domain-match against request host).
+    let (domain, host_only) = if let Some(raw_dom) = raw_cookie.domain() {
+        let trimmed_raw = raw_dom.trim();
+        if trimmed_raw.is_empty() {
+            (host_lower.to_owned(), true)
+        } else {
+            let normalized = trimmed_raw.trim_start_matches('.').to_ascii_lowercase();
+            let trimmed = normalized.trim_end_matches('.');
+            if normalized.ends_with('.')
+                || trimmed.is_empty()
+                || !trimmed.contains('.')
+                || trimmed.parse::<IpAddr>().is_ok()
+                || is_public_suffix_domain(trimmed)
+            {
+                return None;
+            }
+            if !domain_matches_normalized(host_lower, host_is_ip, trimmed, false) {
+                return None;
+            }
+            (trimmed.to_owned(), false)
+        }
+    } else {
+        (host_lower.to_owned(), true)
+    };
+
+    // Delegate RFC 6265 path, domain normalization, and IMF/RFC850/asctime Expires parsing to
+    // `cookie_store 0.22.1`.
+    let parsed_store_cookie = StoreCookie::try_from_raw_cookie(&raw_cookie, &req_url).ok()?;
+    let effective_domain = match parsed_store_cookie.domain {
+        CookieDomain::HostOnly(_) => domain,
+        CookieDomain::Suffix(ref suffix) if !host_only => {
+            if is_public_suffix_domain(suffix) {
+                return None;
+            }
+            suffix.clone()
+        }
+        _ => domain,
+    };
+
+    let path = match raw_cookie.path() {
+        Some(raw_path) if raw_path.starts_with('/') => raw_path.to_owned(),
+        _ => default_cookie_path(&url.request_target),
+    };
+
+    let secure = raw_cookie.secure().unwrap_or(false);
+    let http_only = raw_cookie.http_only().unwrap_or(false);
+    let same_site = match raw_cookie.same_site() {
+        Some(ss) => match format!("{ss:?}").to_ascii_lowercase().as_str() {
+            "strict" => SameSite::Strict,
+            "none" => SameSite::None,
+            _ => SameSite::Lax,
+        },
+        None => SameSite::Lax,
+    };
+
+    // RFC 6265bis: non-HTTPS origins cannot set `Secure` cookies.
+    if secure && url.scheme != HttpScheme::Https {
+        return None;
+    }
+
+    // RFC 6265bis: enforce `__Secure-` and `__Host-` cookie name prefix rules.
+    if starts_with_ignore_ascii_case(name, "__secure-")
+        && (!secure || url.scheme != HttpScheme::Https)
+    {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(name, "__host-")
+        && (!secure || url.scheme != HttpScheme::Https || !host_only || path != "/")
+    {
+        return None;
+    }
+
+    // RFC 6265bis: `SameSite=None` cookies MUST also specify `Secure`.
+    if same_site == SameSite::None && !secure {
+        return None;
+    }
+
+    // `Max-Age` takes precedence over `Expires` per RFC 6265 §5.3, anchored to `now_epoch_secs`
+    // for deterministic evaluation.
+    let expires_epoch_secs = if let Some(max_age) = raw_cookie.max_age() {
+        let delta = max_age.whole_seconds();
+        Some(if delta <= 0 {
+            i64::MIN
+        } else {
+            now_epoch_secs.saturating_add(delta)
+        })
+    } else {
+        match parsed_store_cookie.expires {
+            CookieExpiration::AtUtc(dt) => Some(dt.unix_timestamp()),
+            CookieExpiration::SessionEnd => None,
+        }
+    };
+
+    Some(StoredCookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain: effective_domain,
+        host_only,
+        path,
+        secure,
+        http_only,
+        same_site,
+        expires_epoch_secs,
+    })
+}
+
+#[cfg(feature = "net")]
+fn is_public_suffix_domain(normalized_domain: &str) -> bool {
+    use psl::Psl;
+
+    let trimmed = normalized_domain.trim_end_matches('.');
+    if is_common_public_suffix(trimmed) {
+        return true;
+    }
+    psl::List
+        .suffix(trimmed.as_bytes())
+        .is_some_and(|suffix| suffix.is_known() && suffix.as_bytes() == trimmed.as_bytes())
+}
+
+#[cfg(not(feature = "net"))]
+fn parse_set_cookie_minimal(
+    url: &ParsedHttpUrl,
+    host_lower: &str,
+    host_is_ip: bool,
+    raw_header: &str,
+    now_epoch_secs: i64,
+) -> Option<StoredCookie> {
     let mut parts = raw_header.split(';');
     let name_value = parts.next()?.trim();
     let (raw_name, raw_value) = name_value.split_once('=')?;
@@ -906,6 +1085,7 @@ fn path_matches(request_path: &str, cookie_path: &str) -> bool {
 
 /// Minimal Pure-Rust IMF-fixdate / RFC 6265 `Expires` HTTP-date parser
 /// (e.g. `Wed, 21 Oct 2026 07:28:00 GMT`).
+#[cfg(not(feature = "net"))]
 fn parse_http_date_epoch_secs(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     // Strip optional weekday prefix (`Wed, `).
@@ -963,6 +1143,7 @@ fn parse_http_date_epoch_secs(raw: &str) -> Option<i64> {
 }
 
 /// Converts a proleptic Gregorian calendar date to days since 1970-01-01 (Howard Hinnant algorithm).
+#[cfg(not(feature = "net"))]
 const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;

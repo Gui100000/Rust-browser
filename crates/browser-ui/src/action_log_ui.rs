@@ -1,6 +1,6 @@
 //! Segmented Action Log viewer, error-analysis badge, and JSON/NDJSON export/import UI models.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use browser_core::{
     ActionActorSegment, ActionLogAnalysisReport, ActionLogAnalyzer, ActionLogFileFormat,
@@ -70,7 +70,7 @@ pub struct ActionLogViewerModel {
     pub search_query: String,
     /// Entry IDs currently selected by the user for partial deletion.
     #[serde(default)]
-    pub selected_entry_ids: Vec<u64>,
+    pub selected_entry_ids: BTreeSet<u64>,
     /// Latest deterministic error-analysis report computed over [`Self::entries`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_report: Option<ActionLogAnalysisReport>,
@@ -102,7 +102,7 @@ impl Default for ActionLogViewerModel {
             severity_filter: Vec::new(),
             outcome_filter: Vec::new(),
             search_query: String::new(),
-            selected_entry_ids: Vec::new(),
+            selected_entry_ids: BTreeSet::new(),
             analysis_report: None,
             last_export_payload: None,
             last_export_format: None,
@@ -275,14 +275,10 @@ impl ActionLogViewerModel {
 
     /// Toggles selection state for `entry_id` (used for partial deletion).
     pub fn toggle_select_entry(&mut self, entry_id: u64) {
-        if let Some(pos) = self
-            .selected_entry_ids
-            .iter()
-            .position(|&id| id == entry_id)
+        if !self.selected_entry_ids.remove(&entry_id)
+            && self.entries.iter().any(|entry| entry.entry_id == entry_id)
         {
-            self.selected_entry_ids.remove(pos);
-        } else if self.entries.iter().any(|entry| entry.entry_id == entry_id) {
-            self.selected_entry_ids.push(entry_id);
+            self.selected_entry_ids.insert(entry_id);
         }
     }
 
@@ -294,7 +290,7 @@ impl ActionLogViewerModel {
             return None;
         }
         Some(ActionLogCommand::DeleteEntries {
-            entry_ids: self.selected_entry_ids.clone(),
+            entry_ids: self.selected_entry_ids.iter().copied().collect(),
         })
     }
 
@@ -482,15 +478,25 @@ mod tests {
         );
 
         // Selection pruning retains existing IDs and drops removed IDs in O(N + S).
-        viewer.toggle_select_entry(e1.entry_id);
         viewer.toggle_select_entry(e2.entry_id);
-        assert_eq!(viewer.selected_entry_ids, vec![e1.entry_id, e2.entry_id]);
+        viewer.toggle_select_entry(e1.entry_id);
+        assert_eq!(
+            viewer.selected_entry_ids,
+            BTreeSet::from([e1.entry_id, e2.entry_id])
+        );
+        assert_eq!(
+            viewer.delete_selected_command(),
+            Some(ActionLogCommand::DeleteEntries {
+                entry_ids: vec![e1.entry_id, e2.entry_id],
+            }),
+            "selected entry IDs must emit in deterministic ascending order"
+        );
         store.delete_by_ids(&[e1.entry_id]);
         let (rev2, entries2) = store
             .snapshot_if_changed(viewer.synced_revision())
             .expect("post-delete snapshot");
         viewer.sync_entries_with_revision(rev2, entries2);
-        assert_eq!(viewer.selected_entry_ids, vec![e2.entry_id]);
+        assert_eq!(viewer.selected_entry_ids, BTreeSet::from([e2.entry_id]));
 
         // Export revision increments on record_export / clear_last_export and syncs via sync_export_from.
         let mut dst = ActionLogViewerModel::default();
@@ -528,6 +534,7 @@ mod tests {
                     1 => "show_human",
                     2 => "show_ai_agent",
                     3 => "show_non_agentic_llm",
+                    4 => "selected_entry_ids",
                     _ => return Ok(None),
                 };
                 self.0 += 1;
@@ -544,6 +551,11 @@ mod tests {
                         std::iter::empty::<serde::de::value::BoolDeserializer<Self::Error>>(),
                     )),
                     2..=4 => seed.deserialize(serde::de::value::BoolDeserializer::new(true)),
+                    5 => seed.deserialize(serde::de::value::SeqDeserializer::new(
+                        [9_u64, 3_u64, 9_u64, 1_u64]
+                            .into_iter()
+                            .map(serde::de::value::U64Deserializer::new),
+                    )),
                     _ => unreachable!(),
                 }
             }
@@ -554,5 +566,10 @@ mod tests {
         .expect("legacy serialized model without revision fields must deserialize cleanly");
         assert_eq!(deserialized.synced_revision(), 0);
         assert_eq!(deserialized.export_revision(), 0);
+        assert_eq!(
+            deserialized.selected_entry_ids,
+            BTreeSet::from([1_u64, 3_u64, 9_u64]),
+            "sequence-encoded selected_entry_ids must deserialize into deduplicated ascending BTreeSet"
+        );
     }
 }

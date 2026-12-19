@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use browser_core::{
     TabId, TrustLevel, audit::redact_sensitive_text, current_utc_timestamp_ms,
@@ -37,7 +37,11 @@ use thiserror::Error;
 use crate::rollback::ActionCheckpointId;
 
 mod markdown;
+mod persistence;
+#[cfg(test)]
+mod tests;
 pub use markdown::render_handoff_packet_markdown;
+pub use persistence::HandoffPersistenceBackend;
 
 /// Current schema version for [`HandoffPacket`] serialization and Markdown rendering.
 pub const HANDOFF_PACKET_SCHEMA_VERSION: u32 = 1;
@@ -575,9 +579,20 @@ struct WorkspaceState {
 /// let md = workspace.render_handoff_markdown(&loaded);
 /// assert!(md.contains("TAINT WARNING"));
 /// ```
-#[derive(Debug)]
 pub struct SessionHandoffWorkspace {
     state: RwLock<WorkspaceState>,
+    persistence: RwLock<Option<Arc<dyn HandoffPersistenceBackend>>>,
+}
+
+impl fmt::Debug for SessionHandoffWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("SessionHandoffWorkspace")
+            .field("packet_count", &state.packets.len())
+            .field("max_packets", &state.max_packets)
+            .field("next_seq", &state.next_seq)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SessionHandoffWorkspace {
@@ -605,6 +620,7 @@ impl SessionHandoffWorkspace {
                 max_packets: bounded,
                 next_seq: 1,
             }),
+            persistence: RwLock::new(None),
         }
     }
 
@@ -737,6 +753,7 @@ impl SessionHandoffWorkspace {
         }
 
         let safe = packet.redacted();
+        let mut evicted_id: Option<String> = None;
         if guard.packets.len() >= guard.max_packets {
             let evict_pos = guard
                 .packets
@@ -745,9 +762,18 @@ impl SessionHandoffWorkspace {
                 .ok_or(SessionHandoffError::EvictionTrustBoundaryDenied {
                     requested: safe.taint_watermark,
                 })?;
-            guard.packets.remove(evict_pos);
+            if let Some(evicted) = guard.packets.remove(evict_pos) {
+                evicted_id = Some(evicted.handoff_id.0);
+            }
         }
         guard.packets.push_back(safe.clone());
+        let next_seq = guard.next_seq;
+        drop(guard);
+
+        if let Some(evicted) = evicted_id {
+            self.persist_removed_packet(&evicted);
+        }
+        self.persist_saved_packet(&safe, next_seq);
         Ok(safe)
     }
 
@@ -795,7 +821,7 @@ impl SessionHandoffWorkspace {
     /// Deletes a stored packet by [`SessionHandoffId`], returning `true` if a packet was removed.
     pub fn delete_packet(&self, handoff_id: &SessionHandoffId) -> bool {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = guard
+        let removed = if let Some(pos) = guard
             .packets
             .iter()
             .position(|packet| &packet.handoff_id == handoff_id)
@@ -804,7 +830,12 @@ impl SessionHandoffWorkspace {
             true
         } else {
             false
+        };
+        drop(guard);
+        if removed {
+            self.persist_removed_packet(handoff_id.as_str());
         }
+        removed
     }
 
     /// Deletes a stored packet by [`SessionHandoffId`] while enforcing caller trust-tier bounds.
@@ -833,6 +864,8 @@ impl SessionHandoffWorkspace {
             });
         }
         guard.packets.remove(pos);
+        drop(guard);
+        self.persist_removed_packet(handoff_id.as_str());
         Ok(true)
     }
 
@@ -841,6 +874,10 @@ impl SessionHandoffWorkspace {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let removed = guard.packets.len();
         guard.packets.clear();
+        drop(guard);
+        if removed > 0 {
+            self.persist_cleared_packets();
+        }
         removed
     }
 
@@ -866,6 +903,10 @@ impl SessionHandoffWorkspace {
         }
         let removed = guard.packets.len();
         guard.packets.clear();
+        drop(guard);
+        if removed > 0 {
+            self.persist_cleared_packets();
+        }
         Ok(removed)
     }
 
@@ -899,122 +940,5 @@ impl SessionHandoffWorkspace {
     #[must_use]
     pub fn render_handoff_markdown(&self, packet: &HandoffPacket) -> String {
         render_handoff_packet_markdown(packet)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use browser_core::{
-        InMemorySkillRegistry, SkillAudienceProfile, SkillRegistry, TrustLevel,
-        parse_skill_markdown,
-    };
-
-    use super::LOOPED_AGENT_HANDOFF_SKILL_MD;
-
-    #[test]
-    fn looped_agent_handoff_skill_md_covers_v2_capabilities_and_trust_boundaries() {
-        let skill = parse_skill_markdown(LOOPED_AGENT_HANDOFF_SKILL_MD)
-            .expect("LOOPED_AGENT_HANDOFF_SKILL_MD must parse as valid SKILL.md");
-        assert_eq!(skill.name, "looped-agent-session-handoff");
-        assert_eq!(skill.audience, Some(SkillAudienceProfile::AiAgent));
-
-        for required in [
-            "TabContextMode",
-            "DualIsolated",
-            "UnifiedShared",
-            "Human -> Agent",
-            "AgentTranslationOverride",
-            "DefaultEnglish",
-            "OriginalLanguage",
-            "BCP-47",
-            "human_message",
-            "1,000-char",
-            "> 10,000",
-            "edit_captured_media",
-            "export_captured_media",
-            "inspect_file_metadata",
-            "SHA-256",
-            "extension-spoofing",
-            "10,000-char",
-            "1 msg/sec",
-            "permanent spam ban",
-            "TaintEscalationDenied",
-            "TrustDowngradeOverwriteDenied",
-            "EvictionTrustBoundaryDenied",
-            "handoff_workspace_save",
-            "handoff_workspace_load",
-            "handoff_workspace_delete",
-        ] {
-            assert!(
-                skill.body.contains(required),
-                "LOOPED_AGENT_HANDOFF_SKILL_MD missing `{required}`"
-            );
-        }
-    }
-
-    #[test]
-    fn looped_agent_handoff_skill_md_v3_registers_and_covers_refreshed_capabilities() {
-        assert!(
-            LOOPED_AGENT_HANDOFF_SKILL_MD.contains("version: 3.0.0"),
-            "LOOPED_AGENT_HANDOFF_SKILL_MD must declare version 3.0.0 in frontmatter"
-        );
-
-        let mut registry = InMemorySkillRegistry::new();
-        let registered = registry
-            .register_markdown(LOOPED_AGENT_HANDOFF_SKILL_MD, TrustLevel::TrustedSystem)
-            .expect("LOOPED_AGENT_HANDOFF_SKILL_MD must register cleanly in SkillRegistry");
-        assert_eq!(registered.name, "looped-agent-session-handoff");
-        assert_eq!(registered.audience, Some(SkillAudienceProfile::AiAgent));
-
-        let fetched = registry
-            .get("looped-agent-session-handoff")
-            .expect("registered skill must be retrievable by name");
-        assert_eq!(fetched.name, registered.name);
-
-        for required in [
-            "--mcp-stdio",
-            "41-tool",
-            "ActorIdentity",
-            "--mcp-http",
-            "2026-07-28",
-            "Host",
-            "Origin",
-            "Content-Type",
-            "Zero-Token Sleep",
-            "--remote-debugging-port",
-            "RFC 6455",
-            "7 governed CDP commands",
-            "rustls-rustcrypto",
-            "RFC 6265",
-            "Brotli/gzip",
-            "vector-render",
-            "vello_cpu",
-            "parley",
-            "translate_page",
-            "persistence",
-            "redb",
-            "desktop-keyring",
-            "symphonia 0.6",
-            "ocr",
-            "candle",
-            "wasmi 2.0",
-            "AggregateStoreLimiter",
-            "fuel_consumed",
-            "TrustBoundaryDeleteDenied",
-            "exact_copy_text",
-            "pre_auth_check",
-            "TerminalApprovalToken",
-            "MultiAgentBridge",
-            "ban",
-            "silence",
-            "W3C AccName",
-            "AccessKit",
-            "AccessibilityNodeProvider",
-        ] {
-            assert!(
-                fetched.body.contains(required),
-                "LOOPED_AGENT_HANDOFF_SKILL_MD v3 missing `{required}`"
-            );
-        }
     }
 }

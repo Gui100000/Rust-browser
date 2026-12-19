@@ -16,6 +16,7 @@ mod media_and_metadata;
 mod parsing;
 mod pipeline;
 mod policy;
+mod pre_auth_gate;
 mod services;
 mod tab_context;
 mod translate_page;

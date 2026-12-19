@@ -124,6 +124,7 @@ impl MultiAgentBridge {
             .banned_participants
             .insert(participant_id.to_owned(), clean_reason.clone());
         drop(state);
+        self.persist_ban(participant_id, &clean_reason);
 
         self.record_audit(
             actor,
@@ -173,6 +174,9 @@ impl MultiAgentBridge {
             .banned_participants
             .remove(participant_id)
             .is_some();
+        if removed {
+            self.persist_unban(participant_id);
+        }
 
         self.record_audit(
             actor,

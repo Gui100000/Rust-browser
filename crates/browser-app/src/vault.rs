@@ -130,6 +130,9 @@ impl BrowserApp {
             ByokVaultBackend::OsKeyring(vault),
             DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall),
         ));
+        self.orchestrator.set_byok_vault(
+            Arc::clone(&self.byok_vault) as Arc<dyn browser_core::ByokCredentialVerifier>
+        );
         self.os_keyring_vault_active = true;
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,

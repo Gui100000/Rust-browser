@@ -1,17 +1,15 @@
 use std::sync::Arc;
 
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, CoreError, HandoffReason, HandoffState,
-    LifecycleEvent, SandboxDecision, TabId, TrustLevel, redact_sensitive_text,
+    ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, LifecycleEvent, TabId, TrustLevel,
 };
 use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
 use crate::governance_core::{
-    CapturePageMode, GateOutcome, GovernanceCore, HandoffTriggerRequest, SansIoToolOutcome,
-    audit_outcome_for_error, classify_mcp_tool, execute_translate_page_on_graph,
-    parse_capture_page_arguments, parse_list_checkpoints_arguments,
-    parse_optional_auth_message_arg, parse_rollback_arguments, parse_wasi_tool_arguments,
+    CapturePageMode, GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error,
+    classify_mcp_tool, execute_translate_page_on_graph, parse_capture_page_arguments,
+    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
     try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
@@ -472,7 +470,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             parse_optional_auth_message_arg(&call.arguments, "agent_message")?;
 
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
-        if call.tool_name.as_str() != "run_terminal_command" {
+        if !GovernanceCore::defers_taint_to_pre_auth_gate(call.tool_name.as_str()) {
             let taint_outcome = self.read_core().evaluate_taint_policy(
                 &self.services,
                 call.trust,
@@ -802,6 +800,25 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         "download requires string argument `url`".to_owned(),
                     ));
                 };
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.read_core().evaluate_download_gate(
+                    &self.services,
+                    &validated,
+                    call.trust,
+                    target_tab,
+                    actor,
+                    correlation_id,
+                ) {
+                    if let Some(mut trigger) = trigger_handoff {
+                        if trigger.agent_message.is_none() {
+                            trigger.agent_message = validated_agent_message.clone();
+                        }
+                        self.apply_handoff_trigger(&session, trigger);
+                    }
+                    return Err(error);
+                }
                 let filename = call
                     .arguments
                     .get("filename")
@@ -846,10 +863,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 ))
             }
             "run_wasi_tool" => {
-                let (request, limits) = parse_wasi_tool_arguments(&call.arguments, call.trust)?;
-                let redacted_module_id = redact_sensitive_text(&request.module_id);
-                // Snapshot WASI sandbox Arc and policy under a short read lock, then drop guard
-                // before evaluating policy and running WASI.
                 let (wasi_sandbox, sandbox_policy, device_form_factor) = {
                     let core = self.read_core();
                     (
@@ -858,99 +871,32 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         core.device_form_factor,
                     )
                 };
-                let decision = sandbox_policy
-                    .evaluate_wasi(device_form_factor, &request, &limits)
-                    .map_err(AgentError::Core)?;
-                match decision {
-                    SandboxDecision::Allow => {
-                        let result = wasi_sandbox.execute_wasi(&request, &limits).map_err(|err| {
-                            match err {
-                                CoreError::TaintBlocked(reason) => AgentError::TaintDenied(reason),
-                                CoreError::WaitingForHuman => AgentError::HumanApprovalRequired(
-                                    format!(
-                                        "WASI sandbox `{redacted_module_id}` requires human approval"
-                                    ),
-                                ),
-                                other => AgentError::Core(other),
+                match GovernanceCore::execute_wasi_tool_unlocked(
+                    &self.services,
+                    wasi_sandbox.as_ref(),
+                    sandbox_policy,
+                    device_form_factor,
+                    target_tab,
+                    &call,
+                    actor,
+                    correlation_id,
+                    validated_agent_message.clone(),
+                ) {
+                    SansIoToolOutcome::Response(resp) => Ok((target_tab, resp)),
+                    SansIoToolOutcome::Reject {
+                        error,
+                        trigger_handoff,
+                    } => {
+                        if let Some(mut trigger) = trigger_handoff {
+                            if trigger.agent_message.is_none() {
+                                trigger.agent_message = validated_agent_message;
                             }
-                        })?;
-                        self.services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(target_tab),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::Allowed,
-                            format!(
-                                "WASI module `{redacted_module_id}` executed on {device_form_factor:?} (exit_code={}, fuel_consumed={}, truncated={})",
-                                result.exit_code, result.fuel_consumed, result.truncated
-                            ),
-                        );
-                        Ok((
-                            target_tab,
-                            McpToolResponse {
-                                success: true,
-                                payload: json!({
-                                    "tab_id": target_tab,
-                                    "module_id": request.module_id,
-                                    "stdout": result.stdout,
-                                    "stderr": result.stderr,
-                                    "exit_code": result.exit_code,
-                                    "fuel_consumed": result.fuel_consumed,
-                                    "truncated": result.truncated,
-                                    "trust": TrustLevel::ExternalToolOutput,
-                                }),
-                            },
-                        ))
+                            self.apply_handoff_trigger(&session, trigger);
+                        }
+                        Err(error)
                     }
-                    SandboxDecision::RequireHumanApproval { reason } => {
-                        let prompt = format!(
-                            "Human approval required for WASI tool `{redacted_module_id}`: {reason}"
-                        );
-                        let audit_summary = match validated_agent_message.as_deref() {
-                            Some(msg) if !msg.is_empty() => format!(
-                                "WASI module `{redacted_module_id}` paused for human approval: {reason} (agent_message={})",
-                                redact_sensitive_text(msg)
-                            ),
-                            _ => format!(
-                                "WASI module `{redacted_module_id}` paused for human approval: {reason}"
-                            ),
-                        };
-                        self.services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(target_tab),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::HumanApprovalRequired,
-                            audit_summary,
-                        );
-                        self.apply_handoff_trigger(
-                            &session,
-                            HandoffTriggerRequest {
-                                tab_id: target_tab,
-                                reason: HandoffReason::UserRequested,
-                                prompt,
-                                actor: Some(actor.clone()),
-                                correlation_id: correlation_id.map(str::to_owned),
-                                agent_message: validated_agent_message,
-                            },
-                        );
-                        Err(AgentError::HumanApprovalRequired(reason))
-                    }
-                    SandboxDecision::Deny { reason } => {
-                        self.services.record_audit(
-                            actor.clone(),
-                            call.trust,
-                            correlation_id,
-                            Some(target_tab),
-                            AuditEventKind::SensitiveAction,
-                            AuditOutcome::Denied {
-                                reason: reason.clone(),
-                            },
-                            format!("WASI module `{redacted_module_id}` denied: {reason}"),
-                        );
-                        Err(AgentError::TaintDenied(reason))
+                    SansIoToolOutcome::NeedsEngineOrTab => {
+                        Err(AgentError::Protocol("unhandled WASI tool".to_owned()))
                     }
                 }
             }

@@ -82,6 +82,8 @@ mod navigation;
 mod pre_auth;
 mod privacy_migration;
 mod profile_init;
+#[cfg(feature = "persistence")]
+mod profile_vault;
 mod sandbox_terminal;
 mod subsystems;
 mod tab_context;
@@ -219,7 +221,9 @@ pub struct BrowserApp {
     browsing_history: BrowsingHistoryStore,
     downloads: DownloadRegistry,
     #[cfg(feature = "persistence")]
-    profile_store: Option<browser_core::RedbProfileStore>,
+    profile_store: Option<Arc<browser_core::RedbProfileStore>>,
+    #[cfg(feature = "persistence")]
+    oauth_vault_cipher: Option<profile_vault::OAuthVaultCipher>,
     orchestrator: SharedStateOrchestrator<PureRustWebEngine>,
     ui: HeadlessUiShell,
     host_bridge: HostBridgeState,

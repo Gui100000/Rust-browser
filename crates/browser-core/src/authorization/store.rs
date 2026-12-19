@@ -1,3 +1,5 @@
+#[cfg(feature = "persistence")]
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -273,6 +275,8 @@ pub enum PreAuthorizationDecision {
 pub struct PreAuthorizationStore {
     grants: RwLock<Vec<PreAuthorizationGrant>>,
     next_id: AtomicU64,
+    #[cfg(feature = "persistence")]
+    profile_store: RwLock<Option<Arc<crate::persistence::RedbProfileStore>>>,
 }
 
 impl PreAuthorizationStore {
@@ -282,7 +286,77 @@ impl PreAuthorizationStore {
         Self {
             grants: RwLock::new(Vec::new()),
             next_id: AtomicU64::new(1),
+            #[cfg(feature = "persistence")]
+            profile_store: RwLock::new(None),
         }
+    }
+
+    /// Attaches a unified [`crate::persistence::RedbProfileStore`] (`profile.redb`), pruning any
+    /// stale [`GrantDuration::AllowForSession`] grants on startup, hydrating durable grants and
+    /// `next_id`, and enabling write-through persistence on subsequent mutations.
+    ///
+    /// Returns `(hydrated_count, pruned_session_grant_count)`.
+    #[cfg(feature = "persistence")]
+    pub fn attach_profile_store(
+        &self,
+        store: Arc<crate::persistence::RedbProfileStore>,
+    ) -> Result<(usize, usize), CoreError> {
+        let (persisted_grants, persisted_next_id, pruned_count) =
+            store.load_and_prune_pre_auth_grants()?;
+        let hydrated_count = persisted_grants.len();
+        let pre_existing: Vec<PreAuthorizationGrant> = {
+            let mut guard = self.grants.write().map_err(|_| {
+                CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
+            })?;
+            let existing = std::mem::take(&mut *guard);
+            let mut max_seen_seq = persisted_next_id.saturating_sub(1);
+            for grant in persisted_grants {
+                if let Some(seq) = grant
+                    .grant_id
+                    .strip_prefix("grant-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    max_seen_seq = max_seen_seq.max(seq);
+                }
+                guard.push(grant);
+            }
+            let mut to_persist = Vec::new();
+            for grant in existing {
+                if !guard.iter().any(|g| g.grant_id == grant.grant_id) {
+                    if let Some(seq) = grant
+                        .grant_id
+                        .strip_prefix("grant-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max_seen_seq = max_seen_seq.max(seq);
+                    }
+                    to_persist.push(grant.clone());
+                    guard.push(grant);
+                }
+            }
+            let next_floor = max_seen_seq.saturating_add(1).max(1);
+            self.next_id.fetch_max(next_floor, Ordering::SeqCst);
+            to_persist
+        };
+
+        let next_id_snapshot = self.next_id.load(Ordering::SeqCst);
+        for grant in &pre_existing {
+            store.put_pre_auth_grant(grant, next_id_snapshot)?;
+        }
+
+        let mut store_guard = self.profile_store.write().map_err(|_| {
+            CoreError::ConfigError("pre-authorization profile store lock poisoned".to_owned())
+        })?;
+        *store_guard = Some(store);
+        Ok((hydrated_count, pruned_count))
+    }
+
+    #[cfg(feature = "persistence")]
+    fn attached_profile_store(&self) -> Option<Arc<crate::persistence::RedbProfileStore>> {
+        self.profile_store
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Mints and stores a new human-approved [`PreAuthorizationGrant`].
@@ -362,6 +436,14 @@ impl PreAuthorizationStore {
             CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
         })?;
         guard.push(grant.clone());
+        drop(guard);
+
+        #[cfg(feature = "persistence")]
+        if let Some(store) = self.attached_profile_store() {
+            let next_id = self.next_id.load(Ordering::SeqCst);
+            store.put_pre_auth_grant(&grant, next_id)?;
+        }
+
         Ok(grant)
     }
 
@@ -494,10 +576,21 @@ impl PreAuthorizationStore {
                 }
             };
 
-            return Ok(PreAuthorizationDecision::Allowed {
+            let decision = PreAuthorizationDecision::Allowed {
                 grant_id: grant.grant_id.clone(),
                 remaining_uses,
-            });
+            };
+            #[cfg(feature = "persistence")]
+            let updated_grant = grant.clone();
+            drop(guard);
+
+            #[cfg(feature = "persistence")]
+            if let Some(store) = self.attached_profile_store() {
+                let next_id = self.next_id.load(Ordering::SeqCst);
+                store.put_pre_auth_grant(&updated_grant, next_id)?;
+            }
+
+            return Ok(decision);
         }
 
         if matched_scope_but_exceeded_ceiling {
@@ -523,6 +616,16 @@ impl PreAuthorizationStore {
                     return Ok(false);
                 }
                 grant.revoked = true;
+                #[cfg(feature = "persistence")]
+                let updated = grant.clone();
+                drop(guard);
+
+                #[cfg(feature = "persistence")]
+                if let Some(store) = self.attached_profile_store() {
+                    let next_id = self.next_id.load(Ordering::SeqCst);
+                    store.put_pre_auth_grant(&updated, next_id)?;
+                }
+
                 return Ok(true);
             }
         }
@@ -536,6 +639,8 @@ impl PreAuthorizationStore {
             CoreError::ConfigError("pre-authorization store lock poisoned".to_owned())
         })?;
         let mut count = 0;
+        #[cfg(feature = "persistence")]
+        let mut updated_grants = Vec::new();
         for grant in guard.iter_mut() {
             if !grant.revoked
                 && matches!(
@@ -545,8 +650,22 @@ impl PreAuthorizationStore {
             {
                 grant.revoked = true;
                 count += 1;
+                #[cfg(feature = "persistence")]
+                updated_grants.push(grant.clone());
             }
         }
+        drop(guard);
+
+        #[cfg(feature = "persistence")]
+        if !updated_grants.is_empty()
+            && let Some(store) = self.attached_profile_store()
+        {
+            let next_id = self.next_id.load(Ordering::SeqCst);
+            for grant in &updated_grants {
+                store.put_pre_auth_grant(grant, next_id)?;
+            }
+        }
+
         Ok(count)
     }
 

@@ -32,6 +32,7 @@ mod bridge;
 mod chat_controls;
 mod intervention;
 mod moderation;
+mod persistence;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -39,6 +40,7 @@ mod types;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use bridge::MultiAgentBridge;
+pub use persistence::BridgeBanPersistenceBackend;
 pub use types::{
     BridgeChannelId, BridgeError, BridgeMessage, BridgeMessageRequest, HumanInspectionPolicy,
     HumanInterventionAction, HumanInterventionOutcome, LiveInspectionSnapshot,

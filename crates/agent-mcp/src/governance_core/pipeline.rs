@@ -1,6 +1,6 @@
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent, RightsDecision,
-    TabId, TrustLevel, ValidatedUrl,
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent,
+    RightsDecision, TabId, TrustLevel, ValidatedUrl,
 };
 use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle};
 use serde_json::json;
@@ -67,6 +67,32 @@ impl GovernanceCore {
                 };
             }
         };
+        let origin = {
+            let extracted = extract_origin(validated.as_str());
+            if extracted.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                extracted
+            }
+        };
+        if let GateOutcome::Reject {
+            error,
+            trigger_handoff,
+        } = self.evaluate_taint_and_pre_auth(
+            services,
+            &origin,
+            "navigate",
+            ActionSensitivity::Navigation,
+            trust,
+            tab_id,
+            actor,
+            correlation_id,
+        ) {
+            return GateOutcome::Reject {
+                error,
+                trigger_handoff,
+            };
+        }
         if let Err(error) = self.enforce_rights_policy(validated.as_str(), mode, None) {
             return GateOutcome::Reject {
                 error,

@@ -52,7 +52,10 @@ pub use formats::{
 pub use portable::{
     ENCRYPTED_BUNDLE_VERSION, EncryptedPortableBundle, ExportSelection, JsonPortableMigrator,
     MAX_PORTABLE_BUNDLE_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
-    PortableMigrationBundle, PortableMigrator, PortableSettings,
+    PortableMigrationBundle, PortableMigrator, PortableSettings, ZeroizingVaultPayload,
+    generate_vault_master_secret_hex, seal_authorized_cookie_record, seal_oauth_client_record,
+    seal_vault_payload, unseal_authorized_cookie_record, unseal_oauth_client_record,
+    unseal_vault_payload,
 };
 pub use sqlite_reader::{
     MAX_BTREE_DEPTH, MAX_OVERFLOW_PAGES, MAX_RECORD_COLUMNS, MAX_RECORD_PAYLOAD_BYTES,

@@ -127,8 +127,10 @@ pub use path_guard::{
 };
 #[cfg(feature = "persistence")]
 pub use persistence::{
-    AUDIT_STORE_SCHEMA_VERSION, MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_BOOKMARK_ROWS,
-    MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS, MAX_PERSISTED_JSON_BYTES,
+    AUDIT_STORE_SCHEMA_VERSION, GovernanceProfileSnapshot, MAX_PERSISTED_ACTION_LOG_ROWS,
+    MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_BOOKMARK_ROWS, MAX_PERSISTED_BRIDGE_BANS,
+    MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HANDOFF_PACKETS, MAX_PERSISTED_HISTORY_ROWS,
+    MAX_PERSISTED_JSON_BYTES, MAX_PERSISTED_OAUTH_VAULT_ROWS, MAX_PERSISTED_PRE_AUTH_GRANTS,
     MAX_PERSISTED_TAB_ROWS, PROFILE_STORE_SCHEMA_VERSION, ProfileSnapshot, RedbAuditSink,
     RedbProfileStore, RedbTabManager, SCHEMA_VERSION_KEY, TAB_STORE_SCHEMA_VERSION,
 };
@@ -175,7 +177,7 @@ pub use updater::{
 };
 pub use url_policy::{NavigationPolicy, UrlPolicy, ValidatedUrl};
 pub use vault::{
-    ApiKeyVault, ByokProviderRef, LlmProviderId, MAX_PROVIDER_ID_LEN, MAX_VAULT_KEY_HANDLE_LEN,
-    SecretApiKey, TaintGuardedVault, VaultAccessOutcome, VaultConfig, VaultKeyHandle,
-    ZeroizingMemoryVault,
+    ApiKeyVault, ByokCredentialVerifier, ByokProviderRef, LlmProviderId, MAX_PROVIDER_ID_LEN,
+    MAX_VAULT_KEY_HANDLE_LEN, SecretApiKey, TaintGuardedVault, VaultAccessOutcome, VaultConfig,
+    VaultKeyHandle, ZeroizingMemoryVault,
 };

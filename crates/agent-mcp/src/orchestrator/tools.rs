@@ -399,7 +399,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         }
 
         let sensitivity = classify_mcp_tool(call.tool_name.as_str());
-        if call.tool_name.as_str() != "run_terminal_command" {
+        if !GovernanceCore::defers_taint_to_pre_auth_gate(call.tool_name.as_str()) {
             let taint_outcome = self.core.evaluate_taint_policy(
                 &self.services,
                 call.trust,

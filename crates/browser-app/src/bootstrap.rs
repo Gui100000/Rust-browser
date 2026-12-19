@@ -335,6 +335,10 @@ impl BrowserApp {
             ByokVaultBackend::InMemory(ZeroizingMemoryVault::new()),
             DefaultTaintFirewall::new(config.privacy.strict_taint_firewall),
         ));
+        orchestrator.set_byok_vault(
+            Arc::clone(&byok_vault) as Arc<dyn browser_core::ByokCredentialVerifier>
+        );
+        orchestrator.set_session_id(Some(tabs.session_id().0.clone()));
         let translation_engine = orchestrator.translation_engine();
 
         let mut app = Self {
@@ -348,6 +352,8 @@ impl BrowserApp {
             downloads,
             #[cfg(feature = "persistence")]
             profile_store: None,
+            #[cfg(feature = "persistence")]
+            oauth_vault_cipher: None,
             orchestrator,
             ui,
             host_bridge,
@@ -602,6 +608,8 @@ impl BrowserApp {
             restored_tabs.iter().map(|tab| tab.id).collect();
 
         self.tabs = BrowserTabManager::Redb(manager);
+        self.orchestrator
+            .set_session_id(Some(self.tabs.session_id().0.clone()));
         for tab in &restored_tabs {
             self.orchestrator.register_tab(tab.id);
         }
@@ -683,7 +691,7 @@ impl BrowserApp {
         mut self,
         store: browser_core::RedbProfileStore,
     ) -> Result<Self, CoreError> {
-        let store = store.with_navigation_policy(self.config.navigation.clone());
+        let store = Arc::new(store.with_navigation_policy(self.config.navigation.clone()));
         let snapshot = store.load_snapshot()?;
         self.bookmarks
             .hydrate_from_persisted(snapshot.bookmarks, snapshot.next_bookmark_id);
@@ -691,6 +699,7 @@ impl BrowserApp {
             .hydrate_from_persisted(snapshot.history, snapshot.next_history_id);
         self.downloads
             .hydrate_from_persisted(snapshot.downloads, snapshot.next_download_id);
+        crate::profile_vault::attach_governance_and_oauth_vault(&mut self, Arc::clone(&store))?;
         self.profile_store = Some(store);
         self.sync_browsing_drawers();
         Ok(self)

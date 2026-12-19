@@ -68,9 +68,9 @@ impl BrowserApp {
         };
 
         #[cfg(feature = "persistence")]
-        if scope.history
+        if (scope.history || scope.cookies)
             && let Some(ref store) = self.profile_store
-            && let Err(err) = store.clear_history()
+            && let Err(err) = store.clear_browsing_data_atomic(scope.history, scope.cookies)
         {
             let mut audit = AuditRecord::new(
                 ActorIdentity::Human,
@@ -80,7 +80,7 @@ impl BrowserApp {
                     message: browser_core::redact_sensitive_text(&err.to_string()),
                 },
                 format!(
-                    "failed to clear persisted profile browsing history (history={}, cookies={}, storage={}, cache={}, open_tabs={})",
+                    "failed to atomically clear persisted profile browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={})",
                     scope.history, scope.cookies, scope.storage, scope.cache, scope.open_tabs,
                 ),
             );
@@ -92,6 +92,8 @@ impl BrowserApp {
         }
 
         if receipt.session_rotated {
+            self.orchestrator
+                .set_session_id(Some(self.tabs.session_id().0.clone()));
             let _ = self
                 .orchestrator
                 .pre_authorization_store()
@@ -204,6 +206,8 @@ impl BrowserApp {
                 return Err(err);
             }
         };
+        self.orchestrator
+            .set_session_id(Some(next_session.0.clone()));
         let _ = self
             .orchestrator
             .pre_authorization_store()

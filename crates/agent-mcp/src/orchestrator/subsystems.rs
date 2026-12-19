@@ -63,6 +63,32 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         &self.services.pre_auth_store
     }
 
+    /// Injects a live [`browser_core::ByokCredentialVerifier`] so `request_byok_credential` and
+    /// `use_byok_key` verify real key presence against the active vault without exposing raw
+    /// secrets.
+    pub fn set_byok_vault(&self, vault: Arc<dyn browser_core::ByokCredentialVerifier>) {
+        self.services.set_byok_vault(vault);
+    }
+
+    /// Builder variant of [`Self::set_byok_vault`].
+    #[must_use]
+    pub fn with_byok_vault(self, vault: Arc<dyn browser_core::ByokCredentialVerifier>) -> Self {
+        self.set_byok_vault(vault);
+        self
+    }
+
+    /// Sets the active session identifier used to match `AllowForSession` pre-authorization grants.
+    pub fn set_session_id(&self, session_id: Option<String>) {
+        self.services.set_session_id(session_id);
+    }
+
+    /// Builder variant of [`Self::set_session_id`].
+    #[must_use]
+    pub fn with_session_id(self, session_id: impl Into<String>) -> Self {
+        self.set_session_id(Some(session_id.into()));
+        self
+    }
+
     /// Configures the bounded per-tab ring capacity of the [`ActionRollbackJournal`].
     #[must_use]
     pub fn with_rollback_capacity(mut self, max_checkpoints_per_tab: usize) -> Self {

@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use browser_core::{
     ActorIdentity, AgentConfig, AntiLoopCircuitBreaker, AuditEventKind, AuditOutcome, AuditRecord,
-    AuditSink, BrowserActionLogStore, ControlMode, DeviceFormFactor, HandoffReason,
-    HumanAuthorizationDecision, InMemoryAuditSink, InMemoryHookBus, InMemorySkillRegistry,
-    MerkleCircuitBreaker, NavigationPolicy, PreAuthorizationStore, RightsPolicyEvaluator,
-    SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall, TerminalBackend, TrustLevel,
-    ValidatedUrl, VaultConfig, WasiSandbox,
+    AuditSink, BrowserActionLogStore, ByokCredentialVerifier, ControlMode, DeviceFormFactor,
+    HandoffReason, HumanAuthorizationDecision, InMemoryAuditSink, InMemoryHookBus,
+    InMemorySkillRegistry, MerkleCircuitBreaker, NavigationPolicy, PreAuthorizationStore,
+    RightsPolicyEvaluator, SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall,
+    TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, NormalizedBundle};
 use web_engine::{
@@ -242,6 +242,8 @@ pub(crate) struct GovernanceServices {
     pub agent_translation_overrides: RwLock<BTreeMap<TabId, AuthorizedAgentTranslationOverride>>,
     pub translation_engine: RwLock<Arc<WebPageTranslationEngine>>,
     pub exact_copy_export_dir: RwLock<Option<PathBuf>>,
+    pub byok_vault: RwLock<Option<Arc<dyn ByokCredentialVerifier>>>,
+    pub session_id: RwLock<Option<String>>,
     pub subscription_events: Mutex<SubscriptionEventLog>,
     pub subscription_notifier: Arc<SubscriptionEventNotifier>,
 }
@@ -266,9 +268,40 @@ impl GovernanceServices {
                 WebPageTranslationEngine::with_default_dictionary(),
             )),
             exact_copy_export_dir: RwLock::new(None),
+            byok_vault: RwLock::new(None),
+            session_id: RwLock::new(None),
             subscription_events: Mutex::new(SubscriptionEventLog::default()),
             subscription_notifier: Arc::new(SubscriptionEventNotifier::new()),
         }
+    }
+
+    pub(crate) fn set_byok_vault(&self, vault: Arc<dyn ByokCredentialVerifier>) {
+        *self
+            .byok_vault
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(vault);
+    }
+
+    pub(crate) fn byok_vault(&self) -> Option<Arc<dyn ByokCredentialVerifier>> {
+        self.byok_vault
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    pub(crate) fn set_session_id(&self, session_id: Option<String>) {
+        *self
+            .session_id
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = session_id;
+    }
+
+    pub(crate) fn active_session_id(&self) -> Option<String> {
+        self.session_id
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn clear_agent_translation_override_for_tab(&self, tab_id: TabId) {

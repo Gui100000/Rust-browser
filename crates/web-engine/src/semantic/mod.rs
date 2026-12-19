@@ -169,16 +169,26 @@ impl SemanticNode {
 
     /// Updates this node's canonical ARIA state attributes from `states`, omitting default values.
     pub fn set_aria_states(&mut self, states: &AriaStates) {
-        match states.checked {
-            Some(v) => {
-                self.attributes
-                    .insert("aria-checked".to_owned(), v.to_string());
-                self.attributes.remove("checked");
-            }
-            None => {
-                self.attributes.remove("aria-checked");
-                self.attributes.remove("checked");
-            }
+        if states.checked_mixed {
+            self.attributes
+                .insert("aria-checked".to_owned(), "mixed".to_owned());
+            self.attributes.remove("checked");
+        } else if let Some(v) = states.checked {
+            self.attributes
+                .insert("aria-checked".to_owned(), v.to_string());
+            self.attributes.remove("checked");
+        } else {
+            self.attributes.remove("aria-checked");
+            self.attributes.remove("checked");
+        }
+        if states.pressed_mixed {
+            self.attributes
+                .insert("aria-pressed".to_owned(), "mixed".to_owned());
+        } else if let Some(v) = states.pressed {
+            self.attributes
+                .insert("aria-pressed".to_owned(), v.to_string());
+        } else {
+            self.attributes.remove("aria-pressed");
         }
         match states.expanded {
             Some(v) => {
@@ -250,6 +260,28 @@ impl SemanticNode {
                 .insert("aria-live".to_owned(), states.live.as_str().to_owned());
         } else {
             self.attributes.remove("aria-live");
+        }
+        if let Some(cur) = states
+            .current
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.attributes
+                .insert("aria-current".to_owned(), cur.to_ascii_lowercase());
+        } else {
+            self.attributes.remove("aria-current");
+        }
+        if let Some(inv) = states
+            .invalid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.attributes
+                .insert("aria-invalid".to_owned(), inv.to_ascii_lowercase());
+        } else {
+            self.attributes.remove("aria-invalid");
         }
     }
 

@@ -230,7 +230,18 @@ impl AriaRole {
             "textarea" => Self::TextBox,
             "select" => Self::ComboBox,
             "pre" | "code" => Self::CodeBlock,
-            "img" => Self::Image,
+            "img" => {
+                let has_empty_alt = el.attr("alt").is_some_and(str::is_empty);
+                let has_aria_label = el.attr("aria-label").is_some_and(|v| !v.trim().is_empty())
+                    || el
+                        .attr("aria-labelledby")
+                        .is_some_and(|v| !v.trim().is_empty());
+                if has_empty_alt && !has_aria_label {
+                    Self::Generic
+                } else {
+                    Self::Image
+                }
+            }
             "nav" => Self::Navigation,
             "section" | "aside" => Self::Region,
             "ul" | "ol" => Self::List,
@@ -303,6 +314,15 @@ pub struct AriaStates {
     /// Checked state for checkboxes, switches, or radio buttons (`aria-checked` / `checked`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Whether a tri-state checkbox or menuitemcheckbox is in the indeterminate (`aria-checked="mixed"`) state.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checked_mixed: bool,
+    /// Pressed state for toggle buttons (`aria-pressed="true"` / `"false"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
+    /// Whether a tri-state toggle button is in the mixed (`aria-pressed="mixed"`) state.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pressed_mixed: bool,
     /// Expansion state for collapsible controls (`aria-expanded`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
@@ -330,6 +350,12 @@ pub struct AriaStates {
     /// Live region politeness level (`aria-live`, or implicit from [`AriaRole::Alert`]/[`AriaRole::Status`]).
     #[serde(default, skip_serializing_if = "AriaLive::is_off")]
     pub live: AriaLive,
+    /// Current item token within a navigation or step set (`aria-current`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Validation error token (`aria-invalid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
 }
 
 impl AriaStates {
@@ -337,6 +363,9 @@ impl AriaStates {
     #[must_use]
     pub fn is_default(&self) -> bool {
         self.checked.is_none()
+            && !self.checked_mixed
+            && self.pressed.is_none()
+            && !self.pressed_mixed
             && self.expanded.is_none()
             && !self.disabled
             && !self.focused
@@ -346,15 +375,32 @@ impl AriaStates {
             && self.level.is_none()
             && self.value.is_none()
             && self.live.is_off()
+            && self.current.is_none()
+            && self.invalid.is_none()
     }
 
     /// Parses canonical [`AriaStates`] from a node's [`AriaRole`] and attribute map.
     #[must_use]
     pub fn from_attributes(role: &AriaRole, attrs: &BTreeMap<String, String>) -> Self {
-        let checked = attrs
+        let checked_mixed = attrs
             .get("aria-checked")
-            .and_then(|v| parse_aria_bool(v))
-            .or_else(|| attrs.get("checked").map(|v| parse_html_bool(v)));
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("mixed"));
+        let checked = if checked_mixed {
+            None
+        } else {
+            attrs
+                .get("aria-checked")
+                .and_then(|v| parse_aria_bool(v))
+                .or_else(|| attrs.get("checked").map(|v| parse_html_bool(v)))
+        };
+        let pressed_mixed = attrs
+            .get("aria-pressed")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("mixed"));
+        let pressed = if pressed_mixed {
+            None
+        } else {
+            attrs.get("aria-pressed").and_then(|v| parse_aria_bool(v))
+        };
         let expanded = attrs.get("aria-expanded").and_then(|v| parse_aria_bool(v));
         let disabled = attrs
             .get("aria-disabled")
@@ -385,9 +431,22 @@ impl AriaStates {
             },
             |v| AriaLive::from_aria_attr(v),
         );
+        let current = attrs
+            .get("aria-current")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_ascii_lowercase);
+        let invalid = attrs
+            .get("aria-invalid")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_ascii_lowercase);
 
         Self {
             checked,
+            checked_mixed,
+            pressed,
+            pressed_mixed,
             expanded,
             disabled,
             focused,
@@ -397,6 +456,8 @@ impl AriaStates {
             level,
             value,
             live,
+            current,
+            invalid,
         }
     }
 }
@@ -410,10 +471,7 @@ pub(super) fn is_hidden_from_attributes(attrs: &BTreeMap<String, String>) -> boo
 
 fn parse_aria_bool(value: &str) -> Option<bool> {
     let trimmed = value.trim();
-    if trimmed.eq_ignore_ascii_case("true")
-        || trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("mixed")
-    {
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
         Some(true)
     } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
         Some(false)

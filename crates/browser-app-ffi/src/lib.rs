@@ -98,8 +98,9 @@ pub use handoff::{
     browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
 };
 pub use lifecycle::{
-    browser_app_create, browser_app_destroy, browser_app_enable_experimental_tls,
-    browser_app_hot_swap_mode, browser_app_status_summary_json, browser_app_ui_snapshot_json,
+    browser_app_create, browser_app_create_with_profile, browser_app_destroy,
+    browser_app_enable_experimental_tls, browser_app_hot_swap_mode,
+    browser_app_status_summary_json, browser_app_ui_snapshot_json,
 };
 pub use media_and_metadata::{
     browser_app_edit_captured_media_json, browser_app_inspect_file_metadata_json,

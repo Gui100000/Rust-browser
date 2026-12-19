@@ -360,7 +360,7 @@ impl RedbTabManager {
         let mut pre_upgrade_backup = if let Some(current_version) = detected_version
             && current_version < TAB_STORE_SCHEMA_VERSION
         {
-            Some(backup_store_file(path)?)
+            Some(backup_store_file(path, current_version)?)
         } else {
             None
         };
@@ -380,7 +380,7 @@ impl RedbTabManager {
                 && current_version < TAB_STORE_SCHEMA_VERSION
             {
                 drop(db);
-                pre_upgrade_backup = Some(backup_store_file(path)?);
+                pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
                 db = open_or_create_redb_database(path, "redb tab store")?;
                 crate::secure_fs::harden_file_permissions(path, "redb tab store")
                     .map_err(|err| CoreError::ConfigError(err.to_string()))?;
@@ -1677,7 +1677,7 @@ mod tests {
     #[test]
     fn legacy_unversioned_tab_store_backs_up_and_migrates_to_v1() {
         let path = temp_db_path("legacy-v0");
-        let backup = crate::config_store::backup_path_for(&path);
+        let backup = crate::config_store::versioned_backup_path_for(&path, 0);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&backup);
 
@@ -2113,7 +2113,7 @@ mod tests {
 
         // 3. Over-cap v0 migration fails closed.
         let v0_cap_path = temp_db_path("v0-row-cap");
-        let v0_backup = crate::config_store::backup_path_for(&v0_cap_path);
+        let v0_backup = crate::config_store::versioned_backup_path_for(&v0_cap_path, 0);
         let _ = std::fs::remove_file(&v0_cap_path);
         let _ = std::fs::remove_file(&v0_backup);
         {

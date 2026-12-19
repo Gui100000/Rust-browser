@@ -13,6 +13,9 @@ use crate::secure_fs;
 /// Maximum permitted byte length for a persisted `config.toml` file (1 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of versioned `<file>.v{N}.bak` pre-upgrade snapshots retained per target file.
+pub const MAX_RETAINED_SCHEMA_BACKUPS: usize = 5;
+
 /// Result metadata returned when loading a [`BrowserConfig`] file from disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigLoadReport {
@@ -49,12 +52,107 @@ fn ensure_config_parent_dir(path: &Path) -> Result<(), CoreError> {
         .map_err(|err| CoreError::ConfigError(err.to_string()))
 }
 
-/// Computes the sibling `.bak` backup path for `path` (e.g. `config.toml` -> `config.toml.bak`).
+/// Computes the legacy sibling `.bak` backup path for `path` (e.g. `config.toml` -> `config.toml.bak`).
 #[must_use]
 pub fn backup_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".bak");
     PathBuf::from(os)
+}
+
+/// Computes a distinct schema-versioned sibling backup path for `path`
+/// (e.g. `config.toml` at schema v0 -> `config.toml.v0.bak`).
+#[must_use]
+pub fn versioned_backup_path_for(path: &Path, schema_version: u32) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".v{schema_version}.bak"));
+    PathBuf::from(os)
+}
+
+/// Returns `true` if `candidate` is either the legacy `<target>.bak` path or a valid
+/// schema-versioned `<target>.v{N}.bak` sibling of `target`.
+#[must_use]
+pub fn is_valid_backup_path_for(target: &Path, candidate: &Path) -> bool {
+    if candidate == backup_path_for(target) {
+        return true;
+    }
+    if candidate.parent() != target.parent() {
+        return false;
+    }
+    let (Some(target_name), Some(cand_name)) = (
+        target.file_name().and_then(|n| n.to_str()),
+        candidate.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    parse_versioned_backup_suffix(target_name, cand_name).is_some()
+}
+
+fn parse_versioned_backup_suffix(target_name: &str, candidate_name: &str) -> Option<u32> {
+    let rest = candidate_name.strip_prefix(target_name)?;
+    let rest = rest.strip_prefix(".v")?;
+    let digits = rest.strip_suffix(".bak")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Prunes the oldest `<target>.v{N}.bak` sibling backups when more than `max_retained` exist,
+/// never following symbolic links and never removing `preserve`.
+pub(crate) fn prune_old_versioned_backups(
+    target: &Path,
+    max_retained: usize,
+    preserve: Option<&Path>,
+) -> usize {
+    let cap = max_retained.max(1);
+    let Some(target_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    let parent = match target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir,
+        None => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+
+    let mut backups: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(ver) = parse_versioned_backup_suffix(target_name, name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            backups.push((ver, path));
+        }
+    }
+
+    if backups.len() <= cap {
+        return 0;
+    }
+    backups.sort_by_key(|(ver, _)| *ver);
+    let to_remove = backups.len().saturating_sub(cap);
+    let mut removed = 0usize;
+    for (_, path) in backups {
+        if removed >= to_remove {
+            break;
+        }
+        if preserve.is_some_and(|keep| keep == path) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Atomically writes `bytes` to `target` via an exclusive randomized sibling temporary file,
@@ -78,6 +176,21 @@ pub fn create_atomic_backup(source: &Path) -> Result<PathBuf, CoreError> {
     Ok(backup)
 }
 
+/// Creates a verified atomic versioned backup copy (`<source>.v{schema_version}.bak`) of `source`
+/// and prunes older versioned backups beyond [`MAX_RETAINED_SCHEMA_BACKUPS`].
+pub fn create_versioned_atomic_backup(
+    source: &Path,
+    schema_version: u32,
+) -> Result<PathBuf, CoreError> {
+    validate_config_file_path(source)?;
+    let backup = versioned_backup_path_for(source, schema_version);
+    validate_config_file_path(&backup)?;
+    secure_fs::create_atomic_backup(source, &backup)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+    let _ = prune_old_versioned_backups(source, MAX_RETAINED_SCHEMA_BACKUPS, Some(&backup));
+    Ok(backup)
+}
+
 impl BrowserConfig {
     /// Loads and validates a [`BrowserConfig`] from `path`, returning [`BrowserConfig::default`]
     /// if the file does not exist yet.
@@ -92,6 +205,8 @@ impl BrowserConfig {
     pub fn load_or_migrate_file(path: impl AsRef<Path>) -> Result<ConfigLoadReport, CoreError> {
         let path = path.as_ref();
         validate_config_file_path(path)?;
+        secure_fs::recover_prev_sibling_if_missing(path)
+            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
 
         let file = match File::open(path) {
             Ok(file) => file,
@@ -131,7 +246,7 @@ impl BrowserConfig {
 
         let (config, raw_version) = Self::parse_and_migrate_toml(&raw)?;
         if raw_version < CONFIG_SCHEMA_VERSION {
-            let backup = create_atomic_backup(path)?;
+            let backup = create_versioned_atomic_backup(path, raw_version)?;
             let upgraded_toml = config.to_toml()?;
             if let Err(err) = write_file_atomic(path, upgraded_toml.as_bytes()) {
                 return Err(CoreError::ConfigError(format!(
@@ -187,7 +302,7 @@ mod tests {
     #[test]
     fn legacy_unversioned_config_file_backs_up_and_upgrades_to_v1() {
         let path = temp_config_path("legacy-v0");
-        let backup = backup_path_for(&path);
+        let backup = versioned_backup_path_for(&path, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&backup);
 
@@ -382,9 +497,9 @@ adblock_enabled = true
         );
         let _ = fs::remove_file(&saved_path);
 
-        // Legacy v0 config starting at 0600 must keep 0600 after migration and produce 0600 .bak.
+        // Legacy v0 config starting at 0600 must keep 0600 after migration and produce 0600 .v0.bak.
         let legacy_path = temp_config_path("unix-perm-migrate");
-        let legacy_backup = backup_path_for(&legacy_path);
+        let legacy_backup = versioned_backup_path_for(&legacy_path, 0);
         let _ = fs::remove_file(&legacy_path);
         let _ = fs::remove_file(&legacy_backup);
 
@@ -420,5 +535,64 @@ adblock_enabled = true
 
         let _ = fs::remove_file(&legacy_path);
         let _ = fs::remove_file(&legacy_backup);
+    }
+
+    #[test]
+    fn chained_versioned_backups_preserve_distinct_files_and_enforce_bounded_retention() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-ver-bak-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        let cfg = root.join("config.toml");
+
+        for ver in 0..7u32 {
+            fs::write(&cfg, format!("schema_version = {ver}\n")).expect("write cfg");
+            let bak = create_versioned_atomic_backup(&cfg, ver).expect("create versioned bak");
+            assert_eq!(bak, versioned_backup_path_for(&cfg, ver));
+            assert!(is_valid_backup_path_for(&cfg, &bak));
+        }
+
+        // Only the 5 most recent backups (v2..=v6) should remain; v0 and v1 were pruned.
+        assert!(!versioned_backup_path_for(&cfg, 0).exists());
+        assert!(!versioned_backup_path_for(&cfg, 1).exists());
+        for ver in 2..7u32 {
+            let bak = versioned_backup_path_for(&cfg, ver);
+            assert!(bak.exists(), "expected v{ver} backup to be retained");
+            assert_eq!(
+                fs::read_to_string(&bak).expect("read bak"),
+                format!("schema_version = {ver}\n")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_or_migrate_file_recovers_missing_config_from_interrupted_prev_sibling() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-prev-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        let cfg = root.join("config.toml");
+        let prev = root.join(".config.toml.999.0.000000000000000a.prev");
+        fs::write(
+            &prev,
+            "schema_version = 1\ndefault_homepage = \"https://www.rust-lang.org\"\n",
+        )
+        .expect("write .prev");
+
+        let report = BrowserConfig::load_or_migrate_file(&cfg).expect("should recover from .prev");
+        assert!(!report.migrated);
+        assert_eq!(report.config.default_homepage, "https://www.rust-lang.org");
+        assert!(cfg.exists());
+        assert!(!prev.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

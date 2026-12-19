@@ -597,10 +597,10 @@ fn validate_migrated_backup_pair(record: &MigratedStateBackup) -> Result<(), Str
     )
     .map_err(|err| err.to_string())?;
 
-    let expected_backup = browser_core::backup_path_for(&record.target_path);
-    if record.backup_path != expected_backup {
+    if !browser_core::is_valid_backup_path_for(&record.target_path, &record.backup_path) {
+        let expected_backup = browser_core::backup_path_for(&record.target_path);
         return Err(format!(
-            "migrated profile backup '{}' does not match expected sibling backup path '{}'",
+            "migrated profile backup '{}' does not match expected sibling backup path '{}' or '<target>.v{{N}}.bak'",
             record.backup_path.display(),
             expected_backup.display()
         ));

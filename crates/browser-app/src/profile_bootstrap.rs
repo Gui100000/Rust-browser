@@ -4,9 +4,9 @@
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "persistence")]
+#[cfg(all(test, unix, feature = "persistence"))]
 use std::thread;
-#[cfg(feature = "persistence")]
+#[cfg(all(test, unix, feature = "persistence"))]
 use std::time::Duration;
 
 #[cfg(feature = "desktop-profiles")]
@@ -213,6 +213,19 @@ pub(crate) fn configure_http_fetcher(
     Ok(app)
 }
 
+pub(crate) fn attach_desktop_keyring(app: BrowserApp) -> Result<BrowserApp, String> {
+    #[cfg(feature = "desktop-keyring")]
+    {
+        app.with_default_os_keyring_vault()
+            .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))
+    }
+    #[cfg(not(feature = "desktop-keyring"))]
+    {
+        Ok(app)
+    }
+}
+
+#[cfg(all(test, unix, feature = "persistence"))]
 pub(crate) fn configure_desktop_subsystems(
     app: BrowserApp,
     config: &BrowserConfig,
@@ -222,10 +235,7 @@ pub(crate) fn configure_desktop_subsystems(
     #[cfg(not(feature = "persistence"))]
     let _ = config;
 
-    #[cfg(feature = "desktop-keyring")]
-    let app = app
-        .with_default_os_keyring_vault()
-        .map_err(|err| format!("failed to attach desktop OS keyring vault: {err}"))?;
+    let app = attach_desktop_keyring(app)?;
 
     #[cfg(feature = "persistence")]
     let app = if let Some(dir) = profile_dir {
@@ -234,9 +244,15 @@ pub(crate) fn configure_desktop_subsystems(
         ensure_profile_dir_private(dir)?;
         let audit_path = dir.join("audit.redb");
         let tabs_path = dir.join("tabs.redb");
+        let profile_path = dir.join("profile.redb");
 
-        let (mut wired_app, attached) =
-            attach_redb_stores_with_retry(app, &audit_path, &tabs_path, explicit_profile_dir)?;
+        let (mut wired_app, attached) = attach_redb_stores_with_retry(
+            app,
+            &audit_path,
+            &tabs_path,
+            &profile_path,
+            explicit_profile_dir,
+        )?;
         if attached && wired_app.tabs().list_tabs().is_empty() {
             let startup_url = config
                 .navigation
@@ -258,14 +274,14 @@ pub(crate) fn configure_desktop_subsystems(
     {
         if explicit_profile_dir {
             return Err(
-                "--profile-dir requires the `persistence` Cargo feature for durable tabs.redb and audit.redb storage; rebuild with `--features persistence` (or default features)"
+                "--profile-dir requires the `persistence` Cargo feature for durable tabs.redb, audit.redb, and profile.redb storage; rebuild with `--features persistence` (or default features)"
                     .to_owned(),
             );
         }
         if profile_dir.is_some() {
             eprintln!(
-                "Rust-browser warning: durable tab and audit persistence (tabs.redb, audit.redb) is disabled because this build was compiled without the `persistence` feature. \
-                 Rebuild with `--features persistence` (or default features) to persist tabs and audit logs."
+                "Rust-browser warning: durable profile persistence (tabs.redb, audit.redb, profile.redb) is disabled because this build was compiled without the `persistence` feature. \
+                 Rebuild with `--features persistence` (or default features) to persist tabs, audit logs, bookmarks, history, and downloads."
             );
         }
     }
@@ -273,13 +289,13 @@ pub(crate) fn configure_desktop_subsystems(
     Ok(app)
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(all(test, unix, feature = "persistence"))]
 fn ensure_profile_dir_private(dir: &Path) -> Result<(), String> {
     browser_core::secure_fs::ensure_private_dir(dir, "profile directory")
         .map_err(|err| err.to_string())
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(all(test, unix, feature = "persistence"))]
 fn is_redb_lock_contention(err: &browser_core::CoreError) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
     msg.contains("already open")
@@ -288,11 +304,12 @@ fn is_redb_lock_contention(err: &browser_core::CoreError) -> bool {
         || msg.contains("cannot access the file")
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(all(test, unix, feature = "persistence"))]
 fn attach_redb_stores_with_retry(
     mut app: BrowserApp,
     audit_path: &Path,
     tabs_path: &Path,
+    profile_path: &Path,
     explicit_profile_dir: bool,
 ) -> Result<(BrowserApp, bool), String> {
     if explicit_profile_dir {
@@ -311,6 +328,12 @@ fn attach_redb_stores_with_retry(
                     tabs_path.display()
                 )
             })?;
+        app = app.with_redb_profile_store(profile_path).map_err(|err| {
+            format!(
+                "failed to open profile browsing store '{}': {err}",
+                profile_path.display()
+            )
+        })?;
         return Ok((app, true));
     }
 
@@ -345,7 +368,7 @@ fn attach_redb_stores_with_retry(
         match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
             Ok(manager) => {
                 app = app.with_attached_redb_tab_manager(manager);
-                return Ok((app, true));
+                break;
             }
             Err(err) if is_redb_lock_contention(&err) => {
                 if attempt + 1 < MAX_ATTEMPTS {
@@ -362,6 +385,37 @@ fn attach_redb_stores_with_retry(
                 return Err(format!(
                     "failed to open profile tab store '{}': {err}",
                     tabs_path.display()
+                ));
+            }
+        }
+    }
+
+    for attempt in 0..MAX_ATTEMPTS {
+        match browser_core::RedbProfileStore::open(profile_path) {
+            Ok(store) => {
+                app = app.with_attached_redb_profile_store(store).map_err(|err| {
+                    format!(
+                        "failed to hydrate profile browsing store '{}': {err}",
+                        profile_path.display()
+                    )
+                })?;
+                return Ok((app, true));
+            }
+            Err(err) if is_redb_lock_contention(&err) => {
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                eprintln!(
+                    "Rust-browser notice: profile browsing store '{}' is locked by another instance; continuing with in-memory browsing stores",
+                    profile_path.display()
+                );
+                return Ok((app, false));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to open profile browsing store '{}': {err}",
+                    profile_path.display()
                 ));
             }
         }

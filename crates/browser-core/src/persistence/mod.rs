@@ -10,14 +10,22 @@ use std::path::{Path, PathBuf};
 
 use redb::{Database, WriteTransaction};
 
-use crate::config_store::backup_path_for;
+use crate::config_store::{
+    MAX_RETAINED_SCHEMA_BACKUPS, backup_path_for, prune_old_versioned_backups,
+    versioned_backup_path_for,
+};
 use crate::error::CoreError;
 use crate::secure_fs;
 
 mod audit_store;
+mod profile_store;
 mod tab_store;
 
 pub use self::audit_store::{AUDIT_STORE_SCHEMA_VERSION, RedbAuditSink};
+pub use self::profile_store::{
+    MAX_PERSISTED_BOOKMARK_ROWS, MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS,
+    PROFILE_STORE_SCHEMA_VERSION, ProfileSnapshot, RedbProfileStore,
+};
 pub use self::tab_store::{RedbTabManager, TAB_STORE_SCHEMA_VERSION};
 
 /// Pre-upgrade backup pair recorded when a `redb` store migrates its on-disk schema.
@@ -144,11 +152,14 @@ pub(crate) fn open_or_create_redb_database(
         .map_err(|err| CoreError::ConfigError(format!("failed to open {store_label}: {err}")))
 }
 
-/// Creates a verified atomic `.bak` snapshot of `path` before running an in-place schema upgrade.
-pub(crate) fn backup_store_file(path: &Path) -> Result<PathBuf, CoreError> {
-    let backup = backup_path_for(path);
+/// Creates a verified atomic `<path>.v{schema_version}.bak` snapshot of `path` before running
+/// an in-place schema upgrade and prunes older versioned backups beyond
+/// [`MAX_RETAINED_SCHEMA_BACKUPS`].
+pub(crate) fn backup_store_file(path: &Path, schema_version: u32) -> Result<PathBuf, CoreError> {
+    let backup = versioned_backup_path_for(path, schema_version);
     secure_fs::create_atomic_backup(path, &backup)
         .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+    let _ = prune_old_versioned_backups(path, MAX_RETAINED_SCHEMA_BACKUPS, Some(&backup));
     Ok(backup)
 }
 
@@ -196,7 +207,7 @@ where
 
     let backup = match pre_upgrade_backup {
         Some(existing) => existing,
-        None => backup_store_file(path)?,
+        None => backup_store_file(path, current_version)?,
     };
     let write_txn = db.begin_write().map_err(|err| {
         CoreError::ConfigError(format!(
@@ -241,6 +252,9 @@ where
 /// components, symbolic links, directories, and existing 0-byte empty/truncated files.
 pub(crate) fn validate_store_path(path: &Path) -> Result<(), CoreError> {
     crate::path_guard::validate_output_file_path(path, "persistence store")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+
+    secure_fs::recover_prev_sibling_if_missing(path)
         .map_err(|err| CoreError::ConfigError(err.to_string()))?;
 
     match std::fs::symlink_metadata(path) {
@@ -349,16 +363,16 @@ mod tests {
             vec![
                 StoreMigrationBackup {
                     target_path: audit_path.clone(),
-                    backup_path: backup_path_for(&audit_path),
+                    backup_path: versioned_backup_path_for(&audit_path, 0),
                 },
                 StoreMigrationBackup {
                     target_path: tabs_path.clone(),
-                    backup_path: backup_path_for(&tabs_path),
+                    backup_path: versioned_backup_path_for(&tabs_path, 0),
                 },
             ]
         );
-        assert!(backup_path_for(&audit_path).exists());
-        assert!(backup_path_for(&tabs_path).exists());
+        assert!(versioned_backup_path_for(&audit_path, 0).exists());
+        assert!(versioned_backup_path_for(&tabs_path, 0).exists());
 
         // Reopening already-migrated v1 stores produces no new migration backups.
         let (reopen_res, second_backups) =
@@ -383,12 +397,12 @@ mod tests {
 
         let (audit, audit_bak) = RedbAuditSink::open_with_migration_backup(&audit_path)
             .expect("open_with_migration_backup should migrate audit store");
-        assert_eq!(audit_bak, Some(backup_path_for(&audit_path)));
+        assert_eq!(audit_bak, Some(versioned_backup_path_for(&audit_path, 0)));
         drop(audit);
 
         let (tabs, tabs_bak) = RedbTabManager::open_with_migration_backup(&tabs_path, "sess")
             .expect("open_with_migration_backup should migrate tab store");
-        assert_eq!(tabs_bak, Some(backup_path_for(&tabs_path)));
+        assert_eq!(tabs_bak, Some(versioned_backup_path_for(&tabs_path, 0)));
         drop(tabs);
 
         let (_audit2, audit_bak2) = RedbAuditSink::open_with_migration_backup(&audit_path)

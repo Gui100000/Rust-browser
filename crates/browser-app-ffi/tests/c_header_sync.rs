@@ -29,19 +29,20 @@ use browser_app_ffi::{
     BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus,
     browser_app_accessibility_snapshot_json, browser_app_active_tab_context_mode,
     browser_app_active_tab_json, browser_app_bytes_free, browser_app_close_tab, browser_app_create,
-    browser_app_destroy, browser_app_dismiss_overlay, browser_app_dispatch_accessibility_action,
-    browser_app_dispatch_pointer_click, browser_app_dispatch_touch_swipe,
-    browser_app_dispatch_touch_tap, browser_app_edit_captured_media_json,
-    browser_app_emergency_stop, browser_app_get_agent_translation_override_json,
-    browser_app_go_back, browser_app_go_forward, browser_app_handle_viewport_resize,
-    browser_app_handoff_mode, browser_app_handoff_state_json, browser_app_hot_swap_mode,
-    browser_app_inspect_file_metadata_json, browser_app_navigate_tab, browser_app_open_tab,
-    browser_app_reload_active_tab, browser_app_render_viewport_rgba, browser_app_scroll_viewport,
-    browser_app_selective_copy_to_agent, browser_app_set_agent_translation_override,
-    browser_app_set_media_preferences, browser_app_set_tab_context_mode,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_omnibox_url,
-    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
-    browser_app_switch_tab, browser_app_tab_context_summary_json, browser_app_tab_count,
+    browser_app_create_with_profile, browser_app_destroy, browser_app_dismiss_overlay,
+    browser_app_dispatch_accessibility_action, browser_app_dispatch_pointer_click,
+    browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap,
+    browser_app_edit_captured_media_json, browser_app_emergency_stop,
+    browser_app_get_agent_translation_override_json, browser_app_go_back, browser_app_go_forward,
+    browser_app_handle_viewport_resize, browser_app_handoff_mode, browser_app_handoff_state_json,
+    browser_app_hot_swap_mode, browser_app_inspect_file_metadata_json, browser_app_navigate_tab,
+    browser_app_open_tab, browser_app_reload_active_tab, browser_app_render_viewport_rgba,
+    browser_app_scroll_viewport, browser_app_selective_copy_to_agent,
+    browser_app_set_agent_translation_override, browser_app_set_media_preferences,
+    browser_app_set_tab_context_mode, browser_app_status_summary_json, browser_app_string_free,
+    browser_app_submit_omnibox_url, browser_app_submit_preauth_decision,
+    browser_app_submit_preauth_decision_with_message, browser_app_switch_tab,
+    browser_app_tab_context_summary_json, browser_app_tab_count,
     browser_app_update_viewport_geometry_json,
 };
 
@@ -59,6 +60,15 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     // Compile-time function pointer type assertions verifying exact C-ABI signatures.
     let _create: unsafe extern "C" fn(u32, u32, u32, u32, f32, *mut *mut BrowserAppHandle) -> i32 =
         browser_app_create;
+    let _create_with_profile: unsafe extern "C" fn(
+        u32,
+        u32,
+        u32,
+        u32,
+        f32,
+        *const c_char,
+        *mut *mut BrowserAppHandle,
+    ) -> i32 = browser_app_create_with_profile;
     let _destroy: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 = browser_app_destroy;
     let _hot_swap: unsafe extern "C" fn(*mut BrowserAppHandle, u32) -> i32 =
         browser_app_hot_swap_mode;
@@ -230,6 +240,7 @@ fn c_header_declares_all_exported_symbols_and_constants() {
 
     for expected_decl in [
         "int32_t browser_app_create(",
+        "int32_t browser_app_create_with_profile(",
         "int32_t browser_app_destroy(BrowserAppHandle *handle);",
         "int32_t browser_app_hot_swap_mode(",
         "int32_t browser_app_handle_viewport_resize(",

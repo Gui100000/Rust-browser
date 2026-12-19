@@ -41,16 +41,19 @@ use std::sync::Arc;
 
 use agent_mcp::JsonRpcFraming;
 use browser_app::{
-    AppHostTarget, BrowserApp, LaunchSecretSource, RuntimeLaunchSecretFile, TlsProviderProfile,
-    default_cdp_server_config_with_secret, default_mcp_http_config_with_secret,
-    default_mcp_stdio_config, format_loopback_auth_stderr_notice, parse_loopback_socket_addr,
-    parse_mcp_framing, parse_remote_debugging_port, parse_transport_trust_ceiling,
-    resolve_launch_secret, runtime_auth_file_path, write_runtime_launch_secret_file,
+    AppHostTarget, BrowserApp, LaunchSecretSource, ProfileBootstrapOptions,
+    RuntimeLaunchSecretFile, TlsProviderProfile, default_cdp_server_config_with_secret,
+    default_mcp_http_config_with_secret, default_mcp_stdio_config,
+    format_loopback_auth_stderr_notice, parse_loopback_socket_addr, parse_mcp_framing,
+    parse_remote_debugging_port, parse_transport_trust_ceiling, resolve_launch_secret,
+    runtime_auth_file_path, write_runtime_launch_secret_file,
 };
 use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
 use browser_ui::LayoutMode;
+#[cfg(all(test, unix, feature = "persistence"))]
+use profile_bootstrap::configure_desktop_subsystems;
 use profile_bootstrap::{
-    apply_cli_terminal_workdir, configure_desktop_subsystems, configure_http_fetcher,
+    apply_cli_terminal_workdir, attach_desktop_keyring, configure_http_fetcher,
     resolve_desktop_startup_homepage, resolve_profile_dir, sanitize_cli_diagnostic_token,
     validate_profile_dir_arg, validate_profile_dir_path, validate_terminal_workdir_arg,
 };
@@ -65,7 +68,7 @@ Options:
   --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
   --experimental-pure-rust-tls       Opt into experimental Pure-Rust TLS (rustls-rustcrypto) on non-production builds (requires net)
   --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
-  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb (requires persistence)
+  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, audit.redb, and profile.redb (requires persistence)
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (combinable with --gui, --mcp-http, and --remote-debugging-port)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
   --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787; bearer auth via RUST_BROWSER_LAUNCH_SECRET or auto-generated token file)
@@ -494,97 +497,115 @@ fn run_with_options(
         }
     };
 
-    let config_path = profile_dir.as_ref().map(|dir| dir.join("config.toml"));
-    let config_file_existed = config_path.as_ref().is_some_and(|path| path.exists());
-    let mut config = if let Some(ref config_path) = config_path {
-        match BrowserConfig::load_or_migrate_file(config_path) {
-            Ok(report) => {
-                if report.migrated
-                    && let Some(ref backup) = report.backup_path
-                {
-                    eprintln!(
-                        "Rust-browser migrated '{}' to schema_version {} (backup saved at '{}')",
-                        config_path.display(),
-                        report.config.schema_version,
-                        backup.display()
-                    );
-                    #[cfg(feature = "updater")]
-                    if let Some(ref exe_path) = pending_upgrade_exe {
-                        let record = updater::MigratedStateBackup {
-                            target_path: config_path.clone(),
-                            backup_path: backup.clone(),
-                        };
-                        if let Err(err) =
-                            updater::record_migrated_state_backups(exe_path, &[record])
-                        {
-                            eprintln!(
-                                "Rust-browser warning: failed to record migrated config backup in pending-upgrade marker: {err}"
-                            );
-                        }
-                    }
-                }
-                report.config
-            }
+    let initial_viewport = ViewportSize::new(1440, 900, 1.0);
+    let (app, config) = if let Some(ref dir) = profile_dir {
+        let bootstrap_opts = ProfileBootstrapOptions {
+            strict_lock: explicit_profile,
+            require_persistence: explicit_profile,
+            execution_mode_override: options.mode_explicit.then_some(options.mode),
+            offline: options.offline,
+            session_id: "desktop-profile".to_owned(),
+            ensure_initial_tab: true,
+            apply_desktop_homepage_default: true,
+            js_worker_executable: current_exe.clone(),
+        };
+        let (app, report) = match BrowserApp::open_with_profile(
+            AppHostTarget::Desktop,
+            dir,
+            initial_viewport,
+            &bootstrap_opts,
+        ) {
+            Ok(opened) => opened,
             Err(err) => {
-                eprintln!(
-                    "Rust-browser config error for '{}': {err}",
-                    config_path.display()
-                );
+                let err_text = err.to_string();
+                if err_text.contains("failed to open profile")
+                    || err_text.contains("profile directory")
+                    || err_text.contains("durable profile persistence")
+                {
+                    eprintln!("Rust-browser profile error: {err}");
+                } else {
+                    eprintln!(
+                        "Rust-browser config error for '{}': {err}",
+                        dir.join("config.toml").display()
+                    );
+                }
                 return ExitCode::FAILURE;
             }
-        }
-    } else {
-        BrowserConfig::default()
-    };
+        };
 
-    if options.mode_explicit {
-        config.execution_mode = options.mode;
-    }
-    resolve_desktop_startup_homepage(&mut config, config_file_existed, options.offline);
-
-    let initial_viewport = ViewportSize::new(1440, 900, 1.0);
-    let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
-    if let Some(ref exe_path) = current_exe {
-        app = app.with_js_worker_executable(exe_path.clone());
-    }
-    if let Some(path) = config_path {
-        app = app.with_config_path(path);
-    }
-    #[cfg(feature = "persistence")]
-    let (configured_subsystems, migrated_store_backups) =
-        browser_core::persistence::capture_migration_backups(|| {
-            configure_desktop_subsystems(app, &config, profile_dir.as_deref(), explicit_profile)
-        });
-    #[cfg(not(feature = "persistence"))]
-    let configured_subsystems =
-        configure_desktop_subsystems(app, &config, profile_dir.as_deref(), explicit_profile);
-
-    #[cfg(all(feature = "updater", feature = "persistence"))]
-    if let Some(ref exe_path) = pending_upgrade_exe
-        && !migrated_store_backups.is_empty()
-    {
-        let records: Vec<updater::MigratedStateBackup> = migrated_store_backups
-            .into_iter()
-            .map(|item| updater::MigratedStateBackup {
-                target_path: item.target_path,
-                backup_path: item.backup_path,
-            })
-            .collect();
-        if let Err(err) = updater::record_migrated_state_backups(exe_path, &records) {
+        if report.config_migrated
+            && let Some(ref backup) = report.config_backup_path
+        {
             eprintln!(
-                "Rust-browser warning: failed to record migrated profile store backups in pending-upgrade marker: {err}"
+                "Rust-browser migrated '{}' to schema_version {} (backup saved at '{}')",
+                report.config_path.display(),
+                report.config_schema_version,
+                backup.display()
             );
+            #[cfg(feature = "updater")]
+            if let Some(ref exe_path) = pending_upgrade_exe {
+                let record = updater::MigratedStateBackup {
+                    target_path: report.config_path.clone(),
+                    backup_path: backup.clone(),
+                };
+                if let Err(err) = updater::record_migrated_state_backups(exe_path, &[record]) {
+                    eprintln!(
+                        "Rust-browser warning: failed to record migrated config backup in pending-upgrade marker: {err}"
+                    );
+                }
+            }
         }
-    }
-    #[cfg(all(not(feature = "updater"), feature = "persistence"))]
-    let _ = migrated_store_backups;
 
-    let app = match configured_subsystems {
-        Ok(configured) => configured,
-        Err(err) => {
-            eprintln!("Rust-browser profile error: {err}");
-            return ExitCode::FAILURE;
+        #[cfg(feature = "updater")]
+        if let Some(ref exe_path) = pending_upgrade_exe
+            && !report.store_backups.is_empty()
+        {
+            let records: Vec<updater::MigratedStateBackup> = report
+                .store_backups
+                .iter()
+                .map(|(target_path, backup_path)| updater::MigratedStateBackup {
+                    target_path: target_path.clone(),
+                    backup_path: backup_path.clone(),
+                })
+                .collect();
+            if let Err(err) = updater::record_migrated_state_backups(exe_path, &records) {
+                eprintln!(
+                    "Rust-browser warning: failed to record migrated profile store backups in pending-upgrade marker: {err}"
+                );
+            }
         }
+
+        for warning in &report.warnings {
+            eprintln!("Rust-browser notice: {warning}");
+        }
+
+        let app = match attach_desktop_keyring(app) {
+            Ok(wired) => wired,
+            Err(err) => {
+                eprintln!("Rust-browser profile error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let resolved_config = app.config().clone();
+        (app, resolved_config)
+    } else {
+        let mut config = BrowserConfig::default();
+        if options.mode_explicit {
+            config.execution_mode = options.mode;
+        }
+        resolve_desktop_startup_homepage(&mut config, false, options.offline);
+        let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), initial_viewport);
+        if let Some(ref exe_path) = current_exe {
+            app = app.with_js_worker_executable(exe_path.clone());
+        }
+        let app = match attach_desktop_keyring(app) {
+            Ok(wired) => wired,
+            Err(err) => {
+                eprintln!("Rust-browser profile error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        (app, config)
     };
     let app = match configure_http_fetcher(app, options.offline, options.experimental_pure_rust_tls)
     {

@@ -50,6 +50,10 @@ impl BrowserApp {
 
         let history_entries_cleared = if scope.history {
             let removed = self.browsing_history.clear();
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.clear_history();
+            }
             self.sync_history_drawer();
             removed
         } else {

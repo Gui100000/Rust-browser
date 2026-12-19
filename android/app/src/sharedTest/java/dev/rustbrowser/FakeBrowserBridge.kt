@@ -60,7 +60,13 @@ internal class FakeBrowserBridge : BrowserBridge {
     val webpageLinks = CopyOnWriteArrayList<WebpageLinkRegion>()
 
     /** Recorded telemetry for E2E assertions. */
+    val createdProfileDirs = CopyOnWriteArrayList<String?>()
     val submittedOmniboxInputs = CopyOnWriteArrayList<String>()
+    private val preseededRestoredTabs = CopyOnWriteArrayList<String>()
+
+    fun seedRestoredTab(url: String) {
+        preseededRestoredTabs.add(url)
+    }
     val recordedTaps = CopyOnWriteArrayList<TapEvent>()
     val recordedZoomRequests = CopyOnWriteArrayList<Float>()
     val reloadedTabIds = CopyOnWriteArrayList<Long>()
@@ -82,6 +88,32 @@ internal class FakeBrowserBridge : BrowserBridge {
         executionMode: Int
     ): Boolean = synchronized(lock) {
         initialized = true
+        true
+    }
+
+    override fun createWithProfile(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        scaleFactor: Float,
+        profileDirPath: String?,
+        executionMode: Int
+    ): Boolean = synchronized(lock) {
+        createdProfileDirs.add(profileDirPath)
+        initialized = true
+        if (tabs.isEmpty() && preseededRestoredTabs.isNotEmpty()) {
+            for (url in preseededRestoredTabs) {
+                val id = nextTabId++
+                tabs.add(
+                    TabRecord(
+                        id = id,
+                        history = mutableListOf(url),
+                        historyIndex = 0,
+                        title = titleForUrl(url)
+                    )
+                )
+                activeTabId = id
+            }
+        }
         true
     }
 

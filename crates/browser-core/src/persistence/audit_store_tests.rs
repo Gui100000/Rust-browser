@@ -86,7 +86,7 @@ fn redb_audit_sink_persists_over_1024_records_and_monotonic_sequence_across_reop
 #[test]
 fn legacy_unversioned_audit_store_backs_up_migrates_and_preserves_sequence() {
     let path = temp_audit_path("legacy-v0");
-    let backup = crate::config_store::backup_path_for(&path);
+    let backup = crate::config_store::versioned_backup_path_for(&path, 0);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&backup);
 
@@ -431,7 +431,7 @@ fn audit_store_enforces_max_persisted_audit_rows_on_snapshot_and_v0_migration() 
 
     // Verify v0 migration also fails closed above MAX_PERSISTED_AUDIT_ROWS.
     let v0_path = temp_audit_path("row-cap-v0");
-    let v0_backup = crate::config_store::backup_path_for(&v0_path);
+    let v0_backup = crate::config_store::versioned_backup_path_for(&v0_path, 0);
     let _ = std::fs::remove_file(&v0_path);
     let _ = std::fs::remove_file(&v0_backup);
     {

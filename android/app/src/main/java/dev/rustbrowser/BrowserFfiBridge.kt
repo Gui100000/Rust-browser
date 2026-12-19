@@ -40,6 +40,32 @@ class BrowserFfiBridge : BrowserBridge {
         nativeHandle != 0L
     }
 
+    override fun createWithProfile(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        scaleFactor: Float,
+        profileDirPath: String?,
+        executionMode: Int
+    ): Boolean = synchronized(ffiLock) {
+        NativeLibraries.ensureLoaded()
+        if (nativeHandle != 0L) {
+            return true
+        }
+        val safeW = viewportWidth.coerceAtLeast(1)
+        val safeH = viewportHeight.coerceAtLeast(1)
+        val safeScale = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1.0f
+        val profileBytes = profileDirPath?.toByteArray(Charsets.UTF_8)
+        nativeHandle = nativeCreateWithProfile(
+            HOST_ANDROID,
+            executionMode,
+            safeW,
+            safeH,
+            safeScale,
+            profileBytes
+        )
+        nativeHandle != 0L
+    }
+
     override fun destroy(): Int = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) {
@@ -279,6 +305,15 @@ class BrowserFfiBridge : BrowserBridge {
         viewportWidth: Int,
         viewportHeight: Int,
         scaleFactor: Float
+    ): Long
+
+    private external fun nativeCreateWithProfile(
+        hostTarget: Int,
+        executionMode: Int,
+        viewportWidth: Int,
+        viewportHeight: Int,
+        scaleFactor: Float,
+        profileDirUtf8: ByteArray?
     ): Long
 
     private external fun nativeDestroy(handle: Long): Int

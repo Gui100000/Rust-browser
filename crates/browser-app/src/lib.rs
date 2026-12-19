@@ -81,6 +81,7 @@ mod metadata_inspector;
 mod navigation;
 mod pre_auth;
 mod privacy_migration;
+mod profile_init;
 mod sandbox_terminal;
 mod subsystems;
 mod tab_context;
@@ -151,6 +152,7 @@ pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
 pub use metadata_inspector::{MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome};
 pub use navigation::build_navigation_error_html;
 pub use pre_auth::{PreAuthRequest, PreAuthResolutionOutcome, PreAuthWithMessageResolutionOutcome};
+pub use profile_init::{ProfileBootstrapOptions, ProfileBootstrapReport, validate_profile_dir};
 pub use subsystems::{map_form_factor_to_capture_profile, map_ui_orientation_to_capture};
 pub use tab_manager::BrowserTabManager;
 #[cfg(feature = "desktop-profiles")]
@@ -214,6 +216,8 @@ pub struct BrowserApp {
     bookmarks: BookmarkStore,
     browsing_history: BrowsingHistoryStore,
     downloads: DownloadRegistry,
+    #[cfg(feature = "persistence")]
+    profile_store: Option<browser_core::RedbProfileStore>,
     orchestrator: SharedStateOrchestrator<PureRustWebEngine>,
     ui: HeadlessUiShell,
     host_bridge: HostBridgeState,

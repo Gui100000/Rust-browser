@@ -128,6 +128,32 @@ int32_t browser_app_create(
 );
 
 /**
+ * Creates a new BrowserAppHandle backed by a persistent profile directory
+ * (config.toml, tabs.redb, audit.redb, profile.redb), or an in-memory instance
+ * when profile_dir_utf8 is NULL.
+ *
+ * Fail-closed status codes:
+ * - BROWSER_APP_FFI_ERR_NULL_POINTER if out_handle is NULL.
+ * - BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if host_target/execution_mode is
+ *   invalid or profile_dir_utf8 is empty, whitespace-only, contains control or
+ *   bidi characters or ".." traversal, or points to a symlink/non-directory.
+ * - BROWSER_APP_FFI_ERR_INVALID_UTF8 if profile_dir_utf8 is not valid UTF-8.
+ * - BROWSER_APP_FFI_ERR_FEATURE_DISABLED if a non-null valid profile_dir_utf8
+ *   is passed in a build compiled without the `persistence` Cargo feature.
+ * - BROWSER_APP_FFI_OK on success; caller must release *out_handle with
+ *   browser_app_destroy().
+ */
+int32_t browser_app_create_with_profile(
+    uint32_t host_target,
+    uint32_t execution_mode,
+    uint32_t viewport_width,
+    uint32_t viewport_height,
+    float scale_factor,
+    const char *profile_dir_utf8,
+    BrowserAppHandle **out_handle
+);
+
+/**
  * Destroys a BrowserAppHandle allocated by browser_app_create().
  */
 int32_t browser_app_destroy(BrowserAppHandle *handle);

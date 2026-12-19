@@ -18,6 +18,14 @@ internal interface BrowserBridge : Closeable {
         executionMode: Int = BrowserFfiBridge.MODE_GUI
     ): Boolean
 
+    fun createWithProfile(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        scaleFactor: Float,
+        profileDirPath: String?,
+        executionMode: Int = BrowserFfiBridge.MODE_GUI
+    ): Boolean
+
     fun destroy(): Int
 
     fun enableExperimentalTls(explicitNonProductionOptIn: Boolean = true): Int

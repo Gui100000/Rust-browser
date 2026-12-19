@@ -1,10 +1,15 @@
 //! Lifecycle, execution-mode hot-swap, and status summary C-ABI entrypoints.
 
 use std::collections::BTreeMap;
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
+use std::path::Path;
 use std::ptr;
 
-use browser_app::{BrowserApp, ExperimentalTlsOptIn, TlsGuardError, TlsProviderProfile};
+#[cfg(feature = "persistence")]
+use browser_app::ProfileBootstrapOptions;
+use browser_app::{
+    BrowserApp, ExperimentalTlsOptIn, TlsGuardError, TlsProviderProfile, validate_profile_dir,
+};
 use browser_core::{BrowserConfig, TabManager, ViewportSize};
 use browser_ui::UiShell;
 use serde_json::{Map, Value, json};
@@ -64,6 +69,119 @@ pub unsafe extern "C" fn browser_app_create(
             BROWSER_APP_ORIENTATION_PORTRAIT
         };
         let mut app = BrowserApp::new(target, config, viewport);
+        app.sync_viewport_accessibility();
+        let boxed = Box::new(BrowserAppHandle {
+            app,
+            tab_translation_overrides: BTreeMap::new(),
+            orientation,
+            accessibility_snapshot_revision: 0,
+        });
+
+        // SAFETY: `out_handle` is non-null and writable per the safety contract.
+        unsafe {
+            *out_handle = Box::into_raw(boxed);
+        }
+        FfiStatus::Ok
+    })
+}
+
+/// Creates a new [`BrowserAppHandle`] backed by a persistent profile directory
+/// (`config.toml`, `tabs.redb`, `audit.redb`, and `profile.redb`), or an in-memory instance when
+/// `profile_dir_utf8` is `NULL`.
+///
+/// Fail-closed status codes:
+/// - [`FfiStatus::NullPointer`] if `out_handle` is null.
+/// - [`FfiStatus::InvalidArgument`] if `host_target` or `execution_mode` is invalid, or if a
+///   non-null `profile_dir_utf8` is empty, whitespace-only, contains control/bidirectional
+///   characters or `..` traversal, or points to a symlink or non-directory.
+/// - [`FfiStatus::InvalidUtf8`] if a non-null `profile_dir_utf8` is not valid UTF-8.
+/// - [`FfiStatus::FeatureDisabled`] if a non-null valid `profile_dir_utf8` is provided in a build
+///   compiled without `feature = "persistence"`.
+/// - [`FfiStatus::InternalError`] if opening or migrating the profile store fails unexpectedly.
+/// - [`FfiStatus::Ok`] on success, writing a non-null handle into `*out_handle` that the caller
+///   must release with [`browser_app_destroy`].
+///
+/// # Safety
+///
+/// - `out_handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+///   properly aligned writable pointer to a `*mut BrowserAppHandle`.
+/// - `profile_dir_utf8` must be either null (in-memory mode) or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_create_with_profile(
+    host_target: u32,
+    execution_mode: u32,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale_factor: f32,
+    profile_dir_utf8: *const c_char,
+    out_handle: *mut *mut BrowserAppHandle,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_handle` was verified non-null and the caller guarantees it is writable.
+        unsafe {
+            *out_handle = ptr::null_mut();
+        }
+
+        let target = match decode_host_target(host_target) {
+            Ok(target) => target,
+            Err(status) => return status,
+        };
+        let mode = match decode_execution_mode(execution_mode) {
+            Ok(mode) => mode,
+            Err(status) => return status,
+        };
+
+        let viewport = ViewportSize::new(viewport_width, viewport_height, scale_factor);
+        let orientation = if viewport.width >= viewport.height {
+            BROWSER_APP_ORIENTATION_LANDSCAPE
+        } else {
+            BROWSER_APP_ORIENTATION_PORTRAIT
+        };
+
+        let mut app = if profile_dir_utf8.is_null() {
+            let config = BrowserConfig {
+                execution_mode: mode,
+                ..BrowserConfig::default()
+            };
+            BrowserApp::new(target, config, viewport)
+        } else {
+            // SAFETY: `profile_dir_utf8` was verified non-null and NUL-terminated per contract.
+            let Ok(raw_dir) = (unsafe { CStr::from_ptr(profile_dir_utf8) }).to_str() else {
+                return FfiStatus::InvalidUtf8;
+            };
+            let profile_path = Path::new(raw_dir);
+            if validate_profile_dir(profile_path).is_err() {
+                return FfiStatus::InvalidArgument;
+            }
+
+            #[cfg(not(feature = "persistence"))]
+            {
+                let _ = (target, mode, viewport, orientation);
+                return FfiStatus::FeatureDisabled;
+            }
+
+            #[cfg(feature = "persistence")]
+            {
+                let opts = ProfileBootstrapOptions {
+                    strict_lock: false,
+                    require_persistence: true,
+                    execution_mode_override: Some(mode),
+                    offline: false,
+                    session_id: "ffi-profile".to_owned(),
+                    ensure_initial_tab: false,
+                    apply_desktop_homepage_default: false,
+                    js_worker_executable: None,
+                };
+                match BrowserApp::open_with_profile(target, profile_path, viewport, &opts) {
+                    Ok((opened_app, _report)) => opened_app,
+                    Err(_) => return FfiStatus::InternalError,
+                }
+            }
+        };
+
         app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,

@@ -20,7 +20,7 @@ Rust-browser is a strict 9-crate Directed Acyclic Graph (DAG) workspace targetin
 - [Cross-Device Strategy](./docs/cross-device.md): Desktop/Tablet/Phone breakpoints, embeddable `BrowserApp` / C-ABI FFI boundary, Android APK shell, and `--no-default-features` portability.
 - [GitHub Automation](./docs/github-automation.md): CI/CD workflows, release targets/SBOMs, and repository governance:
   - Core CI & Security: `ci.yml`, `docs.yml`, `codeql.yml`, `security-watch.yml`, `devcontainer-ci.yml`, `alignment-audit.yml`, `build-artifacts.yml`, `prerelease-cleanup-renumber.yml`, `prerelease-windows-android.yml`, `release.yml`.
-  - PR, Repo & Community Automation: `pr-automation.yml`, `pr-recovery.yml`, `cancel-closed-pr-runs.yml`, `post-merge-orchestrator.yml`, `branch-cleanup.yml`, `issue-triage.yml`, `labels-and-milestones.yml`, `repo-metadata-sync.yml`, `wiki-sync.yml`.
+  - PR, Repo & Community Automation: `pr-automation.yml`, `pr-recovery.yml`, `pr-check-control.yml`, `cancel-closed-pr-runs.yml`, `post-merge-orchestrator.yml`, `branch-cleanup.yml`, `issue-triage.yml`, `labels-and-milestones.yml`, `repo-metadata-sync.yml`, `wiki-sync.yml`.
 - [DevContainer Configuration](./.devcontainer/devcontainer.json): Reproducible Pure-Rust GitHub Codespaces and DevContainer setup with pinned `1.100.1` toolchain, `rust-src`, `cargo-deny`, `cargo-audit`, and forwarded MCP/CDP ports.
 - [Contributing](./CONTRIBUTING.md): Rust toolchain setup, `deny.toml` Pure-Rust/license rules, local verification commands, and PR expectations.
 - [Changelog](./CHANGELOG.md): Keep a Changelog history of merged milestones on `main`.

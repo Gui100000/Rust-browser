@@ -222,10 +222,19 @@ class MainActivity : Activity() {
         syncSystemMediaPreferences()
         reportViewportGeometry()
         val explicitStartupUrl = resolveExplicitStartupUrl()
+        val initialTabCount = bridge.tabCount()
+        val restoredActiveUrl = if (initialTabCount > 0L) activeTabUrlFromBridge() else null
+        val isSingleDefaultBlankTab = initialTabCount == 1L &&
+            (restoredActiveUrl == null || restoredActiveUrl.equals("about:blank", ignoreCase = true))
+
         if (explicitStartupUrl != null) {
             loadInitialStartupTab(explicitStartupUrl)
-        } else if (bridge.tabCount() > 0L) {
-            scheduleViewportRefresh(eventMessage = null, showBanner = false)
+        } else if (initialTabCount > 0L && !isSingleDefaultBlankTab) {
+            if (isLiveTlsActive) {
+                performReloadActiveTab()
+            } else {
+                scheduleViewportRefresh(eventMessage = null, showBanner = false)
+            }
         } else {
             loadInitialStartupTab(DEFAULT_HOME_URL)
         }
@@ -1038,6 +1047,18 @@ class MainActivity : Activity() {
             return intentData
         }
         return null
+    }
+
+    private fun activeTabUrlFromBridge(): String? {
+        val raw = bridge.activeTabJson()?.trim()
+        if (raw.isNullOrEmpty()) {
+            return null
+        }
+        return try {
+            JSONObject(raw).optString("url", "").trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun loadInitialStartupTab(url: String) {
@@ -2169,7 +2190,7 @@ class MainActivity : Activity() {
     private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).roundToInt()
 
     companion object {
-        private const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL
+        internal const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL
         internal const val EXTRA_STARTUP_URL = "dev.rustbrowser.EXTRA_STARTUP_URL"
         internal const val LEGAL_DOCUMENT_SCROLL_TAG = "legal_document_scroll"
         internal const val LEGAL_DOCUMENT_BODY_TAG = "legal_document_body"

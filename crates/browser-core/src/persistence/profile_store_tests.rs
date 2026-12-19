@@ -148,3 +148,94 @@ fn profile_store_migrates_legacy_v0_with_versioned_backup_and_rejects_future_sch
     let _ = fs::remove_dir_all(path.parent().expect("parent"));
     let _ = fs::remove_dir_all(future_path.parent().expect("parent"));
 }
+
+#[test]
+fn profile_store_concurrent_mutations_prevent_lost_updates_and_duplicate_bookmarks() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const THREADS: usize = 6;
+    const OPS_PER_THREAD: usize = 8;
+
+    let path = temp_profile_path("concurrent");
+    let store = Arc::new(RedbProfileStore::open(&path).expect("open concurrent profile.redb"));
+    let barrier = Arc::new(Barrier::new(THREADS));
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for tid in 0..THREADS {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for op in 0..OPS_PER_THREAD {
+                // Concurrent upserts of the same URL must deduplicate into one bookmark row.
+                let shared = store
+                    .upsert_bookmark(
+                        "https://www.rust-lang.org/shared",
+                        format!("Shared {tid}-{op}"),
+                        "Shared",
+                    )
+                    .expect("shared upsert_bookmark");
+                assert_eq!(shared.url, "https://www.rust-lang.org/shared");
+
+                // Concurrent unique bookmarks, history visits, and downloads must never lose updates.
+                store
+                    .upsert_bookmark(
+                        format!("https://example.org/bm/{tid}/{op}"),
+                        format!("Bookmark {tid}-{op}"),
+                        "Unique",
+                    )
+                    .expect("unique upsert_bookmark");
+                store
+                    .record_history_visit(
+                        format!("https://example.org/history/{tid}/{op}"),
+                        format!("Visit {tid}-{op}"),
+                        Some(TabId((tid + 1) as u64)),
+                    )
+                    .expect("record_history_visit");
+                store
+                    .register_download(
+                        format!("https://example.org/dl/{tid}/{op}.bin"),
+                        format!("file-{tid}-{op}.bin"),
+                        Some("application/octet-stream".to_owned()),
+                    )
+                    .expect("register_download");
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread should not panic");
+    }
+
+    let snap = store.load_snapshot().expect("load concurrent snapshot");
+    let expected_unique = THREADS * OPS_PER_THREAD;
+
+    let shared_count = snap
+        .bookmarks
+        .iter()
+        .filter(|b| b.url == "https://www.rust-lang.org/shared")
+        .count();
+    assert_eq!(
+        shared_count, 1,
+        "concurrent upserts of the same URL must produce exactly one bookmark"
+    );
+    assert_eq!(snap.bookmarks.len(), expected_unique + 1);
+    let bookmark_ids: BTreeSet<u64> = snap.bookmarks.iter().map(|b| b.id.0).collect();
+    assert_eq!(bookmark_ids.len(), expected_unique + 1);
+    assert_eq!(snap.next_bookmark_id, (expected_unique + 2) as u64);
+
+    assert_eq!(snap.history.len(), expected_unique);
+    let history_ids: BTreeSet<u64> = snap.history.iter().map(|h| h.id.0).collect();
+    assert_eq!(history_ids.len(), expected_unique);
+    assert_eq!(snap.next_history_id, (expected_unique + 1) as u64);
+
+    assert_eq!(snap.downloads.len(), expected_unique);
+    let download_ids: BTreeSet<u64> = snap.downloads.iter().map(|d| d.id.0).collect();
+    assert_eq!(download_ids.len(), expected_unique);
+    assert_eq!(snap.next_download_id, (expected_unique + 1) as u64);
+
+    drop(store);
+    let _ = fs::remove_dir_all(path.parent().expect("parent"));
+}

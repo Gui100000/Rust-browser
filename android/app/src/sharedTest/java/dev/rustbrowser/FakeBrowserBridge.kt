@@ -50,6 +50,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     var emergencyStopTriggered: Boolean = false
     var statusBadge: String = ""
     var enableExperimentalTlsResult: Int = BrowserFfiBridge.FFI_OK
+    var createWithProfileResult: Boolean = true
     var liveTlsActive: Boolean = false
     var tlsProviderProfile: String = "PureRustOfflineDefault"
     var tlsBuildChannel: String = "non_production"
@@ -88,6 +89,18 @@ internal class FakeBrowserBridge : BrowserBridge {
         executionMode: Int
     ): Boolean = synchronized(lock) {
         initialized = true
+        if (tabs.isEmpty()) {
+            val id = nextTabId++
+            tabs.add(
+                TabRecord(
+                    id = id,
+                    history = mutableListOf("about:blank"),
+                    historyIndex = 0,
+                    title = "about:blank"
+                )
+            )
+            activeTabId = id
+        }
         true
     }
 
@@ -99,6 +112,9 @@ internal class FakeBrowserBridge : BrowserBridge {
         executionMode: Int
     ): Boolean = synchronized(lock) {
         createdProfileDirs.add(profileDirPath)
+        if (!createWithProfileResult) {
+            return false
+        }
         initialized = true
         if (tabs.isEmpty() && preseededRestoredTabs.isNotEmpty()) {
             for (url in preseededRestoredTabs) {

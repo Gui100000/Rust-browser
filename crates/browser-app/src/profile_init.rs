@@ -75,6 +75,40 @@ pub struct ProfileBootstrapReport {
     pub warnings: Vec<String>,
 }
 
+/// Error returned by [`BrowserApp::open_with_profile`] when profile bootstrap fails.
+///
+/// Carries any pre-upgrade `(target_path, backup_path)` snapshots created before the failure
+/// occurred (for example, `config.toml.v0.bak` or `audit.redb.v0.bak` when a later store fails
+/// to open or migrate) so desktop upgrade recovery can roll back partial migrations.
+#[derive(Debug)]
+pub struct ProfileBootstrapError {
+    /// Underlying failure encountered while validating, migrating, or opening profile state.
+    pub error: CoreError,
+    /// Pre-upgrade `(target_path, backup_path)` pairs created prior to the failure.
+    pub migrated_backups: Vec<(PathBuf, PathBuf)>,
+}
+
+impl std::fmt::Display for ProfileBootstrapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for ProfileBootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<CoreError> for ProfileBootstrapError {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            migrated_backups: Vec::new(),
+        }
+    }
+}
+
 const fn is_bidi_or_control_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
@@ -151,7 +185,7 @@ pub(crate) fn open_with_profile(
     profile_dir: &Path,
     viewport: ViewportSize,
     options: &ProfileBootstrapOptions,
-) -> Result<(BrowserApp, ProfileBootstrapReport), CoreError> {
+) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
     validate_profile_dir(profile_dir)?;
 
     #[cfg(not(feature = "persistence"))]
@@ -159,7 +193,8 @@ pub(crate) fn open_with_profile(
         return Err(CoreError::ConfigError(
             "durable profile persistence (tabs.redb, audit.redb, profile.redb) requires the `persistence` Cargo feature"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
 
     browser_core::secure_fs::ensure_private_dir(profile_dir, "profile directory")
@@ -190,6 +225,13 @@ pub(crate) fn open_with_profile(
 
     #[cfg(feature = "persistence")]
     let (store_backups, persistence_attached) = {
+        let mut earlier_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if cfg_report.migrated
+            && let Some(ref backup) = cfg_report.backup_path
+        {
+            earlier_backups.push((config_path.clone(), backup.clone()));
+        }
+
         let audit_path = profile_dir.join("audit.redb");
         let tabs_path = profile_dir.join("tabs.redb");
         let profile_path = profile_dir.join("profile.redb");
@@ -206,11 +248,20 @@ pub(crate) fn open_with_profile(
                     &mut warnings,
                 )
             });
-        let backups = captured_backups
+        let backups: Vec<(PathBuf, PathBuf)> = captured_backups
             .into_iter()
             .map(|b| (b.target_path, b.backup_path))
             .collect();
-        let (wired_app, attached) = attach_res?;
+        let (wired_app, attached) = match attach_res {
+            Ok(wired) => wired,
+            Err(error) => {
+                earlier_backups.extend(backups);
+                return Err(ProfileBootstrapError {
+                    error,
+                    migrated_backups: earlier_backups,
+                });
+            }
+        };
         app = wired_app;
         (backups, attached)
     };
@@ -335,8 +386,6 @@ fn attach_all_redb_stores(
     // lock contention never leaves a split-brain disk/RAM persistence state.
     app = app.with_audit_sink(Box::new(audit_sink));
     app = app.with_attached_redb_tab_manager(tab_manager);
-    app = app.with_attached_redb_profile_store(profile_store)?;
-
     if options.ensure_initial_tab && app.tabs().list_tabs().is_empty() {
         let startup_url = config
             .navigation
@@ -346,6 +395,7 @@ fn attach_all_redb_stores(
             let _ = app.open_tab_without_engine_sync("about:blank");
         }
     }
+    app = app.with_attached_redb_profile_store(profile_store)?;
 
     Ok((app, true))
 }

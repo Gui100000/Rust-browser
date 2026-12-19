@@ -63,9 +63,10 @@ class AndroidProfilePersistenceTest {
     }
 
     @Test
-    fun restoredTabsFromProfileSkipDefaultHomepageAndPreserveRestoredUrl() {
+    fun restoredTabsFromProfileSkipDefaultHomepageAndReloadOverLiveTls() {
         val fakeBridge = FakeBrowserBridge().apply {
             seedRestoredTab("https://www.rust-lang.org/")
+            enableExperimentalTlsResult = BrowserFfiBridge.FFI_OK
         }
         MainActivity.testBridgeFactory = { fakeBridge }
         MainActivity.testExecutorFactory = { DirectExecutorService() }
@@ -78,9 +79,64 @@ class AndroidProfilePersistenceTest {
             "Restored profile tabs must not be overwritten with DEFAULT_HOME_URL",
             fakeBridge.submittedOmniboxInputs.isEmpty()
         )
+        assertEquals(
+            "Restored non-blank tab should reload over live TLS when isLiveTlsActive is true",
+            listOf(1L),
+            fakeBridge.reloadedTabIds.toList()
+        )
         assertEquals("https://www.rust-lang.org/", activity.activeTabUrlForTesting)
         assertEquals("https://www.rust-lang.org/", activity.urlInput.text.toString())
         assertEquals("Tabs (1)", activity.tabSwitcherButton.text.toString())
+
+        controller.destroy()
+    }
+
+    @Test
+    fun restoredTabsFromProfileUseViewportRefreshWithoutReloadWhenOffline() {
+        val fakeBridge = FakeBrowserBridge().apply {
+            seedRestoredTab("https://www.rust-lang.org/")
+            enableExperimentalTlsResult = BrowserFfiBridge.FFI_ERR_POLICY_DENIED
+        }
+        MainActivity.testBridgeFactory = { fakeBridge }
+        MainActivity.testExecutorFactory = { DirectExecutorService() }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        assertEquals(1L, fakeBridge.tabCount())
+        assertTrue(
+            "Restored profile tabs must not be overwritten with DEFAULT_HOME_URL",
+            fakeBridge.submittedOmniboxInputs.isEmpty()
+        )
+        assertTrue(
+            "Offline startup should use scheduleViewportRefresh without triggering live reload",
+            fakeBridge.reloadedTabIds.isEmpty()
+        )
+        assertEquals("https://www.rust-lang.org/", activity.activeTabUrlForTesting)
+        assertEquals("https://www.rust-lang.org/", activity.urlInput.text.toString())
+        assertEquals("Tabs (1)", activity.tabSwitcherButton.text.toString())
+
+        controller.destroy()
+    }
+
+    @Test
+    fun singleDefaultAboutBlankTabFallsBackToDefaultHomeUrl() {
+        val fakeBridge = FakeBrowserBridge().apply {
+            createWithProfileResult = false
+        }
+        MainActivity.testBridgeFactory = { fakeBridge }
+        MainActivity.testExecutorFactory = { DirectExecutorService() }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        assertEquals(1L, fakeBridge.tabCount())
+        assertEquals(
+            listOf(MainActivity.DEFAULT_HOME_URL),
+            fakeBridge.submittedOmniboxInputs.toList()
+        )
+        assertEquals(MainActivity.DEFAULT_HOME_URL, activity.activeTabUrlForTesting)
+        assertEquals(MainActivity.DEFAULT_HOME_URL, activity.urlInput.text.toString())
 
         controller.destroy()
     }

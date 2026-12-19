@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::boa_worker::{BoaContextEngine, BoaJsRuntime};
 use super::protocol::{
-    MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame, write_frame,
+    BatchScriptOutcome, MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
 use crate::backend::{DomMutation, EngineError, MutationJournal};
@@ -125,6 +125,71 @@ pub fn run_js_worker_loop<R: Read, W: Write>(reader: R, writer: W) -> io::Result
                     Err(err) => WorkerResponse::Error {
                         message: err.to_string(),
                     },
+                };
+                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
+            }
+            WorkerRequest::EvalBatchWithJournal { scripts, page } => {
+                let eng = match engine.as_mut() {
+                    Some(existing) => existing,
+                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
+                        Ok(fresh) => engine.insert(fresh),
+                        Err(err) => {
+                            write_frame(
+                                &mut writer,
+                                &WorkerResponse::Error {
+                                    message: err.to_string(),
+                                },
+                                MAX_IPC_FRAME_BYTES,
+                            )?;
+                            continue;
+                        }
+                    },
+                };
+                let limits = eng.limits();
+                let mut results = Vec::with_capacity(scripts.len());
+                let mut all_mutations: Vec<DomMutation> = Vec::new();
+                let mut total_mutation_bytes = 0usize;
+
+                for script in &scripts {
+                    match eng.eval_with_mutations(script, &page) {
+                        Ok((output, script_mutations)) => {
+                            let script_bytes = script_mutations.iter().fold(0usize, |acc, m| {
+                                acc.saturating_add(mutation_payload_bytes(m))
+                            });
+                            let next_count =
+                                all_mutations.len().saturating_add(script_mutations.len());
+                            let next_bytes = total_mutation_bytes.saturating_add(script_bytes);
+                            if next_count > limits.max_pending_mutations {
+                                results.push(BatchScriptOutcome::Err {
+                                    message: format!(
+                                        "pending DOM mutation count exceeds limit of {}",
+                                        limits.max_pending_mutations
+                                    ),
+                                });
+                            } else if next_bytes > limits.max_pending_mutation_bytes {
+                                results.push(BatchScriptOutcome::Err {
+                                    message: format!(
+                                        "pending DOM mutation byte budget exceeds limit of {} bytes",
+                                        limits.max_pending_mutation_bytes
+                                    ),
+                                });
+                            } else {
+                                total_mutation_bytes = next_bytes;
+                                all_mutations.extend(script_mutations);
+                                results.push(BatchScriptOutcome::Ok { output });
+                            }
+                        }
+                        Err(err) => {
+                            results.push(BatchScriptOutcome::Err {
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }
+
+                let response = WorkerResponse::EvalBatchWithJournalResult {
+                    results,
+                    mutations: all_mutations,
                 };
                 write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
             }
@@ -550,6 +615,14 @@ impl SubprocessJsRuntime {
     }
 
     fn send_request(&self, request: &WorkerRequest) -> Result<WorkerResponse, EngineError> {
+        self.send_request_with_timeout(request, self.config.limits.execution_timeout_ms)
+    }
+
+    fn send_request_with_timeout(
+        &self,
+        request: &WorkerRequest,
+        timeout_ms: u64,
+    ) -> Result<WorkerResponse, EngineError> {
         let mut guard = self.worker.lock().map_err(|_| {
             EngineError::ScriptError("JavaScript subprocess worker mutex poisoned".to_owned())
         })?;
@@ -564,8 +637,7 @@ impl SubprocessJsRuntime {
             ));
         };
 
-        let result =
-            self.exchange_on_worker(active, request, self.config.limits.execution_timeout_ms);
+        let result = self.exchange_on_worker(active, request, timeout_ms);
         if result.is_err()
             && let Some(dead) = guard.take()
         {
@@ -648,6 +720,124 @@ impl JsRuntime for SubprocessJsRuntime {
                 ))
             }
         }
+    }
+
+    fn eval_batch_with_journal(
+        &mut self,
+        scripts: &[&str],
+        page: &JsPageContext,
+        journal: &mut dyn MutationJournal,
+    ) -> Vec<Result<String, EngineError>> {
+        if scripts.is_empty() {
+            return Vec::new();
+        }
+
+        let mut outcomes: Vec<Option<Result<String, EngineError>>> = vec![None; scripts.len()];
+        let mut valid_indices = Vec::with_capacity(scripts.len());
+        let mut valid_scripts = Vec::with_capacity(scripts.len());
+
+        for (idx, &script) in scripts.iter().enumerate() {
+            match validate_script(script, self.config.limits) {
+                Ok(()) => {
+                    valid_indices.push(idx);
+                    valid_scripts.push(script.to_owned());
+                }
+                Err(err) => {
+                    outcomes[idx] = Some(Err(err));
+                }
+            }
+        }
+
+        if !valid_scripts.is_empty() {
+            let batch_timeout_ms = self
+                .config
+                .limits
+                .execution_timeout_ms
+                .saturating_mul(valid_scripts.len() as u64)
+                .min(JsExecutionLimits::MAX_EXECUTION_TIMEOUT_MS);
+
+            let response = self.send_request_with_timeout(
+                &WorkerRequest::EvalBatchWithJournal {
+                    scripts: valid_scripts,
+                    page: page.clone(),
+                },
+                batch_timeout_ms,
+            );
+
+            match response {
+                Ok(WorkerResponse::EvalBatchWithJournalResult { results, mutations }) => {
+                    if results.len() != valid_indices.len() {
+                        self.terminate_active_worker();
+                        let err = EngineError::ScriptError(format!(
+                            "JavaScript worker returned {} batch results for {} scripts",
+                            results.len(),
+                            valid_indices.len()
+                        ));
+                        for idx in valid_indices {
+                            outcomes[idx] = Some(Err(err.clone()));
+                        }
+                    } else if let Err(err) = validate_eval_mutations(&mutations, self.config.limits)
+                        .and_then(|()| {
+                            for outcome in &results {
+                                if let BatchScriptOutcome::Ok { output } = outcome {
+                                    validate_eval_output(output, self.config.limits)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                    {
+                        self.terminate_active_worker();
+                        for idx in valid_indices {
+                            outcomes[idx] = Some(Err(err.clone()));
+                        }
+                    } else {
+                        for mutation in mutations {
+                            journal.record(mutation);
+                        }
+                        for (idx, outcome) in valid_indices.into_iter().zip(results) {
+                            outcomes[idx] = Some(match outcome {
+                                BatchScriptOutcome::Ok { output } => Ok(output),
+                                BatchScriptOutcome::Err { message } => {
+                                    Err(EngineError::ScriptError(message))
+                                }
+                            });
+                        }
+                    }
+                }
+                Ok(WorkerResponse::Error { message }) => {
+                    let err = EngineError::ScriptError(message);
+                    for idx in valid_indices {
+                        outcomes[idx] = Some(Err(err.clone()));
+                    }
+                }
+                Ok(_) => {
+                    self.terminate_active_worker();
+                    let err = EngineError::ScriptError(
+                        "JavaScript worker returned unexpected response for EvalBatchWithJournal"
+                            .to_owned(),
+                    );
+                    for idx in valid_indices {
+                        outcomes[idx] = Some(Err(err.clone()));
+                    }
+                }
+                Err(err) => {
+                    for idx in valid_indices {
+                        outcomes[idx] = Some(Err(err.clone()));
+                    }
+                }
+            }
+        }
+
+        outcomes
+            .into_iter()
+            .map(|entry| {
+                entry.unwrap_or_else(|| {
+                    Err(EngineError::ScriptError(
+                        "missing JavaScript batch evaluation outcome".to_owned(),
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn reset(&mut self) {

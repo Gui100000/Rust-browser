@@ -55,12 +55,12 @@ pub struct PureRustWebEngine {
     pub(super) viewport_zoom: f32,
     pub(super) scroll_x: f32,
     pub(super) scroll_y: f32,
-    media_query_context: MediaQueryContext,
+    pub(super) media_query_context: MediaQueryContext,
     pub(super) dom: DomDocument,
     pub(super) dom_revision: u64,
     pub(super) graph: SemanticGraph,
     last_snapshot: Option<SemanticGraph>,
-    node_id_registry: NodeIdRegistry,
+    pub(super) node_id_registry: NodeIdRegistry,
     pub(super) mutation_journal: InMemoryMutationJournal,
     pub(super) diagnostics: Vec<CompatibilityDiagnostic>,
     pub(super) js_runtime: Box<dyn JsRuntime>,
@@ -582,69 +582,6 @@ impl PureRustWebEngine {
         self.load_html_with_subresources(url, html, FetchedSubresourceBundle::default());
     }
 
-    pub(super) fn load_html_with_subresources(
-        &mut self,
-        url: &str,
-        html: &str,
-        subresources: FetchedSubresourceBundle,
-    ) {
-        let same_url = self.url == url;
-        self.url = url.to_owned();
-        let mut dom = DomDocument::parse_html_with_media(html, &self.media_query_context);
-
-        if !subresources.stylesheets.is_empty() {
-            let external_css: BTreeMap<DomNodeId, String> = subresources
-                .stylesheets
-                .iter()
-                .map(|(&node_id, (_, css))| (node_id, css.clone()))
-                .collect();
-            dom.apply_fetched_stylesheets(&external_css);
-            dom.compute_styles_with_media(&self.media_query_context);
-        }
-
-        for (&node_id, asset) in &subresources.images {
-            if let Some(dims) = asset.intrinsic_dimensions {
-                dom.image_intrinsic_sizes.insert(node_id, dims);
-            }
-        }
-
-        let mut diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
-        for (_, js) in subresources.scripts.values() {
-            for diag in CompatibilityAnalyzer::analyze_script(js) {
-                push_diagnostic_dedup(&mut diagnostics, diag);
-            }
-        }
-        for diag in subresources.diagnostics {
-            push_diagnostic_dedup(&mut diagnostics, diag);
-        }
-
-        let bounds = compute_layout_with_scale(&dom, self.viewport_metrics());
-        let (mut extracted, dom_map) =
-            extract_semantic_graph_with_dom_map_unhashed(url, &dom, &bounds);
-        let graph = if same_url {
-            self.node_id_registry.clear_dom_bindings();
-            self.node_id_registry
-                .reconcile_graph_with_dom_map_owned(extracted, &dom_map)
-        } else {
-            extracted.rebuild_hash_cache();
-            self.node_id_registry = NodeIdRegistry::from_graph_with_dom_map(&extracted, &dom_map);
-            extracted
-        };
-
-        self.dom = dom;
-        self.dom_revision = self.dom_revision.wrapping_add(1);
-        self.graph = graph;
-        self.fetched_images = subresources.images;
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
-        self.viewport_zoom = 1.0;
-        let _ = self.mutation_journal.drain();
-        self.js_runtime.reset();
-        self.diagnostics = diagnostics;
-
-        self.execute_document_scripts_best_effort(&subresources.scripts);
-    }
-
     /// Executes inline `<script>` blocks from the currently loaded document in best-effort,
     /// non-fatal mode: any runtime or syntax errors (such as missing modern browser globals on
     /// complex sites like YouTube or Google) are captured as structured
@@ -661,16 +598,17 @@ impl PureRustWebEngine {
             url: self.url.clone(),
             title: self.graph.title.clone(),
         };
+        let script_refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+        let results =
+            self.js_runtime
+                .eval_batch_with_journal(&script_refs, &ctx, &mut self.mutation_journal);
         let mut recorded = Vec::new();
-        for (idx, script) in scripts.iter().enumerate() {
-            if let Err(err) =
-                self.js_runtime
-                    .eval_with_journal(script, &ctx, &mut self.mutation_journal)
-            {
+        for (idx, res) in results.into_iter().enumerate() {
+            if let Err(err) = res {
                 let diag = CompatibilityDiagnostic {
                     category: crate::diagnostics::WebFeatureCategory::LegacyWebApi,
                     severity: CompatibilitySeverity::Warning,
-                    feature: format!("inline-script[{}]", idx),
+                    feature: format!("inline-script[{idx}]"),
                     message: format!(
                         "Non-fatal inline script error ignored during page load: {err}"
                     ),

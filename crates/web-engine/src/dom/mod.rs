@@ -42,7 +42,9 @@ use self::css::{
 };
 use self::media::truncate_utf8;
 use self::parser::ArenaTreeSink;
-use self::resources::{collect_document_resources, merge_fetched_stylesheets};
+use self::resources::{
+    collect_document_resources, merge_fetched_stylesheets, merge_fetched_stylesheets_by,
+};
 use self::style::InheritedStyle;
 
 /// Index into [`DomDocument::nodes`].
@@ -176,15 +178,23 @@ impl DomDocument {
         Self::parse_html_with_media(html, &MediaQueryContext::default())
     }
 
-    /// Parses an HTML document string using `html5ever` and computes CSS styles with `@media`
-    /// rules evaluated against `media`.
+    /// Parses an HTML document string using `html5ever` and collects inline styles, scripts,
+    /// and [`DocumentResources`] without running the CSS computed-style cascade.
     #[must_use]
-    pub fn parse_html_with_media(html: &str, media: &MediaQueryContext) -> Self {
+    pub fn parse_html_uncomputed(html: &str) -> Self {
         let sink = ArenaTreeSink::new();
         let mut doc = parse_document(sink, Default::default())
             .from_utf8()
             .one(html.as_bytes());
         doc.collect_styles_and_scripts();
+        doc
+    }
+
+    /// Parses an HTML document string using `html5ever` and computes CSS styles with `@media`
+    /// rules evaluated against `media`.
+    #[must_use]
+    pub fn parse_html_with_media(html: &str, media: &MediaQueryContext) -> Self {
+        let mut doc = Self::parse_html_uncomputed(html);
         doc.compute_styles_with_media(media);
         doc
     }
@@ -193,12 +203,7 @@ impl DomDocument {
     /// (external stylesheets, scripts, and images) without running the CSS cascade.
     #[must_use]
     pub fn discover_resources(html: &str) -> DocumentResources {
-        let sink = ArenaTreeSink::new();
-        let mut doc = parse_document(sink, Default::default())
-            .from_utf8()
-            .one(html.as_bytes());
-        doc.collect_styles_and_scripts();
-        doc.resources
+        Self::parse_html_uncomputed(html).resources
     }
 
     /// Rebuilds [`Self::stylesheets`] in exact document order by interleaving inline `<style>`
@@ -208,6 +213,20 @@ impl DomDocument {
             return;
         }
         self.stylesheets = merge_fetched_stylesheets(&self.resources, external_css);
+    }
+
+    /// Rebuilds [`Self::stylesheets`] in exact document order directly from fetched
+    /// `(final_url, css)` pairs without cloning into an intermediate `BTreeMap`.
+    pub(crate) fn apply_fetched_stylesheets_from_pairs(
+        &mut self,
+        external_css: &BTreeMap<DomNodeId, (String, String)>,
+    ) {
+        if external_css.is_empty() {
+            return;
+        }
+        self.stylesheets = merge_fetched_stylesheets_by(&self.resources, |node_id| {
+            external_css.get(&node_id).map(|(_, css)| css.as_str())
+        });
     }
 
     /// Returns a node by ID.

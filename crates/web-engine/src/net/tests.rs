@@ -2197,6 +2197,83 @@ fn cancellable_stream_write_all_and_read_exact_abort_immediately_on_cancel() {
 }
 
 #[test]
+fn fetch_cancellation_tracks_and_shuts_down_multiple_concurrent_sockets() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use super::FetchCancellation;
+    use super::client::CancellableTcpStream;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+                let _ = accepted_tx.send(());
+            }
+        }
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let cancellation = FetchCancellation::new();
+    let mut tokens = Vec::new();
+    let mut workers = Vec::new();
+
+    for _ in 0..4 {
+        let client = TcpStream::connect(addr).expect("connect to loopback listener");
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server should accept connection");
+        let token = cancellation
+            .register_stream(&client)
+            .expect("stream registration must return monotonic token");
+        tokens.push(token);
+
+        let cancel_clone = cancellation.clone();
+        workers.push(thread::spawn(move || {
+            let mut wrapped = CancellableTcpStream::new(
+                client,
+                Some(&cancel_clone),
+                Duration::from_secs(15),
+                Duration::from_secs(5),
+            );
+            let mut buf = [0u8; 64];
+            wrapped.read(&mut buf)
+        }));
+    }
+
+    // Tokens must be strictly increasing.
+    assert!(tokens.windows(2).all(|w| w[0] < w[1]));
+
+    thread::sleep(Duration::from_millis(20));
+    let cancel_started = Instant::now();
+    cancellation.cancel();
+
+    for handle in workers {
+        let err = handle
+            .join()
+            .expect("worker thread should not panic")
+            .expect_err("cancelled socket read must return error");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+    }
+
+    let elapsed = cancel_started.elapsed();
+    let _ = release_tx.send(());
+    let _ = server.join();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "cancelling 4 registered sockets must unblock all workers immediately, took {elapsed:?}"
+    );
+}
+
+#[test]
 fn fetch_cancellation_unblocks_stalled_body_read_under_200ms() {
     use std::sync::mpsc;
     use std::time::Instant;

@@ -515,14 +515,12 @@ impl BrowserApp {
         &mut self,
         tab_id: TabId,
         requested_url: &str,
-        html: &str,
-        page_metadata: web_engine::FetchedPageMetadata,
-        subresources: web_engine::FetchedSubresourceBundle,
+        prepared: web_engine::PreparedDocument,
     ) -> Result<String, CoreError> {
         match self
             .orchestrator
             .engine_mut()
-            .commit_fetched_page_with_subresources(requested_url, html, page_metadata, subresources)
+            .commit_prepared_document(requested_url, prepared)
         {
             Ok(_) => {
                 let final_url = self.orchestrator.engine().current_url().to_owned();

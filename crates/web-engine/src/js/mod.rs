@@ -219,6 +219,21 @@ pub trait JsRuntime: Send + Sync {
         self.eval(script, page)
     }
 
+    /// Evaluates multiple JavaScript snippets in document order, recording any host-bound DOM
+    /// mutations into `journal` and returning per-script results so non-fatal errors in one
+    /// script remain isolated from subsequent scripts.
+    fn eval_batch_with_journal(
+        &mut self,
+        scripts: &[&str],
+        page: &JsPageContext,
+        journal: &mut dyn MutationJournal,
+    ) -> Vec<Result<String, EngineError>> {
+        scripts
+            .iter()
+            .map(|script| self.eval_with_journal(script, page, journal))
+            .collect()
+    }
+
     /// Resets the JavaScript execution realm to a clean state (e.g. on page navigation).
     fn reset(&mut self) {}
 }

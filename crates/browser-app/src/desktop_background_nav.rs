@@ -10,8 +10,8 @@ use browser_core::{CoreError, ExecutionMode, TabId, TabManager, TabState, redact
 use browser_ui::{BrowserControlCommand, HeadlessUiShell, WgpuHostProxy};
 use web_engine::net::FetchCancellation;
 use web_engine::{
-    ContentBlocker, EngineError, EngineNavigationPolicy, FetchedPageMetadata,
-    FetchedSubresourceBundle, HttpFetcher, PureRustWebEngine, SubresourceBudget,
+    ContentBlocker, EngineError, EngineNavigationPolicy, HttpFetcher, PreparedDocument,
+    PureRustWebEngine, SubresourceBudget,
 };
 
 use crate::BrowserApp;
@@ -56,14 +56,8 @@ struct BackgroundFetchRequest {
     wakeup_proxy: Option<WgpuHostProxy>,
 }
 
-struct CompletedBackgroundFetch {
-    html: String,
-    metadata: FetchedPageMetadata,
-    subresources: FetchedSubresourceBundle,
-}
-
 enum BackgroundFetchOutcome {
-    Completed(Box<CompletedBackgroundFetch>),
+    Completed(Box<PreparedDocument>),
     Cancelled,
     Failed(EngineError),
 }
@@ -91,7 +85,7 @@ fn execute_background_fetch(
     let outcome = if req.cancellation.is_cancelled() {
         BackgroundFetchOutcome::Cancelled
     } else {
-        match PureRustWebEngine::fetch_remote_document_with_subresources_cancellable(
+        match PureRustWebEngine::fetch_prepared_document_cancellable(
             req.fetcher.as_ref(),
             &req.navigation_policy,
             req.content_blocker.as_deref(),
@@ -99,12 +93,8 @@ fn execute_background_fetch(
             &req.cancellation,
             req.subresource_budget,
         ) {
-            Ok((html, metadata, subresources)) if !req.cancellation.is_cancelled() => {
-                BackgroundFetchOutcome::Completed(Box::new(CompletedBackgroundFetch {
-                    html,
-                    metadata,
-                    subresources,
-                }))
+            Ok(prepared) if !req.cancellation.is_cancelled() => {
+                BackgroundFetchOutcome::Completed(Box::new(prepared))
             }
             Ok(_) => BackgroundFetchOutcome::Cancelled,
             Err(_) if req.cancellation.is_cancelled() => BackgroundFetchOutcome::Cancelled,
@@ -466,18 +456,11 @@ impl BackgroundNavigationCoordinator {
                         &core_err,
                     ));
                 }
-                BackgroundFetchOutcome::Completed(completed) => {
-                    let CompletedBackgroundFetch {
-                        html,
-                        metadata,
-                        subresources,
-                    } = *completed;
+                BackgroundFetchOutcome::Completed(prepared) => {
                     match app.commit_background_page(
                         result.tab_id,
                         &result.requested_url,
-                        &html,
-                        metadata,
-                        subresources,
+                        *prepared,
                     ) {
                         Ok(final_url) => {
                             let finish_res = match result.kind {

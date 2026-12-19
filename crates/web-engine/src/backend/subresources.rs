@@ -5,19 +5,24 @@
 //! [`EngineNavigationPolicy`] (SSRF/private-network/HTTPS-downgrade protection),
 //! [`ContentBlocker`], cooperative [`FetchCancellation`], and strict count/byte budgets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::adblock::ContentBlocker;
 use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
-use crate::dom::{DomDocument, DomNodeId, ScriptResource, StylesheetResource};
-use crate::js::JsPageContext;
+use crate::dom::{DocumentResources, DomNodeId, ScriptResource, StylesheetResource};
 use crate::net::{
-    FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetcher, ParsedHttpUrl,
+    FetchCancellation, HttpFetchError, HttpFetcher, HttpResponse, ParsedHttpUrl,
     redact_url_for_error,
 };
 
 use super::policy::ValidatedTarget;
-use super::{EngineError, EngineNavigationPolicy, PureRustWebEngine, push_diagnostic_dedup};
+use super::{EngineError, EngineNavigationPolicy, push_diagnostic_dedup};
+
+/// Maximum number of concurrent subresource fetch worker threads per navigation (`4`),
+/// matching [`crate::net::pool::DEFAULT_MAX_IDLE_PER_KEY`].
+pub(crate) const MAX_CONCURRENT_SUBRESOURCE_WORKERS: usize = 4;
 
 /// Default maximum number of external subresources fetched per navigation (`32`).
 pub const DEFAULT_MAX_SUBRESOURCES: usize = 32;
@@ -75,7 +80,7 @@ impl Default for SubresourceBudget {
 /// Fetched image payload attached to a specific `<img>` [`DomNodeId`] in the committed document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedImageAsset {
-    /// Arena node ID of the `<img>` element in [`DomDocument`].
+    /// Arena node ID of the `<img>` element in [`crate::dom::DomDocument`].
     pub node_id: DomNodeId,
     /// Post-redirect validated canonical URL of the image.
     pub url: String,
@@ -204,6 +209,26 @@ struct PendingSubresource {
     raw_url: String,
 }
 
+struct UniqueSubresourceTask {
+    kind: SubresourceKind,
+    validated_url: String,
+    node_ids: Vec<DomNodeId>,
+}
+
+enum FetchedTaskOutcome {
+    NotFetched,
+    Cancelled,
+    TransportOrStatusError,
+    RedirectRejected(String),
+    ItemOversized {
+        post_redirect_url: String,
+    },
+    Ready {
+        post_redirect_url: String,
+        response: Box<HttpResponse>,
+    },
+}
+
 fn validate_subresource_url(
     policy: &EngineNavigationPolicy,
     content_blocker: Option<&dyn ContentBlocker>,
@@ -233,17 +258,83 @@ fn validate_subresource_url(
     Ok(validated)
 }
 
-/// Fetches bounded external stylesheets, scripts, and images discovered in `html` against
-/// `document_final_url` off the main thread.
-///
-/// Validates every initial and post-redirect URL against `navigation_policy` and optional
-/// `content_blocker`, respects cooperative `cancellation`, and enforces `budget` caps.
-pub(super) fn fetch_subresources_cancellable(
+fn fetch_single_subresource_task(
     fetcher: &dyn HttpFetcher,
     navigation_policy: &EngineNavigationPolicy,
     content_blocker: Option<&dyn ContentBlocker>,
     document_final_url: &str,
-    html: &str,
+    task: &UniqueSubresourceTask,
+    cancellation: &FetchCancellation,
+    budget: SubresourceBudget,
+) -> FetchedTaskOutcome {
+    if cancellation.is_cancelled() {
+        return FetchedTaskOutcome::Cancelled;
+    }
+
+    let response = match fetcher.get_cancellable(&task.validated_url, cancellation) {
+        Ok(resp) => resp,
+        Err(HttpFetchError::Cancelled { .. }) => return FetchedTaskOutcome::Cancelled,
+        Err(_) => {
+            if cancellation.is_cancelled() {
+                return FetchedTaskOutcome::Cancelled;
+            }
+            return FetchedTaskOutcome::TransportOrStatusError;
+        }
+    };
+    if cancellation.is_cancelled() {
+        return FetchedTaskOutcome::Cancelled;
+    }
+
+    // Validate post-redirect final URL against navigation policy, HTTPS downgrade, and adblock.
+    let post_redirect_url = match validate_post_redirect_target(
+        navigation_policy,
+        &task.validated_url,
+        &response.metadata.final_url,
+    )
+    .and_then(|final_u| {
+        validate_subresource_url(
+            navigation_policy,
+            content_blocker,
+            document_final_url,
+            &final_u,
+            task.kind,
+        )
+        .map_err(|reason| EngineError::NavigationFailed {
+            url: redact_url_for_error(&final_u),
+            reason,
+        })
+    }) {
+        Ok(url) => url,
+        Err(err) => return FetchedTaskOutcome::RedirectRejected(err.to_string()),
+    };
+
+    if !(200..300).contains(&response.metadata.status_code) {
+        return FetchedTaskOutcome::TransportOrStatusError;
+    }
+
+    if response.body.len() > budget.max_resource_bytes {
+        return FetchedTaskOutcome::ItemOversized { post_redirect_url };
+    }
+
+    FetchedTaskOutcome::Ready {
+        post_redirect_url,
+        response: Box::new(response),
+    }
+}
+
+/// Fetches bounded external stylesheets, scripts, and images from an already-parsed
+/// [`DocumentResources`] manifest against `document_final_url` off the main thread.
+///
+/// Deduplicates subresources by `(SubresourceKind, canonical_resolved_url)`, fetches unique
+/// validated assets concurrently with a bounded 4-worker `std::thread::scope` pool, and enforces
+/// `max_subresources`, `max_resource_bytes`, and `max_total_bytes` deterministically in original
+/// document priority order (stylesheets, then scripts, then images).
+pub(super) fn fetch_subresources_for_resources_cancellable(
+    fetcher: &dyn HttpFetcher,
+    navigation_policy: &EngineNavigationPolicy,
+    content_blocker: Option<&dyn ContentBlocker>,
+    document_final_url: &str,
+    resources: &DocumentResources,
     cancellation: &FetchCancellation,
     budget: SubresourceBudget,
 ) -> Result<FetchedSubresourceBundle, EngineError> {
@@ -253,7 +344,6 @@ pub(super) fn fetch_subresources_cancellable(
         return Ok(bundle);
     }
 
-    let resources = DomDocument::discover_resources(html);
     if !resources.has_external_subresources() {
         return Ok(bundle);
     }
@@ -265,47 +355,40 @@ pub(super) fn fetch_subresources_cancellable(
     // Queue external stylesheets first, then external scripts, then images, preserving document
     // order within each category.
     let mut pending = Vec::new();
-    for sheet in resources.stylesheets {
+    for sheet in &resources.stylesheets {
         if let StylesheetResource::External { node_id, href, .. } = sheet {
             pending.push(PendingSubresource {
                 kind: SubresourceKind::Stylesheet,
-                node_id,
-                raw_url: href,
+                node_id: *node_id,
+                raw_url: href.clone(),
             });
         }
     }
-    for script in resources.scripts {
+    for script in &resources.scripts {
         if let ScriptResource::External { node_id, src } = script {
             pending.push(PendingSubresource {
                 kind: SubresourceKind::Script,
-                node_id,
-                raw_url: src,
+                node_id: *node_id,
+                raw_url: src.clone(),
             });
         }
     }
-    for img in resources.images {
+    for img in &resources.images {
         pending.push(PendingSubresource {
             kind: SubresourceKind::Image,
             node_id: img.node_id,
-            raw_url: img.src,
+            raw_url: img.src.clone(),
         });
     }
+
+    // Validate and deduplicate pending subresources by `(SubresourceKind, canonical_resolved_url)`
+    // before dispatching network requests so repeated URLs consume one fetch and one budget slot.
+    let mut unique_tasks: Vec<UniqueSubresourceTask> = Vec::new();
+    let mut dedup_index: HashMap<(SubresourceKind, String), usize> = HashMap::new();
 
     for item in pending {
         if cancellation.is_cancelled() {
             return Err(cancelled_navigation_error(document_final_url));
-        }
-        if bundle.fetched_count >= budget.max_subresources {
-            bundle.skipped_count = bundle.skipped_count.saturating_add(1);
-            record_subresource_diagnostic(
-                &mut bundle.diagnostics,
-                "subresource-budget-count",
-                format!(
-                    "Subresource count budget ({}) reached; remaining external assets skipped.",
-                    budget.max_subresources
-                ),
-            );
-            continue;
         }
 
         let trimmed = item.raw_url.trim();
@@ -321,6 +404,11 @@ pub(super) fn fetch_subresources_cancellable(
                 continue;
             }
         };
+
+        if let Some(&existing_idx) = dedup_index.get(&(item.kind, resolved.clone())) {
+            unique_tasks[existing_idx].node_ids.push(item.node_id);
+            continue;
+        }
 
         let validated_url = match validate_subresource_url(
             navigation_policy,
@@ -344,116 +432,217 @@ pub(super) fn fetch_subresources_cancellable(
             }
         };
 
-        let response = match fetcher.get_cancellable(&validated_url, cancellation) {
-            Ok(resp) => resp,
-            Err(HttpFetchError::Cancelled { .. }) => {
-                return Err(cancelled_navigation_error(document_final_url));
-            }
-            Err(_) => {
-                if cancellation.is_cancelled() {
-                    return Err(cancelled_navigation_error(document_final_url));
-                }
-                bundle.skipped_count = bundle.skipped_count.saturating_add(1);
-                continue;
-            }
-        };
-        if cancellation.is_cancelled() {
-            return Err(cancelled_navigation_error(document_final_url));
+        if let Some(&existing_idx) = dedup_index.get(&(item.kind, validated_url.clone())) {
+            unique_tasks[existing_idx].node_ids.push(item.node_id);
+            continue;
         }
 
-        // Validate post-redirect final URL against navigation policy, HTTPS downgrade, and adblock.
-        let post_redirect_url = match validate_post_redirect_target(
-            navigation_policy,
-            &validated_url,
-            &response.metadata.final_url,
-        )
-        .and_then(|final_u| {
-            validate_subresource_url(
+        let task_idx = unique_tasks.len();
+        dedup_index.insert((item.kind, resolved), task_idx);
+        dedup_index.insert((item.kind, validated_url.clone()), task_idx);
+        unique_tasks.push(UniqueSubresourceTask {
+            kind: item.kind,
+            validated_url,
+            node_ids: vec![item.node_id],
+        });
+    }
+
+    if unique_tasks.is_empty() {
+        return Ok(bundle);
+    }
+
+    // Fetch unique validated subresources concurrently using a bounded 4-worker `std::thread::scope`
+    // pool reusing `HttpFetcher`'s keep-alive connection pool.
+    let results: Vec<Mutex<FetchedTaskOutcome>> = (0..unique_tasks.len())
+        .map(|_| Mutex::new(FetchedTaskOutcome::NotFetched))
+        .collect();
+    let next_idx = AtomicUsize::new(0);
+    let accepted_ok_hint = AtomicUsize::new(0);
+    let saw_cancelled = AtomicBool::new(false);
+
+    let worker_count = unique_tasks.len().min(MAX_CONCURRENT_SUBRESOURCE_WORKERS);
+    let run_worker = || {
+        loop {
+            if cancellation.is_cancelled() || saw_cancelled.load(Ordering::Acquire) {
+                saw_cancelled.store(true, Ordering::Release);
+                break;
+            }
+            if accepted_ok_hint.load(Ordering::Acquire) >= budget.max_subresources {
+                break;
+            }
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(task) = unique_tasks.get(idx) else {
+                break;
+            };
+            let outcome = fetch_single_subresource_task(
+                fetcher,
                 navigation_policy,
                 content_blocker,
                 document_final_url,
-                &final_u,
-                item.kind,
-            )
-            .map_err(|reason| EngineError::NavigationFailed {
-                url: redact_url_for_error(&final_u),
-                reason,
-            })
-        }) {
-            Ok(url) => url,
-            Err(err) => {
+                task,
+                cancellation,
+                budget,
+            );
+            match &outcome {
+                FetchedTaskOutcome::Cancelled => {
+                    saw_cancelled.store(true, Ordering::Release);
+                }
+                FetchedTaskOutcome::Ready { response, .. }
+                    if response.body.len() <= budget.max_total_bytes =>
+                {
+                    accepted_ok_hint.fetch_add(1, Ordering::AcqRel);
+                }
+                _ => {}
+            }
+            let mut slot = results[idx]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = outcome;
+            if saw_cancelled.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    };
+
+    if worker_count <= 1 {
+        run_worker();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(run_worker);
+            }
+        });
+    }
+
+    if cancellation.is_cancelled() || saw_cancelled.load(Ordering::Acquire) {
+        return Err(cancelled_navigation_error(document_final_url));
+    }
+
+    // Assemble results deterministically in original document priority order, enforcing
+    // `max_subresources`, `max_resource_bytes`, and `max_total_bytes` once per unique asset.
+    for (task, slot) in unique_tasks.into_iter().zip(results) {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_navigation_error(document_final_url));
+        }
+        if bundle.fetched_count >= budget.max_subresources {
+            bundle.skipped_count = bundle.skipped_count.saturating_add(1);
+            record_subresource_diagnostic(
+                &mut bundle.diagnostics,
+                "subresource-budget-count",
+                format!(
+                    "Subresource count budget ({}) reached; remaining external assets skipped.",
+                    budget.max_subresources
+                ),
+            );
+            continue;
+        }
+
+        let mut outcome = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, FetchedTaskOutcome::NotFetched)
+        };
+
+        if matches!(outcome, FetchedTaskOutcome::NotFetched) {
+            outcome = fetch_single_subresource_task(
+                fetcher,
+                navigation_policy,
+                content_blocker,
+                document_final_url,
+                &task,
+                cancellation,
+                budget,
+            );
+        }
+
+        match outcome {
+            FetchedTaskOutcome::Cancelled => {
+                return Err(cancelled_navigation_error(document_final_url));
+            }
+            FetchedTaskOutcome::NotFetched | FetchedTaskOutcome::TransportOrStatusError => {
+                bundle.skipped_count = bundle.skipped_count.saturating_add(1);
+            }
+            FetchedTaskOutcome::RedirectRejected(err) => {
                 bundle.skipped_count = bundle.skipped_count.saturating_add(1);
                 record_subresource_diagnostic(
                     &mut bundle.diagnostics,
                     format!(
                         "subresource-redirect-blocked:{}",
-                        item.kind.adblock_request_type()
+                        task.kind.adblock_request_type()
                     ),
                     format!("Subresource redirect rejected: {err}"),
                 );
-                continue;
             }
-        };
-
-        if !(200..300).contains(&response.metadata.status_code) {
-            bundle.skipped_count = bundle.skipped_count.saturating_add(1);
-            continue;
-        }
-
-        let body_len = response.body.len();
-        if body_len > budget.max_resource_bytes {
-            bundle.skipped_count = bundle.skipped_count.saturating_add(1);
-            record_subresource_diagnostic(
-                &mut bundle.diagnostics,
-                "subresource-budget-item-bytes",
-                format!(
-                    "Subresource ({}) exceeded per-resource byte cap of {} bytes.",
-                    redact_url_for_error(&post_redirect_url),
-                    budget.max_resource_bytes
-                ),
-            );
-            continue;
-        }
-        let next_total = bundle.total_bytes_fetched.saturating_add(body_len);
-        if next_total > budget.max_total_bytes {
-            bundle.skipped_count = bundle.skipped_count.saturating_add(1);
-            record_subresource_diagnostic(
-                &mut bundle.diagnostics,
-                "subresource-budget-total-bytes",
-                format!(
-                    "Aggregate subresource byte budget ({} bytes) exceeded; skipping {}.",
-                    budget.max_total_bytes,
-                    redact_url_for_error(&post_redirect_url)
-                ),
-            );
-            continue;
-        }
-
-        bundle.total_bytes_fetched = next_total;
-        bundle.fetched_count = bundle.fetched_count.saturating_add(1);
-        match item.kind {
-            SubresourceKind::Stylesheet => {
-                let css = response.decode_body_text();
-                bundle
-                    .stylesheets
-                    .insert(item.node_id, (post_redirect_url, css));
-            }
-            SubresourceKind::Script => {
-                let js = response.decode_body_text();
-                bundle.scripts.insert(item.node_id, (post_redirect_url, js));
-            }
-            SubresourceKind::Image => {
-                let intrinsic_dimensions = sniff_image_dimensions(&response.body);
-                bundle.images.insert(
-                    item.node_id,
-                    FetchedImageAsset {
-                        node_id: item.node_id,
-                        url: post_redirect_url,
-                        content_type: response.metadata.content_type,
-                        bytes: response.body,
-                        intrinsic_dimensions,
-                    },
+            FetchedTaskOutcome::ItemOversized { post_redirect_url } => {
+                bundle.skipped_count = bundle.skipped_count.saturating_add(1);
+                record_subresource_diagnostic(
+                    &mut bundle.diagnostics,
+                    "subresource-budget-item-bytes",
+                    format!(
+                        "Subresource ({}) exceeded per-resource byte cap of {} bytes.",
+                        redact_url_for_error(&post_redirect_url),
+                        budget.max_resource_bytes
+                    ),
                 );
+            }
+            FetchedTaskOutcome::Ready {
+                post_redirect_url,
+                response,
+            } => {
+                let body_len = response.body.len();
+                let next_total = bundle.total_bytes_fetched.saturating_add(body_len);
+                if next_total > budget.max_total_bytes {
+                    bundle.skipped_count = bundle.skipped_count.saturating_add(1);
+                    record_subresource_diagnostic(
+                        &mut bundle.diagnostics,
+                        "subresource-budget-total-bytes",
+                        format!(
+                            "Aggregate subresource byte budget ({} bytes) exceeded; skipping {}.",
+                            budget.max_total_bytes,
+                            redact_url_for_error(&post_redirect_url)
+                        ),
+                    );
+                    continue;
+                }
+
+                bundle.total_bytes_fetched = next_total;
+                bundle.fetched_count = bundle.fetched_count.saturating_add(1);
+                match task.kind {
+                    SubresourceKind::Stylesheet => {
+                        let css = response.decode_body_text();
+                        for node_id in task.node_ids {
+                            bundle
+                                .stylesheets
+                                .insert(node_id, (post_redirect_url.clone(), css.clone()));
+                        }
+                    }
+                    SubresourceKind::Script => {
+                        let js = response.decode_body_text();
+                        for node_id in task.node_ids {
+                            bundle
+                                .scripts
+                                .insert(node_id, (post_redirect_url.clone(), js.clone()));
+                        }
+                    }
+                    SubresourceKind::Image => {
+                        let intrinsic_dimensions = sniff_image_dimensions(&response.body);
+                        let content_type = response.metadata.content_type;
+                        let bytes = response.body;
+                        for node_id in task.node_ids {
+                            bundle.images.insert(
+                                node_id,
+                                FetchedImageAsset {
+                                    node_id,
+                                    url: post_redirect_url.clone(),
+                                    content_type: content_type.clone(),
+                                    bytes: bytes.clone(),
+                                    intrinsic_dimensions,
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -474,6 +663,7 @@ pub(super) fn filter_subresource_bundle_for_commit(
         skipped_count: bundle.skipped_count,
         ..FetchedSubresourceBundle::default()
     };
+    let mut counted_assets: HashSet<(SubresourceKind, String)> = HashSet::new();
 
     for (node_id, (url, css)) in bundle.stylesheets {
         if validate_subresource_url(
@@ -485,8 +675,11 @@ pub(super) fn filter_subresource_bundle_for_commit(
         )
         .is_ok()
         {
-            filtered.total_bytes_fetched = filtered.total_bytes_fetched.saturating_add(css.len());
-            filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            if counted_assets.insert((SubresourceKind::Stylesheet, url.clone())) {
+                filtered.total_bytes_fetched =
+                    filtered.total_bytes_fetched.saturating_add(css.len());
+                filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            }
             filtered.stylesheets.insert(node_id, (url, css));
         } else {
             filtered.skipped_count = filtered.skipped_count.saturating_add(1);
@@ -503,8 +696,11 @@ pub(super) fn filter_subresource_bundle_for_commit(
         )
         .is_ok()
         {
-            filtered.total_bytes_fetched = filtered.total_bytes_fetched.saturating_add(js.len());
-            filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            if counted_assets.insert((SubresourceKind::Script, url.clone())) {
+                filtered.total_bytes_fetched =
+                    filtered.total_bytes_fetched.saturating_add(js.len());
+                filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            }
             filtered.scripts.insert(node_id, (url, js));
         } else {
             filtered.skipped_count = filtered.skipped_count.saturating_add(1);
@@ -521,10 +717,12 @@ pub(super) fn filter_subresource_bundle_for_commit(
         )
         .is_ok()
         {
-            filtered.total_bytes_fetched = filtered
-                .total_bytes_fetched
-                .saturating_add(asset.bytes.len());
-            filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            if counted_assets.insert((SubresourceKind::Image, asset.url.clone())) {
+                filtered.total_bytes_fetched = filtered
+                    .total_bytes_fetched
+                    .saturating_add(asset.bytes.len());
+                filtered.fetched_count = filtered.fetched_count.saturating_add(1);
+            }
             filtered.images.insert(node_id, asset);
         } else {
             filtered.skipped_count = filtered.skipped_count.saturating_add(1);
@@ -622,166 +820,4 @@ pub(crate) fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 
     None
-}
-
-impl PureRustWebEngine {
-    /// Executes the remote HTTP/HTTPS document fetch, best-effort origin `robots.txt` lookup,
-    /// and bounded subresource fetch stage off the main thread without mutating engine DOM state.
-    pub fn fetch_remote_document_with_subresources_cancellable(
-        fetcher: &dyn HttpFetcher,
-        navigation_policy: &EngineNavigationPolicy,
-        content_blocker: Option<&dyn ContentBlocker>,
-        url: &str,
-        cancellation: &FetchCancellation,
-        budget: SubresourceBudget,
-    ) -> Result<(String, FetchedPageMetadata, FetchedSubresourceBundle), EngineError> {
-        let (html, page_metadata) = Self::fetch_remote_document_cancellable_inner(
-            fetcher,
-            navigation_policy,
-            url,
-            cancellation,
-            None,
-        )?;
-        let subresources = fetch_subresources_cancellable(
-            fetcher,
-            navigation_policy,
-            content_blocker,
-            &page_metadata.response.final_url,
-            &html,
-            cancellation,
-            budget,
-        )?;
-        Ok((html, page_metadata, subresources))
-    }
-
-    /// Commits a previously fetched HTML document, [`FetchedPageMetadata`], and
-    /// [`FetchedSubresourceBundle`] onto this engine on the main thread after validating
-    /// post-redirect navigation policy and content-blocker rules.
-    pub fn commit_fetched_page_with_subresources(
-        &mut self,
-        requested_url: &str,
-        html: &str,
-        page_metadata: FetchedPageMetadata,
-        subresources: FetchedSubresourceBundle,
-    ) -> Result<FetchedPageMetadata, EngineError> {
-        let validated_final_url = validate_post_redirect_target(
-            &self.navigation_policy,
-            requested_url,
-            &page_metadata.response.final_url,
-        )?;
-        if self.adblock_enabled && validated_final_url != requested_url {
-            let decision =
-                self.content_blocker
-                    .check_request(&validated_final_url, &self.url, "document");
-            if decision.blocked {
-                return Err(EngineError::NavigationFailed {
-                    url: redact_url_for_error(&validated_final_url),
-                    reason: format!(
-                        "redirect target blocked by content blocker ({})",
-                        decision.matched_filter.unwrap_or_else(|| "rule".to_owned())
-                    ),
-                });
-            }
-        }
-        let active_blocker = self
-            .adblock_enabled
-            .then_some(self.content_blocker.as_ref());
-        let validated_subresources = filter_subresource_bundle_for_commit(
-            subresources,
-            &self.navigation_policy,
-            active_blocker,
-            &validated_final_url,
-        );
-        self.load_html_with_subresources(
-            &page_metadata.response.final_url,
-            html,
-            validated_subresources,
-        );
-        self.last_page_metadata = Some(page_metadata.clone());
-        Ok(page_metadata)
-    }
-
-    /// Fetches `url` via the configured [`HttpFetcher`], loads the HTML response and bounded
-    /// subresources through the full `html5ever` + CSS `@media` + `taffy` + `JsRuntime` +
-    /// [`crate::semantic::SemanticGraph`] pipeline, and surfaces [`FetchedPageMetadata`].
-    pub fn fetch_and_load_url(&mut self, url: &str) -> Result<FetchedPageMetadata, EngineError> {
-        let validated_url = self.check_remote_document_url(url)?;
-        let Some(fetcher) = self.http_fetcher.as_deref() else {
-            return Err(EngineError::NavigationFailed {
-                url: redact_url_for_error(&validated_url),
-                reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
-            });
-        };
-        let cancellation = FetchCancellation::new();
-        let (html, page_metadata) = Self::fetch_remote_document_cancellable_inner(
-            fetcher,
-            &self.navigation_policy,
-            &validated_url,
-            &cancellation,
-            Some(&mut self.robots_txt_cache),
-        )?;
-        let active_blocker = self
-            .adblock_enabled
-            .then_some(self.content_blocker.as_ref());
-        let subresources = fetch_subresources_cancellable(
-            fetcher,
-            &self.navigation_policy,
-            active_blocker,
-            &page_metadata.response.final_url,
-            &html,
-            &cancellation,
-            self.subresource_budget,
-        )?;
-        self.commit_fetched_page_with_subresources(
-            &validated_url,
-            &html,
-            page_metadata,
-            subresources,
-        )
-    }
-
-    pub(super) fn execute_document_scripts_best_effort(
-        &mut self,
-        external_scripts: &BTreeMap<DomNodeId, (String, String)>,
-    ) {
-        let mut ordered_scripts: Vec<(String, String)> = Vec::new();
-        for (idx, entry) in self.dom.resources.scripts.iter().enumerate() {
-            match entry {
-                ScriptResource::Inline { source, .. } => {
-                    if !source.trim().is_empty() {
-                        ordered_scripts.push((format!("inline-script[{idx}]"), source.clone()));
-                    }
-                }
-                ScriptResource::External { node_id, .. } => {
-                    if let Some((_, source)) = external_scripts.get(node_id)
-                        && !source.trim().is_empty()
-                    {
-                        ordered_scripts.push((format!("external-script[{idx}]"), source.clone()));
-                    }
-                }
-            }
-        }
-        if ordered_scripts.is_empty() {
-            return;
-        }
-        let ctx = JsPageContext {
-            url: self.url.clone(),
-            title: self.graph.title.clone(),
-        };
-        for (label, script) in &ordered_scripts {
-            if let Err(err) =
-                self.js_runtime
-                    .eval_with_journal(script, &ctx, &mut self.mutation_journal)
-            {
-                let diag = CompatibilityDiagnostic {
-                    category: WebFeatureCategory::LegacyWebApi,
-                    severity: CompatibilitySeverity::Warning,
-                    feature: label.clone(),
-                    message: format!("Non-fatal script error ignored during page load: {err}"),
-                };
-                push_diagnostic_dedup(&mut self.diagnostics, diag);
-            }
-        }
-        let _ = self.flush_mutations();
-    }
 }

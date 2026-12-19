@@ -149,3 +149,155 @@ fn open_with_profile_non_strict_falls_back_to_memory_under_lock_contention() {
     drop(app1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn boundary_session_id_near_meta_cap() -> String {
+    // PersistedSessionMeta JSON serializes both `base_session_id` and `session_id`. Choosing
+    // each string so the initial metadata fits within `MAX_PERSISTED_JSON_BYTES` (1 MiB) with
+    // <= 1 byte of headroom causes any `-r1` rotation suffix (+3 bytes) to deterministically
+    // fail persistence with CoreError::ConfigError without test-only hooks.
+    let overhead = r#"{"schema_version":1,"base_session_id":"","session_generation":0,"session_id":"","next_id":1,"active_tab_id":null,"max_history_per_tab":128}"#.len();
+    let per_id_len = (browser_core::MAX_PERSISTED_JSON_BYTES - overhead) / 2;
+    "s".repeat(per_id_len)
+}
+
+#[test]
+fn try_clear_browsing_data_and_wrapper_record_audit_error_on_persistence_failure() {
+    use browser_core::{
+        AuditEventKind, AuditOutcome, ClearBrowsingDataScope, CoreError, ErasureReceipt,
+        RedbTabManager, TabManager as _,
+    };
+
+    let dir = temp_profile_dir("erasure-audit-error");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let tabs_path = dir.join("tabs.redb");
+
+    let boundary_session = boundary_session_id_near_meta_cap();
+    let mut mgr = RedbTabManager::open(&tabs_path, &boundary_session)
+        .expect("open boundary-sized RedbTabManager");
+    let mut last_tab = None;
+    for idx in 0..10 {
+        last_tab = Some(
+            mgr.create_tab(format!("https://example.org/private-{idx}"))
+                .expect("create tab within meta cap"),
+        );
+    }
+    let t_active = last_tab.expect("at least one tab created");
+    mgr.navigate_tab(t_active, "https://example.org/page2")
+        .expect("navigate tab");
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        browser_core::BrowserConfig::default(),
+        ViewportSize::new(1280, 720, 1.0),
+    )
+    .with_opened_redb_tab_manager(mgr);
+
+    let before_session = app.tabs().session_id().clone();
+    let before_tabs = app.tabs().list_tabs();
+    assert_eq!(before_tabs.len(), 10);
+
+    // 1. Fallible API returns Err, keeps tabs/orchestrator synchronized, and logs AuditOutcome::Error.
+    let err = app
+        .try_clear_browsing_data(ClearBrowsingDataScope::all())
+        .expect_err("persistence failure must return Err from try_clear_browsing_data");
+    assert!(matches!(err, CoreError::ConfigError(_)));
+    assert_eq!(app.tabs().session_id(), &before_session);
+    assert_eq!(app.tabs().list_tabs().len(), 10);
+    assert_eq!(app.orchestrator().tab_targets_snapshot().len(), 10);
+
+    let records = app.audit_sink().snapshot();
+    let last = records.last().expect("audit record recorded");
+    assert_eq!(last.event, AuditEventKind::DataErased);
+    assert!(
+        matches!(last.outcome, AuditOutcome::Error { .. }),
+        "expected AuditOutcome::Error, got {:?}",
+        last.outcome
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.event == AuditEventKind::DataErased && r.outcome == AuditOutcome::Allowed),
+        "must never record AuditOutcome::Allowed when erasure persistence fails"
+    );
+
+    // 2. Backward-compatible clear_browsing_data wrapper returns zeroed receipt and logs AuditOutcome::Error.
+    let receipt = app.clear_browsing_data(ClearBrowsingDataScope::all());
+    assert_eq!(
+        receipt,
+        ErasureReceipt::zeroed(ClearBrowsingDataScope::all())
+    );
+    assert_eq!(app.tabs().list_tabs().len(), 10);
+    let last_after_wrapper = app
+        .audit_sink()
+        .snapshot()
+        .pop()
+        .expect("wrapper audit record");
+    assert_eq!(last_after_wrapper.event, AuditEventKind::DataErased);
+    assert!(matches!(
+        last_after_wrapper.outcome,
+        AuditOutcome::Error { .. }
+    ));
+
+    // 3. Fallible try_rotate_session returns Err, preserves SessionId, and logs AuditOutcome::Error.
+    let rot_err = app
+        .try_rotate_session()
+        .expect_err("persistence failure must return Err from try_rotate_session");
+    assert!(matches!(rot_err, CoreError::ConfigError(_)));
+    assert_eq!(app.tabs().session_id(), &before_session);
+    let last_after_rotate = app
+        .audit_sink()
+        .snapshot()
+        .pop()
+        .expect("rotate audit record");
+    assert_eq!(last_after_rotate.event, AuditEventKind::DataErased);
+    assert!(matches!(
+        last_after_rotate.outcome,
+        AuditOutcome::Error { .. }
+    ));
+
+    drop(app);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_with_profile_partial_lock_contention_avoids_split_brain_persistence() {
+    let dir = temp_profile_dir("partial-lock-split-brain");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Lock ONLY tabs.redb while audit.redb and profile.redb remain unlocked.
+    let tabs_lock = browser_core::RedbTabManager::open(dir.join("tabs.redb"), "lock-holder")
+        .expect("open tabs.redb lock holder");
+
+    let viewport = ViewportSize::new(1280, 720, 1.0);
+    let opts = ProfileBootstrapOptions {
+        strict_lock: false,
+        require_persistence: false,
+        offline: true,
+        session_id: "second-instance".to_owned(),
+        ensure_initial_tab: false,
+        ..ProfileBootstrapOptions::default()
+    };
+
+    let (app, report) =
+        BrowserApp::open_with_profile(AppHostTarget::Desktop, &dir, viewport, &opts)
+            .expect("non-strict open should fall back cleanly to in-memory stores");
+    assert!(!report.persistence_attached);
+    assert!(
+        !app.tabs().is_persistent(),
+        "tab manager must remain in-memory on lock contention"
+    );
+
+    // Crucial anti-split-brain assertion: audit.redb MUST NOT remain held by `app` when
+    // tabs.redb failed with lock contention — another caller must be able to open audit.redb
+    // immediately while `app` is still alive.
+    let audit_probe = browser_core::RedbAuditSink::open(dir.join("audit.redb")).expect(
+        "audit.redb lock must have been dropped so app is not in split-brain disk/RAM state",
+    );
+
+    drop(audit_probe);
+    drop(app);
+    drop(tabs_lock);
+    let _ = fs::remove_dir_all(&dir);
+}

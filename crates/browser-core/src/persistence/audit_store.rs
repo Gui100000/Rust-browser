@@ -12,8 +12,8 @@ use crate::audit::{
 };
 use crate::error::CoreError;
 use crate::persistence::{
-    MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file,
-    migrate_redb_store, open_or_create_redb_database, validate_store_path,
+    MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY,
+    open_and_migrate_redb_store,
 };
 use crate::taint::TrustLevel;
 
@@ -102,169 +102,91 @@ impl RedbAuditSink {
     /// without modifying disk state.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        validate_store_path(path)?;
-
-        // Inspect existing database read-only first so unsupported future schema versions
-        // fail closed without opening the file read-write or mutating a single byte on disk.
-        // If an unclean prior shutdown requires redb crash repair (`RepairAborted`), defer
-        // inspection until after `Database::create` completes recovery.
-        let mut needs_post_open_check = false;
-        let mut detected_version = if path.exists() {
-            match redb::ReadOnlyDatabase::open(path) {
-                Ok(ro_db) => {
-                    let version = {
-                        let read_txn = ro_db.begin_read().map_err(|err| {
-                            CoreError::ConfigError(format!("failed to begin audit read: {err}"))
-                        })?;
-                        read_audit_schema_version(&read_txn)?
-                    };
-                    let _ = ro_db.close();
-                    version
-                }
-                Err(redb::DatabaseError::RepairAborted) => {
-                    needs_post_open_check = true;
-                    None
-                }
-                Err(err) => {
-                    return Err(CoreError::ConfigError(format!(
-                        "failed to inspect redb audit store: {err}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(current_version) = detected_version
-            && current_version > AUDIT_STORE_SCHEMA_VERSION
-        {
-            let backup = crate::config_store::backup_path_for(path);
-            return Err(CoreError::ConfigError(format!(
-                "unsupported future redb audit store schema_version {current_version} (maximum supported is {AUDIT_STORE_SCHEMA_VERSION}); leaving '{}' unchanged — upgrade browser-app or restore from '{}'",
-                path.display(),
-                backup.display()
-            )));
-        }
-
-        let mut pre_upgrade_backup = if let Some(current_version) = detected_version
-            && current_version < AUDIT_STORE_SCHEMA_VERSION
-        {
-            Some(backup_store_file(path, current_version)?)
-        } else {
-            None
-        };
-
-        let mut db = open_or_create_redb_database(path, "redb audit store")?;
-        crate::secure_fs::harden_file_permissions(path, "redb audit store")
-            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-
-        if needs_post_open_check {
-            detected_version = {
-                let read_txn = db.begin_read().map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to begin audit read after repair: {err}"
-                    ))
-                })?;
-                read_audit_schema_version(&read_txn)?
-            };
-            if let Some(current_version) = detected_version
-                && current_version < AUDIT_STORE_SCHEMA_VERSION
-            {
-                drop(db);
-                pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
-                db = open_or_create_redb_database(path, "redb audit store")?;
-                crate::secure_fs::harden_file_permissions(path, "redb audit store")
-                    .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-            }
-        }
-
-        if let Some(current_version) = detected_version {
-            migrate_redb_store(
-                path,
-                &db,
-                "redb audit store",
-                current_version,
-                AUDIT_STORE_SCHEMA_VERSION,
-                pre_upgrade_backup,
-                |write_txn, from_version| match from_version {
-                    0 => {
-                        let mut records_table =
-                            write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
-                                CoreError::ConfigError(format!(
-                                    "failed to open audit records table during migration: {err}"
-                                ))
-                            })?;
-                        let row_count = records_table.len().map_err(|err| {
+        let (db, detected_version) = open_and_migrate_redb_store(
+            path,
+            "redb audit store",
+            AUDIT_STORE_SCHEMA_VERSION,
+            read_audit_schema_version,
+            |write_txn, from_version| match from_version {
+                0 => {
+                    let mut records_table =
+                        write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
                             CoreError::ConfigError(format!(
-                                "failed to count audit records during migration: {err}"
+                                "failed to open audit records table during migration: {err}"
                             ))
                         })?;
-                        if row_count > MAX_PERSISTED_AUDIT_ROWS as u64 {
-                            return Err(CoreError::ConfigError(format!(
-                                "persisted audit record count ({row_count}) exceeds maximum allowed rows ({MAX_PERSISTED_AUDIT_ROWS})"
-                            )));
-                        }
-                        let mut upgraded_rows = Vec::new();
-                        {
-                            let iter = records_table.iter().map_err(|err| {
-                                CoreError::ConfigError(format!(
-                                    "failed to iterate audit records during migration: {err}"
-                                ))
-                            })?;
-                            for entry in iter {
-                                if upgraded_rows.len() >= MAX_PERSISTED_AUDIT_ROWS {
-                                    return Err(CoreError::ConfigError(format!(
-                                        "persisted audit record count exceeds maximum allowed rows ({MAX_PERSISTED_AUDIT_ROWS})"
-                                    )));
-                                }
-                                let (seq, value) = entry.map_err(|err| {
-                                    CoreError::ConfigError(format!(
-                                        "failed to read audit row during migration: {err}"
-                                    ))
-                                })?;
-                                let mut record =
-                                    decode_persisted_audit_record(seq.value(), value.value())?;
-                                record.schema_version = AUDIT_RECORD_SCHEMA_VERSION;
-                                let encoded = serde_json::to_string(&record).map_err(|err| {
-                                    CoreError::ConfigError(format!(
-                                        "failed to encode migrated audit record {}: {err}",
-                                        seq.value()
-                                    ))
-                                })?;
-                                upgraded_rows.push((seq.value(), encoded));
-                            }
-                        }
-                        for (seq, encoded) in upgraded_rows {
-                            records_table.insert(seq, encoded.as_str()).map_err(|err| {
-                                CoreError::ConfigError(format!(
-                                    "failed to store migrated audit record {seq}: {err}"
-                                ))
-                            })?;
-                        }
-                        Ok(())
-                    }
-                    other => Err(CoreError::ConfigError(format!(
-                        "missing audit store migrator for v{other} -> v{}",
-                        other + 1
-                    ))),
-                },
-                |write_txn, next_version| {
-                    let mut meta_table = write_txn.open_table(AUDIT_META_TABLE).map_err(|err| {
+                    let row_count = records_table.len().map_err(|err| {
                         CoreError::ConfigError(format!(
-                            "failed to open audit meta table to write schema_version: {err}"
+                            "failed to count audit records during migration: {err}"
                         ))
                     })?;
-                    meta_table
-                        .insert(SCHEMA_VERSION_KEY, u64::from(next_version))
-                        .map_err(|err| {
+                    if row_count > MAX_PERSISTED_AUDIT_ROWS as u64 {
+                        return Err(CoreError::ConfigError(format!(
+                            "persisted audit record count ({row_count}) exceeds maximum allowed rows ({MAX_PERSISTED_AUDIT_ROWS})"
+                        )));
+                    }
+                    let mut upgraded_rows = Vec::new();
+                    {
+                        let iter = records_table.iter().map_err(|err| {
                             CoreError::ConfigError(format!(
-                                "failed to write audit schema_version: {err}"
+                                "failed to iterate audit records during migration: {err}"
                             ))
                         })?;
+                        for entry in iter {
+                            if upgraded_rows.len() >= MAX_PERSISTED_AUDIT_ROWS {
+                                return Err(CoreError::ConfigError(format!(
+                                    "persisted audit record count exceeds maximum allowed rows ({MAX_PERSISTED_AUDIT_ROWS})"
+                                )));
+                            }
+                            let (seq, value) = entry.map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to read audit row during migration: {err}"
+                                ))
+                            })?;
+                            let mut record =
+                                decode_persisted_audit_record(seq.value(), value.value())?;
+                            record.schema_version = AUDIT_RECORD_SCHEMA_VERSION;
+                            let encoded = serde_json::to_string(&record).map_err(|err| {
+                                CoreError::ConfigError(format!(
+                                    "failed to encode migrated audit record {}: {err}",
+                                    seq.value()
+                                ))
+                            })?;
+                            upgraded_rows.push((seq.value(), encoded));
+                        }
+                    }
+                    for (seq, encoded) in upgraded_rows {
+                        records_table.insert(seq, encoded.as_str()).map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to store migrated audit record {seq}: {err}"
+                            ))
+                        })?;
+                    }
                     Ok(())
-                },
-            )?;
-        } else {
+                }
+                other => Err(CoreError::ConfigError(format!(
+                    "missing audit store migrator for v{other} -> v{}",
+                    other + 1
+                ))),
+            },
+            |write_txn, next_version| {
+                let mut meta_table = write_txn.open_table(AUDIT_META_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to open audit meta table to write schema_version: {err}"
+                    ))
+                })?;
+                meta_table
+                    .insert(SCHEMA_VERSION_KEY, u64::from(next_version))
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to write audit schema_version: {err}"
+                        ))
+                    })?;
+                Ok(())
+            },
+        )?;
+
+        if detected_version.is_none() {
             // Brand-new store: seed tables, initial sequence counter, and schema_version atomically.
             let write_txn = db.begin_write().map_err(|err| {
                 CoreError::ConfigError(format!("failed to initialize redb audit store: {err}"))

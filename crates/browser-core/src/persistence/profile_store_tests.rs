@@ -1,4 +1,5 @@
 use super::*;
+use crate::persistence::open_or_create_redb_database;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 

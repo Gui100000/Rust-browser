@@ -188,11 +188,30 @@ impl TabManager for BrowserTabManager {
         }
     }
 
+    fn try_rotate_session(&mut self) -> Result<SessionId, CoreError> {
+        match self {
+            Self::InMemory(mgr) => mgr.try_rotate_session(),
+            #[cfg(feature = "persistence")]
+            Self::Redb(mgr) => mgr.try_rotate_session(),
+        }
+    }
+
     fn rotate_session(&mut self) -> SessionId {
         match self {
             Self::InMemory(mgr) => mgr.rotate_session(),
             #[cfg(feature = "persistence")]
             Self::Redb(mgr) => mgr.rotate_session(),
+        }
+    }
+
+    fn try_clear_session_data(
+        &mut self,
+        scope: ClearBrowsingDataScope,
+    ) -> Result<ErasureReceipt, CoreError> {
+        match self {
+            Self::InMemory(mgr) => mgr.try_clear_session_data(scope),
+            #[cfg(feature = "persistence")]
+            Self::Redb(mgr) => mgr.try_clear_session_data(scope),
         }
     }
 

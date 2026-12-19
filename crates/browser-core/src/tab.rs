@@ -190,6 +190,20 @@ pub struct ErasureReceipt {
     pub new_session_id: Option<SessionId>,
 }
 
+impl ErasureReceipt {
+    /// Returns an honest zeroed receipt indicating no tabs, partitions, or sessions were altered.
+    #[must_use]
+    pub const fn zeroed(cleared_scope: ClearBrowsingDataScope) -> Self {
+        Self {
+            cleared_scope,
+            tabs_closed: 0,
+            partitions_reset: 0,
+            session_rotated: false,
+            new_session_id: None,
+        }
+    }
+}
+
 impl fmt::Debug for ErasureReceipt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ErasureReceipt")
@@ -348,6 +362,15 @@ pub trait TabManager: Send + Sync {
         self.session_id().clone()
     }
 
+    /// Fallibly rotates the active shared [`SessionId`] and returns the newly assigned identifier.
+    ///
+    /// Persistent backends return `Err(CoreError)` on storage failure without mutating in-memory
+    /// session state. Default implementation delegates to [`Self::rotate_session`] for backwards
+    /// compatibility with downstream [`TabManager`] implementations.
+    fn try_rotate_session(&mut self) -> Result<SessionId, CoreError> {
+        Ok(self.rotate_session())
+    }
+
     /// Erases session data according to `scope` and returns a deterministic [`ErasureReceipt`].
     ///
     /// Default implementation closes open tabs when `scope.open_tabs` is `true` and rotates the
@@ -376,6 +399,20 @@ pub trait TabManager: Send + Sync {
             session_rotated,
             new_session_id,
         }
+    }
+
+    /// Fallibly erases session data according to `scope` and returns a deterministic
+    /// [`ErasureReceipt`].
+    ///
+    /// Persistent backends return `Err(CoreError)` on storage failure without mutating in-memory
+    /// tabs, history, or session state. Default implementation delegates to
+    /// [`Self::clear_session_data`] for backwards compatibility with downstream [`TabManager`]
+    /// implementations.
+    fn try_clear_session_data(
+        &mut self,
+        scope: ClearBrowsingDataScope,
+    ) -> Result<ErasureReceipt, CoreError> {
+        Ok(self.clear_session_data(scope))
     }
 }
 
@@ -702,16 +739,24 @@ impl TabManager for InMemoryTabManager {
         self.tabs.values().cloned().collect()
     }
 
-    fn rotate_session(&mut self) -> SessionId {
+    fn try_rotate_session(&mut self) -> Result<SessionId, CoreError> {
         self.session_generation = self.session_generation.saturating_add(1);
         self.session_id = SessionId(format!(
             "{}-r{}",
             self.base_session_id, self.session_generation
         ));
-        self.session_id.clone()
+        Ok(self.session_id.clone())
     }
 
-    fn clear_session_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+    fn rotate_session(&mut self) -> SessionId {
+        self.try_rotate_session()
+            .unwrap_or_else(|_| self.session_id.clone())
+    }
+
+    fn try_clear_session_data(
+        &mut self,
+        scope: ClearBrowsingDataScope,
+    ) -> Result<ErasureReceipt, CoreError> {
         let tabs_closed = if scope.open_tabs {
             let closed = self.tabs.len();
             self.tabs.clear();
@@ -731,7 +776,7 @@ impl TabManager for InMemoryTabManager {
         };
 
         let (session_rotated, new_session_id) = if scope.requires_session_rotation() {
-            (true, Some(self.rotate_session()))
+            (true, Some(self.try_rotate_session()?))
         } else {
             (false, None)
         };
@@ -752,13 +797,18 @@ impl TabManager for InMemoryTabManager {
             0
         };
 
-        ErasureReceipt {
+        Ok(ErasureReceipt {
             cleared_scope: scope,
             tabs_closed,
             partitions_reset,
             session_rotated,
             new_session_id,
-        }
+        })
+    }
+
+    fn clear_session_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+        self.try_clear_session_data(scope)
+            .unwrap_or_else(|_| ErasureReceipt::zeroed(scope))
     }
 }
 

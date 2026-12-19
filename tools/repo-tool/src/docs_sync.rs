@@ -1023,23 +1023,43 @@ fn is_valid_category(cat: &str) -> bool {
     })
 }
 
+fn collect_top_level_docs_md(repo_root: &Path) -> Vec<String> {
+    let docs_dir = repo_root.join("docs");
+    let Ok(entries) = fs::read_dir(&docs_dir) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".md") {
+            paths.push(format!("docs/{name}"));
+        }
+    }
+    paths.sort();
+    paths
+}
+
 fn check_doc_readability(repo_root: &Path, readme: &str, errors: &mut Vec<String>) {
     let agents = fs::read_to_string(repo_root.join("AGENTS.md")).ok();
-    let roadmap = fs::read_to_string(repo_root.join("docs/roadmap.md")).ok();
     let contributing = fs::read_to_string(repo_root.join("CONTRIBUTING.md")).ok();
     let changelog = fs::read_to_string(repo_root.join("CHANGELOG.md")).ok();
     let llms = fs::read_to_string(repo_root.join("llms.txt")).ok();
 
-    let targets: [(&str, Option<&str>, bool); 6] = [
+    let fixed_targets: [(&str, Option<&str>, bool); 5] = [
         ("README.md", Some(readme), true),
         ("AGENTS.md", agents.as_deref(), true),
-        ("docs/roadmap.md", roadmap.as_deref(), true),
         ("CONTRIBUTING.md", contributing.as_deref(), false),
         ("CHANGELOG.md", changelog.as_deref(), false),
         ("llms.txt", llms.as_deref(), true),
     ];
 
-    for (doc_name, doc_opt, enforce_pr_limit) in targets {
+    for (doc_name, doc_opt, enforce_pr_limit) in fixed_targets {
         let Some(doc_text) = doc_opt else {
             errors.push(format!(
                 "Missing `{doc_name}` for readability guardrail check."
@@ -1048,6 +1068,23 @@ fn check_doc_readability(repo_root: &Path, readme: &str, errors: &mut Vec<String
         };
 
         check_markdown_readability(doc_name, doc_text, enforce_pr_limit, errors);
+    }
+
+    let docs_md = collect_top_level_docs_md(repo_root);
+    if !docs_md.iter().any(|p| p == "docs/roadmap.md") {
+        errors.push("Missing `docs/roadmap.md` for readability guardrail check.".into());
+    }
+    for rel_path in docs_md {
+        match fs::read_to_string(repo_root.join(&rel_path)) {
+            Ok(doc_text) => {
+                check_markdown_readability(&rel_path, &doc_text, true, errors);
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "Failed to read `{rel_path}` for readability guardrail check: {err}"
+                ));
+            }
+        }
     }
 }
 
@@ -2574,6 +2611,112 @@ Strict 8-crate workspace; concrete network transports and live GPU/GUI chrome re
         assert_eq!(
             collect_workflow_filenames(&base),
             vec!["ci.yml".to_string(), "docs.yaml".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_doc_readability_discovers_top_level_docs_and_skips_adr_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "repo_tool_doc_readability_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let docs_dir = base.join("docs");
+        let adr_dir = docs_dir.join("adr");
+        fs::create_dir_all(&adr_dir).unwrap();
+
+        fs::write(base.join("AGENTS.md"), "# Agents\nConcise.\n").unwrap();
+        fs::write(base.join("CONTRIBUTING.md"), "# Contributing\nConcise.\n").unwrap();
+        fs::write(
+            base.join("CHANGELOG.md"),
+            "# Changelog\n- Entry (PR #1, PR #2, PR #3, PR #4).\n",
+        )
+        .unwrap();
+        fs::write(base.join("llms.txt"), "# Rust-browser\nConcise.\n").unwrap();
+        fs::write(docs_dir.join("roadmap.md"), "# Roadmap\nConcise.\n").unwrap();
+
+        // Top-level docs/*.md guide with an over-length line and 3 PR citations should fail.
+        let long_line = "x".repeat(crate::compliance_sync::MAX_DOC_LINE_CHARS + 1);
+        fs::write(
+            docs_dir.join("new-guide.md"),
+            format!("# New Guide\n{long_line}\nRefs: PR #10, PR #11, PR #12.\n"),
+        )
+        .unwrap();
+
+        // Historical ADR under docs/adr/*.md should NOT be checked by top-level docs/*.md scan.
+        fs::write(
+            adr_dir.join("0001-historical.md"),
+            format!("# ADR\n{long_line}\nRefs: PR #1, PR #2, PR #3, PR #4.\n"),
+        )
+        .unwrap();
+
+        let mut errors = Vec::new();
+        check_doc_readability(&base, "# README\nConcise.\n", &mut errors);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("docs/new-guide.md:2") && e.contains("exceeds max line length")),
+            "expected over-length error for docs/new-guide.md, got: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(
+                |e| e.contains("docs/new-guide.md") && e.contains("inline `PR #NNN` citations")
+            ),
+            "expected PR citation error for docs/new-guide.md, got: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("docs/adr/")),
+            "docs/adr/*.md must be excluded from top-level docs/*.md scan, got: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.starts_with("`CHANGELOG.md")),
+            "CHANGELOG.md should allow >2 PR citations when lines stay <= 500 chars, got: {errors:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_doc_readability_rejects_overlength_line_in_changelog() {
+        let base = std::env::temp_dir().join(format!(
+            "repo_tool_changelog_len_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let docs_dir = base.join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        fs::write(base.join("AGENTS.md"), "# Agents\nConcise.\n").unwrap();
+        fs::write(base.join("CONTRIBUTING.md"), "# Contributing\nConcise.\n").unwrap();
+        fs::write(base.join("llms.txt"), "# Rust-browser\nConcise.\n").unwrap();
+        fs::write(docs_dir.join("roadmap.md"), "# Roadmap\nConcise.\n").unwrap();
+
+        let long_changelog = format!("# Changelog\n- {} (PR #1, PR #2, PR #3)\n", "a".repeat(510));
+        fs::write(base.join("CHANGELOG.md"), long_changelog).unwrap();
+
+        let mut errors = Vec::new();
+        check_doc_readability(&base, "# README\nConcise.\n", &mut errors);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("CHANGELOG.md:2") && e.contains("exceeds max line length")),
+            "expected over-length line error for CHANGELOG.md, got: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("CHANGELOG.md") && e.contains("inline `PR #NNN` citations")),
+            "CHANGELOG.md must not enforce PR citation cap, got: {errors:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

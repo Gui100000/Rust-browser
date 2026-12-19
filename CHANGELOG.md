@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #445 (`b1a9db81`, covering PRs #284–#445); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #453 (`8592e883`, covering PRs #284–#453); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -88,6 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added 3x DPR and Tablet/Phone logical CSS pixel regression tests in `web-engine` (PR #406), added the Android Shell guide to the wiki manifest reusing `stage-wiki` (PR #410), unified SBOM, license, and `NOTICE` bundle across release, prerelease, and Android APK builds (PR #413), and unified the binary magic sniffer while aligning `PostCaptureMediaEditor` formats across `file-normalizer` and `browser-app` (PR #414).
   - Wired shared `AdblockContentBlocker` with UI availability indicators across `web-engine`, `browser-ui`, `browser-app`, and release/artifact workflows (PR #420), automated merged-PR branch deletion with a stale branch sweeper (`.github/workflows/branch-cleanup.yml`; PR #416), added issue triage duplicate-similarity hints, `needs-info`/`in-progress` labels, and PR issue-linkage automation (PR #421), and added DevContainer CLI smoke tests, a labeler rule, and Dependabot updates (PR #422).
   - Added an idempotent pure-bash prerelease cleanup/renumbering composite action (`.github/actions/prerelease-cleanup-renumber/action.yml`) invoked from standard `ubuntu-latest` jobs in both prerelease workflows and configured `0.1.0-pre.2` (`android.version_code: 4`, `llms.txt`, `.github/milestones.yml`; PR #440, #442).
+  - Added an authorized PR Check Control workflow (`.github/workflows/pr-check-control.yml`) for Stitch and operators with `docs/github-automation.md` and `llms.txt` parity (PR #447).
 
 ### Changed
 
@@ -115,7 +116,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 - Expanded auto-labeler path rules with an Android release category (PR #425), refreshed `repo-state.json`/`CHANGELOG.md` to PR #428 (PR #430), expanded label validator and post-merge orchestrator watched paths in CI workflows (PR #429), and hardened `repo-metadata-sync` with a URL reachability guard and drift summary (PR #435).
-- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` covering PRs #435–#437 (PR #438), and refreshed to `main@6eb722da` covering PRs #438–#442 (PR #443).
+- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` covering PRs #435–#437 (PR #438), to `main@6eb722da` covering PRs #438–#442 (PR #443), and to `main@b1a9db81` covering PRs #443–#445 (PR #446).
+- Refactored core docs readability (`docs/{architecture,cross-device,github-automation,pure-rust-web-compatibility,security}.md`), expanded `tools/repo-tool` `docs_sync` guards, and synced GitHub automation parity (`.github/release.yml`, `.github/workflows/pr-automation.yml`; PR #448).
+- Optimized UI, transport, and engine hot paths: modularized and virtualized `browser-ui` utility drawers with borrowed lists and `BTreeSet` selection (PR #449), wired `AsyncOrchestratorHost`, single-pass JSON-RPC parsing (`protocol/jsonrpc_parse.rs`), and blocking accept loops across `agent-mcp` and `browser-app` (PR #452), and implemented single-parse page load (`backend/page_load.rs`), concurrent subresource loading, and batched JS IPC across `web-engine` and `browser-app` (PR #453).
 
 ### Fixed
 
@@ -141,6 +144,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synchronized viewport zoom reset across Android Kotlin and Rust navigation (PR #407), enforced atomic Unix updater swaps with `--offline` CLI guard and default swap/rollback tests (PR #408), fixed the macOS slowloris `set_read_timeout` `EINVAL` test flake in `agent-mcp` (PR #412), and fixed scroll-aware captures, modal scroll gating, and CPU RGBA caps across `web-engine` and `browser-ui` (PR #418).
 - Fixed an indented `python3` heredoc in the Windows prerelease publish step (`.github/workflows/prerelease-windows-android.yml`; PR #444).
 - Wired Android experimental Pure-Rust TLS (`browser_app_enable_experimental_tls` JNI/FFI bridge), added plain-language offline notices (`AndroidUiFormatters.kt`), and restored AI Agent viewport parity across `android/`, `browser-app-ffi`, `web-engine`, and `.github/workflows/prerelease-windows-android.yml` (PR #445).
+- Decoupled the loopback auth `stderr` notice in `browser-app` from secret-named values for CodeQL (`crates/browser-app/src/{lib.rs,live_transports.rs,main.rs}`; PR #451).
 
 ### Security
 
@@ -165,3 +169,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Hardened release, CI, and PR automation workflows and added policy audit checks in `tools/repo-tool` (PR #427).
 - Scoped remaining workflow permissions to jobs with full-workflow auditing (PR #431), enforced CodeQL workflow/config checks and manifest parity in `tools/repo-tool` (PR #433), and added manual Kotlin and C CodeQL build modes (PR #434).
 - Enforced Wave 12 ADR 0005 fail-closed runtime TLS guard (`TlsBuildChannel`, `ExperimentalTlsOptIn`, `--experimental-pure-rust-tls`, `browser_app_enable_experimental_tls` C-ABI), tagged `release.yml` SBOM gate, and `repo-tool` `DESKTOP_FEATURES` parity (`browser-app`, `browser-app-ffi`, `tools/repo-tool`; PR #441).
+- Wired `LaunchSecret` bearer authentication into the CDP server and `browser-app` live transport launch with adversarial and live-binary Red-Team test coverage (`crates/agent-mcp/src/{cdp_server/mod.rs,http_transport/session.rs}`, `crates/browser-app/src/{lib.rs,live_transports.rs,main.rs}`; PR #450).

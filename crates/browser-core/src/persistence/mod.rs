@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use redb::{Database, WriteTransaction};
+use redb::{Database, ReadableDatabase, WriteTransaction};
 
 use crate::config_store::{
     MAX_RETAINED_SCHEMA_BACKUPS, backup_path_for, prune_old_versioned_backups,
@@ -244,6 +244,114 @@ where
     record_migration_backup(path, &backup);
 
     Ok(Some(backup))
+}
+
+/// Opens or creates a `redb` store at `path` with shared path validation, read-only schema
+/// pre-check, `RepairAborted` post-open deferral, future-schema rejection, pre-upgrade
+/// versioned `.v{N}.bak` backup, permission hardening, and atomic [`migrate_redb_store`].
+pub(crate) fn open_and_migrate_redb_store<R, F, W>(
+    path: &Path,
+    store_label: &str,
+    target_version: u32,
+    mut read_schema_version: R,
+    migrate_step: F,
+    write_version: W,
+) -> Result<(Database, Option<u32>), CoreError>
+where
+    R: FnMut(&redb::ReadTransaction) -> Result<Option<u32>, CoreError>,
+    F: FnMut(&WriteTransaction, u32) -> Result<(), CoreError>,
+    W: FnMut(&WriteTransaction, u32) -> Result<(), CoreError>,
+{
+    validate_store_path(path)?;
+
+    // Inspect existing database read-only first so unsupported future schema versions
+    // fail closed without opening the file read-write or mutating a single byte on disk.
+    // If an unclean prior shutdown requires redb crash repair (`RepairAborted`), defer
+    // inspection until after `Database::create` completes recovery.
+    let mut needs_post_open_check = false;
+    let mut detected_version = if path.exists() {
+        match redb::ReadOnlyDatabase::open(path) {
+            Ok(ro_db) => {
+                let version = {
+                    let read_txn = ro_db.begin_read().map_err(|err| {
+                        CoreError::ConfigError(format!("failed to begin {store_label} read: {err}"))
+                    })?;
+                    read_schema_version(&read_txn)?
+                };
+                let _ = ro_db.close();
+                version
+            }
+            Err(redb::DatabaseError::RepairAborted) => {
+                needs_post_open_check = true;
+                None
+            }
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to inspect {store_label}: {err}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(current_version) = detected_version
+        && current_version > target_version
+    {
+        let backup = backup_path_for(path);
+        return Err(CoreError::ConfigError(format!(
+            "unsupported future {store_label} schema_version {current_version} (maximum supported is {target_version}); leaving '{}' unchanged — upgrade browser-app or restore from '{}'",
+            path.display(),
+            backup.display()
+        )));
+    }
+
+    let mut pre_upgrade_backup = if let Some(current_version) = detected_version
+        && current_version < target_version
+    {
+        Some(backup_store_file(path, current_version)?)
+    } else {
+        None
+    };
+
+    let mut db = open_or_create_redb_database(path, store_label)?;
+    secure_fs::harden_file_permissions(path, store_label)
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+
+    if needs_post_open_check {
+        detected_version = {
+            let read_txn = db.begin_read().map_err(|err| {
+                CoreError::ConfigError(format!(
+                    "failed to begin {store_label} read after repair: {err}"
+                ))
+            })?;
+            read_schema_version(&read_txn)?
+        };
+        if let Some(current_version) = detected_version
+            && current_version < target_version
+        {
+            drop(db);
+            pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
+            db = open_or_create_redb_database(path, store_label)?;
+            secure_fs::harden_file_permissions(path, store_label)
+                .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+        }
+    }
+
+    if let Some(current_version) = detected_version {
+        let _ = migrate_redb_store(
+            path,
+            &db,
+            store_label,
+            current_version,
+            target_version,
+            pre_upgrade_backup,
+            migrate_step,
+            write_version,
+        )?;
+    }
+
+    Ok((db, detected_version))
 }
 
 /// Validates a filesystem path before opening or creating a `redb` store.

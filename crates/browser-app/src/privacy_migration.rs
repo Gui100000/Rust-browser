@@ -17,14 +17,22 @@ use crate::BrowserApp;
 use crate::bootstrap::build_web_engine;
 
 impl BrowserApp {
-    /// Clears user-selected browsing data categories, rotates the shared [`SessionId`] when
-    /// cookies or storage are cleared, resynchronizes [`browser_ui::HeadlessUiShell`] tab summaries
-    /// and active tab state, resets [`web_engine::PureRustWebEngine`] snapshot state cleanly when any category
-    /// is cleared, and records a redacted [`AuditRecord`] on [`Self::audit_sink`].
+    /// Fallibly clears user-selected browsing data categories, rotates the shared [`SessionId`]
+    /// when cookies or storage are cleared, resynchronizes [`browser_ui::HeadlessUiShell`] tab
+    /// summaries and active tab state, resets [`web_engine::PureRustWebEngine`] snapshot state
+    /// cleanly when any category is cleared, and records a redacted [`AuditRecord`] on
+    /// [`Self::audit_sink`].
     ///
-    /// Open tabs are preserved when `scope.open_tabs` is `false` and closed across the tab
-    /// manager, orchestrator, and UI shell when `scope.open_tabs` is `true`.
-    pub fn clear_browsing_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+    /// On persistence failure, aborts before revoking session grants, closing orchestrator tabs,
+    /// or replacing the web engine, records [`AuditEventKind::DataErased`] with
+    /// [`AuditOutcome::Error`], and returns `Err(CoreError)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if durable tab or profile storage fails to commit the erasure.
+    pub fn try_clear_browsing_data(
+        &mut self,
+        scope: ClearBrowsingDataScope,
+    ) -> Result<ErasureReceipt, CoreError> {
         let existing_tab_ids: Vec<TabId> = if scope.open_tabs {
             self.tabs
                 .list_tabs()
@@ -36,7 +44,53 @@ impl BrowserApp {
         };
 
         let previous_session_id = self.tabs.session_id().0.clone();
-        let receipt = self.tabs.clear_session_data(scope);
+        let receipt = match self.tabs.try_clear_session_data(scope) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                let mut audit = AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::DataErased,
+                    AuditOutcome::Error {
+                        message: browser_core::redact_sensitive_text(&err.to_string()),
+                    },
+                    format!(
+                        "failed to clear browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={})",
+                        scope.history, scope.cookies, scope.storage, scope.cache, scope.open_tabs,
+                    ),
+                );
+                if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                    audit = audit.with_tab_id(active_id);
+                }
+                self.orchestrator.audit_sink().record(audit);
+                return Err(err);
+            }
+        };
+
+        #[cfg(feature = "persistence")]
+        if scope.history
+            && let Some(ref store) = self.profile_store
+            && let Err(err) = store.clear_history()
+        {
+            let mut audit = AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                AuditEventKind::DataErased,
+                AuditOutcome::Error {
+                    message: browser_core::redact_sensitive_text(&err.to_string()),
+                },
+                format!(
+                    "failed to clear persisted profile browsing history (history={}, cookies={}, storage={}, cache={}, open_tabs={})",
+                    scope.history, scope.cookies, scope.storage, scope.cache, scope.open_tabs,
+                ),
+            );
+            if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                audit = audit.with_tab_id(active_id);
+            }
+            self.orchestrator.audit_sink().record(audit);
+            return Err(err);
+        }
+
         if receipt.session_rotated {
             let _ = self
                 .orchestrator
@@ -50,10 +104,6 @@ impl BrowserApp {
 
         let history_entries_cleared = if scope.history {
             let removed = self.browsing_history.clear();
-            #[cfg(feature = "persistence")]
-            if let Some(ref store) = self.profile_store {
-                let _ = store.clear_history();
-            }
             self.sync_history_drawer();
             removed
         } else {
@@ -109,15 +159,51 @@ impl BrowserApp {
         }
         self.orchestrator.audit_sink().record(audit);
 
-        receipt
+        Ok(receipt)
     }
 
-    /// Rotates the shared [`SessionId`] in [`browser_core::InMemoryTabManager`], keeps
-    /// [`browser_ui::HeadlessUiShell`] tab state synchronized, records a redacted
-    /// [`AuditEventKind::DataErased`] audit entry, and returns the newly assigned [`SessionId`].
-    pub fn rotate_session(&mut self) -> SessionId {
+    /// Clears user-selected browsing data categories, rotates the shared [`SessionId`] when
+    /// cookies or storage are cleared, resynchronizes [`browser_ui::HeadlessUiShell`] tab summaries
+    /// and active tab state, resets [`web_engine::PureRustWebEngine`] snapshot state cleanly when any category
+    /// is cleared, and records a redacted [`AuditRecord`] on [`Self::audit_sink`].
+    ///
+    /// Backward-compatible wrapper over [`Self::try_clear_browsing_data`]; returns an honest
+    /// zeroed [`ErasureReceipt`] if durable persistence fails.
+    pub fn clear_browsing_data(&mut self, scope: ClearBrowsingDataScope) -> ErasureReceipt {
+        self.try_clear_browsing_data(scope)
+            .unwrap_or_else(|_| ErasureReceipt::zeroed(scope))
+    }
+
+    /// Fallibly rotates the shared [`SessionId`], keeps [`browser_ui::HeadlessUiShell`] tab state
+    /// synchronized, records a redacted [`AuditEventKind::DataErased`] audit entry, and returns
+    /// the newly assigned [`SessionId`].
+    ///
+    /// On persistence failure, preserves existing session state and grants, records
+    /// [`AuditOutcome::Error`], and returns `Err(CoreError)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if durable tab storage fails to commit the rotated session metadata.
+    pub fn try_rotate_session(&mut self) -> Result<SessionId, CoreError> {
         let previous_session_id = self.tabs.session_id().0.clone();
-        let next_session = self.tabs.rotate_session();
+        let next_session = match self.tabs.try_rotate_session() {
+            Ok(session) => session,
+            Err(err) => {
+                let mut audit = AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::DataErased,
+                    AuditOutcome::Error {
+                        message: browser_core::redact_sensitive_text(&err.to_string()),
+                    },
+                    "failed to rotate browser session identifier",
+                );
+                if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                    audit = audit.with_tab_id(active_id);
+                }
+                self.orchestrator.audit_sink().record(audit);
+                return Err(err);
+            }
+        };
         let _ = self
             .orchestrator
             .pre_authorization_store()
@@ -136,7 +222,18 @@ impl BrowserApp {
         }
         self.orchestrator.audit_sink().record(audit);
 
-        next_session
+        Ok(next_session)
+    }
+
+    /// Rotates the shared [`SessionId`] in the active tab manager, keeps
+    /// [`browser_ui::HeadlessUiShell`] tab state synchronized, records a redacted
+    /// [`AuditEventKind::DataErased`] audit entry, and returns the newly assigned [`SessionId`].
+    ///
+    /// Backward-compatible wrapper over [`Self::try_rotate_session`]; returns the unchanged
+    /// [`SessionId`] if durable persistence fails.
+    pub fn rotate_session(&mut self) -> SessionId {
+        self.try_rotate_session()
+            .unwrap_or_else(|_| self.tabs.session_id().clone())
     }
 
     /// Normalizes a document through the unified `file-normalizer`

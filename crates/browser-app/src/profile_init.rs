@@ -305,7 +305,6 @@ fn attach_all_redb_stores(
     else {
         return Ok((app, false));
     };
-    app = app.with_audit_sink(Box::new(audit_sink));
 
     let Some(tab_manager) = open_store_with_retry(
         "profile tab store",
@@ -315,9 +314,9 @@ fn attach_all_redb_stores(
         || browser_core::RedbTabManager::open(tabs_path, options.session_id.clone()),
     )?
     else {
+        drop(audit_sink);
         return Ok((app, false));
     };
-    app = app.with_attached_redb_tab_manager(tab_manager);
 
     let Some(profile_store) = open_store_with_retry(
         "profile browsing store",
@@ -327,8 +326,15 @@ fn attach_all_redb_stores(
         || browser_core::RedbProfileStore::open(profile_path),
     )?
     else {
+        drop(tab_manager);
+        drop(audit_sink);
         return Ok((app, false));
     };
+
+    // Attach all three stores atomically only after every handle opened cleanly so partial
+    // lock contention never leaves a split-brain disk/RAM persistence state.
+    app = app.with_audit_sink(Box::new(audit_sink));
+    app = app.with_attached_redb_tab_manager(tab_manager);
     app = app.with_attached_redb_profile_store(profile_store)?;
 
     if options.ensure_initial_tab && app.tabs().list_tabs().is_empty() {

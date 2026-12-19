@@ -17,8 +17,8 @@ use crate::browsing::{
 };
 use crate::error::CoreError;
 use crate::persistence::{
-    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, backup_store_file, capture_migration_backups,
-    migrate_redb_store, open_or_create_redb_database, validate_store_path,
+    MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY, capture_migration_backups,
+    open_and_migrate_redb_store,
 };
 use crate::tab::TabId;
 use crate::url_policy::NavigationPolicy;
@@ -259,125 +259,49 @@ impl RedbProfileStore {
     /// `schema_version` fail closed without modifying disk state.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        validate_store_path(path)?;
-
-        let mut needs_post_open_check = false;
-        let mut detected_version = if path.exists() {
-            match redb::ReadOnlyDatabase::open(path) {
-                Ok(ro_db) => {
-                    let version = {
-                        let read_txn = ro_db.begin_read().map_err(|err| {
-                            CoreError::ConfigError(format!("failed to begin profile read: {err}"))
-                        })?;
-                        read_profile_schema_version(&read_txn)?
-                    };
-                    let _ = ro_db.close();
-                    version
-                }
-                Err(redb::DatabaseError::RepairAborted) => {
-                    needs_post_open_check = true;
-                    None
-                }
-                Err(err) => {
-                    return Err(CoreError::ConfigError(format!(
-                        "failed to inspect redb profile store: {err}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(current_version) = detected_version
-            && current_version > PROFILE_STORE_SCHEMA_VERSION
-        {
-            let backup = crate::config_store::backup_path_for(path);
-            return Err(CoreError::ConfigError(format!(
-                "unsupported future redb profile store schema_version {current_version} (maximum supported is {PROFILE_STORE_SCHEMA_VERSION}); leaving '{}' unchanged — upgrade browser-app or restore from '{}'",
-                path.display(),
-                backup.display()
-            )));
-        }
-
-        let mut pre_upgrade_backup = if let Some(current_version) = detected_version
-            && current_version < PROFILE_STORE_SCHEMA_VERSION
-        {
-            Some(backup_store_file(path, current_version)?)
-        } else {
-            None
-        };
-
-        let mut db = open_or_create_redb_database(path, "redb profile store")?;
-        crate::secure_fs::harden_file_permissions(path, "redb profile store")
-            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-
-        if needs_post_open_check {
-            detected_version = {
-                let read_txn = db.begin_read().map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to begin profile read after repair: {err}"
-                    ))
-                })?;
-                read_profile_schema_version(&read_txn)?
-            };
-            if let Some(current_version) = detected_version
-                && current_version < PROFILE_STORE_SCHEMA_VERSION
-            {
-                drop(db);
-                pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
-                db = open_or_create_redb_database(path, "redb profile store")?;
-                crate::secure_fs::harden_file_permissions(path, "redb profile store")
-                    .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-            }
-        }
-
-        if let Some(current_version) = detected_version {
-            migrate_redb_store(
-                path,
-                &db,
-                "redb profile store",
-                current_version,
-                PROFILE_STORE_SCHEMA_VERSION,
-                pre_upgrade_backup,
-                |write_txn, from_version| match from_version {
-                    0 => {
-                        let _ = write_txn.open_table(BOOKMARKS_TABLE).map_err(|err| {
-                            CoreError::ConfigError(format!(
-                                "failed to open bookmarks table during migration: {err}"
-                            ))
-                        })?;
-                        let _ = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
-                            CoreError::ConfigError(format!(
-                                "failed to open history table during migration: {err}"
-                            ))
-                        })?;
-                        let _ = write_txn.open_table(DOWNLOADS_TABLE).map_err(|err| {
-                            CoreError::ConfigError(format!(
-                                "failed to open downloads table during migration: {err}"
-                            ))
-                        })?;
-                        Ok(())
-                    }
-                    other => Err(CoreError::ConfigError(format!(
-                        "no profile store migration path defined from schema_version {other}"
-                    ))),
-                },
-                |write_txn, version| {
-                    let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
+        let (db, _detected_version) = open_and_migrate_redb_store(
+            path,
+            "redb profile store",
+            PROFILE_STORE_SCHEMA_VERSION,
+            read_profile_schema_version,
+            |write_txn, from_version| match from_version {
+                0 => {
+                    let _ = write_txn.open_table(BOOKMARKS_TABLE).map_err(|err| {
                         CoreError::ConfigError(format!(
-                            "failed to open profile meta table during version update: {err}"
+                            "failed to open bookmarks table during migration: {err}"
                         ))
                     })?;
-                    meta.insert(SCHEMA_VERSION_KEY, u64::from(version))
-                        .map_err(|err| {
-                            CoreError::ConfigError(format!(
-                                "failed to record profile schema_version {version}: {err}"
-                            ))
-                        })?;
+                    let _ = write_txn.open_table(HISTORY_TABLE).map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to open history table during migration: {err}"
+                        ))
+                    })?;
+                    let _ = write_txn.open_table(DOWNLOADS_TABLE).map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to open downloads table during migration: {err}"
+                        ))
+                    })?;
                     Ok(())
-                },
-            )?;
-        }
+                }
+                other => Err(CoreError::ConfigError(format!(
+                    "no profile store migration path defined from schema_version {other}"
+                ))),
+            },
+            |write_txn, version| {
+                let mut meta = write_txn.open_table(PROFILE_META_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!(
+                        "failed to open profile meta table during version update: {err}"
+                    ))
+                })?;
+                meta.insert(SCHEMA_VERSION_KEY, u64::from(version))
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to record profile schema_version {version}: {err}"
+                        ))
+                    })?;
+                Ok(())
+            },
+        )?;
 
         // Ensure all tables and baseline metadata keys exist.
         let write_txn = db.begin_write().map_err(|err| {

@@ -635,6 +635,14 @@ impl BrowserApp {
         self
     }
 
+    /// Alias for [`Self::with_attached_redb_tab_manager`] that attaches an already-opened
+    /// [`browser_core::RedbTabManager`] without dropping or reopening the database handle.
+    #[cfg(feature = "persistence")]
+    #[must_use]
+    pub fn with_opened_redb_tab_manager(self, manager: browser_core::RedbTabManager) -> Self {
+        self.with_attached_redb_tab_manager(manager)
+    }
+
     /// Opens or creates a durable ACID [`browser_core::RedbTabManager`] at `path`, attaches it
     /// to this application with the active [`browser_core::NavigationPolicy`], registers any
     /// restored tabs in [`SharedStateOrchestrator`], closes stale initial tabs, and synchronizes

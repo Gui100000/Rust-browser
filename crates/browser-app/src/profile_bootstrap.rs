@@ -319,29 +319,38 @@ fn attach_redb_stores_with_retry(
                 audit_path.display()
             )
         })?;
-        app = app.with_audit_sink(Box::new(audit_sink));
-        app = app
-            .with_redb_tab_manager(tabs_path, "desktop-profile")
+        let tab_manager = browser_core::RedbTabManager::open(tabs_path, "desktop-profile")
             .map_err(|err| {
                 format!(
                     "failed to open profile tab store '{}': {err}",
                     tabs_path.display()
                 )
             })?;
-        app = app.with_redb_profile_store(profile_path).map_err(|err| {
+        let profile_store = browser_core::RedbProfileStore::open(profile_path).map_err(|err| {
             format!(
                 "failed to open profile browsing store '{}': {err}",
                 profile_path.display()
             )
         })?;
+        app = app.with_audit_sink(Box::new(audit_sink));
+        app = app.with_attached_redb_tab_manager(tab_manager);
+        app = app
+            .with_attached_redb_profile_store(profile_store)
+            .map_err(|err| {
+                format!(
+                    "failed to hydrate profile browsing store '{}': {err}",
+                    profile_path.display()
+                )
+            })?;
         return Ok((app, true));
     }
 
     const MAX_ATTEMPTS: usize = 5;
+    let mut opened_audit = None;
     for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbAuditSink::open(audit_path) {
             Ok(audit_sink) => {
-                app = app.with_audit_sink(Box::new(audit_sink));
+                opened_audit = Some(audit_sink);
                 break;
             }
             Err(err) if is_redb_lock_contention(&err) => {
@@ -363,11 +372,15 @@ fn attach_redb_stores_with_retry(
             }
         }
     }
+    let Some(audit_sink) = opened_audit else {
+        return Ok((app, false));
+    };
 
+    let mut opened_tabs = None;
     for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbTabManager::open(tabs_path, "desktop-profile") {
             Ok(manager) => {
-                app = app.with_attached_redb_tab_manager(manager);
+                opened_tabs = Some(manager);
                 break;
             }
             Err(err) if is_redb_lock_contention(&err) => {
@@ -375,13 +388,15 @@ fn attach_redb_stores_with_retry(
                     thread::sleep(Duration::from_millis(25));
                     continue;
                 }
+                drop(audit_sink);
                 eprintln!(
-                    "Rust-browser notice: profile tab store '{}' is locked by another instance; continuing with in-memory tab manager",
+                    "Rust-browser notice: profile tab store '{}' is locked by another instance; continuing with in-memory stores",
                     tabs_path.display()
                 );
                 return Ok((app, false));
             }
             Err(err) => {
+                drop(audit_sink);
                 return Err(format!(
                     "failed to open profile tab store '{}': {err}",
                     tabs_path.display()
@@ -389,30 +404,34 @@ fn attach_redb_stores_with_retry(
             }
         }
     }
+    let Some(tab_manager) = opened_tabs else {
+        drop(audit_sink);
+        return Ok((app, false));
+    };
 
+    let mut opened_profile = None;
     for attempt in 0..MAX_ATTEMPTS {
         match browser_core::RedbProfileStore::open(profile_path) {
             Ok(store) => {
-                app = app.with_attached_redb_profile_store(store).map_err(|err| {
-                    format!(
-                        "failed to hydrate profile browsing store '{}': {err}",
-                        profile_path.display()
-                    )
-                })?;
-                return Ok((app, true));
+                opened_profile = Some(store);
+                break;
             }
             Err(err) if is_redb_lock_contention(&err) => {
                 if attempt + 1 < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_millis(25));
                     continue;
                 }
+                drop(tab_manager);
+                drop(audit_sink);
                 eprintln!(
-                    "Rust-browser notice: profile browsing store '{}' is locked by another instance; continuing with in-memory browsing stores",
+                    "Rust-browser notice: profile browsing store '{}' is locked by another instance; continuing with in-memory stores",
                     profile_path.display()
                 );
                 return Ok((app, false));
             }
             Err(err) => {
+                drop(tab_manager);
+                drop(audit_sink);
                 return Err(format!(
                     "failed to open profile browsing store '{}': {err}",
                     profile_path.display()
@@ -420,6 +439,22 @@ fn attach_redb_stores_with_retry(
             }
         }
     }
+    let Some(profile_store) = opened_profile else {
+        drop(tab_manager);
+        drop(audit_sink);
+        return Ok((app, false));
+    };
 
-    Ok((app, false))
+    // Attach all three stores atomically only after every handle opened cleanly.
+    app = app.with_audit_sink(Box::new(audit_sink));
+    app = app.with_attached_redb_tab_manager(tab_manager);
+    app = app
+        .with_attached_redb_profile_store(profile_store)
+        .map_err(|err| {
+            format!(
+                "failed to hydrate profile browsing store '{}': {err}",
+                profile_path.display()
+            )
+        })?;
+    Ok((app, true))
 }

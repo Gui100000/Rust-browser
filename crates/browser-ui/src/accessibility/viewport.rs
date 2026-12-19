@@ -7,6 +7,10 @@ use crate::layout::{Rect, ResponsiveLayout};
 
 use super::{LivePoliteness, default_scale_factor, sanitize_finite};
 
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Axis-aligned floating-point bounding box in logical CSS pixels for viewport accessibility nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct ViewportBounds {
@@ -258,6 +262,18 @@ pub struct ViewportAccessibilityNode {
     /// Optional checked state for checkboxes, switches, or radio buttons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Whether a tri-state checkbox is in the indeterminate (`aria-checked="mixed"`) state.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub checked_mixed: bool,
+    /// Optional pressed state for toggle buttons (`aria-pressed="true"` / `"false"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
+    /// Whether a tri-state toggle button is in the mixed (`aria-pressed="mixed"`) state.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pressed_mixed: bool,
+    /// Whether user input is required before form submission (`aria-required` / `required`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
     /// Optional expanded state for collapsible controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
@@ -270,6 +286,12 @@ pub struct ViewportAccessibilityNode {
     /// Optional live-region politeness for viewport live regions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LivePoliteness>,
+    /// Optional current item token (`aria-current`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Optional validation error token (`aria-invalid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
     /// BCP 47 language tag for this node (WCAG 2.2 SC 3.1.1 / 3.1.2).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -292,6 +314,10 @@ impl ViewportAccessibilityNode {
             disabled: false,
             hidden: false,
             checked: None,
+            checked_mixed: false,
+            pressed: None,
+            pressed_mixed: false,
+            required: false,
             expanded: None,
             selected: None,
             level: None,
@@ -300,6 +326,8 @@ impl ViewportAccessibilityNode {
                 ViewportNodeRole::Status => Some(LivePoliteness::Polite),
                 _ => None,
             },
+            current: None,
+            invalid: None,
             lang: default_ui_language(),
         }
     }
@@ -308,6 +336,72 @@ impl ViewportAccessibilityNode {
     #[must_use]
     pub const fn can_receive_focus(&self) -> bool {
         self.focusable && !self.disabled && !self.hidden
+    }
+
+    /// Resolves the AccessKit toggled state, giving `checked_mixed` and `pressed_mixed`
+    /// precedence over boolean `checked` and `pressed`.
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub const fn accesskit_toggled(&self) -> Option<accesskit::Toggled> {
+        if self.checked_mixed || self.pressed_mixed {
+            Some(accesskit::Toggled::Mixed)
+        } else if let Some(v) = self.checked {
+            Some(if v {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
+        } else if let Some(v) = self.pressed {
+            Some(if v {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Validates and maps `self.current` to an [`accesskit::AriaCurrent`] token, ignoring
+    /// unrecognized values safely.
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub fn accesskit_aria_current(&self) -> Option<accesskit::AriaCurrent> {
+        let token = self.current.as_deref()?.trim();
+        if token.eq_ignore_ascii_case("false") {
+            Some(accesskit::AriaCurrent::False)
+        } else if token.eq_ignore_ascii_case("true") {
+            Some(accesskit::AriaCurrent::True)
+        } else if token.eq_ignore_ascii_case("page") {
+            Some(accesskit::AriaCurrent::Page)
+        } else if token.eq_ignore_ascii_case("step") {
+            Some(accesskit::AriaCurrent::Step)
+        } else if token.eq_ignore_ascii_case("location") {
+            Some(accesskit::AriaCurrent::Location)
+        } else if token.eq_ignore_ascii_case("date") {
+            Some(accesskit::AriaCurrent::Date)
+        } else if token.eq_ignore_ascii_case("time") {
+            Some(accesskit::AriaCurrent::Time)
+        } else {
+            None
+        }
+    }
+
+    /// Validates and maps `self.invalid` to an [`accesskit::Invalid`] token, ignoring `"false"`
+    /// and unrecognized values safely.
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub fn accesskit_invalid(&self) -> Option<accesskit::Invalid> {
+        let token = self.invalid.as_deref()?.trim();
+        if token.eq_ignore_ascii_case("true") {
+            Some(accesskit::Invalid::True)
+        } else if token.eq_ignore_ascii_case("grammar") {
+            Some(accesskit::Invalid::Grammar)
+        } else if token.eq_ignore_ascii_case("spelling") {
+            Some(accesskit::Invalid::Spelling)
+        } else {
+            None
+        }
     }
 }
 

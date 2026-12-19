@@ -63,11 +63,7 @@ impl<'a> AccNameIndex<'a> {
         let mut labels_for: HashMap<&'a str, String> = HashMap::new();
         for (target_id, label_dom_id) in label_targets {
             let exclude_dom_id = by_id.get(target_id).copied();
-            let text = collapse_whitespace(&collect_visible_text_excluding(
-                doc,
-                label_dom_id,
-                exclude_dom_id,
-            ));
+            let text = collect_accname_from_content(doc, label_dom_id, exclude_dom_id);
             if text.is_empty() {
                 continue;
             }
@@ -167,7 +163,29 @@ fn html_document_lang(doc: &DomDocument) -> Option<&str> {
     None
 }
 
+fn is_presentational_role(el: &ElementData) -> bool {
+    el.attr("role").is_some_and(|r| {
+        let trimmed = r.trim();
+        trimmed.eq_ignore_ascii_case("presentation") || trimmed.eq_ignore_ascii_case("none")
+    })
+}
+
+fn has_global_aria_property(el: &ElementData) -> bool {
+    el.attributes
+        .iter()
+        .any(|(k, v)| k.starts_with("aria-") && !v.trim().is_empty())
+}
+
+fn has_focusable_tabindex(el: &ElementData) -> bool {
+    el.attr("tabindex")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .is_some_and(|idx| idx >= 0)
+}
+
 fn is_semantic(el: &ElementData, role: &AriaRole) -> bool {
+    if is_presentational_role(el) {
+        return has_global_aria_property(el) || has_focusable_tabindex(el);
+    }
     *role != AriaRole::Generic
         || matches!(el.tag_name.as_str(), "canvas" | "fieldset")
         || el.attr("aria-label").is_some()
@@ -443,7 +461,7 @@ fn accessible_name(
             | AriaRole::Cell
     ) || (is_text_block_tag(&el.tag_name) && has_only_phrasing_element_children(doc, dom_id))
     {
-        let full = collapse_whitespace(&doc.collect_visible_text(dom_id));
+        let full = collect_accname_from_content(doc, dom_id, None);
         if !full.is_empty() {
             return full;
         }
@@ -454,13 +472,25 @@ fn accessible_name(
     if let Some(placeholder) = el.attr("placeholder").filter(|s| !s.trim().is_empty()) {
         return placeholder.trim().to_owned();
     }
-    if let Some(val) = el.attr("value").filter(|s| !s.trim().is_empty()) {
+    if is_input_button_type(el)
+        && let Some(val) = el.attr("value").filter(|s| !s.trim().is_empty())
+    {
         return val.trim().to_owned();
     }
     if let Some(title) = el.attr("title").filter(|s| !s.trim().is_empty()) {
         return title.trim().to_owned();
     }
     String::new()
+}
+
+fn is_input_button_type(el: &ElementData) -> bool {
+    el.tag_name == "input"
+        && el.attr("type").is_some_and(|t| {
+            let trimmed = t.trim();
+            trimmed.eq_ignore_ascii_case("button")
+                || trimmed.eq_ignore_ascii_case("submit")
+                || trimmed.eq_ignore_ascii_case("reset")
+        })
 }
 
 fn resolve_aria_describedby(
@@ -541,12 +571,11 @@ fn referenced_node_text(
     {
         return alt.trim().to_owned();
     }
-    let raw_text = if node.is_hidden_for_agent() {
-        doc.collect_text(target_id)
+    let collapsed = if node.is_hidden_for_agent() {
+        collapse_whitespace(&doc.collect_text(target_id))
     } else {
-        doc.collect_visible_text(target_id)
+        collect_accname_from_content(doc, target_id, None)
     };
-    let collapsed = collapse_whitespace(&raw_text);
     if !collapsed.is_empty() {
         return collapsed;
     }
@@ -608,11 +637,7 @@ fn wrapping_label_text(
                 .filter(|s| !s.is_empty())
                 .is_none_or(|target| control_id == Some(target));
             if for_matches {
-                let text = collapse_whitespace(&collect_visible_text_excluding(
-                    doc,
-                    anc_id,
-                    Some(control_dom_id),
-                ));
+                let text = collect_accname_from_content(doc, anc_id, Some(control_dom_id));
                 if !text.is_empty() {
                     return Some(text);
                 }
@@ -639,7 +664,7 @@ fn first_child_element_text(
         if let DomNodeData::Element(child_el) = &child_node.data
             && child_el.tag_name == child_tag
         {
-            let text = collapse_whitespace(&doc.collect_visible_text(child_id));
+            let text = collect_accname_from_content(doc, child_id, None);
             if !text.is_empty() {
                 return Some(text);
             }
@@ -648,15 +673,19 @@ fn first_child_element_text(
     None
 }
 
-fn collect_visible_text_excluding(
+/// Dedicated W3C AccName 1.2 name-from-content traversal that collects visible text,
+/// descendant `<img alt>`, and descendant `aria-label` attributes, bounded by `MAX_DOM_DEPTH`
+/// and cycle guards, without altering [`DomDocument::collect_visible_text`].
+fn collect_accname_from_content(
     doc: &DomDocument,
     root_id: DomNodeId,
     exclude_id: Option<DomNodeId>,
 ) -> String {
     let mut out = String::new();
+    let mut visited = HashSet::new();
     let mut stack = vec![(root_id, 0usize)];
     while let Some((curr_id, depth)) = stack.pop() {
-        if exclude_id == Some(curr_id) {
+        if exclude_id == Some(curr_id) || !visited.insert(curr_id) {
             continue;
         }
         let Some(node) = doc.node(curr_id) else {
@@ -667,7 +696,42 @@ fn collect_visible_text_excluding(
         }
         match &node.data {
             DomNodeData::Text(t) => out.push_str(t),
-            DomNodeData::Element(_) | DomNodeData::Document => {
+            DomNodeData::Element(el) => {
+                if el.tag_name == "br" {
+                    out.push(' ');
+                    continue;
+                }
+                if curr_id != root_id {
+                    if let Some(aria_label) = el
+                        .attr("aria-label")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                            out.push(' ');
+                        }
+                        out.push_str(aria_label);
+                        out.push(' ');
+                        continue;
+                    }
+                    if el.tag_name == "img" {
+                        if let Some(alt) = el.attr("alt").map(str::trim).filter(|s| !s.is_empty()) {
+                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                            out.push_str(alt);
+                            out.push(' ');
+                        }
+                        continue;
+                    }
+                }
+                if depth < MAX_DOM_DEPTH {
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            DomNodeData::Document => {
                 if depth < MAX_DOM_DEPTH {
                     for &child in node.children.iter().rev() {
                         stack.push((child, depth + 1));
@@ -677,7 +741,7 @@ fn collect_visible_text_excluding(
             DomNodeData::Doctype { .. } | DomNodeData::Comment(_) => {}
         }
     }
-    out
+    collapse_whitespace(&out)
 }
 
 fn extract_essential_attributes(

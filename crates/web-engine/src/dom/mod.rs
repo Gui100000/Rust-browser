@@ -138,14 +138,20 @@ impl DomNode {
 }
 
 /// Returns `true` if an HTML element's tag or attributes mark it hidden from agent channels
-/// (`script`, `style`, `noscript`, `template`, `hidden` attribute, or case-insensitive
-/// `aria-hidden="true"`).
+/// (`script`, `style`, `noscript`, `template`, `hidden` or `inert` attribute, `<input type="hidden">`,
+/// closed `<dialog>`, or case-insensitive `aria-hidden="true"`).
 #[must_use]
 pub fn is_element_hidden(el: &ElementData) -> bool {
     matches!(
         el.tag_name.as_str(),
         "script" | "style" | "noscript" | "template"
     ) || el.attr("hidden").is_some()
+        || el.attr("inert").is_some()
+        || (el.tag_name == "input"
+            && el
+                .attr("type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")))
+        || (el.tag_name == "dialog" && el.attr("open").is_none())
         || el
             .attr("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))

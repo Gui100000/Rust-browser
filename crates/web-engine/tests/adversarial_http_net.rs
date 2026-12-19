@@ -1242,6 +1242,146 @@ mod net_tls_adversarial_tests {
 
         tls_handle.join().expect("TLS downgrade server finished");
     }
+
+    #[test]
+    fn http2_alpn_negotiation_and_connection_pool_reuse_over_single_tls_tcp_socket() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use bytes::Bytes;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ClientConfig, RootCertStore, ServerConfig};
+
+        let provider = default_pure_rust_crypto_provider();
+        let ca_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CA_DER_HEX));
+        let cert_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CERT_DER_HEX));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(hex_decode(
+            TEST_LOOPBACK_KEY_DER_HEX,
+        )));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server cert");
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let server_cfg = Arc::new(server_cfg);
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).expect("add test root CA");
+        let mut client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let client_cfg = Arc::new(client_cfg);
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 loopback listener");
+        let port = std_listener.local_addr().expect("h2 addr").port();
+        std_listener
+            .set_nonblocking(true)
+            .expect("set h2 listener nonblocking");
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let saw_h2_alpn = Arc::new(AtomicBool::new(false));
+        let accepts_srv = Arc::clone(&accepts);
+        let requests_srv = Arc::clone(&requests);
+        let saw_h2_srv = Arc::clone(&saw_h2_alpn);
+
+        let server_handle = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test h2 server runtime");
+            rt.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(std_listener).expect("tokio TcpListener");
+                let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+
+                let accept_res =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+                let Ok(Ok((tcp, _))) = accept_res else {
+                    return;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+
+                let tls = acceptor.accept(tcp).await.expect("TLS accept");
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    saw_h2_srv.store(true, Ordering::SeqCst);
+                }
+
+                let mut h2_conn = h2::server::handshake(tls).await.expect("h2 handshake");
+                while let Some(stream_res) = h2_conn.accept().await {
+                    let (req, mut respond) = stream_res.expect("h2 accept stream");
+                    let count = requests_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let path = req
+                        .uri()
+                        .path_and_query()
+                        .map_or("/", |pq| pq.as_str())
+                        .to_owned();
+                    let body = format!("h2:{count}:{}:{path}", req.method());
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/plain")
+                        .header("x-protocol", "h2")
+                        .body(())
+                        .expect("h2 response head");
+                    let mut send = respond.send_response(resp, false).expect("send h2 head");
+                    send.send_data(Bytes::from(body), true)
+                        .expect("send h2 body");
+                    if count >= 3 {
+                        break;
+                    }
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    std::future::poll_fn(|cx| h2_conn.poll_closed(cx)),
+                )
+                .await;
+            });
+        });
+
+        let fetcher = loopback_fetcher().with_tls_client_config(client_cfg);
+        let base = format!("https://127.0.0.1:{port}");
+
+        let r1 = fetcher.get(&format!("{base}/one")).expect("h2 req 1");
+        assert_eq!(r1.metadata.status_code, 200);
+        assert_eq!(
+            r1.metadata.headers.get("x-protocol").map(String::as_str),
+            Some("h2")
+        );
+        assert_eq!(r1.body_text_lossy(), "h2:1:GET:/one");
+
+        let r2 = fetcher.get(&format!("{base}/two?x=1")).expect("h2 req 2");
+        assert_eq!(r2.metadata.status_code, 200);
+        assert_eq!(r2.body_text_lossy(), "h2:2:GET:/two?x=1");
+
+        let r3 = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{base}/three"),
+                "text/plain",
+                b"payload".to_vec(),
+            ))
+            .expect("h2 req 3");
+        assert_eq!(r3.metadata.status_code, 200);
+        assert_eq!(r3.body_text_lossy(), "h2:3:POST:/three");
+
+        drop(fetcher);
+        server_handle.join().expect("h2 server finished");
+
+        assert!(
+            saw_h2_alpn.load(Ordering::SeqCst),
+            "TLS ALPN must negotiate HTTP/2 (h2)"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all 3 HTTPS requests must reuse a single multiplexed HTTP/2 TCP+TLS connection"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
 }
 
 #[cfg(not(feature = "net"))]

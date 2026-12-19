@@ -565,7 +565,10 @@ fn pure_rust_tls_provider_and_client_config_construct_offline() {
 
     let tls_config = super::build_pure_rust_tls_config(provider.clone())
         .expect("build_pure_rust_tls_config must succeed with webpki-roots");
-    assert!(tls_config.alpn_protocols.is_empty());
+    assert_eq!(
+        tls_config.alpn_protocols,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
 
     let fetcher = PureRustHttpFetcher::new().with_tls_crypto_provider(provider);
     assert!(fetcher.tls_client_config().is_ok());
@@ -4027,5 +4030,118 @@ fn cookie_jar_bucketed_lookup_across_1024_cookies_and_64_domains() {
         exp_jar.bucket_len("site01.test"),
         1,
         "unrelated bucket must not be scanned or mutated during site00.test lookup"
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn net_url_idna_punycode_and_relative_redirect_dot_segment_normalization() {
+    use super::url_util::ParsedHttpUrl;
+
+    // 1. IDNA Punycode hostname encoding + dot-segment normalization via `url 2.5.9`.
+    let parsed = ParsedHttpUrl::parse("https://münchen.de/a/b/../c/./page?k=1")
+        .expect("IDNA URL must parse under net feature");
+    assert_eq!(parsed.host, "xn--mnchen-3ya.de");
+    assert_eq!(parsed.request_target, "/a/c/page?k=1");
+    assert_eq!(
+        parsed.canonical_url,
+        "https://xn--mnchen-3ya.de/a/c/page?k=1"
+    );
+
+    // 2. Relative redirect dot-segment normalization (`/../`, `../sibling`).
+    let base = ParsedHttpUrl::parse("https://example.org/dir/sub/index.html").expect("base URL");
+    let up_one = base
+        .resolve_redirect("../sibling/page.html?v=2")
+        .expect("relative parent redirect");
+    assert_eq!(up_one.request_target, "/dir/sibling/page.html?v=2");
+    assert_eq!(
+        up_one.canonical_url,
+        "https://example.org/dir/sibling/page.html?v=2"
+    );
+
+    let clamped_root = base
+        .resolve_redirect("/../../../../etc/passwd")
+        .expect("root-clamped dot-segment redirect");
+    assert_eq!(clamped_root.request_target, "/etc/passwd");
+    assert_eq!(clamped_root.canonical_url, "https://example.org/etc/passwd");
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn net_cookie_store_psl_supercookies_prefixes_and_asctime_expires() {
+    use super::url_util::ParsedHttpUrl;
+    use super::{CookieJar, HttpMethod};
+
+    let jar = CookieJar::new();
+    // 1. Full Mozilla PSL supercookie rejection (including multi-label suffixes beyond the static
+    //    no-default-features fallback list, such as `cloudfront.net` and `k12.ak.us`).
+    jar.store_from_response(
+        "https://alice.cloudfront.net/",
+        &[
+            "bad_psl_1=1; Domain=cloudfront.net; Path=/; Secure",
+            "good_host=1; Path=/; Secure",
+        ],
+    );
+    jar.store_from_response(
+        "https://shop.co.uk/",
+        &["bad_psl_2=1; Domain=co.uk; Path=/; Secure"],
+    );
+    jar.store_from_response(
+        "https://school.k12.ak.us/",
+        &["bad_psl_3=1; Domain=k12.ak.us; Path=/; Secure"],
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://bob.cloudfront.net/", HttpMethod::Get, false),
+        None
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://other.co.uk/", HttpMethod::Get, false),
+        None
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://other.k12.ak.us/", HttpMethod::Get, false),
+        None
+    );
+    assert_eq!(
+        jar.cookie_header_for_request("https://alice.cloudfront.net/", HttpMethod::Get, false),
+        Some("good_host=1".to_owned())
+    );
+
+    // 2. `__Secure-` and `__Host-` prefix rules enforced under `cookie_store` path.
+    let prefix_jar = CookieJar::new();
+    prefix_jar.store_from_response(
+        "https://app.example.org/sub/",
+        &[
+            "__Secure-bad=1; Path=/",
+            "__Host-bad-dom=1; Secure; Domain=app.example.org; Path=/",
+            "__Host-bad-path=1; Secure; Path=/sub",
+            "__Secure-ok=yes; Secure; Path=/sub",
+            "__Host-ok=yes; Secure; Path=/",
+        ],
+    );
+    assert_eq!(
+        prefix_jar.cookie_header_for_request(
+            "https://app.example.org/sub/",
+            HttpMethod::Get,
+            false
+        ),
+        Some("__Secure-ok=yes; __Host-ok=yes".to_owned())
+    );
+
+    // 3. ANSI C `asctime()` `Expires` date format (both future stored and past deleted).
+    let date_jar = CookieJar::new();
+    let url = ParsedHttpUrl::parse("https://dates.example.org/").expect("dates URL");
+    let now = 1_750_000_000i64;
+    date_jar.store_set_cookies_for_url(
+        &url,
+        [
+            "future_asctime=alive; Path=/; Secure; Expires=Wed Oct 21 07:28:00 2037",
+            "past_asctime=dead; Path=/; Secure; Expires=Sun Nov  6 08:49:37 1994",
+        ],
+        now,
+    );
+    assert_eq!(
+        date_jar.cookie_header_for_parsed_url(&url, HttpMethod::Get, false, now),
+        Some("future_asctime=alive".to_owned())
     );
 }

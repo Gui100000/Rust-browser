@@ -16,6 +16,10 @@
 mod client;
 mod codec;
 mod cookies;
+#[cfg(feature = "net")]
+mod hyper_pool;
+#[cfg(feature = "net")]
+mod hyper_transport;
 mod pool;
 #[cfg(feature = "net")]
 mod tls;
@@ -660,13 +664,17 @@ pub enum HttpFetchError {
     },
 }
 
+#[cfg_attr(feature = "net", allow(dead_code))]
 const MAX_TRACKED_CANCEL_STREAMS: usize = 64;
 
 #[derive(Debug, Default)]
 struct FetchCancellationInner {
     cancelled: AtomicBool,
+    #[cfg_attr(feature = "net", allow(dead_code))]
     next_token: AtomicU64,
     active_streams: Mutex<BTreeMap<u64, TcpStream>>,
+    #[cfg(feature = "net")]
+    notify: tokio::sync::Notify,
 }
 
 /// Cooperative cancellation handle for in-flight [`HttpFetcher`] requests.
@@ -697,6 +705,8 @@ impl FetchCancellation {
     /// directions so concurrent blocking socket reads/writes unblock immediately.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
+        #[cfg(feature = "net")]
+        self.inner.notify.notify_waiters();
         let streams = {
             let mut guard = match self.inner.active_streams.lock() {
                 Ok(guard) => guard,
@@ -709,11 +719,27 @@ impl FetchCancellation {
         }
     }
 
+    /// Asynchronously waits until [`Self::cancel`] has been invoked.
+    #[cfg(feature = "net")]
+    pub(crate) async fn cancelled_async(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+
     /// Registers a cloned handle to `stream` under a monotonically increasing token so
     /// [`Self::cancel`] can shut down all concurrent in-flight sockets immediately.
     ///
     /// Returns `None` (and shuts down `stream`) if cancellation was already requested before
     /// registration completed.
+    #[cfg_attr(feature = "net", allow(dead_code))]
     pub(crate) fn register_stream(&self, stream: &TcpStream) -> Option<u64> {
         if self.is_cancelled() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -745,6 +771,7 @@ impl FetchCancellation {
     }
 
     /// Removes the registered active [`TcpStream`] handle for `token` once a network hop completes.
+    #[cfg_attr(feature = "net", allow(dead_code))]
     pub(crate) fn unregister_stream(&self, token: u64) {
         let mut guard = match self.inner.active_streams.lock() {
             Ok(guard) => guard,

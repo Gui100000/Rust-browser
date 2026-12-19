@@ -34,7 +34,7 @@ pub fn build_pure_rust_tls_config(
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| HttpFetchError::TlsError {
             redacted_url: "<tls-config>".to_owned(),
@@ -43,11 +43,15 @@ pub fn build_pure_rust_tls_config(
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
+    // Negotiate HTTP/2 via ALPN with graceful fallback to HTTP/1.1.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
     Ok(Arc::new(config))
 }
 
 /// Wraps an already-SSRF-validated [`TcpStream`] in a [`rustls::StreamOwned`] TLS session using
 /// `host` for SNI and certificate hostname verification.
+#[cfg_attr(feature = "net", allow(dead_code))]
 pub(crate) fn connect_tls_stream(
     stream: TcpStream,
     host: &str,

@@ -661,3 +661,150 @@ fn with_attached_redb_tab_manager_removes_ghost_tab1_and_syncs_engine_url() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn launch_secret_resolution_owner_only_file_and_authenticated_transports() {
+    use browser_app::{
+        LAUNCH_SECRET_ENV_VAR, LaunchSecretSource, default_cdp_server_config_with_secret,
+        default_mcp_http_config_with_secret, format_launch_secret_stderr_notice,
+        resolve_launch_secret_from_env_value, write_runtime_launch_secret_file,
+    };
+
+    // 1. Auto-generated default secret produces 256-bit hex token.
+    let generated =
+        resolve_launch_secret_from_env_value(None).expect("CSPRNG LaunchSecret generation");
+    assert_eq!(generated.source, LaunchSecretSource::Generated);
+    assert_eq!(generated.secret.as_str().len(), 64);
+
+    // 2. Explicit env value succeeds for valid tokens and fails closed without echoing bad values.
+    let from_env = resolve_launch_secret_from_env_value(Some("dev-loopback-secret-01"))
+        .expect("valid env token");
+    assert_eq!(from_env.source, LaunchSecretSource::Environment);
+    assert_eq!(from_env.secret.as_str(), "dev-loopback-secret-01");
+
+    for bad_token in ["", "secret with spaces", "bad\nsecret", "bad\tsecret"] {
+        let err = resolve_launch_secret_from_env_value(Some(bad_token))
+            .expect_err("invalid env token must fail closed");
+        assert!(
+            err.contains(LAUNCH_SECRET_ENV_VAR),
+            "error must reference {LAUNCH_SECRET_ENV_VAR}: {err}"
+        );
+        if !bad_token.is_empty() {
+            assert!(
+                !err.contains(bad_token),
+                "error must never echo invalid secret value: {err}"
+            );
+        }
+    }
+
+    // 3. Owner-only runtime token file has 0o600 permissions on Unix and cleans up on Drop.
+    let dir = std::env::temp_dir().join(format!(
+        "rust-browser-launch-secret-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let token_path = {
+        let guard = write_runtime_launch_secret_file(&dir, &generated.secret)
+            .expect("write owner-only runtime launch secret file");
+        let path = guard.path().to_path_buf();
+        assert!(path.exists(), "runtime token file must exist while active");
+        let contents = std::fs::read_to_string(&path).expect("read runtime token file");
+        assert_eq!(contents.trim(), generated.secret.as_str());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&path)
+                .expect("stat runtime token file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "runtime token file must be owner-only 0o600, got {mode:o}"
+            );
+        }
+
+        // Plain-language stderr notice includes file path + Authorization: Bearer + env var,
+        // and never leaks the raw secret token.
+        let notice = format_launch_secret_stderr_notice(LaunchSecretSource::Generated, Some(&path));
+        assert!(notice.contains(&path.display().to_string()));
+        assert!(notice.contains("Authorization: Bearer"));
+        assert!(notice.contains(LAUNCH_SECRET_ENV_VAR));
+        assert!(
+            !notice.contains(generated.secret.as_str()),
+            "stderr notice must never print the raw bearer token"
+        );
+        path
+    };
+    assert!(
+        !token_path.exists(),
+        "runtime token file must be removed on Drop"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. Authenticated config builders enforce bearer auth on both MCP HTTP and CDP.
+    let app = headless_app();
+    let mcp_cfg = default_mcp_http_config_with_secret(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        from_env.secret.clone(),
+    );
+    let mut cdp_cfg = default_cdp_server_config_with_secret(9222, from_env.secret.clone())
+        .expect("valid CDP config");
+    cdp_cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    let handles = app
+        .start_live_transports(Some(mcp_cfg), Some(cdp_cfg))
+        .expect("start authenticated transports");
+    let mcp_addr = handles.mcp_http().expect("mcp handle").local_addr();
+    let cdp_addr = handles.cdp().expect("cdp handle").local_addr();
+
+    let unauth_cdp = send_raw_http(
+        cdp_addr,
+        &format!("GET /json/version HTTP/1.1\r\nHost: {cdp_addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(
+        unauth_cdp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "unauthenticated CDP must return 401: {unauth_cdp}"
+    );
+
+    let auth_cdp = send_raw_http(
+        cdp_addr,
+        &format!(
+            "GET /json/version HTTP/1.1\r\nHost: {cdp_addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            from_env.secret.as_str()
+        ),
+    );
+    assert!(
+        auth_cdp.starts_with("HTTP/1.1 200 OK"),
+        "authenticated CDP must return 200: {auth_cdp}"
+    );
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    let unauth_mcp = send_raw_http(
+        mcp_addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init}",
+            init.len()
+        ),
+    );
+    assert!(
+        unauth_mcp.starts_with("HTTP/1.1 401 Unauthorized"),
+        "unauthenticated MCP HTTP must return 401: {unauth_mcp}"
+    );
+
+    let auth_mcp = send_raw_http(
+        mcp_addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init}",
+            from_env.secret.as_str(),
+            init.len()
+        ),
+    );
+    assert!(
+        auth_mcp.starts_with("HTTP/1.1 200 OK"),
+        "authenticated MCP HTTP must return 200: {auth_mcp}"
+    );
+
+    handles.shutdown();
+}

@@ -41,9 +41,11 @@ use std::sync::Arc;
 
 use agent_mcp::JsonRpcFraming;
 use browser_app::{
-    AppHostTarget, BrowserApp, TlsProviderProfile, default_cdp_server_config,
-    default_mcp_http_config, default_mcp_stdio_config, parse_loopback_socket_addr,
+    AppHostTarget, BrowserApp, LaunchSecretSource, RuntimeLaunchSecretFile, TlsProviderProfile,
+    default_cdp_server_config_with_secret, default_mcp_http_config_with_secret,
+    default_mcp_stdio_config, format_launch_secret_stderr_notice, parse_loopback_socket_addr,
     parse_mcp_framing, parse_remote_debugging_port, parse_transport_trust_ceiling,
+    resolve_launch_secret, write_runtime_launch_secret_file,
 };
 use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
 use browser_ui::LayoutMode;
@@ -66,8 +68,8 @@ Options:
   --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, and audit.redb (requires persistence)
   --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (combinable with --gui, --mcp-http, and --remote-debugging-port)
   --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
-  --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787)
-  --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535)
+  --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787; bearer auth via RUST_BROWSER_LAUNCH_SECRET or auto-generated token file)
+  --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535; bearer auth via RUST_BROWSER_LAUNCH_SECRET or auto-generated token file)
   --transport-trust-ceiling <LEVEL>  Opt-in wire transport trust ceiling: untrusted (default), external, user-direct
   --js-worker                        Run the isolated Pure-Rust boa_engine JS worker loop over stdin/stdout
   --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
@@ -689,32 +691,86 @@ fn run_with_options(
     }
 
     let session = app.into_live_session();
+    let resolved_launch_secret = if has_network_transports {
+        match resolve_launch_secret() {
+            Ok(resolved) => Some(resolved),
+            Err(err) => {
+                eprintln!("Rust-browser loopback auth error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let mcp_cfg = options.mcp_http.map(|addr| {
-        let mut cfg = default_mcp_http_config(addr);
+        let mut cfg = match resolved_launch_secret.as_ref() {
+            Some(resolved) => default_mcp_http_config_with_secret(addr, resolved.secret.clone()),
+            None => browser_app::default_mcp_http_config(addr),
+        };
         if let Some(ceiling) = options.transport_trust_ceiling {
             cfg.max_trust_level = ceiling;
         }
         cfg
     });
     let cdp_cfg = match options.remote_debugging_port {
-        Some(port) => match default_cdp_server_config(port) {
-            Ok(mut cfg) => {
-                if let Some(ceiling) = options.transport_trust_ceiling {
-                    cfg.max_trust_level = ceiling;
+        Some(port) => {
+            let cfg_res = match resolved_launch_secret.as_ref() {
+                Some(resolved) => {
+                    default_cdp_server_config_with_secret(port, resolved.secret.clone())
                 }
-                Some(cfg)
+                None => browser_app::default_cdp_server_config(port),
+            };
+            match cfg_res {
+                Ok(mut cfg) => {
+                    if let Some(ceiling) = options.transport_trust_ceiling {
+                        cfg.max_trust_level = ceiling;
+                    }
+                    Some(cfg)
+                }
+                Err(err) => {
+                    eprintln!("Rust-browser CLI error: {err}");
+                    return ExitCode::FAILURE;
+                }
             }
-            Err(err) => {
-                eprintln!("Rust-browser CLI error: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
+        }
         None => None,
     };
 
+    let mut _runtime_secret_file: Option<RuntimeLaunchSecretFile> = None;
     let live_handles = if mcp_cfg.is_some() || cdp_cfg.is_some() {
         match session.start_live_transports(mcp_cfg, cdp_cfg) {
             Ok(handles) => {
+                if let Some(ref resolved) = resolved_launch_secret {
+                    let token_file = if resolved.source == LaunchSecretSource::Generated {
+                        let secret_dir = profile_dir.clone().unwrap_or_else(|| {
+                            env::temp_dir()
+                                .join(format!("rust-browser-runtime-{}", std::process::id()))
+                        });
+                        match write_runtime_launch_secret_file(&secret_dir, &resolved.secret) {
+                            Ok(guard) => Some(guard),
+                            Err(err) => {
+                                handles.shutdown();
+                                drop(handles);
+                                eprintln!(
+                                    "Rust-browser loopback auth error: failed to write owner-only bearer token file in '{}': {err}",
+                                    secret_dir.display()
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    eprintln!(
+                        "{}",
+                        format_launch_secret_stderr_notice(
+                            resolved.source,
+                            token_file.as_ref().map(RuntimeLaunchSecretFile::path),
+                        )
+                    );
+                    _runtime_secret_file = token_file;
+                }
                 if let Some(mcp_handle) = handles.mcp_http() {
                     emit_status_line(
                         use_stderr,

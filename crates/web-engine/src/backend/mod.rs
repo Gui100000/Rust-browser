@@ -6,6 +6,7 @@
 
 mod async_adapter;
 mod mock;
+mod page_load;
 pub(crate) mod policy;
 mod pure_rust;
 mod pure_rust_capture;
@@ -34,6 +35,7 @@ pub use self::async_adapter::{
     BoxFuture, SyncToAsyncEngine, WebEngineFactory, default_blocking_pool,
 };
 pub use self::mock::MockWebEngine;
+pub use self::page_load::PreparedDocument;
 pub use self::policy::EngineNavigationPolicy;
 pub use self::pure_rust::PureRustWebEngine;
 pub use self::subresources::{

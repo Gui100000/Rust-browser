@@ -259,6 +259,20 @@ pub(super) fn merge_fetched_stylesheets(
     resources: &DocumentResources,
     external_css: &BTreeMap<DomNodeId, String>,
 ) -> Vec<String> {
+    merge_fetched_stylesheets_by(resources, |node_id| {
+        external_css.get(&node_id).map(String::as_str)
+    })
+}
+
+/// Rebuilds `doc.stylesheets` in exact document order using a borrowed CSS lookup closure so
+/// callers holding `(url, css)` pairs do not need to clone into an intermediate `BTreeMap`.
+pub(super) fn merge_fetched_stylesheets_by<'a, F>(
+    resources: &DocumentResources,
+    lookup: F,
+) -> Vec<String>
+where
+    F: Fn(DomNodeId) -> Option<&'a str>,
+{
     let mut merged = Vec::with_capacity(resources.stylesheets.len());
     for sheet in &resources.stylesheets {
         match sheet {
@@ -268,7 +282,7 @@ pub(super) fn merge_fetched_stylesheets(
                 }
             }
             StylesheetResource::External { node_id, media, .. } => {
-                if let Some(css) = external_css.get(node_id)
+                if let Some(css) = lookup(*node_id)
                     && !css.trim().is_empty()
                 {
                     if let Some(media_query) = media
@@ -278,7 +292,7 @@ pub(super) fn merge_fetched_stylesheets(
                     {
                         merged.push(format!("@media {media_query} {{\n{css}\n}}"));
                     } else {
-                        merged.push(css.clone());
+                        merged.push(css.to_owned());
                     }
                 }
             }

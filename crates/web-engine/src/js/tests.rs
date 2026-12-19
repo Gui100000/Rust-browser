@@ -976,3 +976,174 @@ fn subprocess_host_rejects_oversized_mutation_payload_bytes_and_commits_zero_mut
         assert!(terminated.load(Ordering::SeqCst));
     }
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn worker_loop_eval_batch_with_journal_preserves_order_isolates_errors_and_enforces_limits() {
+    use std::io::Cursor;
+
+    use super::protocol::{
+        BatchScriptOutcome, MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame,
+        write_frame,
+    };
+    use crate::backend::DomMutation;
+    use crate::semantic::NodeId;
+
+    let limits = JsExecutionLimits {
+        loop_iteration_limit: 500,
+        max_pending_mutations: 4,
+        ..JsExecutionLimits::default()
+    };
+
+    let mut input_bytes = Vec::new();
+    write_frame(
+        &mut input_bytes,
+        &WorkerRequest::Init { limits },
+        MAX_IPC_FRAME_BYTES,
+    )
+    .unwrap();
+    write_frame(
+        &mut input_bytes,
+        &WorkerRequest::EvalBatchWithJournal {
+            scripts: vec![
+                "globalThis.seq = ['a']; document.setText(1, 'first'); 's0'".to_owned(),
+                "throw new Error('boom-mid-batch');".to_owned(),
+                "while (true) {}".to_owned(),
+                "globalThis.seq.push('b'); document.setAttribute(2, 'data-ok', '1'); globalThis.seq.join(',')".to_owned(),
+            ],
+            page: JsPageContext {
+                url: "https://batch.example/".to_owned(),
+                title: "Batch".to_owned(),
+            },
+        },
+        MAX_IPC_FRAME_BYTES,
+    )
+    .unwrap();
+    write_frame(
+        &mut input_bytes,
+        &WorkerRequest::Shutdown,
+        MAX_IPC_FRAME_BYTES,
+    )
+    .unwrap();
+
+    let mut output_bytes = Vec::new();
+    run_js_worker_loop(Cursor::new(input_bytes), &mut output_bytes)
+        .expect("worker loop should process batch request cleanly");
+
+    let mut reader = Cursor::new(output_bytes);
+    assert_eq!(
+        read_frame::<_, WorkerResponse>(&mut reader, MAX_IPC_FRAME_BYTES).unwrap(),
+        Some(WorkerResponse::Ack)
+    );
+
+    let batch_resp = read_frame::<_, WorkerResponse>(&mut reader, MAX_IPC_FRAME_BYTES)
+        .unwrap()
+        .expect("expected EvalBatchWithJournalResult frame");
+    match batch_resp {
+        WorkerResponse::EvalBatchWithJournalResult { results, mutations } => {
+            assert_eq!(results.len(), 4);
+            assert_eq!(
+                results[0],
+                BatchScriptOutcome::Ok {
+                    output: "s0".to_owned()
+                }
+            );
+            assert!(
+                matches!(&results[1], BatchScriptOutcome::Err { message } if message.contains("boom-mid-batch")),
+                "script 1 runtime error must be isolated: {:?}",
+                results[1]
+            );
+            assert!(
+                matches!(&results[2], BatchScriptOutcome::Err { .. }),
+                "script 2 infinite loop must trip loop_iteration_limit: {:?}",
+                results[2]
+            );
+            assert_eq!(
+                results[3],
+                BatchScriptOutcome::Ok {
+                    output: "a,b".to_owned()
+                }
+            );
+            assert_eq!(
+                mutations,
+                vec![
+                    DomMutation::SetText {
+                        node_id: NodeId(1),
+                        text: "first".to_owned(),
+                    },
+                    DomMutation::SetAttribute {
+                        node_id: NodeId(2),
+                        name: "data-ok".to_owned(),
+                        value: Some("1".to_owned()),
+                    },
+                ]
+            );
+        }
+        other => panic!("expected EvalBatchWithJournalResult, got {other:?}"),
+    }
+
+    assert_eq!(
+        read_frame::<_, WorkerResponse>(&mut reader, MAX_IPC_FRAME_BYTES).unwrap(),
+        Some(WorkerResponse::Ack)
+    );
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn subprocess_eval_batch_with_journal_executes_multiple_scripts_in_one_ipc_round_trip() {
+    use super::protocol::{BatchScriptOutcome, WorkerResponse};
+    use crate::backend::{DomMutation, InMemoryMutationJournal};
+    use crate::semantic::NodeId;
+
+    let limits = JsExecutionLimits {
+        max_script_bytes: 32,
+        ..JsExecutionLimits::default()
+    };
+
+    // Provide ONLY ONE mock IPC response; executing 3 valid scripts + 1 oversized script must
+    // complete in a single IPC round-trip and preserve per-script error isolation.
+    let (mut rt, terminated) = SubprocessJsRuntime::with_mock_worker_for_test(
+        limits,
+        42_200,
+        vec![WorkerResponse::EvalBatchWithJournalResult {
+            results: vec![
+                BatchScriptOutcome::Ok {
+                    output: "one".to_owned(),
+                },
+                BatchScriptOutcome::Err {
+                    message: "ReferenceError: missing".to_owned(),
+                },
+                BatchScriptOutcome::Ok {
+                    output: "three".to_owned(),
+                },
+            ],
+            mutations: vec![DomMutation::SetText {
+                node_id: NodeId(7),
+                text: "batched".to_owned(),
+            }],
+        }],
+    );
+
+    let oversized = "x".repeat(64);
+    let scripts = ["'one'", "missing()", oversized.as_str(), "'three'"];
+    let mut journal = InMemoryMutationJournal::new();
+    let results = rt.eval_batch_with_journal(&scripts, &JsPageContext::default(), &mut journal);
+
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].as_deref(), Ok("one"));
+    assert!(
+        matches!(&results[1], Err(EngineError::ScriptError(m)) if m.contains("ReferenceError"))
+    );
+    assert!(
+        matches!(&results[2], Err(EngineError::ScriptError(m)) if m.contains("exceeds maximum"))
+    );
+    assert_eq!(results[3].as_deref(), Ok("three"));
+    assert_eq!(
+        journal.drain(),
+        vec![DomMutation::SetText {
+            node_id: NodeId(7),
+            text: "batched".to_owned(),
+        }]
+    );
+    assert!(!terminated.load(std::sync::atomic::Ordering::SeqCst));
+}

@@ -306,6 +306,10 @@ impl BoaContextEngine {
         })
     }
 
+    pub(super) const fn limits(&self) -> JsExecutionLimits {
+        self.limits
+    }
+
     pub(super) fn eval(
         &mut self,
         script: &str,

@@ -20,10 +20,25 @@ pub(super) enum WorkerRequest {
     Eval { script: String, page: JsPageContext },
     /// Evaluates a script and returns both its stringified output and recorded DOM mutations.
     EvalWithJournal { script: String, page: JsPageContext },
+    /// Evaluates multiple scripts in document order inside one IPC round-trip and returns
+    /// per-script outcomes together with recorded DOM mutations.
+    EvalBatchWithJournal {
+        scripts: Vec<String>,
+        page: JsPageContext,
+    },
     /// Resets the worker's JavaScript realm to a clean state.
     Reset,
     /// Requests a graceful worker shutdown.
     Shutdown,
+}
+
+/// Per-script outcome returned inside [`WorkerResponse::EvalBatchWithJournalResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum BatchScriptOutcome {
+    /// Script completed successfully with stringified `output`.
+    Ok { output: String },
+    /// Script failed with a non-fatal error `message`.
+    Err { message: String },
 }
 
 /// Response message sent from the JS worker process back to the host.
@@ -36,6 +51,11 @@ pub(super) enum WorkerResponse {
     /// Successful result of [`WorkerRequest::EvalWithJournal`].
     EvalWithJournalResult {
         output: String,
+        mutations: Vec<DomMutation>,
+    },
+    /// Result of [`WorkerRequest::EvalBatchWithJournal`].
+    EvalBatchWithJournalResult {
+        results: Vec<BatchScriptOutcome>,
         mutations: Vec<DomMutation>,
     },
     /// Script or runtime error message.

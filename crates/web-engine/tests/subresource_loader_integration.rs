@@ -613,3 +613,450 @@ fn fetch_remote_document_with_subresources_respects_cancellation_between_assets(
     .expect_err("cancellation mid-subresource fetch must abort navigation");
     assert!(err.to_string().contains("cancelled"));
 }
+
+#[test]
+fn prepared_document_single_parse_matches_legacy_commit_and_applies_mutating_scripts() {
+    use web_engine::DomDocument;
+
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <title>Single Parse Demo</title>
+        <link rel="stylesheet" href="/theme.css">
+        <script src="/a.js"></script>
+        <script>
+          if (typeof globalThis.order === 'undefined') { globalThis.order = []; }
+          globalThis.order.push('inline:' + document.title);
+          throw new Error('non-fatal inline failure');
+        </script>
+        <script src="/b.js"></script>
+      </head>
+      <body>
+        <main>
+          <h1>Original Heading</h1>
+          <img src="/logo.png" alt="Logo">
+        </main>
+      </body>
+    </html>"#;
+
+    // Verify parse_html_uncomputed parses resources without computing CSS cascade.
+    let uncomputed = DomDocument::parse_html_uncomputed(html);
+    assert_eq!(uncomputed.resources, DomDocument::discover_resources(html));
+    assert_eq!(uncomputed.title().as_deref(), Some("Single Parse Demo"));
+
+    let (fetcher, _) = RecordingFetcher::new();
+    fetcher.insert_text(
+        "https://single.example/index.html",
+        "https://single.example/index.html",
+        "text/html",
+        html,
+    );
+    fetcher.insert_text(
+        "https://single.example/theme.css",
+        "https://single.example/theme.css",
+        "text/css",
+        "h1 { font-size: 32px; color: #112233; }",
+    );
+    fetcher.insert_text(
+        "https://single.example/a.js",
+        "https://single.example/a.js",
+        "application/javascript",
+        "globalThis.order = ['ext-a'];",
+    );
+    fetcher.insert_text(
+        "https://single.example/b.js",
+        "https://single.example/b.js",
+        "application/javascript",
+        "globalThis.order.push('ext-b'); document.setText(2, 'Mutated By Script');",
+    );
+    fetcher.insert_bytes(
+        "https://single.example/logo.png",
+        "https://single.example/logo.png",
+        "image/png",
+        minimal_png_bytes(120, 48),
+    );
+
+    let policy = EngineNavigationPolicy::default();
+    let cancel = FetchCancellation::new();
+    let prepared = PureRustWebEngine::fetch_prepared_document_cancellable(
+        &fetcher,
+        &policy,
+        None,
+        "https://single.example/index.html",
+        &cancel,
+        SubresourceBudget::default(),
+    )
+    .expect("prepared fetch should succeed");
+
+    let mut prepared_engine = PureRustWebEngine::new();
+    prepared_engine
+        .commit_prepared_document("https://single.example/index.html", prepared)
+        .expect("prepared commit should succeed");
+
+    let mut fetch_and_load_engine = PureRustWebEngine::new().with_http_fetcher(Box::new(fetcher));
+    fetch_and_load_engine
+        .fetch_and_load_url("https://single.example/index.html")
+        .expect("fetch_and_load_url should succeed");
+
+    let graph_a = prepared_engine.extract_semantic_graph();
+    let graph_b = fetch_and_load_engine.extract_semantic_graph();
+    assert_eq!(graph_a.merkle_root_hash(), graph_b.merkle_root_hash());
+    assert_eq!(
+        prepared_engine.diagnostics(),
+        fetch_and_load_engine.diagnostics()
+    );
+    #[cfg(feature = "js")]
+    {
+        assert!(
+            graph_a
+                .nodes
+                .values()
+                .any(|n| n.text.contains("Mutated By Script")),
+            "load-time script DOM mutation must be reflected in final SemanticGraph"
+        );
+        assert!(
+            prepared_engine
+                .diagnostics()
+                .iter()
+                .any(|d| d.feature.starts_with("inline-script[")),
+            "non-fatal inline script error must be preserved as a CompatibilityDiagnostic"
+        );
+        assert_eq!(
+            prepared_engine
+                .evaluate_script("globalThis.order.join(',')")
+                .expect("script order should persist"),
+            "ext-a,inline:Single Parse Demo,ext-b"
+        );
+    }
+    #[cfg(not(feature = "js"))]
+    {
+        assert!(
+            graph_a
+                .nodes
+                .values()
+                .any(|n| n.text.contains("Original Heading")),
+            "without JS feature, original heading text should remain intact"
+        );
+    }
+}
+
+#[test]
+fn duplicate_subresource_urls_fetch_once_populate_all_nodes_and_charge_budget_once() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <link rel="stylesheet" href="/shared.css">
+        <link rel="stylesheet" href="https://dedup.example/shared.css">
+        <script src="/shared.js"></script>
+        <script src="./shared.js"></script>
+      </head>
+      <body>
+        <img src="/icon.png" alt="Icon 1">
+        <img src="https://dedup.example/icon.png" alt="Icon 2">
+        <img src="./icon.png" alt="Icon 3">
+      </body>
+    </html>"#;
+
+    let css = "body { color: #123456; }";
+    let js = "globalThis.hits = (globalThis.hits || 0) + 1;";
+    let png = minimal_png_bytes(32, 32);
+
+    let (fetcher, requested) = RecordingFetcher::new();
+    fetcher.insert_text(
+        "https://dedup.example/page",
+        "https://dedup.example/page",
+        "text/html",
+        html,
+    );
+    fetcher.insert_text(
+        "https://dedup.example/shared.css",
+        "https://dedup.example/shared.css",
+        "text/css",
+        css,
+    );
+    fetcher.insert_text(
+        "https://dedup.example/shared.js",
+        "https://dedup.example/shared.js",
+        "application/javascript",
+        js,
+    );
+    fetcher.insert_bytes(
+        "https://dedup.example/icon.png",
+        "https://dedup.example/icon.png",
+        "image/png",
+        png.clone(),
+    );
+
+    // Budget of 3 unique assets is enough for all 7 DOM tags once deduplicated.
+    let budget = SubresourceBudget {
+        max_subresources: 3,
+        max_resource_bytes: 1024,
+        max_total_bytes: css.len() + js.len() + png.len(),
+    };
+
+    let prepared = PureRustWebEngine::fetch_prepared_document_cancellable(
+        &fetcher,
+        &EngineNavigationPolicy::default(),
+        None,
+        "https://dedup.example/page",
+        &FetchCancellation::new(),
+        budget,
+    )
+    .expect("deduplicated fetch should succeed");
+
+    let calls = requested.lock().unwrap();
+    let count_url = |u: &str| calls.iter().filter(|entry| entry.as_str() == u).count();
+    assert_eq!(count_url("https://dedup.example/shared.css"), 1);
+    assert_eq!(count_url("https://dedup.example/shared.js"), 1);
+    assert_eq!(count_url("https://dedup.example/icon.png"), 1);
+
+    // Every referencing DomNodeId is populated while SubresourceBudget is charged once per unique URL.
+    assert_eq!(prepared.subresources.stylesheets.len(), 2);
+    assert_eq!(prepared.subresources.scripts.len(), 2);
+    assert_eq!(prepared.subresources.images.len(), 3);
+    assert_eq!(prepared.subresources.fetched_count, 3);
+    assert_eq!(
+        prepared.subresources.total_bytes_fetched,
+        css.len() + js.len() + png.len()
+    );
+}
+
+#[test]
+fn concurrent_subresource_fetch_runs_four_workers_in_parallel_and_enforces_priority_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    struct BarrierFetcher {
+        barrier: Arc<Barrier>,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl HttpFetcher for BarrierFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            if request.url == "https://parallel.example/page" {
+                let html = r#"<!doctype html>
+                <html>
+                  <head>
+                    <link rel="stylesheet" href="/s1.css">
+                    <link rel="stylesheet" href="/s2.css">
+                    <script src="/j1.js"></script>
+                  </head>
+                  <body>
+                    <img src="/i1.png" alt="One">
+                    <img src="/i2.png" alt="Two">
+                  </body>
+                </html>"#;
+                return Ok(HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        request.url.clone(),
+                        200,
+                        BTreeMap::new(),
+                    ),
+                    body: html.as_bytes().to_vec(),
+                });
+            }
+
+            if request.url == "https://parallel.example/robots.txt" {
+                return Ok(HttpResponse {
+                    metadata: HttpResponseMetadata::from_headers(
+                        request.url.clone(),
+                        404,
+                        BTreeMap::new(),
+                    ),
+                    body: Vec::new(),
+                });
+            }
+
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+
+            // The first 4 unique subresources MUST arrive at the barrier concurrently to proceed.
+            if matches!(
+                request.url.as_str(),
+                "https://parallel.example/s1.css"
+                    | "https://parallel.example/s2.css"
+                    | "https://parallel.example/j1.js"
+                    | "https://parallel.example/i1.png"
+            ) {
+                self.barrier.wait();
+            }
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let body = if request.url.ends_with(".png") {
+                minimal_png_bytes(16, 16)
+            } else if request.url.ends_with(".css") {
+                b"body { margin: 0; }".to_vec()
+            } else {
+                b"globalThis.ok = true;".to_vec()
+            };
+
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    request.url.clone(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body,
+            })
+        }
+    }
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let fetcher = BarrierFetcher {
+        barrier: Arc::new(Barrier::new(4)),
+        in_flight: Arc::clone(&in_flight),
+        peak_in_flight: Arc::clone(&peak_in_flight),
+    };
+
+    // Budget of 4 allows both stylesheets, the script, and the first image, deterministically
+    // skipping the 5th asset (i2.png) in document priority order.
+    let budget = SubresourceBudget {
+        max_subresources: 4,
+        max_resource_bytes: 4096,
+        max_total_bytes: 16_384,
+    };
+
+    let prepared = PureRustWebEngine::fetch_prepared_document_cancellable(
+        &fetcher,
+        &EngineNavigationPolicy::default(),
+        None,
+        "https://parallel.example/page",
+        &FetchCancellation::new(),
+        budget,
+    )
+    .expect("4-worker concurrent fetch should complete");
+
+    assert_eq!(
+        peak_in_flight.load(Ordering::SeqCst),
+        4,
+        "up to 4 subresources must execute concurrently without exceeding the 4-worker cap"
+    );
+    assert_eq!(prepared.subresources.fetched_count, 4);
+    assert_eq!(prepared.subresources.stylesheets.len(), 2);
+    assert_eq!(prepared.subresources.scripts.len(), 1);
+    assert_eq!(prepared.subresources.images.len(), 1);
+    assert!(
+        prepared
+            .subresources
+            .images
+            .values()
+            .all(|img| img.url.ends_with("/i1.png")),
+        "deterministic priority assembly must keep i1.png and skip i2.png"
+    );
+}
+
+#[test]
+fn concurrent_subresource_cancellation_aborts_all_in_flight_sockets_immediately() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let stalled_count = Arc::new(AtomicUsize::new(0));
+    let (all_stalled_tx, all_stalled_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let server_stalled = Arc::clone(&stalled_count);
+    let server = thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+
+            if path == "/" {
+                let html = r#"<!doctype html>
+                <html><head>
+                  <link rel="stylesheet" href="/stall-1.css">
+                  <link rel="stylesheet" href="/stall-2.css">
+                  <script src="/stall-3.js"></script>
+                </head><body>
+                  <img src="/stall-4.png" alt="Stall">
+                </body></html>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else if path == "/robots.txt" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            } else {
+                // Hold all 4 concurrent subresource sockets open without sending a response.
+                held_streams.push(stream);
+                if server_stalled.fetch_add(1, Ordering::SeqCst) + 1 == 4 {
+                    let _ = all_stalled_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    break;
+                }
+            }
+        }
+    });
+
+    let policy = EngineNavigationPolicy {
+        block_private_networks: false,
+        ..EngineNavigationPolicy::default()
+    };
+    let fetcher = PureRustHttpFetcher::new().with_navigation_policy(policy.clone());
+    let cancel = FetchCancellation::new();
+    let cancel_for_fetch = cancel.clone();
+    let url = format!("{base}/");
+
+    let fetch_thread = thread::spawn(move || {
+        PureRustWebEngine::fetch_prepared_document_cancellable(
+            &fetcher,
+            &policy,
+            None,
+            &url,
+            &cancel_for_fetch,
+            SubresourceBudget::default(),
+        )
+    });
+
+    all_stalled_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("all 4 concurrent subresource sockets should reach the server");
+
+    let cancel_started = Instant::now();
+    cancel.cancel();
+
+    let result = fetch_thread
+        .join()
+        .expect("fetch thread must join cleanly without leaking workers");
+    let elapsed = cancel_started.elapsed();
+    let _ = release_tx.send(());
+    let _ = server.join();
+
+    let err = result.expect_err("cancelling 4 in-flight sockets must abort navigation");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancelled error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "multi-socket cancellation must abort promptly, took {elapsed:?}"
+    );
+}

@@ -111,7 +111,9 @@ pub use config::{
     default_ui_language, validate_bcp47_tag,
 };
 pub use config_store::{
-    ConfigLoadReport, MAX_CONFIG_FILE_BYTES, backup_path_for, create_atomic_backup,
+    ConfigLoadReport, MAX_CONFIG_FILE_BYTES, MAX_RETAINED_SCHEMA_BACKUPS, backup_path_for,
+    create_atomic_backup, create_versioned_atomic_backup, is_valid_backup_path_for,
+    versioned_backup_path_for,
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;
@@ -125,9 +127,10 @@ pub use path_guard::{
 };
 #[cfg(feature = "persistence")]
 pub use persistence::{
-    AUDIT_STORE_SCHEMA_VERSION, MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_JSON_BYTES,
-    MAX_PERSISTED_TAB_ROWS, RedbAuditSink, RedbTabManager, SCHEMA_VERSION_KEY,
-    TAB_STORE_SCHEMA_VERSION,
+    AUDIT_STORE_SCHEMA_VERSION, MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_BOOKMARK_ROWS,
+    MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS, MAX_PERSISTED_JSON_BYTES,
+    MAX_PERSISTED_TAB_ROWS, PROFILE_STORE_SCHEMA_VERSION, ProfileSnapshot, RedbAuditSink,
+    RedbProfileStore, RedbTabManager, SCHEMA_VERSION_KEY, TAB_STORE_SCHEMA_VERSION,
 };
 pub use rights::{
     DEFAULT_RIGHTS_CACHE_MAX_ENTRIES, DEFAULT_RIGHTS_CACHE_TTL, DEFAULT_RIGHTS_USER_AGENT,

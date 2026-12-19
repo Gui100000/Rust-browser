@@ -67,7 +67,7 @@ fn cli_profile_dir_loads_migrates_legacy_config_and_rejects_future_schema_and_tr
     fs::create_dir_all(&dir).expect("create temp profile dir");
 
     let config_path = dir.join("config.toml");
-    let backup_path = dir.join("config.toml.bak");
+    let backup_path = dir.join("config.toml.v0.bak");
     let legacy_toml = r#"
 execution_mode = "headless"
 default_homepage = "https://example.org"
@@ -591,7 +591,7 @@ fn cli_profile_dir_enforces_owner_only_unix_permissions_on_dir_config_and_redb_s
         .expect("set existing profile dir to 0755");
 
     let config_path = existing_profile.join("config.toml");
-    let backup_path = existing_profile.join("config.toml.bak");
+    let backup_path = existing_profile.join("config.toml.v0.bak");
     fs::write(
         &config_path,
         "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n",
@@ -626,9 +626,10 @@ fn cli_profile_dir_enforces_owner_only_unix_permissions_on_dir_config_and_redb_s
 
     for (label, path) in [
         ("config.toml", config_path),
-        ("config.toml.bak", backup_path),
+        ("config.toml.v0.bak", backup_path),
         ("tabs.redb", existing_profile.join("tabs.redb")),
         ("audit.redb", existing_profile.join("audit.redb")),
+        ("profile.redb", existing_profile.join("profile.redb")),
     ] {
         let mode = fs::symlink_metadata(&path)
             .unwrap_or_else(|err| panic!("stat {label}: {err}"))
@@ -846,8 +847,8 @@ fn cli_automatic_and_manual_rollback_restore_binary_and_migrated_profile_snapsho
     );
     let updated_marker = fs::read_to_string(&marker_path).expect("read updated marker");
     assert!(
-        updated_marker.contains("config.toml.bak"),
-        "migrated config.toml.bak must be recorded in pending marker, got: {updated_marker}"
+        updated_marker.contains("config.toml.v0.bak"),
+        "migrated config.toml.v0.bak must be recorded in pending marker, got: {updated_marker}"
     );
     drop(occupied);
 

@@ -561,9 +561,17 @@ impl BrowserApp {
             .get_tab(tab_id)
             .map(|tab| tab.title.clone())
             .unwrap_or_default();
-        let _ = self
+        if let Ok(entry) = self
             .browsing_history
-            .record_visit(final_url, title, Some(tab_id));
+            .record_visit(final_url, title, Some(tab_id))
+        {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.put_history_entry(&entry);
+            }
+            #[cfg(not(feature = "persistence"))]
+            let _ = entry;
+        }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();

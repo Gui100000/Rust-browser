@@ -271,4 +271,19 @@ impl BookmarkStore {
         guard.entries.clear();
         removed
     }
+
+    /// Replaces the in-memory bookmark entries and monotonic ID counter with persisted records
+    /// loaded from durable profile storage, clamping to the configured capacity.
+    pub fn hydrate_from_persisted(&self, entries: Vec<BookmarkEntry>, next_id: u64) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.entries.clear();
+        let cap = guard.max_entries;
+        let skip = entries.len().saturating_sub(cap);
+        let mut max_seen_id = 0u64;
+        for entry in entries.into_iter().skip(skip) {
+            max_seen_id = max_seen_id.max(entry.id.0);
+            guard.entries.push_back(entry);
+        }
+        guard.next_id = next_id.max(max_seen_id.saturating_add(1)).max(1);
+    }
 }

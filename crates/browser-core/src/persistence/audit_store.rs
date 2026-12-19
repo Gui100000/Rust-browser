@@ -149,7 +149,7 @@ impl RedbAuditSink {
         let mut pre_upgrade_backup = if let Some(current_version) = detected_version
             && current_version < AUDIT_STORE_SCHEMA_VERSION
         {
-            Some(backup_store_file(path)?)
+            Some(backup_store_file(path, current_version)?)
         } else {
             None
         };
@@ -171,7 +171,7 @@ impl RedbAuditSink {
                 && current_version < AUDIT_STORE_SCHEMA_VERSION
             {
                 drop(db);
-                pre_upgrade_backup = Some(backup_store_file(path)?);
+                pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
                 db = open_or_create_redb_database(path, "redb audit store")?;
                 crate::secure_fs::harden_file_permissions(path, "redb audit store")
                     .map_err(|err| CoreError::ConfigError(err.to_string()))?;

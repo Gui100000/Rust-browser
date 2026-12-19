@@ -27,6 +27,9 @@
 #include "browser_app_ffi.h"
 
 /* Declarations of JNI entrypoints compiled from android/app/src/main/cpp/browser_jni.c */
+JNIEXPORT jlong JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+    JNIEnv *env, jobject thiz, jint host_target, jint execution_mode, jint viewport_width,
+    jint viewport_height, jfloat scale_factor, jbyteArray profile_dir_utf8);
 JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
     JNIEnv *env, jobject thiz, jlong handle, jboolean explicit_non_production_opt_in);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUpdateViewportGeometryJson(
@@ -57,6 +60,12 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderV
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jintArray out_dimensions);
 
 /* ---- Mock FFI state ---- */
+
+static int32_t g_create_with_profile_status = BROWSER_APP_FFI_OK;
+static int g_create_with_profile_calls = 0;
+static int g_last_profile_dir_was_null = 0;
+static char g_last_profile_dir[256];
+static int g_fake_created_handle_token = 99;
 
 static int32_t g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
 static int g_enable_experimental_tls_calls = 0;
@@ -158,6 +167,10 @@ static void set_mock_json_payload(const char *payload) {
 
 static void reset_mocks(void) {
     static const char kDefaultUrl[] = "https://example.com";
+    g_create_with_profile_status = BROWSER_APP_FFI_OK;
+    g_create_with_profile_calls = 0;
+    g_last_profile_dir_was_null = 0;
+    memset(g_last_profile_dir, 0, sizeof(g_last_profile_dir));
 
     g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
     g_enable_experimental_tls_calls = 0;
@@ -361,6 +374,30 @@ int32_t browser_app_create(
     (void)host_target; (void)execution_mode; (void)viewport_width;
     (void)viewport_height; (void)scale_factor; (void)out_handle;
     return BROWSER_APP_FFI_ERR_INTERNAL;
+}
+int32_t browser_app_create_with_profile(
+    uint32_t host_target, uint32_t execution_mode, uint32_t viewport_width,
+    uint32_t viewport_height, float scale_factor, const char *profile_dir_utf8,
+    BrowserAppHandle **out_handle
+) {
+    (void)host_target; (void)execution_mode; (void)viewport_width;
+    (void)viewport_height; (void)scale_factor;
+    g_create_with_profile_calls++;
+    if (profile_dir_utf8 == NULL) {
+        g_last_profile_dir_was_null = 1;
+        g_last_profile_dir[0] = '\0';
+    } else {
+        g_last_profile_dir_was_null = 0;
+        size_t len = strlen(profile_dir_utf8);
+        assert(len < sizeof(g_last_profile_dir));
+        memcpy(g_last_profile_dir, profile_dir_utf8, len + 1u);
+    }
+    if (g_create_with_profile_status == BROWSER_APP_FFI_OK && out_handle != NULL) {
+        *out_handle = (BrowserAppHandle *)(intptr_t)&g_fake_created_handle_token;
+    } else if (out_handle != NULL) {
+        *out_handle = NULL;
+    }
+    return g_create_with_profile_status;
 }
 int32_t browser_app_destroy(BrowserAppHandle *handle) { (void)handle; return BROWSER_APP_FFI_OK; }
 int32_t browser_app_enable_experimental_tls(
@@ -1044,6 +1081,51 @@ static void test_enable_experimental_tls(JNIEnv *env, jlong handle) {
     assert(g_last_enable_experimental_tls_opt_in == 1u);
 }
 
+static void test_create_with_profile(JNIEnv *env) {
+    static const char kProfilePath[] = "/data/user/0/dev.rustbrowser/files/profile";
+    jbyteArray profile_arg = (jbyteArray)&g_fake_input_byte_array_token;
+
+    /* Valid profile path forwards UTF-8 C string and returns non-zero handle. */
+    reset_mocks();
+    set_mock_input_bytes(kProfilePath, strlen(kProfilePath));
+    jlong created = Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+        env, NULL, BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_GUI, 412, 915, 2.625f, profile_arg);
+    assert(created == (jlong)(intptr_t)&g_fake_created_handle_token);
+    assert(g_create_with_profile_calls == 1);
+    assert(g_last_profile_dir_was_null == 0);
+    assert(strcmp(g_last_profile_dir, kProfilePath) == 0);
+
+    /* NULL profile path forwards NULL for in-memory mode. */
+    reset_mocks();
+    jlong in_mem = Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+        env, NULL, BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_GUI, 412, 915, 2.625f, NULL);
+    assert(in_mem == (jlong)(intptr_t)&g_fake_created_handle_token);
+    assert(g_create_with_profile_calls == 1);
+    assert(g_last_profile_dir_was_null == 1);
+
+    /* Invalid viewport dimensions fail closed without calling FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+        env, NULL, BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_GUI, 0, 915, 2.625f, profile_arg) == 0);
+    assert(g_create_with_profile_calls == 0);
+
+    /* Embedded NUL byte in profile path fails closed without calling FFI. */
+    reset_mocks();
+    static const char kWithNul[6] = {'a', '/', '\0', 'b', 'c', 'd'};
+    set_mock_input_bytes(kWithNul, sizeof(kWithNul));
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+        env, NULL, BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_GUI, 412, 915, 2.625f, profile_arg) == 0);
+    assert(g_create_with_profile_calls == 0);
+
+    /* Non-OK FFI status returns 0. */
+    reset_mocks();
+    g_create_with_profile_status = BROWSER_APP_FFI_ERR_FEATURE_DISABLED;
+    set_mock_input_bytes(kProfilePath, strlen(kProfilePath));
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+        env, NULL, BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_GUI, 412, 915, 2.625f, profile_arg) == 0);
+    assert(g_create_with_profile_calls == 1);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1068,6 +1150,7 @@ int main(void) {
     test_unsigned_ffi_output_upper_bounds(env, handle);
     test_ui_snapshot_json(env, handle);
     test_enable_experimental_tls(env, handle);
+    test_create_with_profile(env);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

@@ -28,6 +28,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -177,7 +178,14 @@ class MainActivity : Activity() {
         viewportWidthDp = logicalW
         viewportHeightDp = (logicalH - 132).coerceAtLeast(240)
 
-        val initialized = bridge.create(
+        val profileDirPath = File(filesDir, "profile").absolutePath
+        val initialized = bridge.createWithProfile(
+            viewportWidth = logicalW,
+            viewportHeight = logicalH,
+            scaleFactor = density,
+            profileDirPath = profileDirPath,
+            executionMode = currentExecutionMode
+        ) || bridge.create(
             viewportWidth = logicalW,
             viewportHeight = logicalH,
             scaleFactor = density,
@@ -213,7 +221,14 @@ class MainActivity : Activity() {
 
         syncSystemMediaPreferences()
         reportViewportGeometry()
-        loadInitialStartupTab(resolveStartupUrl())
+        val explicitStartupUrl = resolveExplicitStartupUrl()
+        if (explicitStartupUrl != null) {
+            loadInitialStartupTab(explicitStartupUrl)
+        } else if (bridge.tabCount() > 0L) {
+            scheduleViewportRefresh(eventMessage = null, showBanner = false)
+        } else {
+            loadInitialStartupTab(DEFAULT_HOME_URL)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -248,10 +263,12 @@ class MainActivity : Activity() {
                     bridge.destroy()
                 }
             } catch (_: RejectedExecutionException) {
-                // Executor already shutting down during teardown.
+                bridge.destroy()
             } finally {
                 ffiExecutor.shutdown()
             }
+        } else if (bridge.isInitialized) {
+            bridge.destroy()
         }
         super.onDestroy()
     }
@@ -1007,7 +1024,7 @@ class MainActivity : Activity() {
         urlInput.clearFocus()
     }
 
-    private fun resolveStartupUrl(): String {
+    private fun resolveExplicitStartupUrl(): String? {
         val testOverride = testStartupUrlOverride?.trim()
         if (!testOverride.isNullOrEmpty()) {
             return testOverride
@@ -1020,7 +1037,7 @@ class MainActivity : Activity() {
         if (!intentData.isNullOrEmpty()) {
             return intentData
         }
-        return DEFAULT_HOME_URL
+        return null
     }
 
     private fun loadInitialStartupTab(url: String) {

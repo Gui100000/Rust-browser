@@ -346,6 +346,8 @@ impl BrowserApp {
             bookmarks,
             browsing_history,
             downloads,
+            #[cfg(feature = "persistence")]
+            profile_store: None,
             orchestrator,
             ui,
             host_bridge,
@@ -660,6 +662,56 @@ impl BrowserApp {
         let sink = browser_core::RedbAuditSink::open(path)?;
         self.orchestrator.set_audit_sink_boxed(Box::new(sink));
         Ok(self)
+    }
+
+    /// Attaches an already-opened durable ACID [`browser_core::RedbProfileStore`] (`profile.redb`),
+    /// hydrating persisted bookmarks, browsing history, and downloads into the active stores and
+    /// synchronizing UI drawers.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if reading the persisted profile snapshot fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_attached_redb_profile_store(
+        mut self,
+        store: browser_core::RedbProfileStore,
+    ) -> Result<Self, CoreError> {
+        let store = store.with_navigation_policy(self.config.navigation.clone());
+        let snapshot = store.load_snapshot()?;
+        self.bookmarks
+            .hydrate_from_persisted(snapshot.bookmarks, snapshot.next_bookmark_id);
+        self.browsing_history
+            .hydrate_from_persisted(snapshot.history, snapshot.next_history_id);
+        self.downloads
+            .hydrate_from_persisted(snapshot.downloads, snapshot.next_download_id);
+        self.profile_store = Some(store);
+        self.sync_browsing_drawers();
+        Ok(self)
+    }
+
+    /// Opens or creates a durable ACID [`browser_core::RedbProfileStore`] (`profile.redb`) at
+    /// `path`, hydrating persisted bookmarks, browsing history, and downloads.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if opening, migrating, or reading `profile.redb` fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_redb_profile_store(self, path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let store = browser_core::RedbProfileStore::open(path)?;
+        self.with_attached_redb_profile_store(store)
+    }
+
+    /// Bootstraps a [`BrowserApp`] backed by `profile_dir` (`config.toml`, `audit.redb`,
+    /// `tabs.redb`, and `profile.redb`) using the shared target-agnostic profile bootstrap.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if `profile_dir` fails validation, `config.toml` cannot be loaded or
+    /// migrated, or a required persistent store fails to open.
+    pub fn open_with_profile(
+        host_target: AppHostTarget,
+        profile_dir: impl AsRef<Path>,
+        viewport: ViewportSize,
+        options: &crate::ProfileBootstrapOptions,
+    ) -> Result<(Self, crate::ProfileBootstrapReport), browser_core::CoreError> {
+        crate::profile_init::open_with_profile(host_target, profile_dir.as_ref(), viewport, options)
     }
 
     /// Configures a custom Pure-Rust [`WasiSandbox`] backend (defaulting to

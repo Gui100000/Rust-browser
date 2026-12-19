@@ -392,9 +392,17 @@ impl BrowserApp {
             .get_tab(target_tab_id)
             .map(|tab| tab.title.clone())
             .unwrap_or_default();
-        let _ = self
-            .browsing_history
-            .record_visit(&final_url, title, Some(target_tab_id));
+        if let Ok(entry) =
+            self.browsing_history
+                .record_visit(&final_url, title, Some(target_tab_id))
+        {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.put_history_entry(&entry);
+            }
+            #[cfg(not(feature = "persistence"))]
+            let _ = entry;
+        }
 
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
@@ -600,6 +608,10 @@ impl BrowserApp {
         folder: impl Into<String>,
     ) -> Result<CoreBookmarkEntry, CoreError> {
         let entry = self.bookmarks.upsert(url, title, folder)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_bookmark(&entry);
+        }
         self.sync_bookmarks_drawer();
         Ok(entry)
     }
@@ -608,6 +620,10 @@ impl BrowserApp {
     pub fn remove_bookmark(&mut self, id: BookmarkId) -> Option<CoreBookmarkEntry> {
         let removed = self.bookmarks.remove(id);
         if removed.is_some() {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.remove_bookmark(id);
+            }
             self.sync_bookmarks_drawer();
         }
         removed
@@ -618,6 +634,10 @@ impl BrowserApp {
     pub fn remove_history_entry(&mut self, id: HistoryEntryId) -> bool {
         let removed = self.browsing_history.delete_entry(id);
         if removed {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.remove_history_entry(id);
+            }
             self.sync_history_drawer();
         }
         removed
@@ -627,6 +647,10 @@ impl BrowserApp {
     /// drawer model.
     pub fn clear_browsing_history(&mut self) -> usize {
         let removed = self.browsing_history.clear();
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.clear_history();
+        }
         self.sync_history_drawer();
         removed
     }
@@ -635,6 +659,10 @@ impl BrowserApp {
     pub fn remove_download(&mut self, id: DownloadId) -> Option<CoreDownloadItem> {
         let removed = self.downloads.remove(id);
         if removed.is_some() {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                let _ = store.remove_download(id);
+            }
             self.sync_downloads_drawer();
         }
         removed
@@ -660,11 +688,22 @@ impl BrowserApp {
             return Ok(None);
         };
         if self.bookmarks.get_by_url(&url).is_some() {
-            let _ = self.bookmarks.remove_by_url(&url);
+            if let Some(removed) = self.bookmarks.remove_by_url(&url) {
+                #[cfg(feature = "persistence")]
+                if let Some(ref store) = self.profile_store {
+                    let _ = store.remove_bookmark(removed.id);
+                }
+                #[cfg(not(feature = "persistence"))]
+                let _ = removed;
+            }
             self.sync_bookmarks_drawer();
             return Ok(None);
         }
         let entry = self.bookmarks.upsert(url, title, folder)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_bookmark(&entry);
+        }
         self.sync_bookmarks_drawer();
         Ok(Some(entry))
     }
@@ -683,6 +722,10 @@ impl BrowserApp {
         mime_type: Option<String>,
     ) -> Result<CoreDownloadItem, CoreError> {
         let item = self.downloads.register(url, filename, mime_type)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_download_item(&item);
+        }
         let tab_id = self.tabs.active_tab().map_or(TabId(0), |tab| tab.id);
         let _ = self
             .orchestrator
@@ -711,6 +754,10 @@ impl BrowserApp {
         let item = self
             .downloads
             .update_progress(id, bytes_received, total_bytes)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_download_item(&item);
+        }
         self.sync_downloads_drawer();
         Ok(item)
     }
@@ -726,6 +773,10 @@ impl BrowserApp {
         total_bytes: u64,
     ) -> Result<CoreDownloadItem, CoreError> {
         let item = self.downloads.mark_completed(id, total_bytes)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_download_item(&item);
+        }
         self.sync_downloads_drawer();
         Ok(item)
     }
@@ -742,6 +793,10 @@ impl BrowserApp {
         reason: impl Into<String>,
     ) -> Result<CoreDownloadItem, CoreError> {
         let item = self.downloads.mark_failed(id, reason)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_download_item(&item);
+        }
         self.sync_downloads_drawer();
         Ok(item)
     }
@@ -753,6 +808,10 @@ impl BrowserApp {
     /// if the download is already in a terminal state.
     pub fn cancel_download(&mut self, id: DownloadId) -> Result<CoreDownloadItem, CoreError> {
         let item = self.downloads.cancel(id)?;
+        #[cfg(feature = "persistence")]
+        if let Some(ref store) = self.profile_store {
+            let _ = store.put_download_item(&item);
+        }
         self.sync_downloads_drawer();
         Ok(item)
     }

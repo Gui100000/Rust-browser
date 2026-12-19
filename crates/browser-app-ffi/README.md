@@ -21,18 +21,19 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 | `vector-render` | No | Opts into `browser-app/vector-render` (`vello_cpu` + `parley`) for anti-aliased RGBA viewport rasterization. |
 | `layout` | No | Opts into `browser-app/layout` (`taffy`) for CSS Flexbox/Grid layout computation. |
 | `js` | No | Opts into `browser-app/js` (`boa_engine`) for Pure-Rust JavaScript execution. |
-| `persistence` | No | Opts into `browser-app/persistence` (`redb`) for persistent tab and audit stores. |
+| `persistence` | No | Opts into `browser-app/persistence` (`redb`) for persistent tab, audit, and unified profile (`profile.redb`) stores. |
 | `adblock` | No | Opts into `browser-app/adblock` (isolated `MPL-2.0` content blocker). |
 | `wasmi` | No | Opts into `browser-app/wasmi` (`wasmi 2.0` W^X-safe Pure-Rust WebAssembly runtime). |
 | `updater` | No | Opts into `browser-app/updater` for Ed25519 signed self-update manifest verification. |
 
 ## Exported C-ABI Entrypoints
 
-All 42 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+All 43 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
 
 | Symbol | Responsibility |
 | --- | --- |
 | `browser_app_create` | Allocates an opaque `BrowserAppHandle` for `Desktop` (`0`), `Android` (`1`), or `Ios` (`2`). |
+| `browser_app_create_with_profile` | Allocates a `BrowserAppHandle` backed by a validated profile directory (`config.toml`, `tabs.redb`, `audit.redb`, `profile.redb`), or in-memory when `profile_dir_utf8` is `NULL`. |
 | `browser_app_destroy` | Destroys a `BrowserAppHandle` created by `browser_app_create`. |
 | `browser_app_enable_experimental_tls` | Explicitly opts a handle into experimental Pure-Rust TLS on non-production builds compiled with `net` (ADR 0005 fail-closed). |
 | `browser_app_hot_swap_mode` | Hot-swaps between `Headless` (`0`) and `Gui` (`1`) without losing tabs. |

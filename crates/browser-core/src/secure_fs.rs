@@ -351,8 +351,149 @@ pub fn create_exclusive_sibling_temp_file(
     })
 }
 
-/// Atomically renames `from` to `to`, using a bounded retry with remove-target fallback on
-/// Windows where `fs::rename` does not overwrite an existing destination.
+fn prev_sibling_prefix(target: &Path) -> io::Result<String> {
+    let file_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "target path must include a valid UTF-8 file name",
+        )
+    })?;
+    Ok(format!(".{file_name}."))
+}
+
+fn generate_prev_sibling_path(target: &Path) -> io::Result<PathBuf> {
+    let prefix = prev_sibling_prefix(target)?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let pid = std::process::id();
+    for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let token = next_random_token(seq);
+        let name = format!("{prefix}{pid}.{seq}.{token:016x}.prev");
+        let candidate = match parent {
+            Some(dir) => dir.join(name),
+            None => PathBuf::from(name),
+        };
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted attempts generating a unique .prev sibling path",
+    ))
+}
+
+/// Two-phase crash-safe replacement helper: tries direct rename first, then falls back to moving
+/// an existing `to` to a randomized `.prev` sibling before renaming `from` into `to`, rolling
+/// `.prev` back into `to` if the second rename fails.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn rename_replace_two_phase_with<F>(from: &Path, to: &Path, mut rename_fn: F) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    match rename_fn(from, to) {
+        Ok(()) => Ok(()),
+        Err(direct_err) => {
+            if fs::symlink_metadata(from).is_err() || fs::symlink_metadata(to).is_err() {
+                return Err(direct_err);
+            }
+            let prev_path = generate_prev_sibling_path(to)?;
+            rename_fn(to, &prev_path)?;
+            match rename_fn(from, to) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&prev_path);
+                    Ok(())
+                }
+                Err(second_err) => {
+                    let _ = rename_fn(&prev_path, to);
+                    Err(second_err)
+                }
+            }
+        }
+    }
+}
+
+/// Recovers an interrupted two-phase `.prev` sibling back to `target` if `target` is missing.
+///
+/// Never overwrites an existing file or symlink at `target` and ignores symlinked `.prev` files.
+/// Returns `Ok(true)` if a `.prev` sibling was recovered into `target`, or `Ok(false)` if
+/// `target` already exists or no recoverable `.prev` sibling was found.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `target` fails path validation or if renaming the `.prev` sibling
+/// back into `target` fails.
+pub fn recover_prev_sibling_if_missing(target: &Path) -> io::Result<bool> {
+    validate_output_file_path(target, "target file")?;
+    match fs::symlink_metadata(target) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let prefix = prev_sibling_prefix(target)?;
+    let parent = match target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir,
+        None => Path::new("."),
+    };
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    let mut best_candidate: Option<(Option<std::time::SystemTime>, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) || !name_str.ends_with(".prev") {
+            continue;
+        }
+        let candidate = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        let replace = match &best_candidate {
+            None => true,
+            Some((best_mod, best_path)) => match (modified, *best_mod) {
+                (Some(a), Some(b)) => a > b || (a == b && candidate > *best_path),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => candidate > *best_path,
+            },
+        };
+        if replace {
+            best_candidate = Some((modified, candidate));
+        }
+    }
+
+    let Some((_, prev_path)) = best_candidate else {
+        return Ok(false);
+    };
+
+    fs::rename(&prev_path, target).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "failed to recover interrupted swap '{}' -> '{}': {err}",
+                prev_path.display(),
+                target.display()
+            ),
+        )
+    })?;
+    Ok(true)
+}
+
+/// Atomically renames `from` to `to`, using a bounded retry with crash-safe two-phase `.prev`
+/// sibling swap on Windows where `fs::rename` does not overwrite an existing destination.
 ///
 /// # Errors
 ///
@@ -363,17 +504,10 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         for attempt in 0..MAX_ATTEMPTS {
-            match fs::rename(from, to) {
+            match rename_replace_two_phase_with(from, to, |src, dst| fs::rename(src, dst)) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    if to.exists() && fs::remove_file(to).is_ok() {
-                        match fs::rename(from, to) {
-                            Ok(()) => return Ok(()),
-                            Err(retry_err) => last_err = Some(retry_err),
-                        }
-                    } else {
-                        last_err = Some(err);
-                    }
+                    last_err = Some(err);
                     if attempt + 1 < MAX_ATTEMPTS {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
@@ -857,6 +991,103 @@ mod tests {
             & 0o777;
         assert_eq!(staged_mode, 0o755);
         assert_eq!(fs::read(&staged).expect("read staged"), b"new-bin");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_phase_swap_replaces_target_and_cleans_prev_sibling() {
+        let root = unique_test_dir("two-phase-ok");
+        let target = root.join("config.toml");
+        let staged = root.join(".config.toml.write.tmp");
+        fs::write(&target, b"old-config").expect("write old target");
+        fs::write(&staged, b"new-config").expect("write staged file");
+
+        let mut call_index = 0usize;
+        rename_replace_two_phase_with(&staged, &target, |src, dst| {
+            call_index += 1;
+            if call_index == 1 {
+                // Simulate Windows refusing to overwrite an existing destination directly.
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "simulated Windows destination exists",
+                ));
+            }
+            fs::rename(src, dst)
+        })
+        .expect("two-phase swap should succeed");
+
+        assert_eq!(call_index, 3);
+        assert_eq!(fs::read(&target).expect("read new target"), b"new-config");
+        assert!(!staged.exists());
+        let leftover_prev = fs::read_dir(&root)
+            .expect("read root")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".prev"));
+        assert!(!leftover_prev, ".prev sibling must be removed after swap");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_phase_swap_restores_target_when_second_rename_fails() {
+        let root = unique_test_dir("two-phase-rollback");
+        let target = root.join("config.toml");
+        let staged = root.join(".config.toml.write.tmp");
+        fs::write(&target, b"original-safe-bytes").expect("write original target");
+        fs::write(&staged, b"replacement-bytes").expect("write staged file");
+
+        let mut call_index = 0usize;
+        let err = rename_replace_two_phase_with(&staged, &target, |src, dst| {
+            call_index += 1;
+            match call_index {
+                1 => Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "simulated Windows destination exists",
+                )),
+                2 => fs::rename(src, dst), // Move target -> .prev
+                3 => Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "simulated mid-swap failure",
+                )),
+                4 => fs::rename(src, dst), // Rollback .prev -> target
+                _ => panic!("unexpected rename call"),
+            }
+        })
+        .expect_err("mid-swap failure must return error");
+
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read(&target).expect("target must be restored from .prev"),
+            b"original-safe-bytes"
+        );
+        assert!(
+            staged.exists(),
+            "staged temp file still present for caller cleanup"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_prev_sibling_if_missing_restores_interrupted_swap() {
+        let root = unique_test_dir("recover-prev");
+        let target = root.join("config.toml");
+        let prev = root.join(".config.toml.1234.0.0000000000000001.prev");
+        fs::write(&prev, b"recovered-config").expect("write interrupted .prev");
+
+        let recovered = recover_prev_sibling_if_missing(&target).expect("recovery should succeed");
+        assert!(recovered);
+        assert_eq!(
+            fs::read(&target).expect("read recovered target"),
+            b"recovered-config"
+        );
+        assert!(!prev.exists());
+
+        // Calling again when target exists is a no-op.
+        let recovered_again =
+            recover_prev_sibling_if_missing(&target).expect("second recovery should be no-op");
+        assert!(!recovered_again);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -121,6 +121,45 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeCreate(
     return (jlong)(intptr_t)handle;
 }
 
+JNIEXPORT jlong JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithProfile(
+    JNIEnv *env,
+    jobject thiz,
+    jint host_target,
+    jint execution_mode,
+    jint viewport_width,
+    jint viewport_height,
+    jfloat scale_factor,
+    jbyteArray profile_dir_utf8
+) {
+    (void)thiz;
+    if (host_target < 0 || execution_mode < 0 || viewport_width <= 0 || viewport_height <= 0) {
+        return 0;
+    }
+    char *profile_dir_cstr = NULL;
+    if (profile_dir_utf8 != NULL) {
+        int32_t copy_status = copy_jbyte_array_to_cstr(env, profile_dir_utf8, &profile_dir_cstr);
+        if (copy_status != BROWSER_APP_FFI_OK) {
+            return 0;
+        }
+    }
+    BrowserAppHandle *handle = NULL;
+    int32_t status = browser_app_create_with_profile(
+        (uint32_t)host_target,
+        (uint32_t)execution_mode,
+        (uint32_t)viewport_width,
+        (uint32_t)viewport_height,
+        (float)scale_factor,
+        profile_dir_cstr,
+        &handle
+    );
+    free(profile_dir_cstr);
+    if (status != BROWSER_APP_FFI_OK || handle == NULL) {
+        return 0;
+    }
+    return (jlong)(intptr_t)handle;
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeDestroy(
     JNIEnv *env,

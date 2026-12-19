@@ -525,4 +525,20 @@ impl DownloadRegistry {
         guard.items.clear();
         removed
     }
+
+    /// Replaces the in-memory download items and monotonic ID counter with persisted records
+    /// loaded from durable profile storage (ordered oldest-to-newest), clamping to the
+    /// configured capacity.
+    pub fn hydrate_from_persisted(&self, items: Vec<DownloadItem>, next_id: u64) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.items.clear();
+        let cap = guard.max_entries;
+        let skip = items.len().saturating_sub(cap);
+        let mut max_seen_id = 0u64;
+        for item in items.into_iter().skip(skip) {
+            max_seen_id = max_seen_id.max(item.id.0);
+            guard.items.push_back(item);
+        }
+        guard.next_id = next_id.max(max_seen_id.saturating_add(1)).max(1);
+    }
 }

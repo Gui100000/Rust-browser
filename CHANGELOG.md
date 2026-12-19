@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #453 (`8592e883`, covering PRs #284–#453); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #459 (`a04ea67f`, covering PRs #284–#459); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added opt-in Pure-Rust `vello_cpu` + `parley` `vector-render` rasterizer with bundled Liberation Sans font and headless SoM screenshot coverage in `web-engine` (PR #226), and extended it to paint real CSS visual styling (`dom/values.rs`, `dom/style.rs`, `render/vector.rs`) (PR #236).
   - Added Pure-Rust Brotli (`brotli-decompressor`) decompression and `encoding_rs` charset-aware HTML decoding under `web-engine/net` (PR #229).
   - Added isolated Pure-Rust JS worker process (`SubprocessJsRuntime`) across `web-engine` and `browser-app` (PR #315), later wired on desktop with lazy `reset()` and host limit checks (PR #383), and added a bounded Pure-Rust subresource loader with load-time script execution across `web-engine` and `browser-app` (PR #419).
+  - Adopted Pure-Rust `hyper`, `h2`, `url`, and `cookie_store` behind `web-engine/net` with SSRF-pinned `rustls` connection pooling (`net/{hyper_pool,hyper_transport,cookies,url_util}.rs`; PR #456).
 - **4-Channel Document Normalization & Media Converter (`file-normalizer`, `media-describer`):**
   - Implemented two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` `Bm25ChunkIndex`) preserving 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors.
   - Added `exact_copy.rs` in `file-normalizer` for exact copy/selection extraction with 100% indentation preservation, explicit non-rendering character markers (`annotate_non_rendering_chars`), and automatic untruncated artifact export above 10,000 characters (`MAX_INLINE_AGENT_COPY_CHARS`, `AgentCopyPayload`; PR #163).
@@ -57,6 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `.bin.gz` `miniz_oxide` decompression and boot rollback in the self-updater (PR #299), shared Pure-Rust `secure_fs` module in `browser-core` (PR #344), tiered GPU adapter fallback and startup diagnostics in `wgpu_host` (PR #343), and cancellable background desktop network navigation worker (PR #358).
   - Unified the `BrowserApp` shared session boundary (`live_session.rs`) across live transports, `redb` persistence, navigation, settings, and the desktop host (`agent-mcp`, `browser-app`, `browser-core`, `browser-ui`; PR #436).
   - Wired Wave 10B shared `BrowserAppSession` hot-swap, combined `--gui` + live loopback transports with `--transport-trust-ceiling`, modularized desktop host/profile bootstrap, and HTTP operator control plane (`http_transport/control.rs`) across `browser-app`, `agent-mcp`, and `browser-ui` (PR #437).
+  - Unified profile persistence into `profile.redb` (`browser-core/src/persistence/profile_store.rs`) with two-phase swap, shared `profile_init` bootstrap, and FFI/Android wiring (`browser-app-ffi`, `android/`; PR #458).
 - **UI, Accessibility, Mobile FFI & Migration Foundations (`browser-ui`, `browser-app-ffi`, `browser-migrator`):**
   - Added responsive Desktop/Tablet/Phone layout breakpoints (`DeviceFormFactor`), unified input routing, opt-in AccessKit `0.25.2` chrome+viewport bridge (`AccessKitBridge`), WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`), HiDPI `scale_factor` propagation, and main-thread `UiHost` boundary (ADR 0004).
   - Added human browser UX/UI controls (`browsing.rs`), granular pre-auth prompts (`safety_prompt/`), live AI inspector/rollback (`ai_inspector.rs`), segmented action log viewer (`action_log_ui.rs`), and Landscape/Portrait responsive ergonomics in `browser-ui` (PR #99, #166).
@@ -71,6 +73,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added panic-safe C-ABI assistive action dispatch (`browser_app_dispatch_accessibility_action`) and Android `AccessibilityNodeProvider` (`AccessibleViewportView.kt`; PR #239), wired `AriaRole::Group` and HTML `lang` inheritance across `web-engine`, `browser-ui`, and `browser-app` (PR #243), and wired live Pure-Rust HTTP fetching, RGBA `Bitmap` viewport rendering, touch scrolling, and Stitch UI in `android/` and `browser-app-ffi` (PR #262).
   - Unified Android omnibox, history, reload, and startup tab state via Rust FFI (PR #296), added predictive Back, 2D fling, pinch-zoom C-ABI, and async taps across `android/` and `browser-app-ffi` (PR #338), and added unified light/dark themes with live OS theme sync across `browser-ui` and `android/` (PR #365).
   - Added Wayland preflight guidance, desktop chrome/settings privacy controls (`settings_privacy.rs`), loopback detach bridge (`loopback_bridge.rs`), and dynamic window title sync across `browser-ui` and `browser-app` (PR #432).
+  - Added backward-compatible ARIA states and W3C AccName 1.2 / hidden-element fixes across `web-engine`, `browser-ui` (`AccessKitBridge`), and `browser-app` (PR #457).
 - **Community Health, Release Automation, SEO & Adversarial QA:**
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `SUPPORT.md`, `CHANGELOG.md`, `llms.txt`, `.github/ISSUE_TEMPLATE/config.yml`, and `.github/release.yml`.
   - Added GitHub SEO metadata automation (`.github/repo-metadata.json`, 1280x640 `.github/social-preview.png`/`.svg`, `.github/workflows/repo-metadata-sync.yml`) and crates.io/docs.rs registry discovery metadata with sync validation across all 9 workspace crates (PR #104, #105).
@@ -116,9 +119,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 - Expanded auto-labeler path rules with an Android release category (PR #425), refreshed `repo-state.json`/`CHANGELOG.md` to PR #428 (PR #430), expanded label validator and post-merge orchestrator watched paths in CI workflows (PR #429), and hardened `repo-metadata-sync` with a URL reachability guard and drift summary (PR #435).
-- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` covering PRs #435–#437 (PR #438), to `main@6eb722da` covering PRs #438–#442 (PR #443), and to `main@b1a9db81` covering PRs #443–#445 (PR #446).
+- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` (PR #438), `main@6eb722da` (PR #443), `main@b1a9db81` (PR #446), and `main@8592e883` covering PRs #446–#453 (PR #454).
 - Refactored core docs readability (`docs/{architecture,cross-device,github-automation,pure-rust-web-compatibility,security}.md`), expanded `tools/repo-tool` `docs_sync` guards, and synced GitHub automation parity (`.github/release.yml`, `.github/workflows/pr-automation.yml`; PR #448).
 - Optimized UI, transport, and engine hot paths: modularized and virtualized `browser-ui` utility drawers with borrowed lists and `BTreeSet` selection (PR #449), wired `AsyncOrchestratorHost`, single-pass JSON-RPC parsing (`protocol/jsonrpc_parse.rs`), and blocking accept loops across `agent-mcp` and `browser-app` (PR #452), and implemented single-parse page load (`backend/page_load.rs`), concurrent subresource loading, and batched JS IPC across `web-engine` and `browser-app` (PR #453).
+- Fingerprint-gated accessibility sync and implemented single-pass live session reconciliation in `browser-app` (`crates/browser-app/src/{accessibility_bridge,live_session}.rs`; PR #455).
 
 ### Fixed
 
@@ -145,6 +149,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed an indented `python3` heredoc in the Windows prerelease publish step (`.github/workflows/prerelease-windows-android.yml`; PR #444).
 - Wired Android experimental Pure-Rust TLS (`browser_app_enable_experimental_tls` JNI/FFI bridge), added plain-language offline notices (`AndroidUiFormatters.kt`), and restored AI Agent viewport parity across `android/`, `browser-app-ffi`, `web-engine`, and `.github/workflows/prerelease-windows-android.yml` (PR #445).
 - Decoupled the loopback auth `stderr` notice in `browser-app` from secret-named values for CodeQL (`crates/browser-app/src/{lib.rs,live_transports.rs,main.rs}`; PR #451).
+- Added bounded lingering close on HTTP 408/413/431 in `agent-mcp` to prevent Windows TCP RST races (PR #458), and closed the `FetchCancellation::cancelled_async` lost-wakeup race in `web-engine/net` while gating `aria_states_and_accname` `serde_json` tests behind `js` (PR #459).
 
 ### Security
 

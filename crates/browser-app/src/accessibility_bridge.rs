@@ -3,13 +3,48 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use browser_core::{ControlMode, HandoffReason, HandoffState, TabId, TabManager};
 use browser_ui::{
-    AccessibilityActionKind, ChromeFocusTarget, LivePoliteness, ResponsiveLayout, UiShell,
+    AccessibilityActionKind, ChromeFocusTarget, LivePoliteness, Rect, ResponsiveLayout, UiShell,
     ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
 };
 use web_engine::{AriaLive, AriaRole, DomMutation, NodeId, SemanticGraph, WebEngineBackend};
 
 use crate::BrowserApp;
+
+/// Authoritative snapshot of every input that affects the projected
+/// [`ViewportAccessibilitySubtree`], used to skip redundant `SemanticGraph` clones and subtree
+/// rebuilds when nothing has changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewportAccessibilityFingerprint {
+    viewport_frame_hash: u64,
+    active_tab_id: Option<TabId>,
+    viewport_width: u32,
+    viewport_height: u32,
+    viewport_scale_bits: u32,
+    font_scale_bits: u32,
+    web_viewport_rect: Rect,
+    chrome_bar_rect: Rect,
+    tab_sidebar_rect: Rect,
+    drawer_panel_rect: Rect,
+    safe_area_rect: Rect,
+    max_scroll_x_bits: u32,
+    max_scroll_y_bits: u32,
+    ui_language: String,
+    orchestrator_handoff_state: HandoffState,
+    ui_handoff_waiting: bool,
+    ui_handoff_reason: Option<HandoffReason>,
+    ui_handoff_mode: ControlMode,
+    ui_handoff_zero_token_sleep: bool,
+}
+
+fn normalized_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
 
 /// Outcome of classifying and applying the local portion of a viewport node activation or
 /// accessibility action without executing blocking network I/O.
@@ -31,6 +66,45 @@ fn is_supported_viewport_link_href(trimmed: &str) -> bool {
 }
 
 impl BrowserApp {
+    /// Computes the current [`ViewportAccessibilityFingerprint`] in O(1) without cloning
+    /// [`SemanticGraph`].
+    #[must_use]
+    pub(crate) fn compute_viewport_accessibility_fingerprint(
+        &self,
+    ) -> ViewportAccessibilityFingerprint {
+        let layout = self.ui.layout();
+        let engine = self.orchestrator.engine();
+        let max_scroll = engine.max_scroll_offset();
+        let handoff_switch = self.ui.handoff_switch();
+        ViewportAccessibilityFingerprint {
+            viewport_frame_hash: engine.viewport_frame_hash(),
+            active_tab_id: self.tabs.active_tab().map(|tab| tab.id),
+            viewport_width: layout.viewport.width,
+            viewport_height: layout.viewport.height,
+            viewport_scale_bits: normalized_f32_bits(layout.scale_metrics.scale_factor),
+            font_scale_bits: normalized_f32_bits(layout.scale_metrics.font_scale),
+            web_viewport_rect: layout.web_viewport_rect,
+            chrome_bar_rect: layout.chrome_bar_rect,
+            tab_sidebar_rect: layout.tab_sidebar_rect,
+            drawer_panel_rect: layout.drawer_panel_rect,
+            safe_area_rect: layout.safe_area_rect,
+            max_scroll_x_bits: normalized_f32_bits(max_scroll.0),
+            max_scroll_y_bits: normalized_f32_bits(max_scroll.1),
+            ui_language: self.ui.settings().sanitized_ui_language(),
+            orchestrator_handoff_state: self.orchestrator.handoff().state(),
+            ui_handoff_waiting: handoff_switch.waiting_for_human,
+            ui_handoff_reason: handoff_switch.waiting_reason,
+            ui_handoff_mode: handoff_switch.active_mode,
+            ui_handoff_zero_token_sleep: handoff_switch.zero_token_sleep_active,
+        }
+    }
+
+    /// Clears the cached [`ViewportAccessibilityFingerprint`] so the next accessibility sync
+    /// unconditionally rebuilds the viewport subtree.
+    pub(crate) fn clear_viewport_accessibility_fingerprint(&mut self) {
+        self.viewport_accessibility_fingerprint = None;
+    }
+
     /// Projects `graph` into a [`ViewportAccessibilitySubtree`] with scrolled viewport-relative
     /// and window-coordinate bounds translated for the active [`ResponsiveLayout`] and mounts it
     /// into [`browser_ui::HeadlessUiShell`].
@@ -50,6 +124,8 @@ impl BrowserApp {
             viewport_zoom,
         );
         self.ui.mount_viewport_accessibility(subtree);
+        self.viewport_accessibility_fingerprint =
+            Some(self.compute_viewport_accessibility_fingerprint());
     }
 
     /// Extracts the active [`SemanticGraph`] from [`web_engine::PureRustWebEngine`], projects it
@@ -942,5 +1018,186 @@ mod tests {
             PreferredReducedMotion::Reduce,
         );
         assert!(app.ui().viewport_accessibility().is_some());
+    }
+
+    #[test]
+    fn fingerprint_gates_idle_sync_and_invalidates_on_every_state_change() {
+        use browser_core::{
+            BrowserConfig, ClearBrowsingDataScope, ExecutionMode, HandoffReason, TabManager,
+        };
+        use browser_ui::RecordingAccessibilityBridge;
+        use web_engine::{DomMutation, WebEngineBackend};
+
+        use crate::{AppHostTarget, BrowserApp};
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        };
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1024, 300, 1.0),
+        );
+        let bridge = RecordingAccessibilityBridge::new();
+        app.ui_mut()
+            .set_accessibility_bridge(Box::new(bridge.clone()));
+        app.ui_mut().attach_accessibility_adapter();
+
+        let mut long_html = String::from("<html><head><title>Initial</title></head><body><main>");
+        long_html.push_str("<button id=\"cta\">Click Me</button>");
+        for i in 0..30 {
+            long_html.push_str(&format!("<p style=\"height: 40px;\">Paragraph {i}</p>"));
+        }
+        long_html.push_str("</main></body></html>");
+
+        app.web_engine_mut()
+            .load_html("https://fp.example/start", &long_html);
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_initial_sync = bridge.snapshots().len();
+
+        // Repeated idle syncs must be no-ops: zero bridge publishes, identical subtree.
+        let mounted_before = app.ui().viewport_accessibility().cloned();
+        assert!(!app.sync_viewport_accessibility_if_needed());
+        assert!(!app.sync_viewport_accessibility_if_needed());
+        assert_eq!(bridge.snapshots().len(), after_initial_sync);
+        assert_eq!(app.ui().viewport_accessibility(), mounted_before.as_ref());
+
+        // 1. DOM mutation invalidates fingerprint and remounts immediately.
+        let btn_id = app
+            .web_engine()
+            .extract_semantic_graph()
+            .nodes
+            .values()
+            .find(|n| n.text.contains("Click Me"))
+            .expect("button node must exist")
+            .id;
+        let _ = app
+            .web_engine_mut()
+            .apply_mutations(vec![DomMutation::SetText {
+                node_id: btn_id,
+                text: "Clicked Now".to_owned(),
+            }]);
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_dom = bridge.snapshots().len();
+        assert!(after_dom > after_initial_sync);
+        assert!(
+            app.ui()
+                .viewport_accessibility()
+                .expect("mounted")
+                .nodes
+                .values()
+                .any(|n| n.name.contains("Clicked Now"))
+        );
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 2. Scroll change invalidates fingerprint and remounts immediately.
+        let _ = app.web_engine_mut().scroll_by(0.0, 120.0);
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_scroll = bridge.snapshots().len();
+        assert!(after_scroll > after_dom);
+        assert!(app.ui().viewport_accessibility().expect("mounted").scroll_y > 0.0);
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 3. Zoom change invalidates fingerprint and remounts immediately.
+        app.web_engine_mut().set_viewport_zoom(1.5);
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_zoom = bridge.snapshots().len();
+        assert!(after_zoom > after_scroll);
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 4. Viewport resize invalidates fingerprint and remounts immediately.
+        app.handle_viewport_resize(ViewportSize::new(390, 844, 3.0), SafeAreaInsets::default());
+        let after_resize = bridge.snapshots().len();
+        assert!(after_resize > after_zoom);
+        assert_eq!(
+            app.ui()
+                .viewport_accessibility()
+                .expect("mounted")
+                .viewport_rect,
+            Some(app.layout().web_viewport_rect)
+        );
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 5. UI language change invalidates fingerprint and remounts immediately.
+        let mut next_settings = app.settings().clone();
+        next_settings.ui_language = "fr-FR".to_owned();
+        app.update_settings(next_settings)
+            .expect("valid language setting");
+        let after_lang = bridge.snapshots().len();
+        assert!(after_lang > after_resize);
+        assert_eq!(
+            app.ui().viewport_accessibility().expect("mounted").lang,
+            "fr-FR"
+        );
+        #[cfg(any(feature = "accesskit", feature = "gui-wgpu"))]
+        {
+            let ak_update =
+                browser_ui::AccessKitBridge::build_tree_update(&app.ui().accessibility_snapshot());
+            let vp_host = ak_update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == browser_ui::AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .map(|(_, node)| node)
+                .expect("AccessKit viewport host must exist");
+            assert_eq!(vp_host.language(), Some("fr-FR"));
+        }
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 6. Navigation invalidates fingerprint and remounts immediately.
+        app.web_engine_mut().load_html(
+            "https://fp.example/next",
+            "<html><head><title>Next</title></head><body><h1>Next Page</h1></body></html>",
+        );
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_nav = bridge.snapshots().len();
+        assert!(after_nav > after_lang);
+        assert_eq!(
+            app.ui().viewport_accessibility().expect("mounted").url,
+            "https://fp.example/next"
+        );
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 7. Tab switch invalidates fingerprint and remounts immediately.
+        let tab1_id = app.tabs().active_tab().expect("initial tab").id;
+        let tab2_id = app.open_tab("about:blank").expect("open second tab");
+        assert_ne!(tab1_id, tab2_id);
+        let after_tab_open = bridge.snapshots().len();
+        assert!(after_tab_open > after_nav);
+        app.activate_tab(tab1_id).expect("switch back to tab1");
+        let after_tab_switch = bridge.snapshots().len();
+        assert!(after_tab_switch > after_tab_open);
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 8. Handoff transition invalidates fingerprint and remounts immediately.
+        app.orchestrator_mut().trigger_human_handoff(
+            tab1_id,
+            HandoffReason::ManualEmergencyStop,
+            "human check",
+        );
+        assert!(app.sync_viewport_accessibility_if_needed());
+        let after_handoff = bridge.snapshots().len();
+        assert!(after_handoff > after_tab_switch);
+        assert!(!app.sync_viewport_accessibility_if_needed());
+
+        // 9. Clearing mounted viewport_accessibility to None must never skip rebuild.
+        app.ui_mut().clear_viewport_accessibility();
+        assert!(app.ui().viewport_accessibility().is_none());
+        assert!(app.sync_viewport_accessibility_if_needed());
+        assert!(app.ui().viewport_accessibility().is_some());
+
+        // 10. Detaching accessibility adapter (hot-swap to Headless) clears fingerprint so
+        //     re-entering GUI mode and syncing rebuilds unconditionally.
+        app.hot_swap_mode(ExecutionMode::Headless);
+        assert!(app.viewport_accessibility_fingerprint.is_none());
+        app.hot_swap_mode(ExecutionMode::Gui);
+        assert!(app.sync_viewport_accessibility_if_needed());
+        assert!(app.viewport_accessibility_fingerprint.is_some());
+
+        // 11. Clearing browsing data clears stored fingerprint so next sync rebuilds.
+        let _ = app.clear_browsing_data(ClearBrowsingDataScope::session_only());
+        assert!(app.viewport_accessibility_fingerprint.is_none());
+        assert!(app.sync_viewport_accessibility_if_needed());
+        assert!(app.viewport_accessibility_fingerprint.is_some());
     }
 }

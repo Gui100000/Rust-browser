@@ -238,4 +238,6 @@ pub struct BrowserApp {
     inspectable_files: BTreeMap<String, metadata_inspector::InspectableFileRecord>,
     inspector_entry_seq: u64,
     capture_buffers: media_and_metadata::CaptureBufferRegistry,
+    viewport_accessibility_fingerprint:
+        Option<accessibility_bridge::ViewportAccessibilityFingerprint>,
 }

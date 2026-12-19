@@ -1414,4 +1414,187 @@ mod gui_wgpu_tests {
         out4.textures_delta.clear();
         assert_eq!(sink.len(), count_before_detach);
     }
+
+    #[test]
+    fn wgpu_host_utility_drawers_virtualize_large_lists_across_80_to_200_font_scale() {
+        use browser_core::{
+            ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity,
+            BrowserActionLogEntry,
+        };
+        use browser_ui::{
+            AgentActivityEntry, AgentActivityKind, BookmarkEntry, DownloadItem, DownloadStatus,
+            HistoryEntry,
+        };
+
+        fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                    egui::epaint::Shape::Vec(children) => {
+                        for child in children {
+                            walk(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in shapes {
+                walk(&clipped.shape, out);
+            }
+        }
+
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let mut host = WgpuEguiUiHost::default();
+        let _ = host
+            .attach_surface(viewport)
+            .expect("attach should succeed");
+        let (mut shell, _) = build_rich_shell(viewport, ControlMode::HumanGui);
+
+        shell.bookmarks_mut().entries.clear();
+        shell.history_mut().entries.clear();
+        shell.downloads_mut().items.clear();
+        shell.ai_inspector_mut().activity_stream.clear();
+        shell.ai_inspector_mut().max_entries = 1_000;
+
+        let mut action_entries = Vec::with_capacity(1_000);
+        for i in 0..1_000_usize {
+            let id = (i + 1) as u64;
+            shell.bookmarks_mut().entries.push(BookmarkEntry {
+                id,
+                title: format!("SynthBookmark-{i:04}"),
+                url: format!("https://example.org/b/{i:04}"),
+                folder: Some("Work".to_owned()),
+                created_at_ms: id,
+            });
+            shell.history_mut().entries.push(HistoryEntry {
+                id,
+                title: format!("SynthHistory-{i:04}"),
+                url: format!("https://example.org/h/{i:04}"),
+                visited_at_ms: id,
+                visit_count: 2,
+            });
+            shell.downloads_mut().items.push(DownloadItem {
+                id,
+                filename: format!("SynthDownload-{i:04}.tar"),
+                source_url: format!("https://example.org/d/{i:04}.tar"),
+                status: DownloadStatus::Completed,
+            });
+            shell
+                .ai_inspector_mut()
+                .activity_stream
+                .push(AgentActivityEntry {
+                    entry_id: id,
+                    timestamp_ms: id,
+                    step_index: i,
+                    agent_id: "planner-agent".to_owned(),
+                    bridge_channel: None,
+                    kind: AgentActivityKind::ToolCall,
+                    summary: format!("SynthActivity-{i:04}"),
+                    redacted: false,
+                });
+            let mut log_entry = BrowserActionLogEntry::new(
+                ActionActorSegment::Human,
+                "navigate",
+                format!("SynthActionLog-{i:04}"),
+                ActionSeverity::Info,
+                ActionOutcome::Succeeded,
+            );
+            log_entry.entry_id = id;
+            action_entries.push(log_entry);
+        }
+        shell.action_log_viewer_mut().sync_entries(action_entries);
+        for id in 1..=250_u64 {
+            shell.action_log_viewer_mut().toggle_select_entry(id);
+        }
+        let mut large_export = "X".repeat(128 * 1024);
+        large_export.push_str("UNRENDERED_EXPORT_TAIL");
+        let full_export_len = large_export.len();
+        shell
+            .action_log_viewer_mut()
+            .record_export(ActionLogFileFormat::Json, large_export);
+
+        for font_scale in [0.8_f32, 1.0_f32, 2.0_f32] {
+            let mut settings = shell.settings().clone();
+            settings.font_scale = font_scale;
+            shell.update_settings(settings);
+
+            for (drawer, visible_marker, offscreen_marker, prefix) in [
+                (
+                    BrowserDrawerKind::Bookmarks,
+                    "SynthBookmark-0000",
+                    "SynthBookmark-0999",
+                    "SynthBookmark-",
+                ),
+                (
+                    BrowserDrawerKind::History,
+                    "SynthHistory-0000",
+                    "SynthHistory-0999",
+                    "SynthHistory-",
+                ),
+                (
+                    BrowserDrawerKind::Downloads,
+                    "SynthDownload-0000.tar",
+                    "SynthDownload-0999.tar",
+                    "SynthDownload-",
+                ),
+                (
+                    BrowserDrawerKind::AiInspector,
+                    "SynthActivity-0999",
+                    "SynthActivity-0000",
+                    "SynthActivity-",
+                ),
+                (
+                    BrowserDrawerKind::ActionLog,
+                    "SynthActionLog-0000",
+                    "SynthActionLog-0999",
+                    "SynthActionLog-",
+                ),
+            ] {
+                shell.open_drawer(drawer);
+                let (mut out, res) =
+                    host.render_chrome_frame(&mut shell, raw_input_for(1440.0, 900.0));
+                out.textures_delta.clear();
+                assert!(res.right_drawer_visible);
+
+                let mut texts = Vec::new();
+                collect_shape_texts(&out.shapes, &mut texts);
+
+                assert!(
+                    texts.iter().any(|t| t.contains(visible_marker)),
+                    "{drawer:?} @ {font_scale}x must render visible row {visible_marker}"
+                );
+                assert!(
+                    !texts.iter().any(|t| t.contains(offscreen_marker)),
+                    "{drawer:?} @ {font_scale}x must virtualize off-screen row {offscreen_marker}"
+                );
+                let rendered_rows = texts.iter().filter(|t| t.contains(prefix)).count();
+                assert!(
+                    rendered_rows < 60,
+                    "{drawer:?} @ {font_scale}x rendered too many rows ({rendered_rows})"
+                );
+
+                if drawer == BrowserDrawerKind::ActionLog {
+                    assert!(
+                        !texts.iter().any(|t| t.contains("UNRENDERED_EXPORT_TAIL")),
+                        "ActionLog @ {font_scale}x must bound export preview"
+                    );
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t.contains(&format!("{full_export_len} bytes"))),
+                        "ActionLog @ {font_scale}x must display full export byte size"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            shell
+                .action_log_viewer()
+                .last_export_payload
+                .as_deref()
+                .map(str::len),
+            Some(full_export_len)
+        );
+    }
 }

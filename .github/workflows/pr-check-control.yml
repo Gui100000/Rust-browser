@@ -1,0 +1,1074 @@
+name: PR Check Control
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull Request number to control (positive integer)"
+        required: true
+        type: string
+      action:
+        description: "Authorized PR check control action to execute"
+        required: true
+        type: choice
+        options:
+          - unblock
+          - reevaluate-gate
+          - rerun-failed
+          - rerun-all
+          - block
+          - cancel
+          - delete
+          - dismiss
+          - modify
+      target_type:
+        description: "Target GitHub check primitive (auto selects per action)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - check-run
+          - commit-status
+          - workflow-run
+          - both
+      target_name:
+        description: "Check-run/status context name or workflow name/file filter (blank uses action default; 'stale' for superseded runs on delete)"
+        required: false
+        default: ""
+        type: string
+      conclusion:
+        description: "Check-run conclusion (auto selects per action)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - success
+          - failure
+          - neutral
+          - cancelled
+          - skipped
+          - action_required
+      target_id:
+        description: "Optional numeric workflow run_id or check_run_id"
+        required: false
+        default: ""
+        type: string
+      reason:
+        description: "Operator audit reason / summary text (max 500 chars)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Preview planned mutations in step summary without writing"
+        required: false
+        default: false
+        type: boolean
+      post_pr_comment:
+        description: "Post an auditable check-control summary comment on the PR"
+        required: false
+        default: false
+        type: boolean
+  repository_dispatch:
+    types:
+      - pr-check-control
+  issue_comment:
+    types:
+      - created
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.pr_number || github.event.client_payload.pr_number || github.event.issue.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  control:
+    name: Execute Authorized PR Check Control
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (
+        github.event.issue.pull_request != null &&
+        startsWith(github.event.comment.body, '/pr-check ')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+      checks: write
+      statuses: write
+      pull-requests: write
+    steps:
+      - name: Verify actor authorization and execute PR check control
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_TARGET_TYPE: ${{ inputs.target_type }}
+          INPUT_TARGET_NAME: ${{ inputs.target_name }}
+          INPUT_CONCLUSION: ${{ inputs.conclusion }}
+          INPUT_TARGET_ID: ${{ inputs.target_id }}
+          INPUT_REASON: ${{ inputs.reason }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_POST_PR_COMMENT: ${{ inputs.post_pr_comment }}
+        with:
+          script: |
+            const ALLOWED_ACTIONS = new Set([
+              "unblock",
+              "reevaluate-gate",
+              "rerun-failed",
+              "rerun-all",
+              "block",
+              "cancel",
+              "delete",
+              "dismiss",
+              "modify",
+            ]);
+            const ALLOWED_TARGET_TYPES = new Set([
+              "auto",
+              "check-run",
+              "commit-status",
+              "workflow-run",
+              "both",
+            ]);
+            const ALLOWED_CONCLUSIONS = new Set([
+              "auto",
+              "success",
+              "failure",
+              "neutral",
+              "cancelled",
+              "skipped",
+              "action_required",
+            ]);
+            const ALLOWED_COLLABORATOR_ROLES = new Set(["admin", "maintain", "write"]);
+            const TRUSTED_DISPATCH_BOTS = new Set([
+              "google-labs-stitch[bot]",
+              "github-actions[bot]",
+            ]);
+            const ACTIVE_RUN_STATUSES = new Set([
+              "queued",
+              "waiting",
+              "in_progress",
+              "requested",
+              "pending",
+            ]);
+            const FAILED_RUN_CONCLUSIONS = new Set([
+              "failure",
+              "timed_out",
+              "cancelled",
+              "startup_failure",
+              "action_required",
+            ]);
+            const GREEN_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+            const SELF_WORKFLOW_PATH = ".github/workflows/pr-check-control.yml";
+            const DEFAULT_GATE_NAME = "CI Required Gate";
+
+            const sanitizeText = (raw, maxLen = 500) =>
+              String(raw ?? "")
+                .replace(/[\x00-\x1f\x7f]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, maxLen);
+
+            const escapeTableCell = (raw) =>
+              sanitizeText(raw, 200).replace(/\|/g, "\\|").replace(/`/g, "'");
+
+            const truncate140 = (raw) => {
+              const clean = sanitizeText(raw, 140);
+              return clean.length <= 140 ? clean : `${clean.slice(0, 137)}...`;
+            };
+
+            const parseBool = (raw, fallback = false) => {
+              if (typeof raw === "boolean") return raw;
+              const v = String(raw ?? "").trim().toLowerCase();
+              if (v === "true" || v === "1" || v === "yes") return true;
+              if (v === "false" || v === "0" || v === "no" || v === "") return fallback;
+              throw new Error(`Invalid boolean value '${sanitizeText(raw, 40)}'.`);
+            };
+
+            const parsePositiveInt = (raw, fieldName) => {
+              const s = String(raw ?? "").trim();
+              if (!/^[1-9][0-9]*$/.test(s)) {
+                throw new Error(`Invalid ${fieldName} '${sanitizeText(s, 40)}': must be a positive integer.`);
+              }
+              const n = Number(s);
+              if (!Number.isSafeInteger(n) || n <= 0) {
+                throw new Error(`Invalid ${fieldName} '${sanitizeText(s, 40)}': out of safe integer range.`);
+              }
+              return n;
+            };
+
+            const tokenizeCommandLine = (line) => {
+              const tokens = [];
+              let current = "";
+              let quote = null;
+              for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (quote) {
+                  if (ch === quote) {
+                    quote = null;
+                  } else {
+                    current += ch;
+                  }
+                } else if (ch === '"' || ch === "'") {
+                  quote = ch;
+                } else if (/\s/.test(ch)) {
+                  if (current.length > 0) {
+                    tokens.push(current);
+                    current = "";
+                  }
+                } else {
+                  current += ch;
+                }
+              }
+              if (quote !== null) {
+                throw new Error("Unterminated quote in /pr-check command.");
+              }
+              if (current.length > 0) {
+                tokens.push(current);
+              }
+              return tokens;
+            };
+
+            const parseSlashCommand = (commentBody, prNumber) => {
+              const firstLine = String(commentBody || "").split(/\r?\n/, 1)[0].trim();
+              if (!firstLine.startsWith("/pr-check ")) {
+                throw new Error("Comment does not start with '/pr-check '.");
+              }
+              const tokens = tokenizeCommandLine(firstLine);
+              if (tokens.length < 2 || tokens[0] !== "/pr-check") {
+                throw new Error("Usage: /pr-check <action> [target=<name>] [type=<type>] [conclusion=<conclusion>] [id=<numeric_id>] [dry-run=<true|false>] [comment=<true|false>] [reason=<text>]");
+              }
+
+              const parsed = {
+                prNumber,
+                action: tokens[1].toLowerCase(),
+                targetType: "auto",
+                targetName: "",
+                conclusion: "auto",
+                targetId: "",
+                reason: "",
+                dryRun: false,
+                postPrComment: true,
+              };
+
+              for (let i = 2; i < tokens.length; i++) {
+                const tok = tokens[i];
+                const eqIdx = tok.indexOf("=");
+                if (eqIdx <= 0) {
+                  throw new Error(`Unexpected argument '${sanitizeText(tok, 40)}'. Use key=value syntax.`);
+                }
+                const key = tok.slice(0, eqIdx).toLowerCase();
+                const val = tok.slice(eqIdx + 1);
+                switch (key) {
+                  case "target":
+                  case "target-name":
+                  case "target_name":
+                    parsed.targetName = val;
+                    break;
+                  case "type":
+                  case "target-type":
+                  case "target_type":
+                    parsed.targetType = val.toLowerCase();
+                    break;
+                  case "conclusion":
+                    parsed.conclusion = val.toLowerCase();
+                    break;
+                  case "id":
+                  case "target-id":
+                  case "target_id":
+                    parsed.targetId = val;
+                    break;
+                  case "reason":
+                    parsed.reason = val;
+                    break;
+                  case "dry-run":
+                  case "dry_run":
+                    parsed.dryRun = parseBool(val, false);
+                    break;
+                  case "comment":
+                  case "post-pr-comment":
+                  case "post_pr_comment":
+                    parsed.postPrComment = parseBool(val, true);
+                    break;
+                  default:
+                    throw new Error(`Unsupported /pr-check option '${sanitizeText(key, 40)}'.`);
+                }
+              }
+              return parsed;
+            };
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const eventName = context.eventName;
+            const actor = String(context.actor || "").trim();
+            const currentRunId = context.runId;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${currentRunId}`;
+
+            // 1. Strict actor authorization before parsing or mutating anything
+            const verifyActorAuthorization = async () => {
+              if (!actor) {
+                throw new Error("Refusing execution: missing GitHub actor identity.");
+              }
+
+              let collaboratorPerm = "";
+              let collaboratorRole = "";
+              let lookupStatus = 200;
+              try {
+                const resp = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: actor,
+                });
+                collaboratorPerm = String(resp.data?.permission || "").toLowerCase();
+                collaboratorRole = String(resp.data?.role_name || "").toLowerCase();
+              } catch (err) {
+                lookupStatus = err.status || 500;
+                if (lookupStatus !== 404) {
+                  throw new Error(`Failed to verify collaborator permissions for '${actor}': ${err.message}`);
+                }
+              }
+
+              if (
+                ALLOWED_COLLABORATOR_ROLES.has(collaboratorPerm) ||
+                ALLOWED_COLLABORATOR_ROLES.has(collaboratorRole)
+              ) {
+                return `collaborator:${collaboratorRole || collaboratorPerm}`;
+              }
+
+              // GitHub App bots (e.g. Stitch / GitHub Actions) are not user collaborators (404),
+              // so allow explicitly trusted bots ONLY on authenticated dispatch events.
+              const isDispatchEvent =
+                eventName === "workflow_dispatch" || eventName === "repository_dispatch";
+              if (isDispatchEvent && TRUSTED_DISPATCH_BOTS.has(actor)) {
+                return `trusted-dispatch-bot:${actor}`;
+              }
+
+              throw new Error(
+                `Unauthorized actor '${actor}' for PR Check Control on event '${eventName}' ` +
+                `(permission='${collaboratorPerm || "none"}', role='${collaboratorRole || "none"}', status=${lookupStatus}). ` +
+                `Requires repository write, maintain, or admin permission.`
+              );
+            };
+
+            const authBasis = await verifyActorAuthorization();
+            core.info(`Authorized actor '${actor}' (${authBasis}) via '${eventName}'.`);
+
+            // 2. Parse and validate request parameters from the triggering event
+            let req;
+            if (eventName === "workflow_dispatch") {
+              req = {
+                prNumber: parsePositiveInt(process.env.INPUT_PR_NUMBER, "pr_number"),
+                action: String(process.env.INPUT_ACTION || "").trim().toLowerCase(),
+                targetType: String(process.env.INPUT_TARGET_TYPE || "auto").trim().toLowerCase(),
+                targetName: sanitizeText(process.env.INPUT_TARGET_NAME || "", 150),
+                conclusion: String(process.env.INPUT_CONCLUSION || "auto").trim().toLowerCase(),
+                targetId: String(process.env.INPUT_TARGET_ID || "").trim(),
+                reason: sanitizeText(process.env.INPUT_REASON || "", 500),
+                dryRun: parseBool(process.env.INPUT_DRY_RUN, false),
+                postPrComment: parseBool(process.env.INPUT_POST_PR_COMMENT, false),
+              };
+            } else if (eventName === "repository_dispatch") {
+              const p = context.payload.client_payload || {};
+              req = {
+                prNumber: parsePositiveInt(p.pr_number, "client_payload.pr_number"),
+                action: String(p.action || "").trim().toLowerCase(),
+                targetType: String(p.target_type || "auto").trim().toLowerCase(),
+                targetName: sanitizeText(p.target_name || "", 150),
+                conclusion: String(p.conclusion || "auto").trim().toLowerCase(),
+                targetId: p.target_id !== undefined && p.target_id !== null ? String(p.target_id).trim() : "",
+                reason: sanitizeText(p.reason || "", 500),
+                dryRun: parseBool(p.dry_run, false),
+                postPrComment: parseBool(p.post_pr_comment, false),
+              };
+            } else if (eventName === "issue_comment") {
+              const issue = context.payload.issue;
+              const comment = context.payload.comment;
+              if (!issue?.pull_request || !comment?.body) {
+                core.info("Ignoring non-PR issue_comment event.");
+                return;
+              }
+              req = parseSlashCommand(comment.body, parsePositiveInt(issue.number, "issue.number"));
+              req.targetName = sanitizeText(req.targetName, 150);
+              req.reason = sanitizeText(req.reason, 500);
+            } else {
+              throw new Error(`Unsupported trigger event '${eventName}'.`);
+            }
+
+            if (!ALLOWED_ACTIONS.has(req.action)) {
+              throw new Error(`Unsupported action '${sanitizeText(req.action, 40)}'.`);
+            }
+            if (!ALLOWED_TARGET_TYPES.has(req.targetType)) {
+              throw new Error(`Unsupported target_type '${sanitizeText(req.targetType, 40)}'.`);
+            }
+            if (!ALLOWED_CONCLUSIONS.has(req.conclusion)) {
+              throw new Error(`Unsupported conclusion '${sanitizeText(req.conclusion, 40)}'.`);
+            }
+            const parsedTargetId = req.targetId ? parsePositiveInt(req.targetId, "target_id") : null;
+
+            const isWorkflowAction = ["rerun-failed", "rerun-all", "cancel"].includes(req.action) ||
+              (req.action === "delete" && (req.targetType === "auto" || req.targetType === "workflow-run"));
+
+            const defaultTargetName = isWorkflowAction ? "*" : DEFAULT_GATE_NAME;
+            const effectiveTargetName = req.targetName || defaultTargetName;
+
+            const defaultConclusionByAction = {
+              unblock: "success",
+              "reevaluate-gate": "success",
+              block: "failure",
+              dismiss: "neutral",
+              delete: "neutral",
+              modify: "success",
+              "rerun-failed": "neutral",
+              "rerun-all": "neutral",
+              cancel: "cancelled",
+            };
+            const effectiveConclusion =
+              req.conclusion === "auto"
+                ? defaultConclusionByAction[req.action]
+                : req.conclusion;
+
+            const mapConclusionToCommitStatusState = (conclusion, action) => {
+              if (action === "dismiss" || action === "delete") {
+                // GitHub Commit Status API only accepts: error, failure, pending, success.
+                return conclusion === "failure" || conclusion === "action_required" ? "failure" : "success";
+              }
+              switch (conclusion) {
+                case "success":
+                case "neutral":
+                case "skipped":
+                  return "success";
+                case "cancelled":
+                  return "error";
+                case "failure":
+                case "action_required":
+                default:
+                  return "failure";
+              }
+            };
+
+            // 3. Fetch target Pull Request metadata
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: req.prNumber,
+            });
+            const headSha = pr.head.sha;
+            const headBranch = String(pr.head?.ref || "");
+            const headRepoFullName = String(pr.head?.repo?.full_name || "");
+            const sameRepo = headRepoFullName === `${owner}/${repo}`;
+            const nowIso = new Date().toISOString();
+            const auditReason = req.reason || `Authorized ${req.action} requested by @${actor} via ${eventName}.`;
+
+            const operations = [];
+            const recordOp = (kind, target, status, detail) => {
+              operations.push({ kind, target, status, detail });
+              core.info(`[${status}] ${kind} (${target}): ${detail}`);
+            };
+
+            const workflowMatchesFilter = (run, filter) => {
+              if (!filter || filter === "*" || filter.toLowerCase() === "all" || filter.toLowerCase() === "stale" || filter.toLowerCase() === "superseded") {
+                return true;
+              }
+              const needle = filter.toLowerCase();
+              const runName = String(run.name || "").toLowerCase();
+              const runPath = String(run.path || "").toLowerCase();
+              const runBase = runPath.split("/").pop() || "";
+              return runName === needle || runPath === needle || runBase === needle;
+            };
+
+            const findPrWorkflowRuns = async ({ activeOnly = false } = {}) => {
+              if (parsedTargetId !== null) {
+                const { data: singleRun } = await github.rest.actions.getWorkflowRun({
+                  owner,
+                  repo,
+                  run_id: parsedTargetId,
+                });
+                if (singleRun.id === currentRunId || singleRun.path === SELF_WORKFLOW_PATH) {
+                  throw new Error(`Refusing to target the active PR Check Control run #${singleRun.id}.`);
+                }
+                const linked =
+                  singleRun.head_sha === headSha ||
+                  (Array.isArray(singleRun.pull_requests) &&
+                    singleRun.pull_requests.some((p) => p.number === req.prNumber));
+                if (!linked) {
+                  throw new Error(
+                    `Workflow run #${parsedTargetId} (head_sha=${singleRun.head_sha}) is not associated with PR #${req.prNumber} (head_sha=${headSha}).`
+                  );
+                }
+                return [singleRun];
+              }
+
+              const byId = new Map();
+              const headShaRuns = await github.paginate(
+                github.rest.actions.listWorkflowRunsForRepo,
+                {
+                  owner,
+                  repo,
+                  head_sha: headSha,
+                  per_page: 100,
+                }
+              );
+              for (const run of headShaRuns) {
+                byId.set(run.id, run);
+              }
+
+              // For cancel/delete, also scan active or branch-linked runs on same-repo non-main branches
+              if (activeOnly && sameRepo && headBranch && headBranch !== "main") {
+                for (const status of ["in_progress", "queued", "waiting"]) {
+                  const activeRuns = await github.paginate(
+                    github.rest.actions.listWorkflowRunsForRepo,
+                    {
+                      owner,
+                      repo,
+                      branch: headBranch,
+                      status,
+                      per_page: 100,
+                    }
+                  );
+                  for (const run of activeRuns) {
+                    if (run.head_repository?.full_name === headRepoFullName) {
+                      byId.set(run.id, run);
+                    }
+                  }
+                }
+              }
+
+              return [...byId.values()]
+                .filter((run) => {
+                  if (run.id === currentRunId || run.path === SELF_WORKFLOW_PATH) {
+                    return false;
+                  }
+                  if (activeOnly && !ACTIVE_RUN_STATUSES.has(run.status)) {
+                    return false;
+                  }
+                  return workflowMatchesFilter(run, effectiveTargetName);
+                })
+                .sort((a, b) => b.id - a.id);
+            };
+
+            const buildCheckOutput = (title, extraLines = []) => {
+              const lines = [
+                `Authorized PR Check Control action \`${req.action}\` executed on PR #${req.prNumber} (\`${headSha.slice(0, 12)}\`).`,
+                "",
+                `- **Actor:** @${actor} (\`${authBasis}\`)`,
+                `- **Trigger:** \`${eventName}\``,
+                `- **Conclusion:** \`${effectiveConclusion}\``,
+                `- **Timestamp (UTC):** \`${nowIso}\``,
+                `- **Reason:** ${auditReason}`,
+                `- **Audit Run:** ${runUrl}`,
+                ...extraLines,
+              ];
+              return {
+                title: sanitizeText(title, 120),
+                summary: lines.join("\n"),
+              };
+            };
+
+            const postCheckRun = async ({ name, conclusion, title, extraLines = [], preferUpdateId = null }) => {
+              const output = buildCheckOutput(title, extraLines);
+              if (req.dryRun) {
+                const verb = preferUpdateId ? `PATCH check_run #${preferUpdateId} (or POST)` : "POST check_run";
+                recordOp("check-run", name, "dry-run", `Would ${verb} with conclusion='${conclusion}'.`);
+                return;
+              }
+
+              if (preferUpdateId !== null) {
+                try {
+                  const { data: updated } = await github.rest.checks.update({
+                    owner,
+                    repo,
+                    check_run_id: preferUpdateId,
+                    name,
+                    status: "completed",
+                    conclusion,
+                    completed_at: nowIso,
+                    output,
+                  });
+                  recordOp(
+                    "check-run",
+                    `${name} (#${updated.id})`,
+                    "updated",
+                    `Updated check run #${updated.id} in-place to conclusion='${conclusion}'.`
+                  );
+                  return;
+                } catch (err) {
+                  if (err.status !== 403 && err.status !== 404 && err.status !== 422) {
+                    throw err;
+                  }
+                  core.notice(
+                    `Could not PATCH check run #${preferUpdateId} directly (${err.status}: ${err.message}); creating superseding check run on ${headSha}.`
+                  );
+                }
+              }
+
+              const { data: created } = await github.rest.checks.create({
+                owner,
+                repo,
+                name,
+                head_sha: headSha,
+                status: "completed",
+                conclusion,
+                completed_at: nowIso,
+                output,
+              });
+              recordOp(
+                "check-run",
+                `${name} (#${created.id})`,
+                "created",
+                `Posted completed check run #${created.id} with conclusion='${conclusion}'.`
+              );
+            };
+
+            const postCommitStatus = async ({ contextName, state, description }) => {
+              const desc = truncate140(description);
+              if (req.dryRun) {
+                recordOp("commit-status", contextName, "dry-run", `Would POST commit status state='${state}' ("${desc}").`);
+                return;
+              }
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                context: contextName,
+                state,
+                description: desc,
+                target_url: runUrl,
+              });
+              recordOp("commit-status", contextName, "created", `Posted commit status state='${state}' ("${desc}").`);
+            };
+
+            // 4. Execute requested action
+            switch (req.action) {
+              case "unblock": {
+                const mode = req.targetType === "auto" ? "check-run" : req.targetType;
+                if (mode === "workflow-run") {
+                  throw new Error("Action 'unblock' targets check-run, commit-status, or both (not workflow-run).");
+                }
+                if (mode === "check-run" || mode === "both") {
+                  await postCheckRun({
+                    name: effectiveTargetName,
+                    conclusion: effectiveConclusion,
+                    title: `Authorized override (unblock): ${effectiveTargetName}`,
+                  });
+                }
+                if (mode === "commit-status" || mode === "both") {
+                  await postCommitStatus({
+                    contextName: effectiveTargetName,
+                    state: mapConclusionToCommitStatusState(effectiveConclusion, req.action),
+                    description: `Unblocked by @${actor}: ${auditReason}`,
+                  });
+                }
+                break;
+              }
+
+              case "reevaluate-gate": {
+                const checkRuns = await github.paginate(
+                  github.rest.checks.listForRef,
+                  {
+                    owner,
+                    repo,
+                    ref: headSha,
+                    per_page: 100,
+                  }
+                );
+
+                const excludedNames = new Set([
+                  effectiveTargetName,
+                  "PR Check Control",
+                  "Execute Authorized PR Check Control",
+                  "Auto-Merge Readiness",
+                ]);
+                const latestByName = new Map();
+                for (const cr of checkRuns) {
+                  if (excludedNames.has(cr.name)) continue;
+                  const prev = latestByName.get(cr.name);
+                  if (!prev || cr.id > prev.id) {
+                    latestByName.set(cr.name, cr);
+                  }
+                }
+
+                const upstream = [...latestByName.values()].sort((a, b) => a.name.localeCompare(b.name));
+                const blocking = upstream.filter(
+                  (cr) => cr.status !== "completed" || !GREEN_CHECK_CONCLUSIONS.has(cr.conclusion)
+                );
+                const gatePassed = upstream.length > 0 && blocking.length === 0;
+                const gateConclusion = gatePassed ? "success" : "failure";
+
+                const breakdownLines = [
+                  "",
+                  `### Upstream Check Re-Evaluation (${upstream.length} checks inspected, ${blocking.length} blocking)`,
+                  "",
+                  "| Check Name | Status | Conclusion |",
+                  "| --- | --- | --- |",
+                  ...upstream.map(
+                    (cr) =>
+                      `| ${escapeTableCell(cr.name)} | \`${cr.status}\` | \`${cr.conclusion || "pending"}\` |`
+                  ),
+                ];
+                if (upstream.length === 0) {
+                  breakdownLines.push("", "_No upstream check runs were found on this commit._");
+                }
+
+                const mode = req.targetType === "auto" ? "check-run" : req.targetType;
+                if (mode === "check-run" || mode === "both") {
+                  await postCheckRun({
+                    name: effectiveTargetName,
+                    conclusion: gateConclusion,
+                    title: gatePassed
+                      ? `${effectiveTargetName} re-evaluated: PASS (${upstream.length}/${upstream.length} checks green)`
+                      : `${effectiveTargetName} re-evaluated: FAIL (${blocking.length} blocking check(s))`,
+                    extraLines: breakdownLines,
+                  });
+                }
+                if (mode === "commit-status" || mode === "both") {
+                  await postCommitStatus({
+                    contextName: effectiveTargetName,
+                    state: gatePassed ? "success" : "failure",
+                    description: gatePassed
+                      ? `Gate re-evaluated by @${actor}: all ${upstream.length} upstream checks green`
+                      : `Gate re-evaluated by @${actor}: ${blocking.length} upstream check(s) not green`,
+                  });
+                }
+                break;
+              }
+
+              case "rerun-failed": {
+                const runs = await findPrWorkflowRuns();
+                // Keep latest run per workflow unless explicit target_id was given
+                const latestPerWorkflow = parsedTargetId !== null
+                  ? runs
+                  : [...runs.reduce((acc, r) => {
+                      const key = r.workflow_id || r.path || r.name;
+                      if (!acc.has(key)) acc.set(key, r);
+                      return acc;
+                    }, new Map()).values()];
+
+                const candidates = parsedTargetId !== null
+                  ? latestPerWorkflow
+                  : latestPerWorkflow.filter(
+                      (r) => r.status === "completed" && FAILED_RUN_CONCLUSIONS.has(r.conclusion)
+                    );
+
+                if (candidates.length === 0) {
+                  recordOp("workflow-run", effectiveTargetName, "noop", "No failed/cancelled completed workflow runs matched.");
+                  break;
+                }
+
+                for (const run of candidates) {
+                  const label = `${run.name} (#${run.id})`;
+                  if (req.dryRun) {
+                    recordOp("workflow-run", label, "dry-run", `Would rerun failed jobs (current conclusion='${run.conclusion}').`);
+                    continue;
+                  }
+                  try {
+                    await github.rest.actions.reRunWorkflowFailedJobs({
+                      owner,
+                      repo,
+                      run_id: run.id,
+                    });
+                    recordOp("workflow-run", label, "rerun-failed", `Triggered rerun of failed jobs.`);
+                  } catch (err) {
+                    recordOp("workflow-run", label, "skipped", `Could not rerun failed jobs: ${err.message}`);
+                  }
+                }
+                break;
+              }
+
+              case "rerun-all": {
+                const runs = await findPrWorkflowRuns();
+                const candidates = parsedTargetId !== null
+                  ? runs
+                  : [...runs.reduce((acc, r) => {
+                      const key = r.workflow_id || r.path || r.name;
+                      if (!acc.has(key)) acc.set(key, r);
+                      return acc;
+                    }, new Map()).values()].filter((r) => r.status === "completed");
+
+                if (candidates.length === 0) {
+                  recordOp("workflow-run", effectiveTargetName, "noop", "No completed workflow runs matched for full rerun.");
+                  break;
+                }
+
+                for (const run of candidates) {
+                  const label = `${run.name} (#${run.id})`;
+                  if (req.dryRun) {
+                    recordOp("workflow-run", label, "dry-run", `Would trigger full workflow rerun (current conclusion='${run.conclusion}').`);
+                    continue;
+                  }
+                  try {
+                    await github.rest.actions.reRunWorkflow({
+                      owner,
+                      repo,
+                      run_id: run.id,
+                    });
+                    recordOp("workflow-run", label, "rerun-all", `Triggered full workflow rerun.`);
+                  } catch (err) {
+                    recordOp("workflow-run", label, "skipped", `Could not rerun workflow: ${err.message}`);
+                  }
+                }
+                break;
+              }
+
+              case "block": {
+                const mode = req.targetType === "auto" ? "check-run" : req.targetType;
+                if (mode === "workflow-run") {
+                  const activeRuns = await findPrWorkflowRuns({ activeOnly: true });
+                  if (activeRuns.length === 0) {
+                    recordOp("workflow-run", effectiveTargetName, "noop", "No active workflow runs found to cancel/block.");
+                  }
+                  for (const run of activeRuns) {
+                    const label = `${run.name} (#${run.id})`;
+                    if (req.dryRun) {
+                      recordOp("workflow-run", label, "dry-run", `Would cancel active workflow run (status='${run.status}').`);
+                      continue;
+                    }
+                    try {
+                      await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: run.id });
+                      recordOp("workflow-run", label, "cancelled", `Cancelled active workflow run.`);
+                    } catch (err) {
+                      recordOp("workflow-run", label, "skipped", `Could not cancel run: ${err.message}`);
+                    }
+                  }
+                  break;
+                }
+
+                if (mode === "check-run" || mode === "both") {
+                  await postCheckRun({
+                    name: effectiveTargetName,
+                    conclusion: effectiveConclusion,
+                    title: `Blocked by authorized operator: ${effectiveTargetName}`,
+                  });
+                }
+                if (mode === "commit-status" || mode === "both") {
+                  await postCommitStatus({
+                    contextName: effectiveTargetName,
+                    state: mapConclusionToCommitStatusState(effectiveConclusion, req.action),
+                    description: `Blocked by @${actor}: ${auditReason}`,
+                  });
+                }
+                break;
+              }
+
+              case "cancel": {
+                const activeRuns = await findPrWorkflowRuns({ activeOnly: true });
+                if (activeRuns.length === 0) {
+                  recordOp("workflow-run", effectiveTargetName, "noop", "No queued, waiting, or in-progress workflow runs matched.");
+                  break;
+                }
+                for (const run of activeRuns) {
+                  const label = `${run.name} (#${run.id})`;
+                  if (req.dryRun) {
+                    recordOp("workflow-run", label, "dry-run", `Would cancel active workflow run (status='${run.status}').`);
+                    continue;
+                  }
+                  try {
+                    await github.rest.actions.cancelWorkflowRun({
+                      owner,
+                      repo,
+                      run_id: run.id,
+                    });
+                    recordOp("workflow-run", label, "cancelled", `Cancelled workflow run (was '${run.status}').`);
+                  } catch (err) {
+                    recordOp("workflow-run", label, "skipped", `Could not cancel run: ${err.message}`);
+                  }
+                }
+                break;
+              }
+
+              case "delete": {
+                const mode = req.targetType === "auto" ? "workflow-run" : req.targetType;
+                if (mode === "workflow-run") {
+                  const runs = await findPrWorkflowRuns();
+                  let candidates = runs;
+                  const staleMode = ["stale", "superseded"].includes(effectiveTargetName.toLowerCase());
+                  if (parsedTargetId === null && staleMode) {
+                    // Keep the newest run per workflow_id and delete older superseded runs.
+                    const newestByWorkflow = new Set();
+                    candidates = runs.filter((r) => {
+                      const key = r.workflow_id || r.path || r.name;
+                      if (!newestByWorkflow.has(key)) {
+                        newestByWorkflow.add(key);
+                        return false;
+                      }
+                      return true;
+                    });
+                  }
+
+                  if (candidates.length === 0) {
+                    recordOp("workflow-run", effectiveTargetName, "noop", "No matching workflow runs found to delete.");
+                    break;
+                  }
+
+                  for (const run of candidates) {
+                    const label = `${run.name} (#${run.id})`;
+                    if (run.status !== "completed") {
+                      recordOp(
+                        "workflow-run",
+                        label,
+                        "skipped",
+                        `Run is '${run.status}'; GitHub API requires runs to be completed before deletion (run 'cancel' first).`
+                      );
+                      continue;
+                    }
+                    if (req.dryRun) {
+                      recordOp("workflow-run", label, "dry-run", `Would DELETE completed workflow run #${run.id}.`);
+                      continue;
+                    }
+                    try {
+                      await github.rest.actions.deleteWorkflowRun({
+                        owner,
+                        repo,
+                        run_id: run.id,
+                      });
+                      recordOp("workflow-run", label, "deleted", `Deleted completed workflow run #${run.id}.`);
+                    } catch (err) {
+                      recordOp("workflow-run", label, "skipped", `Could not delete run #${run.id}: ${err.message}`);
+                    }
+                  }
+                } else {
+                  // GitHub REST API does not expose DELETE for check runs or commit statuses;
+                  // supersede/dismiss with a neutral check run and/or cleared commit status.
+                  const apiNote = [
+                    "",
+                    "_Note: GitHub REST API does not support hard deletion of check runs or commit statuses; posted a superseding dismissal record instead._",
+                  ];
+                  if (mode === "check-run" || mode === "both") {
+                    await postCheckRun({
+                      name: effectiveTargetName,
+                      conclusion: effectiveConclusion,
+                      title: `Dismissed / superseded (delete requested): ${effectiveTargetName}`,
+                      extraLines: apiNote,
+                    });
+                  }
+                  if (mode === "commit-status" || mode === "both") {
+                    await postCommitStatus({
+                      contextName: effectiveTargetName,
+                      state: mapConclusionToCommitStatusState(effectiveConclusion, req.action),
+                      description: `Dismissed/cleared by @${actor}: ${auditReason}`,
+                    });
+                  }
+                }
+                break;
+              }
+
+              case "dismiss": {
+                const mode = req.targetType === "auto" ? "check-run" : req.targetType;
+                if (mode === "workflow-run") {
+                  throw new Error("Use action='delete' or action='cancel' for workflow-run targets; 'dismiss' applies to check-run/commit-status.");
+                }
+                if (mode === "check-run" || mode === "both") {
+                  await postCheckRun({
+                    name: effectiveTargetName,
+                    conclusion: effectiveConclusion,
+                    title: `Dismissed / superseded by authorized operator: ${effectiveTargetName}`,
+                    extraLines: [
+                      "",
+                      "_Check run dismissed/superseded via neutral/skipped override per GitHub Checks API semantics._",
+                    ],
+                  });
+                }
+                if (mode === "commit-status" || mode === "both") {
+                  await postCommitStatus({
+                    contextName: effectiveTargetName,
+                    state: mapConclusionToCommitStatusState(effectiveConclusion, req.action),
+                    description: `Dismissed/cleared by @${actor}: ${auditReason}`,
+                  });
+                }
+                break;
+              }
+
+              case "modify": {
+                const mode = req.targetType === "auto" ? "check-run" : req.targetType;
+                if (mode === "workflow-run") {
+                  throw new Error("Workflow runs cannot be modified in-place; use 'rerun-failed', 'rerun-all', 'cancel', or 'delete'.");
+                }
+                if (mode === "check-run" || mode === "both") {
+                  let targetCheckRunId = parsedTargetId;
+                  let resolvedName = effectiveTargetName;
+
+                  if (targetCheckRunId !== null && !req.targetName) {
+                    try {
+                      const { data: existing } = await github.rest.checks.get({
+                        owner,
+                        repo,
+                        check_run_id: targetCheckRunId,
+                      });
+                      if (existing?.name) {
+                        resolvedName = existing.name;
+                      }
+                    } catch (err) {
+                      core.notice(`Could not read existing check run #${targetCheckRunId}: ${err.message}`);
+                    }
+                  } else if (targetCheckRunId === null) {
+                    const existingRuns = await github.paginate(
+                      github.rest.checks.listForRef,
+                      {
+                        owner,
+                        repo,
+                        ref: headSha,
+                        check_name: resolvedName,
+                        per_page: 100,
+                      }
+                    );
+                    const latestOwned = existingRuns
+                      .filter((cr) => cr.app?.slug === "github-actions")
+                      .sort((a, b) => b.id - a.id)[0];
+                    if (latestOwned) {
+                      targetCheckRunId = latestOwned.id;
+                    }
+                  }
+
+                  await postCheckRun({
+                    name: resolvedName,
+                    conclusion: effectiveConclusion,
+                    title: `Updated by authorized operator: ${resolvedName}`,
+                    preferUpdateId: targetCheckRunId,
+                  });
+                }
+                if (mode === "commit-status" || mode === "both") {
+                  await postCommitStatus({
+                    contextName: effectiveTargetName,
+                    state: mapConclusionToCommitStatusState(effectiveConclusion, req.action),
+                    description: `Updated by @${actor} (${effectiveConclusion}): ${auditReason}`,
+                  });
+                }
+                break;
+              }
+            }
+
+            // 5. Write audit summary to $GITHUB_STEP_SUMMARY and optional PR comment
+            const summaryLines = [
+              `## PR Check Control Summary — PR #${req.prNumber}`,
+              "",
+              `- **Action:** \`${req.action}\``,
+              `- **Actor:** @${actor} (\`${authBasis}\`)`,
+              `- **Trigger:** \`${eventName}\``,
+              `- **PR Head SHA:** \`${headSha}\` (state=\`${pr.state}\`, same_repo=\`${sameRepo}\`)`,
+              `- **Target:** type=\`${req.targetType}\`, name=\`${effectiveTargetName}\`, id=\`${parsedTargetId ?? "auto"}\``,
+              `- **Conclusion:** \`${effectiveConclusion}\``,
+              `- **Dry Run:** \`${req.dryRun}\``,
+              `- **Reason:** ${auditReason}`,
+              "",
+              "| Primitive | Target | Result | Details |",
+              "| --- | --- | --- | --- |",
+              ...operations.map(
+                (op) =>
+                  `| \`${op.kind}\` | ${escapeTableCell(op.target)} | \`${op.status}\` | ${escapeTableCell(op.detail)} |`
+              ),
+            ];
+            const summaryMarkdown = summaryLines.join("\n");
+            await core.summary.addRaw(summaryMarkdown).write();
+
+            if (req.postPrComment && !req.dryRun) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: req.prNumber,
+                body: `${summaryMarkdown}\n\n_Audit log: ${runUrl}_`,
+              });
+              core.info(`Posted PR Check Control audit comment on PR #${req.prNumber}.`);
+            }

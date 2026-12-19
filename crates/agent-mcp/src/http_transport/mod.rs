@@ -401,7 +401,7 @@ fn handle_connection(
                 "application/json",
                 br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
             );
-            close_http_gracefully(&mut stream);
+            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
             return;
         }
         Err(HttpReadError::BodyTooLarge { max_bytes }) => {
@@ -417,7 +417,7 @@ fn handle_connection(
                 "application/json",
                 body.as_bytes(),
             );
-            close_http_gracefully(&mut stream);
+            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
             return;
         }
         Err(HttpReadError::HeadersTooLarge) => {
@@ -429,7 +429,7 @@ fn handle_connection(
                 "application/json",
                 br#"{"error":"HTTP headers exceed maximum allowed size"}"#,
             );
-            close_http_gracefully(&mut stream);
+            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
             return;
         }
         Err(HttpReadError::UnsupportedTransferEncoding) => {

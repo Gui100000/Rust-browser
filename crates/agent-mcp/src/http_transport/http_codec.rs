@@ -582,6 +582,39 @@ pub fn write_http_response<W: Write>(
     stream.flush()
 }
 
+/// Performs a bounded RFC 7230 §6.6 lingering close after writing an early-abort
+/// HTTP error response (such as `408 Request Timeout`, `413 Payload Too Large`,
+/// or `431 Request Header Fields Too Large`).
+///
+/// Half-closes the write half (`Shutdown::Write`) and briefly drains any
+/// in-flight client bytes until the peer closes its write side (`Ok(0)`), the
+/// byte cap (`4096`) is reached, or `linger` elapses. This prevents Windows
+/// Winsock from emitting a TCP `RST` on immediate `closesocket()` when a
+/// trickling client writes one more byte, which would otherwise discard the
+/// unread HTTP error response in the client's receive buffer.
+pub(crate) fn close_http_with_linger(stream: &mut TcpStream, linger: Duration) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_nonblocking(false);
+    let deadline = Instant::now() + linger.max(Duration::from_millis(1));
+    let mut drain_buf = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < 4096 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        match stream.read(&mut drain_buf) {
+            Ok(0) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn append_sanitized_header(head: &mut String, name: &str, value: &str) {
     for ch in name.chars() {
         if !matches!(ch, '\r' | '\n' | '\0') {

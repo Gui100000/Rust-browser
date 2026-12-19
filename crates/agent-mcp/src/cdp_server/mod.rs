@@ -380,7 +380,10 @@ fn handle_cdp_connection(
                 "application/json",
                 br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
             );
-            close_http_gracefully(&mut stream);
+            crate::http_transport::http_codec::close_http_with_linger(
+                &mut stream,
+                Duration::from_millis(100),
+            );
             return;
         }
         Err(HttpReadError::HeadersTooLarge) => {
@@ -392,7 +395,10 @@ fn handle_cdp_connection(
                 "application/json",
                 br#"{"error":"HTTP headers too large"}"#,
             );
-            close_http_gracefully(&mut stream);
+            crate::http_transport::http_codec::close_http_with_linger(
+                &mut stream,
+                Duration::from_millis(100),
+            );
             return;
         }
         Err(_) => {

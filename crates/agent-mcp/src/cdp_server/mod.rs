@@ -235,6 +235,7 @@ impl CdpServerHandle {
     /// Signals the accept loop and active WebSocket sessions to shut down cleanly.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        crate::http_transport::wake_blocking_accept(self.local_addr);
     }
 }
 
@@ -281,7 +282,6 @@ impl CdpServer {
 
         let listener = TcpListener::bind(config.bind_addr)?;
         let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -294,6 +294,10 @@ impl CdpServer {
                 while !accept_shutdown.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
+                            if accept_shutdown.load(Ordering::SeqCst) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
                             let prev = active_connections.fetch_add(1, Ordering::SeqCst);
                             if prev >= max_conns {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
@@ -326,10 +330,11 @@ impl CdpServer {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
                             }
                         }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
+                            if accept_shutdown.load(Ordering::SeqCst) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(10));
                         }
                     }

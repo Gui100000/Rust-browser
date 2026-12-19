@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod async_host;
 mod control;
 mod host;
 pub mod http_codec;
@@ -28,7 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use browser_core::{TrustLevel, redact_sensitive_text};
-use serde_json::{Value, json};
+use serde_json::json;
 use thiserror::Error;
 use web_engine::WebEngineBackend;
 
@@ -39,6 +40,7 @@ use crate::protocol::{
     McpJsonRpcDispatcher, McpServerInfo,
 };
 
+pub use async_host::AsyncOrchestratorHost;
 pub use host::OrchestratorHost;
 pub use http_codec::{
     HttpReadError, HttpRequest, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS, read_http_request,
@@ -234,6 +236,7 @@ impl StreamableHttpHandle {
     /// Signals the accept loop and active SSE streams to shut down cleanly.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        wake_blocking_accept(self.local_addr);
     }
 
     /// Returns `true` if shutdown has been requested (either locally or via `POST /control/shutdown`).
@@ -250,6 +253,12 @@ impl Drop for StreamableHttpHandle {
             let _ = handle.join();
         }
     }
+}
+
+/// Unblocks a blocking loopback [`TcpListener::accept`] call during clean shutdown using a
+/// bounded self-connect to `local_addr`.
+pub(crate) fn wake_blocking_accept(local_addr: SocketAddr) {
+    let _ = TcpStream::connect_timeout(&local_addr, Duration::from_millis(50));
 }
 
 /// Zero-dependency loopback Streamable-HTTP MCP `2026-07-28` server.
@@ -286,7 +295,6 @@ impl StreamableHttpServer {
 
         let listener = TcpListener::bind(config.bind_addr)?;
         let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let sessions = Arc::new(Mutex::new(McpSessionStore::with_ttl(
@@ -303,6 +311,10 @@ impl StreamableHttpServer {
                 while !accept_shutdown.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
+                            if accept_shutdown.load(Ordering::SeqCst) {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
                             let prev = active_connections.fetch_add(1, Ordering::SeqCst);
                             if prev >= max_conns {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
@@ -336,10 +348,11 @@ impl StreamableHttpServer {
                                 active_connections.fetch_sub(1, Ordering::SeqCst);
                             }
                         }
-                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
+                            if accept_shutdown.load(Ordering::SeqCst) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(10));
                         }
                     }
@@ -486,7 +499,8 @@ fn handle_connection(
         return;
     }
 
-    if control::try_handle_control_request(&mut stream, &req, host.as_ref(), &shutdown) {
+    if control::try_handle_control_request(&mut stream, local_addr, &req, host.as_ref(), &shutdown)
+    {
         close_http_gracefully(&mut stream);
         return;
     }
@@ -595,17 +609,16 @@ fn handle_post_mcp(
         }
     };
 
-    let parsed_method: Option<(String, Option<Value>)> =
-        serde_json::from_str::<Value>(raw_body).ok().and_then(|v| {
-            let obj = v.as_object()?;
-            let method = obj.get("method")?.as_str()?.to_owned();
-            let params = obj.get("params").cloned();
-            Some((method, params))
-        });
+    let dispatcher = McpJsonRpcDispatcher::new()
+        .with_server_info(config.server_info.clone())
+        .with_max_frame_bytes(config.effective_max_frame_bytes())
+        .with_max_trust_level(config.effective_max_trust_level());
 
-    let is_initialize = parsed_method
+    // Parse and validate the JSON-RPC 2.0 frame exactly once outside all session and host locks.
+    let parsed_frame = dispatcher.parse_and_validate_frame(raw_body);
+    let is_initialize = parsed_frame
         .as_ref()
-        .is_some_and(|(m, _)| m == "initialize");
+        .is_ok_and(|rpc| rpc.method == "initialize");
 
     let client_session_id = req
         .header("mcp-session-id")
@@ -641,21 +654,27 @@ fn handle_post_mcp(
         }
     }
 
-    let dispatcher = McpJsonRpcDispatcher::new()
-        .with_server_info(config.server_info.clone())
-        .with_max_frame_bytes(config.effective_max_frame_bytes())
-        .with_max_trust_level(config.effective_max_trust_level());
-
-    let Some(response) = host.dispatch_mcp_json_sync(&dispatcher, raw_body) else {
-        let _ = write_http_response(
-            stream,
-            500,
-            "Internal Server Error",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"orchestrator state unavailable"}"#,
-        );
-        return;
+    let (listen_filter, response) = match parsed_frame {
+        Ok(rpc_req) => {
+            let filter = if rpc_req.method == "subscriptions/listen" {
+                parse_subscription_filter(rpc_req.params.as_ref()).ok()
+            } else {
+                None
+            };
+            let Some(response) = host.dispatch_mcp_request_sync(&dispatcher, rpc_req) else {
+                let _ = write_http_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+                    "application/json",
+                    br#"{"error":"orchestrator state unavailable"}"#,
+                );
+                return;
+            };
+            (filter, response)
+        }
+        Err(err_resp) => (None, Some(*err_resp)),
     };
 
     let mut assigned_session_id = if is_initialize {
@@ -705,10 +724,8 @@ fn handle_post_mcp(
         }
     }
 
-    if let Some((ref method, ref params)) = parsed_method
-        && method == "subscriptions/listen"
+    if let Some(filter) = listen_filter
         && let Some(ref sid) = assigned_session_id
-        && let Ok(filter) = parse_subscription_filter(params.as_ref())
         && let Ok(mut store) = sessions.lock()
     {
         store.set_filter(sid, filter);

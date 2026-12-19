@@ -3,9 +3,10 @@
 //!
 //! Connects [`agent_mcp::StreamableHttpServer`] (`POST`/`GET` SSE/`DELETE /mcp`) and
 //! [`agent_mcp::CdpServer`] (`/json/version`, `/json/list`, RFC 6455 `/devtools/page/{tab_id}`)
-//! directly to [`BrowserApp`]'s live [`SharedStateOrchestrator<PureRustWebEngine>`] while
-//! preserving fail-closed loopback binding, `TrustLevel` clamping, `TaintFirewall`, and secret
-//! redaction with zero external dependencies.
+//! through [`BrowserAppSession`]'s isolated per-tab
+//! [`agent_mcp::AsyncSharedStateOrchestrator`] while preserving fail-closed loopback binding,
+//! `LaunchSecret` bearer auth, `TrustLevel` clamping, `TaintFirewall`, and secret redaction with
+//! zero external dependencies.
 
 use std::env;
 use std::fmt;

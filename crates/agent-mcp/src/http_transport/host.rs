@@ -13,8 +13,8 @@ use crate::governance_core::{SubscriptionEventNotifier, TabTargetSnapshot};
 use crate::handoff_gate::HandoffWaitGate;
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::{
-    AgentError, CdpBridge, CdpCommand, CdpResponse, JsonRpcResponse, McpJsonRpcDispatcher,
-    SubscriptionEvent, SubscriptionFilter,
+    AgentError, CdpBridge, CdpCommand, CdpResponse, JsonRpcRequest, JsonRpcResponse,
+    McpJsonRpcDispatcher, SubscriptionEvent, SubscriptionFilter,
 };
 
 /// Object-safe host boundary allowing live loopback MCP HTTP, `rmcp`, and CDP servers to
@@ -33,6 +33,21 @@ pub trait OrchestratorHost: Send + Sync {
         dispatcher: &McpJsonRpcDispatcher,
         raw_body: &str,
     ) -> Option<Option<JsonRpcResponse>>;
+
+    /// Dispatches an already-parsed and validated JSON-RPC 2.0 MCP request using `dispatcher`,
+    /// avoiding a second JSON parse inside host locks.
+    ///
+    /// Defaults to encoding `req` back to JSON and delegating to
+    /// [`Self::dispatch_mcp_json_sync`] for custom host implementations that only implement the
+    /// raw-JSON method.
+    fn dispatch_mcp_request_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        req: JsonRpcRequest,
+    ) -> Option<Option<JsonRpcResponse>> {
+        let encoded = serde_json::to_string(&req).ok()?;
+        self.dispatch_mcp_json_sync(dispatcher, &encoded)
+    }
 
     /// Polls subscription events for `GET /mcp` SSE streams while honoring Zero-Token Sleep.
     ///
@@ -111,6 +126,16 @@ impl<E: WebEngineBackend + Send + 'static> OrchestratorHost for Mutex<SharedStat
             .map(|mut orch| dispatcher.handle_raw_json_sync(&mut *orch, raw_body))
     }
 
+    fn dispatch_mcp_request_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        req: JsonRpcRequest,
+    ) -> Option<Option<JsonRpcResponse>> {
+        self.lock()
+            .ok()
+            .map(|mut orch| dispatcher.handle_parsed_request_sync(&mut *orch, req))
+    }
+
     fn poll_subscription_events(
         &self,
         filter: &SubscriptionFilter,
@@ -169,6 +194,14 @@ impl<E: WebEngineBackend + Send + 'static> OrchestratorHost
         raw_body: &str,
     ) -> Option<Option<JsonRpcResponse>> {
         (**self).dispatch_mcp_json_sync(dispatcher, raw_body)
+    }
+
+    fn dispatch_mcp_request_sync(
+        &self,
+        dispatcher: &McpJsonRpcDispatcher,
+        req: JsonRpcRequest,
+    ) -> Option<Option<JsonRpcResponse>> {
+        (**self).dispatch_mcp_request_sync(dispatcher, req)
     }
 
     fn poll_subscription_events(

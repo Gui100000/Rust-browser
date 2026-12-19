@@ -89,6 +89,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self
     }
 
+    /// Overrides the configured non-pausable compliance [`AuditSink`] with a shared `Arc` handle,
+    /// keeping the internal [`MultiAgentBridge`] synchronized.
+    #[must_use]
+    pub fn with_audit_sink_arc(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.services.set_audit_sink_arc(sink);
+        self
+    }
+
     /// Replaces the configured non-pausable compliance [`AuditSink`] at runtime with a boxed
     /// trait object, keeping the internal [`MultiAgentBridge`] synchronized.
     pub fn set_audit_sink_boxed(&mut self, sink: Box<dyn AuditSink>) {

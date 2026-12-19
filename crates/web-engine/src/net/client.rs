@@ -96,13 +96,13 @@ struct HopAttemptError {
 }
 
 struct ActiveStreamGuard<'a> {
-    cancellation: Option<&'a FetchCancellation>,
+    cancellation: Option<(&'a FetchCancellation, u64)>,
 }
 
 impl Drop for ActiveStreamGuard<'_> {
     fn drop(&mut self) {
-        if let Some(cancel) = self.cancellation {
-            cancel.clear_stream();
+        if let Some((cancel, token)) = self.cancellation {
+            cancel.unregister_stream(token);
         }
     }
 }
@@ -865,17 +865,23 @@ impl PureRustHttpFetcher {
             });
         }
 
-        if let Some(cancel) = cancellation
-            && !cancel.register_stream(transport.tcp_stream())
-        {
-            return Err(HopAttemptError {
-                error: HttpFetchError::Cancelled {
-                    redacted_url: redacted,
-                },
-                retryable_before_response: false,
-            });
-        }
-        let stream_guard = ActiveStreamGuard { cancellation };
+        let stream_token = match cancellation {
+            Some(cancel) => match cancel.register_stream(transport.tcp_stream()) {
+                Some(token) => Some((cancel, token)),
+                None => {
+                    return Err(HopAttemptError {
+                        error: HttpFetchError::Cancelled {
+                            redacted_url: redacted,
+                        },
+                        retryable_before_response: false,
+                    });
+                }
+            },
+            None => None,
+        };
+        let stream_guard = ActiveStreamGuard {
+            cancellation: stream_token,
+        };
         let req_close = request_headers_connection_close(headers);
 
         let result = match transport {

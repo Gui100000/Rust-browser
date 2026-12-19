@@ -52,9 +52,9 @@ pub use backend::{
     BoxFuture, DEFAULT_MAX_SUBRESOURCE_BYTES, DEFAULT_MAX_SUBRESOURCES,
     DEFAULT_MAX_TOTAL_SUBRESOURCE_BYTES, DomMutation, EngineError, EngineNavigationPolicy,
     FetchedImageAsset, FetchedSubresourceBundle, InMemoryMutationJournal, MockWebEngine,
-    MutationJournal, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay, SubresourceBudget,
-    SubresourceKind, SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend, WebEngineError,
-    WebEngineFactory, default_blocking_pool,
+    MutationJournal, PreparedDocument, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
+    SubresourceBudget, SubresourceKind, SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend,
+    WebEngineError, WebEngineFactory, default_blocking_pool,
 };
 pub use capture::{
     AspectRatioPreset, CaptureCropSpec, CaptureDeviceProfile, CaptureError, CaptureQuality,

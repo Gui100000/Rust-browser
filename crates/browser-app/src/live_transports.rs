@@ -126,6 +126,12 @@ pub fn resolve_launch_secret() -> Result<ResolvedLaunchSecret, String> {
     }
 }
 
+/// Returns the per-process runtime bearer token file path inside `dir`.
+#[must_use]
+pub fn runtime_auth_file_path(dir: &Path) -> PathBuf {
+    dir.join(format!("launch-secret-{}.token", std::process::id()))
+}
+
 /// Writes `secret` to an owner-only (`0o600` on Unix) runtime token file inside `dir` using
 /// symlink-safe directory creation and atomic file replacement.
 ///
@@ -138,13 +144,34 @@ pub fn write_runtime_launch_secret_file(
     secret: &LaunchSecret,
 ) -> io::Result<RuntimeLaunchSecretFile> {
     ensure_private_dir(dir, "runtime launch secret directory")?;
-    let file_name = format!("launch-secret-{}.token", std::process::id());
-    let token_path = dir.join(file_name);
+    let token_path = runtime_auth_file_path(dir);
     let mut contents = format!("{}\n", secret.as_str()).into_bytes();
     let write_res = write_file_atomic(&token_path, &contents);
     contents.fill(0);
     write_res?;
     Ok(RuntimeLaunchSecretFile { path: token_path })
+}
+
+/// Formats a plain-language `stderr` startup notice explaining how authorized local clients
+/// authenticate with `Authorization: Bearer` using only non-sensitive metadata (whether the
+/// environment variable is active and the owner-only file path, never any raw bearer value).
+#[must_use]
+pub fn format_loopback_auth_stderr_notice(
+    from_env: bool,
+    notice_file_path: Option<&Path>,
+) -> String {
+    match (from_env, notice_file_path) {
+        (false, Some(path)) => format!(
+            "Rust-browser loopback auth enabled: wrote owner-only bearer token file to '{}'\n\
+             Rust-browser loopback auth setup: send header 'Authorization: Bearer <token>' using the token in '{}', or set RUST_BROWSER_LAUNCH_SECRET before launch.",
+            path.display(),
+            path.display(),
+        ),
+        (false, None) => "Rust-browser loopback auth enabled: generated a per-launch bearer token. Send header 'Authorization: Bearer <token>', or set RUST_BROWSER_LAUNCH_SECRET before launch."
+            .to_owned(),
+        (true, _) => "Rust-browser loopback auth enabled: using bearer token from RUST_BROWSER_LAUNCH_SECRET. Send header 'Authorization: Bearer <token>' on MCP HTTP and CDP requests."
+            .to_owned(),
+    }
 }
 
 /// Formats a plain-language `stderr` startup notice explaining how authorized local clients
@@ -154,20 +181,7 @@ pub fn format_launch_secret_stderr_notice(
     source: LaunchSecretSource,
     token_file: Option<&Path>,
 ) -> String {
-    match (source, token_file) {
-        (LaunchSecretSource::Generated, Some(path)) => format!(
-            "Rust-browser loopback auth enabled: wrote owner-only bearer token file to '{}'\n\
-             Rust-browser loopback auth setup: send header 'Authorization: Bearer <token>' using the token in '{}', or set {LAUNCH_SECRET_ENV_VAR} before launch.",
-            path.display(),
-            path.display(),
-        ),
-        (LaunchSecretSource::Generated, None) => format!(
-            "Rust-browser loopback auth enabled: generated a per-launch bearer token. Send header 'Authorization: Bearer <token>', or set {LAUNCH_SECRET_ENV_VAR} before launch."
-        ),
-        (LaunchSecretSource::Environment, _) => format!(
-            "Rust-browser loopback auth enabled: using bearer token from {LAUNCH_SECRET_ENV_VAR}. Send header 'Authorization: Bearer <token>' on MCP HTTP and CDP requests."
-        ),
-    }
+    format_loopback_auth_stderr_notice(source == LaunchSecretSource::Environment, token_file)
 }
 
 /// Parses a loopback-only socket address (for example `127.0.0.1:8787` or `[::1]:8787`) for

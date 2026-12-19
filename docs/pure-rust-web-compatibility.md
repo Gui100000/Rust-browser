@@ -28,7 +28,8 @@ Because Rust-browser does **not** embed Chromium/Blink, Gecko, or WebKit, comple
 - **SVG & Custom Shaders:** Inline SVG rendering, SVG filters, and complex CSS gradients/masks are limited in the current `vello_cpu` vector pass. Full GPU viewport integration (`anyrender_vello`/`blitz-dom`) is planned in Phase 4 ([`docs/roadmap.md`](./roadmap.md)).
 
 ### JavaScript & Web Platform APIs
-- **WHATWG DOM / WebIDL Surface:** `boa_engine` provides a Pure-Rust ECMAScript runtime, not a full browser WebIDL implementation. Heavy client-rendered SPAs (such as React/Next.js hydration apps, YouTube, Gmail, Google Docs, Figma, Discord, or X) rely on extensive DOM/Web APIs—including `fetch`, `AbortController`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `ShadowRoot` / Custom Elements, `IndexedDB`, `ServiceWorker`, `WebWorker`, and `history.pushState`—that are either partial or not yet implemented.
+- **WHATWG DOM / WebIDL Surface:** `boa_engine` provides a Pure-Rust ECMAScript runtime rather than a full browser WebIDL implementation.
+  - Heavy client-rendered SPAs (React/Next.js hydration apps, YouTube, Gmail, Google Docs, Figma, Discord, or X) rely on extensive DOM/Web APIs—including `fetch`, `AbortController`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `ShadowRoot` / Custom Elements, `IndexedDB`, `ServiceWorker`, `WebWorker`, and `history.pushState`—that are partial or not yet implemented.
 - **No JIT Compilation:** Both `boa_engine` and `wasmi 2.0` run as Pure-Rust interpreters (intentionally avoiding C++/W^X JIT toolchains for iOS/sandbox portability). Compute-heavy JS bundles run slower than V8/SpiderMonkey/JavaScriptCore.
 
 ### Graphics, Media & DRM

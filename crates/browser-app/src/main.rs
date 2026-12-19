@@ -43,9 +43,9 @@ use agent_mcp::JsonRpcFraming;
 use browser_app::{
     AppHostTarget, BrowserApp, LaunchSecretSource, RuntimeLaunchSecretFile, TlsProviderProfile,
     default_cdp_server_config_with_secret, default_mcp_http_config_with_secret,
-    default_mcp_stdio_config, format_launch_secret_stderr_notice, parse_loopback_socket_addr,
+    default_mcp_stdio_config, format_loopback_auth_stderr_notice, parse_loopback_socket_addr,
     parse_mcp_framing, parse_remote_debugging_port, parse_transport_trust_ceiling,
-    resolve_launch_secret, write_runtime_launch_secret_file,
+    resolve_launch_secret, runtime_auth_file_path, write_runtime_launch_secret_file,
 };
 use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
 use browser_ui::LayoutMode;
@@ -742,34 +742,33 @@ fn run_with_options(
         match session.start_live_transports(mcp_cfg, cdp_cfg) {
             Ok(handles) => {
                 if let Some(ref resolved) = resolved_launch_secret {
-                    let token_file = if resolved.source == LaunchSecretSource::Generated {
-                        let secret_dir = profile_dir.clone().unwrap_or_else(|| {
+                    let auth_from_env = matches!(resolved.source, LaunchSecretSource::Environment);
+                    let notice_path = if auth_from_env {
+                        None
+                    } else {
+                        let runtime_dir = profile_dir.clone().unwrap_or_else(|| {
                             env::temp_dir()
                                 .join(format!("rust-browser-runtime-{}", std::process::id()))
                         });
-                        match write_runtime_launch_secret_file(&secret_dir, &resolved.secret) {
-                            Ok(guard) => Some(guard),
+                        match write_runtime_launch_secret_file(&runtime_dir, &resolved.secret) {
+                            Ok(guard) => {
+                                _runtime_secret_file = Some(guard);
+                                Some(runtime_auth_file_path(&runtime_dir))
+                            }
                             Err(err) => {
                                 handles.shutdown();
                                 drop(handles);
                                 eprintln!(
                                     "Rust-browser loopback auth error: failed to write owner-only bearer token file in '{}': {err}",
-                                    secret_dir.display()
+                                    runtime_dir.display()
                                 );
                                 return ExitCode::FAILURE;
                             }
                         }
-                    } else {
-                        None
                     };
-                    eprintln!(
-                        "{}",
-                        format_launch_secret_stderr_notice(
-                            resolved.source,
-                            token_file.as_ref().map(RuntimeLaunchSecretFile::path),
-                        )
-                    );
-                    _runtime_secret_file = token_file;
+                    let startup_notice =
+                        format_loopback_auth_stderr_notice(auth_from_env, notice_path.as_deref());
+                    eprintln!("{startup_notice}");
                 }
                 if let Some(mcp_handle) = handles.mcp_http() {
                     emit_status_line(

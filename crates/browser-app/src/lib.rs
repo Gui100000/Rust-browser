@@ -138,8 +138,9 @@ pub use live_transports::{
     ResolvedLaunchSecret, RuntimeLaunchSecretFile, default_cdp_server_config,
     default_cdp_server_config_with_secret, default_mcp_http_config,
     default_mcp_http_config_with_secret, format_launch_secret_stderr_notice,
-    parse_loopback_socket_addr, parse_remote_debugging_port, parse_transport_trust_ceiling,
-    resolve_launch_secret, resolve_launch_secret_from_env_value, write_runtime_launch_secret_file,
+    format_loopback_auth_stderr_notice, parse_loopback_socket_addr, parse_remote_debugging_port,
+    parse_transport_trust_ceiling, resolve_launch_secret, resolve_launch_secret_from_env_value,
+    runtime_auth_file_path, write_runtime_launch_secret_file,
 };
 pub use mcp_stdio::{default_mcp_stdio_config, parse_mcp_framing};
 pub use media_and_metadata::{

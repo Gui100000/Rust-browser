@@ -1,0 +1,307 @@
+//! Unit tests for desktop utility drawers, scroll virtualization, and bounded export previews.
+
+use browser_core::{
+    ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
+    ControlMode, HandoffState, ViewportSize,
+};
+
+use crate::ai_inspector::{AgentActivityEntry, AgentActivityKind};
+use crate::browsing::{
+    BookmarkEntry, BrowserDrawerKind, DownloadItem, DownloadStatus, HistoryEntry,
+};
+
+use super::*;
+
+fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in shapes {
+        walk(&clipped.shape, out);
+    }
+}
+
+fn render_drawer_texts(
+    shell: &mut HeadlessUiShell,
+    drawer: BrowserDrawerKind,
+    drawer_state: &mut ChromeDrawerInputState,
+    viewport_height: f32,
+) -> Vec<String> {
+    let ctx = egui::Context::default();
+    let mut render_result = ChromeRenderResult::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(380.0, viewport_height),
+        )),
+        ..egui::RawInput::default()
+    };
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            render_utility_drawer(ui, shell, drawer, drawer_state, &mut render_result);
+        });
+    });
+    output.textures_delta.clear();
+    let mut texts = Vec::new();
+    collect_texts(&output.shapes, &mut texts);
+    texts
+}
+
+#[test]
+fn settings_drawer_locks_strict_taint_firewall_and_zero_token_sleep_with_policy_note() {
+    let ctx = egui::Context::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut drawer_state = ChromeDrawerInputState {
+        settings_open: true,
+        ..ChromeDrawerInputState::default()
+    };
+    let mut render_result = ChromeRenderResult::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(400.0, 800.0),
+        )),
+        ..egui::RawInput::default()
+    };
+
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut render_result);
+        });
+    });
+    output.textures_delta.clear();
+
+    let mut texts = Vec::new();
+    collect_texts(&output.shapes, &mut texts);
+    assert!(texts.iter().any(|t| t.contains("Ad & Tracker Blocker")));
+    assert!(texts.iter().any(|t| t.contains("Strict Taint Firewall")));
+    assert!(texts.iter().any(|t| t.contains("Zero-Token Sleep")));
+    assert!(texts.iter().any(|t| {
+        t.contains("Security policy enforces Strict Taint Firewall and Zero-Token Sleep.")
+    }));
+    assert!(render_result.actions.is_empty());
+    assert!(shell.settings().strict_taint_firewall);
+    assert!(shell.settings().zero_token_sleep_enabled);
+}
+
+#[test]
+fn truncate_utf8_prefix_respects_char_boundaries() {
+    assert_eq!(truncate_utf8_prefix("hello", 10), ("hello", false));
+    assert_eq!(truncate_utf8_prefix("hello", 5), ("hello", false));
+    assert_eq!(truncate_utf8_prefix("hello", 3), ("hel", true));
+    // '🦀' is 4 bytes in UTF-8; cutting at 2 or 3 bytes must back up to 0, cutting at 5 backs up to 4.
+    let crabs = "🦀🦀";
+    assert_eq!(truncate_utf8_prefix(crabs, 3), ("", true));
+    assert_eq!(truncate_utf8_prefix(crabs, 4), ("🦀", true));
+    assert_eq!(truncate_utf8_prefix(crabs, 7), ("🦀", true));
+    assert_eq!(truncate_utf8_prefix(crabs, 8), (crabs, false));
+}
+
+#[test]
+fn bookmarks_history_and_downloads_drawers_virtualize_1000_rows() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    for i in 0..1_000_u64 {
+        shell.bookmarks_mut().entries.push(BookmarkEntry {
+            id: i + 1,
+            title: format!("BookmarkItem-{i:04}"),
+            url: format!("https://example.org/bm/{i:04}"),
+            folder: Some("Docs".to_owned()),
+            created_at_ms: i,
+        });
+        shell.history_mut().entries.push(HistoryEntry {
+            id: i + 1,
+            title: format!("HistoryItem-{i:04}"),
+            url: format!("https://example.org/hist/{i:04}"),
+            visited_at_ms: i,
+            visit_count: 1,
+        });
+        shell.downloads_mut().items.push(DownloadItem {
+            id: i + 1,
+            filename: format!("DownloadFile-{i:04}.bin"),
+            source_url: format!("https://example.org/dl/{i:04}.bin"),
+            status: DownloadStatus::Completed,
+        });
+    }
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+
+    let bm_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::Bookmarks,
+        &mut drawer_state,
+        420.0,
+    );
+    assert!(bm_texts.iter().any(|t| t.contains("BookmarkItem-0000")));
+    assert!(!bm_texts.iter().any(|t| t.contains("BookmarkItem-0999")));
+    let bm_rendered_count = bm_texts
+        .iter()
+        .filter(|t| t.contains("BookmarkItem-"))
+        .count();
+    assert!(
+        bm_rendered_count < 40,
+        "expected virtualized bookmarks count < 40, got {bm_rendered_count}"
+    );
+
+    let hist_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::History,
+        &mut drawer_state,
+        420.0,
+    );
+    assert!(hist_texts.iter().any(|t| t.contains("HistoryItem-0000")));
+    assert!(!hist_texts.iter().any(|t| t.contains("HistoryItem-0999")));
+    let hist_rendered_count = hist_texts
+        .iter()
+        .filter(|t| t.contains("HistoryItem-"))
+        .count();
+    assert!(
+        hist_rendered_count < 40,
+        "expected virtualized history count < 40, got {hist_rendered_count}"
+    );
+
+    let dl_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::Downloads,
+        &mut drawer_state,
+        420.0,
+    );
+    assert!(dl_texts.iter().any(|t| t.contains("DownloadFile-0000.bin")));
+    assert!(!dl_texts.iter().any(|t| t.contains("DownloadFile-0999.bin")));
+    let dl_rendered_count = dl_texts
+        .iter()
+        .filter(|t| t.contains("DownloadFile-"))
+        .count();
+    assert!(
+        dl_rendered_count < 40,
+        "expected virtualized downloads count < 40, got {dl_rendered_count}"
+    );
+}
+
+#[test]
+fn ai_inspector_and_action_log_drawers_virtualize_1000_rows_and_bound_export_preview() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    shell.ai_inspector_mut().max_entries = 1_000;
+    for i in 0..1_000_usize {
+        shell
+            .ai_inspector_mut()
+            .activity_stream
+            .push(AgentActivityEntry {
+                entry_id: (i + 1) as u64,
+                timestamp_ms: i as u64,
+                step_index: i,
+                agent_id: "agent-alpha".to_owned(),
+                bridge_channel: None,
+                kind: AgentActivityKind::ToolCall,
+                summary: format!("ActivityRow-{i:04}"),
+                redacted: false,
+            });
+    }
+
+    let mut action_entries = Vec::with_capacity(1_000);
+    for i in 0..1_000_u64 {
+        let mut entry = BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            format!("ActionLogRow-{i:04}"),
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        );
+        entry.entry_id = i + 1;
+        action_entries.push(entry);
+    }
+    shell.action_log_viewer_mut().sync_entries(action_entries);
+    for i in 1..=200_u64 {
+        shell.action_log_viewer_mut().toggle_select_entry(i);
+    }
+
+    // 128 KiB synthetic export payload with a unique tail sentinel.
+    let mut big_payload = "A".repeat(128 * 1024);
+    big_payload.push_str("TAIL_SENTINEL_MUST_NOT_RENDER");
+    let expected_full_len = big_payload.len();
+    shell
+        .action_log_viewer_mut()
+        .record_export(ActionLogFileFormat::Ndjson, big_payload);
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+
+    // AI Inspector renders newest-first (ActivityRow-0999 visible, ActivityRow-0000 off-screen).
+    let ai_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::AiInspector,
+        &mut drawer_state,
+        900.0,
+    );
+    assert!(ai_texts.iter().any(|t| t.contains("ActivityRow-0999")));
+    assert!(!ai_texts.iter().any(|t| t.contains("ActivityRow-0000")));
+    let ai_rendered_count = ai_texts
+        .iter()
+        .filter(|t| t.contains("ActivityRow-"))
+        .count();
+    assert!(
+        ai_rendered_count < 40,
+        "expected virtualized activity stream count < 40, got {ai_rendered_count}"
+    );
+
+    // Action Log virtualizes rows and bounds the 128 KiB export preview without mutating full payload.
+    let log_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::ActionLog,
+        &mut drawer_state,
+        600.0,
+    );
+    assert!(log_texts.iter().any(|t| t.contains("ActionLogRow-0000")));
+    assert!(!log_texts.iter().any(|t| t.contains("ActionLogRow-0999")));
+    let log_rendered_count = log_texts
+        .iter()
+        .filter(|t| t.contains("ActionLogRow-"))
+        .count();
+    assert!(
+        log_rendered_count < 40,
+        "expected virtualized action log count < 40, got {log_rendered_count}"
+    );
+    assert!(
+        !log_texts
+            .iter()
+            .any(|t| t.contains("TAIL_SENTINEL_MUST_NOT_RENDER")),
+        "export preview must truncate beyond 8 KiB"
+    );
+    assert!(
+        log_texts
+            .iter()
+            .any(|t| t.contains(&format!("{expected_full_len} bytes"))),
+        "truncation note must report full payload byte size"
+    );
+    assert_eq!(
+        shell
+            .action_log_viewer()
+            .last_export_payload
+            .as_deref()
+            .map(str::len),
+        Some(expected_full_len),
+        "full export payload must remain intact in ActionLogViewerModel"
+    );
+}

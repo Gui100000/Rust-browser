@@ -8,9 +8,40 @@ use crate::dom::MAX_DOM_DEPTH;
 
 use super::aria::is_animation_class_token;
 use super::{
-    DiffStats, NodeId, SemanticGraph, SemanticNode, SubtreeHashView, VolatilityFilter, fnv_mix,
-    mix_opt_bool, quantize_px,
+    AriaStates, DiffStats, NodeId, SemanticGraph, SemanticNode, SubtreeHashView, VolatilityFilter,
+    fnv_mix, mix_opt_bool, quantize_px,
 };
+
+fn mix_opt_str(hash: &mut u64, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            fnv_mix(hash, &[1]);
+            fnv_mix(hash, s.as_bytes());
+        }
+        None => fnv_mix(hash, &[0]),
+    }
+}
+
+fn mix_aria_states(hash: &mut u64, states: &AriaStates) {
+    mix_opt_bool(hash, states.checked);
+    fnv_mix(hash, &[u8::from(states.checked_mixed)]);
+    mix_opt_bool(hash, states.pressed);
+    fnv_mix(hash, &[u8::from(states.pressed_mixed)]);
+    mix_opt_bool(hash, states.expanded);
+    fnv_mix(hash, &[u8::from(states.disabled)]);
+    fnv_mix(hash, &[u8::from(states.focused)]);
+    mix_opt_bool(hash, states.selected);
+    fnv_mix(hash, &[u8::from(states.required)]);
+    fnv_mix(hash, &[u8::from(states.hidden)]);
+    match states.level {
+        Some(lvl) => fnv_mix(hash, &[1, lvl]),
+        None => fnv_mix(hash, &[0]),
+    }
+    mix_opt_str(hash, states.value.as_deref());
+    fnv_mix(hash, states.live.as_str().as_bytes());
+    mix_opt_str(hash, states.current.as_deref());
+    mix_opt_str(hash, states.invalid.as_deref());
+}
 
 fn default_volatility_filter() -> &'static VolatilityFilter {
     static DEFAULT_FILTER: OnceLock<VolatilityFilter> = OnceLock::new();
@@ -89,25 +120,7 @@ impl SemanticGraph {
             fnv_mix(&mut hash, v.as_bytes());
         }
         let states = node.aria_states();
-        mix_opt_bool(&mut hash, states.checked);
-        mix_opt_bool(&mut hash, states.expanded);
-        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
-        fnv_mix(&mut hash, &[u8::from(states.focused)]);
-        mix_opt_bool(&mut hash, states.selected);
-        fnv_mix(&mut hash, &[u8::from(states.required)]);
-        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
-        match states.level {
-            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
-            None => fnv_mix(&mut hash, &[0]),
-        }
-        match &states.value {
-            Some(val) => {
-                fnv_mix(&mut hash, &[1]);
-                fnv_mix(&mut hash, val.as_bytes());
-            }
-            None => fnv_mix(&mut hash, &[0]),
-        }
-        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        mix_aria_states(&mut hash, &states);
         match node.bounds {
             Some(b) => {
                 fnv_mix(&mut hash, &[1]);
@@ -468,25 +481,7 @@ impl SemanticGraph {
             fnv_mix(&mut hash, v.as_bytes());
         }
         let states = node.aria_states();
-        mix_opt_bool(&mut hash, states.checked);
-        mix_opt_bool(&mut hash, states.expanded);
-        fnv_mix(&mut hash, &[u8::from(states.disabled)]);
-        fnv_mix(&mut hash, &[u8::from(states.focused)]);
-        mix_opt_bool(&mut hash, states.selected);
-        fnv_mix(&mut hash, &[u8::from(states.required)]);
-        fnv_mix(&mut hash, &[u8::from(states.hidden)]);
-        match states.level {
-            Some(lvl) => fnv_mix(&mut hash, &[1, lvl]),
-            None => fnv_mix(&mut hash, &[0]),
-        }
-        match &states.value {
-            Some(val) => {
-                fnv_mix(&mut hash, &[1]);
-                fnv_mix(&mut hash, val.as_bytes());
-            }
-            None => fnv_mix(&mut hash, &[0]),
-        }
-        fnv_mix(&mut hash, states.live.as_str().as_bytes());
+        mix_aria_states(&mut hash, &states);
         match node.bounds {
             Some(b) => {
                 fnv_mix(&mut hash, &[1]);

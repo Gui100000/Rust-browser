@@ -403,6 +403,14 @@ fn intrinsic_size(
     let Some(node) = doc.node(node_id) else {
         return (0.0, 0.0);
     };
+    if let DomNodeData::Element(el) = &node.data
+        && el.tag_name == "input"
+        && el
+            .attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+    {
+        return (0.0, 0.0);
+    }
     let style = &node.computed_style;
     let (pad_t, pad_r, pad_b, pad_l) = style.effective_padding_sides();
     let css_pad_v = (pad_t + pad_b) * 0.5;

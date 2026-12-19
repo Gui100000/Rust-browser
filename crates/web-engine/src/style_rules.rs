@@ -280,7 +280,7 @@ mod tests {
             <h6 id="h6">H6</h6>
             <input id="tb" type="text" value="Email" />
             <select id="cb"><option>One</option></select>
-            <dialog id="dlg">Confirm action</dialog>
+            <dialog open id="dlg">Confirm action</dialog>
             <div id="alrt" role="alert">Warning banner</div>
             <div id="tab" role="tab">Overview</div>
         </body></html>"#;

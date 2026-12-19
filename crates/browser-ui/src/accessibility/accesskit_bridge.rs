@@ -571,12 +571,11 @@ impl AccessKitBridge {
                 {
                     ak_node.add_action(accesskit::Action::SetValue);
                 }
-                if let Some(checked) = vp_node.checked {
-                    ak_node.set_toggled(if checked {
-                        accesskit::Toggled::True
-                    } else {
-                        accesskit::Toggled::False
-                    });
+                if let Some(toggled) = vp_node.accesskit_toggled() {
+                    ak_node.set_toggled(toggled);
+                }
+                if vp_node.required {
+                    ak_node.set_required();
                 }
                 if let Some(expanded) = vp_node.expanded {
                     ak_node.set_expanded(expanded);
@@ -589,6 +588,12 @@ impl AccessKitBridge {
                 }
                 if let Some(live) = vp_node.live {
                     ak_node.set_live(Self::map_live(live));
+                }
+                if let Some(current) = vp_node.accesskit_aria_current() {
+                    ak_node.set_aria_current(current);
+                }
+                if let Some(invalid) = vp_node.accesskit_invalid() {
+                    ak_node.set_invalid(invalid);
                 }
 
                 let mut seen_children = HashSet::new();

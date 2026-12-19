@@ -409,8 +409,25 @@ pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
             style.display = CssDisplay::Block;
             style.font_weight = 700;
         }
-        "button" | "input" | "select" | "textarea" | "img" => {
+        "button" | "select" | "textarea" | "img" => {
             style.display = CssDisplay::InlineBlock;
+        }
+        "input" => {
+            if el
+                .attr("type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+            {
+                style.display = CssDisplay::None;
+            } else {
+                style.display = CssDisplay::InlineBlock;
+            }
+        }
+        "dialog" => {
+            if el.attr("open").is_none() {
+                style.display = CssDisplay::None;
+            } else {
+                style.display = CssDisplay::Block;
+            }
         }
         "pre" | "xmp" | "plaintext" => {
             style.display = CssDisplay::Block;

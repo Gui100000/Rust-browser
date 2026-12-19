@@ -3,6 +3,7 @@
 mod cdp;
 mod grounding;
 mod jsonrpc;
+mod jsonrpc_parse;
 pub(crate) mod jsonrpc_resources;
 mod mcp;
 mod mcp_builders;

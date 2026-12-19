@@ -19,13 +19,10 @@ use crate::session_handoff::SessionHandoffError;
 
 use super::jsonrpc_resources::{
     build_tools_list_result, default_resource_templates, encode_subscription,
-    encode_subscription_listen_result, encode_tool_outcome, parse_read_resource_uri,
-    parse_subscribe_uri, parse_subscription_filter, parse_tools_call_params, parse_unsubscribe_id,
-    redact_json_value,
+    encode_subscription_listen_result, parse_read_resource_uri, parse_subscribe_uri,
+    parse_subscription_filter, parse_tools_call_params, parse_unsubscribe_id, redact_json_value,
 };
-use super::{
-    AgentError, AsyncMcpServerInterface, ClientCapabilities, McpServerInterface, McpToolOutcome,
-};
+use super::{AgentError, AsyncMcpServerInterface, McpServerInterface};
 
 /// Canonical MCP protocol version negotiated by [`McpJsonRpcDispatcher`].
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -55,7 +52,7 @@ pub const MCP_ERR_CIRCUIT_BREAKER_TRIPPED: i32 = -32004;
 /// MCP server error code: navigation, rights/TDM opt-out, or lifecycle hook blocked action.
 pub const MCP_ERR_POLICY_BLOCKED: i32 = -32005;
 
-const JSONRPC_VERSION: &str = "2.0";
+pub(super) const JSONRPC_VERSION: &str = "2.0";
 
 /// JSON-RPC 2.0 request/response correlation identifier (`number | string | null`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -546,6 +543,19 @@ impl McpJsonRpcDispatcher {
         self.handle_raw_json_server(orchestrator, raw)
     }
 
+    /// Dispatches an already-parsed and validated JSON-RPC 2.0 request synchronously against
+    /// [`SharedStateOrchestrator`], avoiding a second JSON parse inside orchestrator locks.
+    ///
+    /// Returns `None` for valid JSON-RPC notifications (such as `notifications/initialized`) and
+    /// `Some(JsonRpcResponse)` for requests.
+    pub fn handle_parsed_request_sync<E: WebEngineBackend>(
+        &self,
+        orchestrator: &mut SharedStateOrchestrator<E>,
+        req: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
+        self.handle_parsed_request_server(orchestrator, req)
+    }
+
     /// Dispatches a single raw JSON-RPC 2.0 frame synchronously against any [`McpServerInterface`].
     ///
     /// Shared canonical dispatch path used by both Streamable-HTTP and stdio transports.
@@ -560,7 +570,19 @@ impl McpJsonRpcDispatcher {
             Ok(req) => req,
             Err(resp) => return Some(*resp),
         };
+        self.handle_parsed_request_server(server, req)
+    }
 
+    /// Dispatches an already-parsed and validated JSON-RPC 2.0 request synchronously against any
+    /// [`McpServerInterface`].
+    ///
+    /// Returns `None` for valid JSON-RPC notifications (such as `notifications/initialized`) and
+    /// `Some(JsonRpcResponse)` for requests.
+    pub fn handle_parsed_request_server<S: McpServerInterface>(
+        &self,
+        server: &mut S,
+        req: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
         if req.method == "notifications/initialized" {
             return None;
         }
@@ -568,13 +590,15 @@ impl McpJsonRpcDispatcher {
         let id = req.id?;
 
         let response = match req.method.as_str() {
-            "initialize" => match parse_initialize_params(req.params.as_ref()) {
-                Ok(client_caps) => {
-                    server.set_client_capabilities(client_caps);
-                    JsonRpcResponse::ok(id, self.build_initialize_result())
+            "initialize" => {
+                match super::jsonrpc_parse::parse_initialize_params(req.params.as_ref()) {
+                    Ok(client_caps) => {
+                        server.set_client_capabilities(client_caps);
+                        JsonRpcResponse::ok(id, self.build_initialize_result())
+                    }
+                    Err(err) => JsonRpcResponse::err(id, err),
                 }
-                Err(err) => JsonRpcResponse::err(id, err),
-            },
+            }
             "ping" => JsonRpcResponse::ok(id, json!({})),
             "tools/list" => JsonRpcResponse::ok(id, build_tools_list_result()),
             "tools/call" => {
@@ -584,7 +608,7 @@ impl McpJsonRpcDispatcher {
                     self.bound_actor.as_ref(),
                 ) {
                     Ok(call) => match server.call_tool_v2(call) {
-                        Ok(outcome) => encode_tool_outcome_response(
+                        Ok(outcome) => super::jsonrpc_parse::encode_tool_outcome_response(
                             id,
                             &outcome,
                             self.legacy_dual_text_content,
@@ -667,20 +691,36 @@ impl McpJsonRpcDispatcher {
                 Ok(req) => req,
                 Err(resp) => return Some(*resp),
             };
+            self.handle_parsed_request_async(orchestrator, req).await
+        })
+    }
 
+    /// Dispatches an already-parsed and validated JSON-RPC 2.0 request asynchronously
+    /// (runtime-agnostically) against [`AsyncSharedStateOrchestrator`].
+    ///
+    /// Returns `None` for valid JSON-RPC notifications (such as `notifications/initialized`) and
+    /// `Some(JsonRpcResponse)` for requests.
+    pub fn handle_parsed_request_async<'a, F: WebEngineFactory>(
+        &'a self,
+        orchestrator: &'a AsyncSharedStateOrchestrator<F>,
+        req: JsonRpcRequest,
+    ) -> BoxFuture<'a, Option<JsonRpcResponse>> {
+        Box::pin(async move {
             if req.method == "notifications/initialized" {
                 return None;
             }
             let id = req.id?;
 
             let response = match req.method.as_str() {
-                "initialize" => match parse_initialize_params(req.params.as_ref()) {
-                    Ok(client_caps) => {
-                        orchestrator.set_client_capabilities(client_caps);
-                        JsonRpcResponse::ok(id, self.build_initialize_result())
+                "initialize" => {
+                    match super::jsonrpc_parse::parse_initialize_params(req.params.as_ref()) {
+                        Ok(client_caps) => {
+                            orchestrator.set_client_capabilities(client_caps);
+                            JsonRpcResponse::ok(id, self.build_initialize_result())
+                        }
+                        Err(err) => JsonRpcResponse::err(id, err),
                     }
-                    Err(err) => JsonRpcResponse::err(id, err),
-                },
+                }
                 "ping" => JsonRpcResponse::ok(id, json!({})),
                 "tools/list" => JsonRpcResponse::ok(id, build_tools_list_result()),
                 "tools/call" => {
@@ -690,7 +730,7 @@ impl McpJsonRpcDispatcher {
                         self.bound_actor.as_ref(),
                     ) {
                         Ok(call) => match orchestrator.call_tool_v2(call).await {
-                            Ok(outcome) => encode_tool_outcome_response(
+                            Ok(outcome) => super::jsonrpc_parse::encode_tool_outcome_response(
                                 id,
                                 &outcome,
                                 self.legacy_dual_text_content,
@@ -758,103 +798,18 @@ impl McpJsonRpcDispatcher {
         })
     }
 
-    fn parse_and_validate_frame(&self, raw: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
-        if raw.len() > self.max_frame_bytes {
-            return Err(Box::new(JsonRpcResponse::err(
-                JsonRpcId::Null,
-                JsonRpcError::invalid_request(format!(
-                    "frame size {} bytes exceeds maximum allowed {} bytes",
-                    raw.len(),
-                    self.max_frame_bytes
-                )),
-            )));
-        }
-
-        let value: Value = serde_json::from_str(raw).map_err(|err| {
-            Box::new(JsonRpcResponse::err(
-                JsonRpcId::Null,
-                JsonRpcError::parse_error(err.to_string()),
-            ))
-        })?;
-
-        let Some(obj) = value.as_object() else {
-            return Err(Box::new(JsonRpcResponse::err(
-                JsonRpcId::Null,
-                JsonRpcError::invalid_request("JSON-RPC frame must be a JSON object"),
-            )));
-        };
-
-        let id = match obj.get("id") {
-            None => None,
-            Some(Value::Null) => Some(JsonRpcId::Null),
-            Some(Value::String(s)) => Some(JsonRpcId::String(s.clone())),
-            Some(Value::Number(n)) => match n.as_i64() {
-                Some(v) => Some(JsonRpcId::Number(v)),
-                None => {
-                    return Err(Box::new(JsonRpcResponse::err(
-                        JsonRpcId::Null,
-                        JsonRpcError::invalid_request("`id` number must be an i64 integer"),
-                    )));
-                }
-            },
-            Some(_) => {
-                return Err(Box::new(JsonRpcResponse::err(
-                    JsonRpcId::Null,
-                    JsonRpcError::invalid_request("`id` must be a string, integer, or null"),
-                )));
-            }
-        };
-
-        let response_id = id.clone().unwrap_or(JsonRpcId::Null);
-
-        match obj.get("jsonrpc").and_then(Value::as_str) {
-            Some(JSONRPC_VERSION) => {}
-            Some(other) => {
-                return Err(Box::new(JsonRpcResponse::err(
-                    response_id,
-                    JsonRpcError::invalid_request(format!(
-                        "unsupported `jsonrpc` version `{other}`; expected `2.0`"
-                    )),
-                )));
-            }
-            None => {
-                return Err(Box::new(JsonRpcResponse::err(
-                    response_id,
-                    JsonRpcError::invalid_request("missing required `jsonrpc` field (`2.0`)"),
-                )));
-            }
-        }
-
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return Err(Box::new(JsonRpcResponse::err(
-                response_id,
-                JsonRpcError::invalid_request("missing or non-string `method` field"),
-            )));
-        };
-        if method.is_empty() {
-            return Err(Box::new(JsonRpcResponse::err(
-                response_id,
-                JsonRpcError::invalid_request("`method` must not be empty"),
-            )));
-        }
-
-        let params = match obj.get("params") {
-            None | Some(Value::Null) => None,
-            Some(v @ (Value::Object(_) | Value::Array(_))) => Some(v.clone()),
-            Some(_) => {
-                return Err(Box::new(JsonRpcResponse::err(
-                    response_id,
-                    JsonRpcError::invalid_request("`params` must be a JSON object or array"),
-                )));
-            }
-        };
-
-        Ok(JsonRpcRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id,
-            method: method.to_owned(),
-            params,
-        })
+    /// Enforces `max_frame_bytes` before JSON parsing, parses a raw JSON-RPC 2.0 frame, and
+    /// validates its `jsonrpc`, `id`, `method`, and `params` fields outside orchestrator locks.
+    ///
+    /// # Errors
+    /// Returns a pre-redacted [`JsonRpcResponse`] error payload (`-32700` parse error or
+    /// `-32600` invalid request) if the frame exceeds `max_frame_bytes`, is malformed JSON, or
+    /// violates JSON-RPC 2.0 framing rules.
+    pub fn parse_and_validate_frame(
+        &self,
+        raw: &str,
+    ) -> Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+        super::jsonrpc_parse::parse_and_validate_jsonrpc_frame(raw, self.max_frame_bytes)
     }
 
     fn build_initialize_result(&self) -> Value {
@@ -863,89 +818,5 @@ impl McpJsonRpcDispatcher {
             "capabilities": self.capabilities,
             "serverInfo": self.server_info,
         })
-    }
-}
-
-fn parse_initialize_params(params: Option<&Value>) -> Result<ClientCapabilities, JsonRpcError> {
-    let Some(params) = params else {
-        return Ok(ClientCapabilities::minimal());
-    };
-    let Some(obj) = params.as_object() else {
-        return Err(JsonRpcError::invalid_params(
-            "`initialize` params must be a JSON object",
-        ));
-    };
-
-    if let Some(version) = obj.get("protocolVersion")
-        && !version.is_string()
-    {
-        return Err(JsonRpcError::invalid_params(
-            "`protocolVersion` must be a string",
-        ));
-    }
-
-    let Some(caps_val) = obj.get("capabilities") else {
-        return Ok(ClientCapabilities::minimal());
-    };
-    let Some(caps) = caps_val.as_object() else {
-        return Err(JsonRpcError::invalid_params(
-            "`capabilities` must be a JSON object",
-        ));
-    };
-
-    let supports_input_required = caps
-        .get("supports_input_required")
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            caps.get("inputRequired")
-                .map(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
-        })
-        .or_else(|| {
-            caps.get("experimental")
-                .and_then(Value::as_object)
-                .and_then(|exp| exp.get("inputRequired"))
-                .map(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
-        })
-        .or_else(|| {
-            caps.get("elicitation").map(|v| match v {
-                Value::Bool(b) => *b,
-                Value::Object(map) => map
-                    .get("inputRequired")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                _ => false,
-            })
-        })
-        .unwrap_or(false);
-
-    let supports_subscriptions_listen = caps
-        .get("supports_subscriptions_listen")
-        .and_then(Value::as_bool)
-        .or_else(|| caps.get("subscriptionsListen").and_then(Value::as_bool))
-        .or_else(|| {
-            caps.get("subscriptions").map(|v| match v {
-                Value::Bool(b) => *b,
-                Value::Object(map) => map.get("listen").and_then(Value::as_bool).unwrap_or(true),
-                _ => false,
-            })
-        })
-        .unwrap_or(false);
-
-    Ok(ClientCapabilities {
-        supports_input_required,
-        supports_subscriptions_listen,
-    })
-}
-
-fn encode_tool_outcome_response(
-    id: JsonRpcId,
-    outcome: &McpToolOutcome,
-    legacy_dual_text_content: bool,
-) -> JsonRpcResponse {
-    let encoded = encode_tool_outcome(outcome, legacy_dual_text_content);
-    if legacy_dual_text_content && matches!(outcome, McpToolOutcome::Complete(_)) {
-        JsonRpcResponse::ok_pre_redacted(id, encoded)
-    } else {
-        JsonRpcResponse::ok(id, encoded)
     }
 }

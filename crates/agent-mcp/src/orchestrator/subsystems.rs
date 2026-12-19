@@ -123,6 +123,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         self.services.audit_sink.as_ref()
     }
 
+    /// Returns a cloned `Arc` handle to the non-pausable compliance [`AuditSink`].
+    #[must_use]
+    pub fn audit_sink_arc(&self) -> Arc<dyn AuditSink> {
+        Arc::clone(&self.services.audit_sink)
+    }
+
     /// Returns a point-in-time snapshot of all recorded compliance [`AuditRecord`] entries.
     #[must_use]
     pub fn audit_records(&self) -> Vec<AuditRecord> {

@@ -9,18 +9,19 @@
 //!   in headless-only runs.
 //! - `POST /control/shutdown`: requests clean transport shutdown without hanging.
 
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use browser_core::redact_sensitive_text;
 use serde_json::{Value, json};
 
 use super::http_codec::{HttpRequest, write_http_response};
-use super::{MCP_PROTOCOL_VERSION, OrchestratorHost};
+use super::{MCP_PROTOCOL_VERSION, OrchestratorHost, wake_blocking_accept};
 
 /// Dispatches loopback `/control/*` requests, returning `true` if the path was handled.
 pub(super) fn try_handle_control_request(
     stream: &mut TcpStream,
+    local_addr: SocketAddr,
     req: &HttpRequest,
     host: &dyn OrchestratorHost,
     shutdown: &AtomicBool,
@@ -50,6 +51,7 @@ pub(super) fn try_handle_control_request(
         "/control/deny" => handle_control_operator_decision(stream, req, host, false),
         "/control/shutdown" => {
             shutdown.store(true, Ordering::SeqCst);
+            wake_blocking_accept(local_addr);
             let _ = write_http_response(
                 stream,
                 200,

@@ -361,6 +361,27 @@ fn prev_sibling_prefix(target: &Path) -> io::Result<String> {
     Ok(format!(".{file_name}."))
 }
 
+fn is_valid_prev_sibling_name(name: &str, prefix: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(".prev"))
+    else {
+        return false;
+    };
+    let mut parts = middle.split('.');
+    let (Some(pid), Some(seq), Some(token), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && token.len() == 16
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn generate_prev_sibling_path(target: &Path) -> io::Result<PathBuf> {
     let prefix = prev_sibling_prefix(target)?;
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
@@ -450,7 +471,7 @@ pub fn recover_prev_sibling_if_missing(target: &Path) -> io::Result<bool> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) || !name_str.ends_with(".prev") {
+        if !is_valid_prev_sibling_name(name_str, &prefix) {
             continue;
         }
         let candidate = entry.path();
@@ -1088,6 +1109,42 @@ mod tests {
         let recovered_again =
             recover_prev_sibling_if_missing(&target).expect("second recovery should be no-op");
         assert!(!recovered_again);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_prev_sibling_if_missing_ignores_versioned_backup_prev_siblings() {
+        let root = unique_test_dir("recover-prev-collision");
+        let target = root.join("config.toml");
+        let backup_prev = root.join(".config.toml.v1.bak.1234.0.0000000000000002.prev");
+        let malformed_prev = root.join(".config.toml.notapid.0.0000000000000003.prev");
+        let short_token_prev = root.join(".config.toml.1234.0.00000001.prev");
+        fs::write(&backup_prev, b"stale-v1-backup").expect("write backup .prev");
+        fs::write(&malformed_prev, b"malformed").expect("write malformed .prev");
+        fs::write(&short_token_prev, b"short-token").expect("write short-token .prev");
+
+        // None of the non-matching .prev siblings may be recovered into `config.toml`.
+        let recovered =
+            recover_prev_sibling_if_missing(&target).expect("recovery check should succeed");
+        assert!(!recovered);
+        assert!(!target.exists());
+        assert!(backup_prev.exists());
+
+        // When a genuine .prev sibling for `config.toml` exists alongside the versioned backup's
+        // .prev sibling, only the genuine .prev sibling is recovered.
+        let genuine_prev = root.join(".config.toml.1234.0.0000000000000001.prev");
+        fs::write(&genuine_prev, b"genuine-config").expect("write genuine .prev");
+
+        let recovered =
+            recover_prev_sibling_if_missing(&target).expect("genuine recovery should succeed");
+        assert!(recovered);
+        assert_eq!(
+            fs::read(&target).expect("read recovered target"),
+            b"genuine-config"
+        );
+        assert!(!genuine_prev.exists());
+        assert!(backup_prev.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

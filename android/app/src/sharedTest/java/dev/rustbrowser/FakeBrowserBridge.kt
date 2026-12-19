@@ -50,6 +50,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     var emergencyStopTriggered: Boolean = false
     var statusBadge: String = ""
     var enableExperimentalTlsResult: Int = BrowserFfiBridge.FFI_OK
+    var createWithProfileResult: Boolean = true
     var liveTlsActive: Boolean = false
     var tlsProviderProfile: String = "PureRustOfflineDefault"
     var tlsBuildChannel: String = "non_production"
@@ -88,6 +89,18 @@ internal class FakeBrowserBridge : BrowserBridge {
         executionMode: Int
     ): Boolean = synchronized(lock) {
         initialized = true
+        if (tabs.isEmpty()) {
+            val id = nextTabId++
+            tabs.add(
+                TabRecord(
+                    id = id,
+                    history = mutableListOf("about:blank"),
+                    historyIndex = 0,
+                    title = "about:blank"
+                )
+            )
+            activeTabId = id
+        }
         true
     }
 
@@ -99,6 +112,9 @@ internal class FakeBrowserBridge : BrowserBridge {
         executionMode: Int
     ): Boolean = synchronized(lock) {
         createdProfileDirs.add(profileDirPath)
+        if (!createWithProfileResult) {
+            return false
+        }
         initialized = true
         if (tabs.isEmpty() && preseededRestoredTabs.isNotEmpty()) {
             for (url in preseededRestoredTabs) {
@@ -241,11 +257,32 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun tabCount(): Long = synchronized(lock) { tabs.size.toLong() }
 
     override fun activeTabJson(): String? = synchronized(lock) {
-        val active = activeTabLocked() ?: return null
+        if (!initialized) return null
+        val active = activeTabLocked()
+        val tabsArray = JSONArray()
+        for (tab in tabs) {
+            tabsArray.put(
+                JSONObject()
+                    .put("id", tab.id)
+                    .put("url", tab.currentUrl)
+                    .put("title", tab.title)
+                    .put("active", tab.id == activeTabId)
+            )
+        }
+        val activeObj: Any = active?.let {
+            JSONObject()
+                .put("id", it.id)
+                .put("url", it.currentUrl)
+                .put("title", it.title)
+                .put("active", true)
+        } ?: JSONObject.NULL
         JSONObject()
-            .put("id", active.id)
-            .put("url", active.currentUrl)
-            .put("title", active.title)
+            .put("tab_count", tabs.size)
+            .put("active_tab", activeObj)
+            .put("can_go_back", active != null && active.historyIndex > 0)
+            .put("can_go_forward", active != null && active.historyIndex + 1 < active.history.size)
+            .put("is_loading", false)
+            .put("tabs", tabsArray)
             .toString()
     }
 

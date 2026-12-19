@@ -516,16 +516,36 @@ fn run_with_options(
             &bootstrap_opts,
         ) {
             Ok(opened) => opened,
-            Err(err) => {
-                let err_text = err.to_string();
+            Err(bootstrap_err) => {
+                #[cfg(feature = "updater")]
+                if let Some(ref exe_path) = pending_upgrade_exe
+                    && !bootstrap_err.migrated_backups.is_empty()
+                {
+                    let records: Vec<updater::MigratedStateBackup> = bootstrap_err
+                        .migrated_backups
+                        .iter()
+                        .map(|(target_path, backup_path)| updater::MigratedStateBackup {
+                            target_path: target_path.clone(),
+                            backup_path: backup_path.clone(),
+                        })
+                        .collect();
+                    if let Err(record_err) =
+                        updater::record_migrated_state_backups(exe_path, &records)
+                    {
+                        eprintln!(
+                            "Rust-browser warning: failed to record migrated profile backups after bootstrap error: {record_err}"
+                        );
+                    }
+                }
+                let err_text = bootstrap_err.to_string();
                 if err_text.contains("failed to open profile")
                     || err_text.contains("profile directory")
                     || err_text.contains("durable profile persistence")
                 {
-                    eprintln!("Rust-browser profile error: {err}");
+                    eprintln!("Rust-browser profile error: {bootstrap_err}");
                 } else {
                     eprintln!(
-                        "Rust-browser config error for '{}': {err}",
+                        "Rust-browser config error for '{}': {bootstrap_err}",
                         dir.join("config.toml").display()
                     );
                 }

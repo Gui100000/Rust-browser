@@ -98,6 +98,19 @@ fn parse_versioned_backup_suffix(target_name: &str, candidate_name: &str) -> Opt
     digits.parse::<u32>().ok()
 }
 
+fn normalized_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn is_same_sibling_path(a: &Path, b: &Path) -> bool {
+    a.file_name().is_some()
+        && a.file_name() == b.file_name()
+        && normalized_parent(a) == normalized_parent(b)
+}
+
 /// Prunes the oldest `<target>.v{N}.bak` sibling backups when more than `max_retained` exist,
 /// never following symbolic links and never removing `preserve`.
 pub(crate) fn prune_old_versioned_backups(
@@ -145,7 +158,7 @@ pub(crate) fn prune_old_versioned_backups(
         if removed >= to_remove {
             break;
         }
-        if preserve.is_some_and(|keep| keep == path) {
+        if preserve.is_some_and(|keep| is_same_sibling_path(keep, &path)) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -594,5 +607,29 @@ adblock_enabled = true
         assert!(!prev.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_same_sibling_path_matches_bare_relative_and_dot_prefixed_paths() {
+        assert!(is_same_sibling_path(
+            Path::new("config.toml.v0.bak"),
+            Path::new("./config.toml.v0.bak")
+        ));
+        assert!(is_same_sibling_path(
+            Path::new("./config.toml.v0.bak"),
+            Path::new("config.toml.v0.bak")
+        ));
+        assert!(is_same_sibling_path(
+            Path::new("/tmp/profile/config.toml.v0.bak"),
+            Path::new("/tmp/profile/config.toml.v0.bak")
+        ));
+        assert!(!is_same_sibling_path(
+            Path::new("config.toml.v0.bak"),
+            Path::new("other/config.toml.v0.bak")
+        ));
+        assert!(!is_same_sibling_path(
+            Path::new("config.toml.v0.bak"),
+            Path::new("./config.toml.v1.bak")
+        ));
     }
 }

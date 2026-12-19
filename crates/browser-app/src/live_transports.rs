@@ -7,23 +7,167 @@
 //! preserving fail-closed loopback binding, `TrustLevel` clamping, `TaintFirewall`, and secret
 //! redaction with zero external dependencies.
 
+use std::env;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use agent_mcp::{
-    CdpServer, CdpServerConfig, CdpServerError, CdpServerHandle, HttpTransportError,
+    CdpServer, CdpServerConfig, CdpServerError, CdpServerHandle, HttpTransportError, LaunchSecret,
     OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpHandle,
     StreamableHttpServer,
 };
 use browser_core::TrustLevel;
+use browser_core::secure_fs::{ensure_private_dir, write_file_atomic};
 use web_engine::PureRustWebEngine;
 
 use crate::BrowserApp;
 use crate::live_session::BrowserAppSession;
+
+/// Environment variable used to supply an explicit loopback bearer token for `--mcp-http` and
+/// `--remote-debugging-port`.
+///
+/// Passing secrets via environment variable avoids exposing bearer tokens in CLI process listings.
+pub const LAUNCH_SECRET_ENV_VAR: &str = "RUST_BROWSER_LAUNCH_SECRET";
+
+/// Source from which a loopback [`LaunchSecret`] was obtained at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchSecretSource {
+    /// Loaded from the [`LAUNCH_SECRET_ENV_VAR`] environment variable.
+    Environment,
+    /// Auto-generated at startup using the operating system CSPRNG (256-bit hex token).
+    Generated,
+}
+
+/// Resolved loopback [`LaunchSecret`] together with its provenance.
+#[derive(Debug, Clone)]
+pub struct ResolvedLaunchSecret {
+    /// Active bearer secret (redacted in `Debug` and zeroized on `Drop`).
+    pub secret: LaunchSecret,
+    /// Provenance indicating whether the secret came from the environment or CSPRNG generation.
+    pub source: LaunchSecretSource,
+}
+
+/// RAII handle for an owner-only (`0o600` on Unix) runtime bearer token file.
+///
+/// Dropping this handle removes the token file from disk on clean shutdown.
+#[derive(Debug)]
+pub struct RuntimeLaunchSecretFile {
+    path: PathBuf,
+}
+
+impl RuntimeLaunchSecretFile {
+    /// Returns the filesystem path of the owner-only runtime bearer token file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RuntimeLaunchSecretFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Resolves a loopback [`LaunchSecret`] from an optional environment variable value, or generates
+/// a fresh 256-bit CSPRNG secret when `env_value` is `None`.
+///
+/// # Errors
+/// Returns a plain-language error message (without echoing the invalid token) if `env_value` is
+/// `Some` but empty or contains ASCII whitespace/control characters, or if the OS CSPRNG fails.
+pub fn resolve_launch_secret_from_env_value(
+    env_value: Option<&str>,
+) -> Result<ResolvedLaunchSecret, String> {
+    if let Some(raw) = env_value {
+        let secret = LaunchSecret::from_token(raw).ok_or_else(|| {
+            format!(
+                "{LAUNCH_SECRET_ENV_VAR} is set but invalid: provide a non-empty token without spaces or control characters, or unset it to auto-generate a launch token"
+            )
+        })?;
+        return Ok(ResolvedLaunchSecret {
+            secret,
+            source: LaunchSecretSource::Environment,
+        });
+    }
+
+    let secret = LaunchSecret::generate().map_err(|err| {
+        format!(
+            "failed to generate a cryptographic launch token from the operating system CSPRNG: {err}"
+        )
+    })?;
+    Ok(ResolvedLaunchSecret {
+        secret,
+        source: LaunchSecretSource::Generated,
+    })
+}
+
+/// Resolves a loopback [`LaunchSecret`] from [`LAUNCH_SECRET_ENV_VAR`] if set, or generates a
+/// fresh 256-bit CSPRNG secret by default.
+///
+/// # Errors
+/// Returns a plain-language error message (without echoing any secret value) if
+/// [`LAUNCH_SECRET_ENV_VAR`] contains invalid UTF-8 or whitespace/control characters, or if the
+/// OS CSPRNG fails.
+pub fn resolve_launch_secret() -> Result<ResolvedLaunchSecret, String> {
+    match env::var(LAUNCH_SECRET_ENV_VAR) {
+        Ok(raw) => resolve_launch_secret_from_env_value(Some(&raw)),
+        Err(env::VarError::NotPresent) => resolve_launch_secret_from_env_value(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!(
+            "{LAUNCH_SECRET_ENV_VAR} contains invalid UTF-8; provide a valid token without spaces or control characters, or unset it to auto-generate a launch token"
+        )),
+    }
+}
+
+/// Writes `secret` to an owner-only (`0o600` on Unix) runtime token file inside `dir` using
+/// symlink-safe directory creation and atomic file replacement.
+///
+/// Returns a [`RuntimeLaunchSecretFile`] RAII handle that deletes the token file on clean drop.
+///
+/// # Errors
+/// Returns an [`io::Error`] if `dir` fails validation or creating/writing the token file fails.
+pub fn write_runtime_launch_secret_file(
+    dir: &Path,
+    secret: &LaunchSecret,
+) -> io::Result<RuntimeLaunchSecretFile> {
+    ensure_private_dir(dir, "runtime launch secret directory")?;
+    let file_name = format!("launch-secret-{}.token", std::process::id());
+    let token_path = dir.join(file_name);
+    let mut contents = format!("{}\n", secret.as_str()).into_bytes();
+    let write_res = write_file_atomic(&token_path, &contents);
+    contents.fill(0);
+    write_res?;
+    Ok(RuntimeLaunchSecretFile { path: token_path })
+}
+
+/// Formats a plain-language `stderr` startup notice explaining how authorized local clients
+/// authenticate with `Authorization: Bearer` without ever printing the raw secret token.
+#[must_use]
+pub fn format_launch_secret_stderr_notice(
+    source: LaunchSecretSource,
+    token_file: Option<&Path>,
+) -> String {
+    match (source, token_file) {
+        (LaunchSecretSource::Generated, Some(path)) => format!(
+            "Rust-browser loopback auth enabled: wrote owner-only bearer token file to '{}'\n\
+             Rust-browser loopback auth setup: send header 'Authorization: Bearer <token>' using the token in '{}', or set {LAUNCH_SECRET_ENV_VAR} before launch.",
+            path.display(),
+            path.display(),
+        ),
+        (LaunchSecretSource::Generated, None) => format!(
+            "Rust-browser loopback auth enabled: generated a per-launch bearer token. Send header 'Authorization: Bearer <token>', or set {LAUNCH_SECRET_ENV_VAR} before launch."
+        ),
+        (LaunchSecretSource::Environment, _) => format!(
+            "Rust-browser loopback auth enabled: using bearer token from {LAUNCH_SECRET_ENV_VAR}. Send header 'Authorization: Bearer <token>' on MCP HTTP and CDP requests."
+        ),
+    }
+}
 
 /// Parses a loopback-only socket address (for example `127.0.0.1:8787` or `[::1]:8787`) for
 /// `--mcp-http`.
@@ -132,6 +276,16 @@ pub fn default_mcp_http_config(bind_addr: SocketAddr) -> StreamableHttpConfig {
     StreamableHttpConfig::default().with_bind_addr(bind_addr)
 }
 
+/// Constructs a fail-closed [`StreamableHttpConfig`] bound to `bind_addr` with mandatory
+/// `Authorization: Bearer` authentication using `secret`.
+#[must_use]
+pub fn default_mcp_http_config_with_secret(
+    bind_addr: SocketAddr,
+    secret: LaunchSecret,
+) -> StreamableHttpConfig {
+    default_mcp_http_config(bind_addr).with_launch_secret(secret)
+}
+
 /// Constructs a fail-closed [`CdpServerConfig`] bound strictly to `127.0.0.1:<port>`.
 ///
 /// # Errors
@@ -145,6 +299,18 @@ pub fn default_cdp_server_config(port: u16) -> Result<CdpServerConfig, String> {
     }
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     Ok(CdpServerConfig::default().with_bind_addr(addr))
+}
+
+/// Constructs a fail-closed [`CdpServerConfig`] bound strictly to `127.0.0.1:<port>` with
+/// mandatory `Authorization: Bearer` authentication using `secret`.
+///
+/// # Errors
+/// Returns an error message if `port == 0`.
+pub fn default_cdp_server_config_with_secret(
+    port: u16,
+    secret: LaunchSecret,
+) -> Result<CdpServerConfig, String> {
+    default_cdp_server_config(port).map(|cfg| cfg.with_launch_secret(secret))
 }
 
 /// Errors returned when starting one or both live loopback transports on [`BrowserApp`].

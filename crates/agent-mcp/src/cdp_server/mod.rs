@@ -32,8 +32,8 @@ use web_engine::WebEngineBackend;
 use crate::governance_core::CDP_PROTOCOL_VERSION;
 pub use crate::http_transport::OrchestratorHost;
 use crate::http_transport::{
-    HttpReadError, HttpRequest, read_http_request_with_timeout, validate_loopback_host_header,
-    validate_loopback_origin_for_port, write_http_response,
+    HttpReadError, HttpRequest, LaunchSecret, read_http_request_with_timeout,
+    validate_loopback_host_header, validate_loopback_origin_for_port, write_http_response,
 };
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::{
@@ -96,6 +96,9 @@ pub struct CdpServerConfig {
     /// Idle timeout for silent upgraded WebSocket connections before closing with RFC 6455
     /// close code `1001` (defaults to [`DEFAULT_CDP_WS_IDLE_TIMEOUT`]).
     pub ws_idle_timeout: Duration,
+    /// Optional 256-bit CSPRNG bearer secret required in `Authorization: Bearer <secret>`
+    /// headers on all CDP discovery and WebSocket upgrade requests when configured.
+    pub launch_secret: Option<LaunchSecret>,
 }
 
 impl Default for CdpServerConfig {
@@ -108,6 +111,7 @@ impl Default for CdpServerConfig {
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             ws_idle_timeout: DEFAULT_CDP_WS_IDLE_TIMEOUT,
+            launch_secret: None,
         }
     }
 }
@@ -117,6 +121,22 @@ impl CdpServerConfig {
     #[must_use]
     pub const fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
         self.bind_addr = addr;
+        self
+    }
+
+    /// Requires `Authorization: Bearer <secret>` authentication on all CDP HTTP discovery
+    /// and WebSocket upgrade requests.
+    #[must_use]
+    pub fn with_launch_secret(mut self, secret: LaunchSecret) -> Self {
+        self.launch_secret = Some(secret);
+        self
+    }
+
+    /// Explicitly disables bearer authentication on this loopback CDP configuration
+    /// (intended for deterministic unit/integration test harnesses).
+    #[must_use]
+    pub fn without_launch_secret(mut self) -> Self {
+        self.launch_secret = None;
         self
     }
 
@@ -400,6 +420,29 @@ fn handle_cdp_connection(
         );
         close_http_gracefully(&mut stream);
         return;
+    }
+
+    // Fail-closed LaunchSecret bearer authentication when configured.
+    // Rejects missing, malformed, duplicate, or mismatched Authorization headers across all
+    // CDP discovery and WebSocket upgrade endpoints before touching SharedStateOrchestrator.
+    if let Some(ref secret) = config.launch_secret {
+        let mut auth_headers = req.header_values("authorization");
+        let auth_ok = match (auth_headers.next(), auth_headers.next()) {
+            (Some(val), None) => secret.verify_authorization_header(Some(val)),
+            _ => false,
+        };
+        if !auth_ok {
+            let _ = write_http_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &[("WWW-Authenticate", "Bearer realm=\"rust-browser-cdp\"")],
+                "application/json",
+                br#"{"error":"Missing or invalid Authorization: Bearer token"}"#,
+            );
+            close_http_gracefully(&mut stream);
+            return;
+        }
     }
 
     if req.method != "GET" {

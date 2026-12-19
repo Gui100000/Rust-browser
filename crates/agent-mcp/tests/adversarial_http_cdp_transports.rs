@@ -13,7 +13,7 @@ use agent_mcp::cdp_server::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode, compute_websocke
 use agent_mcp::http_transport::{MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS};
 use agent_mcp::{
     CDP_PROTOCOL_VERSION, CdpServer, CdpServerConfig, CdpServerError, HttpTransportError,
-    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
+    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LaunchSecret,
     MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_POLICY_BLOCKED, MCP_ERR_TAINT_DENIED,
     MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION, McpServerInterface, SharedStateOrchestrator,
     StreamableHttpConfig, StreamableHttpServer,
@@ -2228,4 +2228,167 @@ fn http_session_flood_65_initialize_returns_503_preserves_active_and_uses_128bit
         .0,
         404
     );
+}
+
+#[test]
+fn cdp_launch_secret_rejects_unauthenticated_and_forged_tokens_without_secret_leakage() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+
+    // 1. Generated LaunchSecret is 256-bit (64 lowercase hex chars) and redacts Debug.
+    let secret = LaunchSecret::generate().expect("generate 256-bit LaunchSecret");
+    let token = secret.as_str().to_owned();
+    assert_eq!(
+        token.len(),
+        64,
+        "256-bit CSPRNG LaunchSecret must be 64 lowercase hex chars"
+    );
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "LaunchSecret must be lowercase hex"
+    );
+    let debug_repr = format!("{secret:?}");
+    assert!(debug_repr.contains("REDACTED"));
+    assert!(!debug_repr.contains(&token));
+
+    let cfg = CdpServerConfig::default().with_launch_secret(secret);
+    let handle = CdpServer::bind(Arc::clone(&orch), cfg).expect("bind authenticated CDP server");
+    let addr = handle.local_addr();
+
+    // 2. Unauthenticated loopback requests (including omitted Origin and valid loopback Origin)
+    //    must be rejected with 401 Unauthorized + WWW-Authenticate: Bearer across all CDP routes.
+    let cdp_paths = [
+        "/json/version",
+        "/json/list",
+        "/json",
+        "/devtools/browser",
+        "/devtools/page/1",
+    ];
+    for path in cdp_paths {
+        let req_no_origin = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        let (status, headers, body) = send_raw_http(addr, &req_no_origin);
+        assert_eq!(
+            status, 401,
+            "unauthenticated CDP {path} (omitted Origin) must return 401, got {status}: {body}"
+        );
+        let www_auth = header_value(&headers, "www-authenticate")
+            .expect("401 response must include WWW-Authenticate header");
+        assert!(
+            www_auth.starts_with("Bearer"),
+            "WWW-Authenticate must advertise Bearer scheme, got: {www_auth}"
+        );
+        let parsed: Value = serde_json::from_str(&body).expect("401 body must be valid JSON");
+        let err_msg = parsed["error"].as_str().expect("JSON error string");
+        assert!(
+            err_msg.contains("Authorization: Bearer"),
+            "401 error must be plain-language Authorization: Bearer guidance, got: {err_msg}"
+        );
+        assert!(
+            !body.contains(&token),
+            "401 response must never echo expected LaunchSecret"
+        );
+
+        let req_with_origin = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n\r\n",
+            addr.port(),
+            addr.port()
+        );
+        let (status, _, _) = send_raw_http(addr, &req_with_origin);
+        assert_eq!(
+            status, 401,
+            "unauthenticated CDP {path} with valid loopback Origin must still return 401"
+        );
+    }
+
+    // 3. Forged, wrong-scheme, empty, prefix/suffix, and duplicate Authorization headers -> 401.
+    let bad_canary = "forged-canary-token-9876543210";
+    let prefix_token = &token[..token.len() - 1];
+    let suffix_token = format!("{token}0");
+    let invalid_auth_headers = [
+        format!("Authorization: Bearer {bad_canary}\r\n"),
+        format!("Authorization: Bearer {prefix_token}\r\n"),
+        format!("Authorization: Bearer {suffix_token}\r\n"),
+        format!("Authorization: Basic {token}\r\n"),
+        "Authorization: Bearer \r\n".to_owned(),
+        "Authorization: Bearer\r\n".to_owned(),
+        format!("Authorization: Bearer {token}\r\nAuthorization: Bearer {bad_canary}\r\n"),
+        format!("Authorization: Bearer {token}\r\nAuthorization: Bearer {token}\r\n"),
+    ];
+    for auth_hdr in &invalid_auth_headers {
+        let req = format!(
+            "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}\r\n",
+            addr.port()
+        );
+        let (status, headers, body) = send_raw_http(addr, &req);
+        assert_eq!(
+            status, 401,
+            "invalid Authorization `{auth_hdr}` must return 401, got {status}: {body}"
+        );
+        assert!(
+            header_value(&headers, "www-authenticate").is_some_and(|v| v.starts_with("Bearer")),
+            "401 must include WWW-Authenticate: Bearer"
+        );
+        assert!(
+            !body.contains(&token),
+            "401 must never leak expected secret"
+        );
+        assert!(
+            !body.contains(bad_canary),
+            "401 must never echo caller-supplied token"
+        );
+    }
+
+    // 4. Valid Authorization: Bearer <token> succeeds across discovery and WebSocket endpoints.
+    for path in ["/json/version", "/json/list", "/json"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\r\n",
+            addr.port()
+        );
+        let (status, _, body) = send_raw_http(addr, &req);
+        assert_eq!(
+            status, 200,
+            "authenticated CDP {path} must return 200 OK, got {status}: {body}"
+        );
+    }
+
+    for ws_path in ["/devtools/browser", "/devtools/page/1"] {
+        let mut ws = TcpStream::connect(addr).expect("connect authenticated CDP WS");
+        ws.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set WS timeout");
+        let upgrade = format!(
+            "GET {ws_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {VALID_WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        ws.write_all(upgrade.as_bytes()).expect("write WS upgrade");
+        ws.flush().expect("flush WS upgrade");
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).expect("read WS handshake");
+            head.push(byte[0]);
+        }
+        let handshake = String::from_utf8_lossy(&head);
+        assert!(
+            handshake.starts_with("HTTP/1.1 101"),
+            "authenticated {ws_path} must upgrade with 101, got: {handshake}"
+        );
+
+        let reply = ws_cdp_call(&mut ws, &json!({ "id": 7, "method": "Browser.getVersion" }));
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["result"]["protocolVersion"], CDP_PROTOCOL_VERSION);
+    }
+
+    // 5. Explicit test-only builder `without_launch_secret` disables bearer auth cleanly.
+    let unauth_cfg = CdpServerConfig::default()
+        .with_launch_secret(LaunchSecret::from_token("temp-token").expect("valid token"))
+        .without_launch_secret();
+    assert!(unauth_cfg.launch_secret.is_none());
 }

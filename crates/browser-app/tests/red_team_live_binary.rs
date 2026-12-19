@@ -21,6 +21,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -158,11 +159,50 @@ fn run_binary_with_timeout(
     }
 }
 
+/// Extracts the owner-only bearer token file path from a `stderr` startup notice line.
+fn parse_token_file_path(line: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix(
+        "Rust-browser loopback auth enabled: wrote owner-only bearer token file to '",
+    )?;
+    let path_str = rest.strip_suffix('\'')?;
+    Some(PathBuf::from(path_str))
+}
+
+/// Verifies owner-only `0o600` permissions (on Unix) and reads the trimmed bearer token.
+fn read_verified_token_file(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::symlink_metadata(path)
+            .expect("stat runtime launch secret file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "runtime bearer token file '{}' must be owner-only 0o600, got {mode:o}",
+            path.display()
+        );
+    }
+    let token = std::fs::read_to_string(path)
+        .expect("read runtime bearer token file")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        token.len(),
+        64,
+        "auto-generated LaunchSecret must be 64 hex chars (256-bit CSPRNG)"
+    );
+    token
+}
+
 /// Spawns a live `browser-app --mcp-http 127.0.0.1:0` process and waits until it prints its
-/// bound loopback endpoint URL on stdout.
-fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
+/// bound loopback endpoint URL on stdout and owner-only bearer token file path on stderr.
+fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr, String) {
     let profile_dir = TempProfileDir::new("red-team-mcp-http");
     let mut cmd = Command::new(browser_app_bin());
+    cmd.env_remove("RUST_BROWSER_LAUNCH_SECRET");
     profile_dir.apply_to_command(&mut cmd);
     let mut child = cmd
         .args(["--mcp-http", "127.0.0.1:0"])
@@ -176,11 +216,14 @@ fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
     let stderr = child.stderr.take().expect("stderr piped");
     let guard = ChildGuard::new(child, profile_dir);
 
-    // Drain stderr asynchronously so the child never blocks on a full stderr pipe.
-    let _stderr_drain = thread::spawn(move || {
-        let mut sink = Vec::new();
-        let mut reader = stderr;
-        let _ = reader.read_to_end(&mut sink);
+    let (token_tx, token_rx) = mpsc::channel::<PathBuf>();
+    let _stderr_reader = thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(path) = parse_token_file_path(&line) {
+                let _ = token_tx.send(path);
+            }
+        }
     });
 
     let (tx, rx) = mpsc::channel::<SocketAddr>();
@@ -200,12 +243,17 @@ fn spawn_live_mcp_http() -> (ChildGuard, SocketAddr) {
     let addr = rx
         .recv_timeout(STARTUP_TIMEOUT)
         .expect("browser-app --mcp-http did not report listening address within timeout");
-    (guard, addr)
+    let token_path = token_rx
+        .recv_timeout(STARTUP_TIMEOUT)
+        .expect("browser-app --mcp-http did not report owner-only token file path on stderr");
+    let token = read_verified_token_file(&token_path);
+    (guard, addr, token)
 }
 
 /// Spawns a live `browser-app --remote-debugging-port <PORT>` process on a freshly discovered
-/// free loopback port and waits until it prints its listening banner on stdout.
-fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
+/// free loopback port and waits until it prints its listening banner on stdout and owner-only
+/// bearer token file path on stderr.
+fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr, String) {
     for _attempt in 0..3 {
         let probe = TcpListener::bind("127.0.0.1:0").expect("ephemeral loopback probe should bind");
         let port = probe.local_addr().expect("local_addr").port();
@@ -214,6 +262,7 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
         let port_str = port.to_string();
         let profile_dir = TempProfileDir::new("red-team-cdp");
         let mut cmd = Command::new(browser_app_bin());
+        cmd.env_remove("RUST_BROWSER_LAUNCH_SECRET");
         profile_dir.apply_to_command(&mut cmd);
         let mut child = cmd
             .args(["--remote-debugging-port", &port_str])
@@ -227,10 +276,14 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
         let stderr = child.stderr.take().expect("stderr piped");
         let guard = ChildGuard::new(child, profile_dir);
 
-        let _stderr_drain = thread::spawn(move || {
-            let mut sink = Vec::new();
-            let mut reader = stderr;
-            let _ = reader.read_to_end(&mut sink);
+        let (token_tx, token_rx) = mpsc::channel::<PathBuf>();
+        let _stderr_reader = thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(path) = parse_token_file_path(&line) {
+                    let _ = token_tx.send(path);
+                }
+            }
         });
 
         let (tx, rx) = mpsc::channel::<SocketAddr>();
@@ -248,7 +301,11 @@ fn spawn_live_cdp_server() -> (ChildGuard, SocketAddr) {
         });
 
         if let Ok(addr) = rx.recv_timeout(STARTUP_TIMEOUT) {
-            return (guard, addr);
+            let token_path = token_rx
+                .recv_timeout(STARTUP_TIMEOUT)
+                .expect("browser-app --remote-debugging-port did not report token file on stderr");
+            let token = read_verified_token_file(&token_path);
+            return (guard, addr, token);
         }
         drop(guard);
     }
@@ -318,9 +375,9 @@ fn build_post_mcp(host: &str, extra_headers: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Performs a valid RFC 6455 WebSocket upgrade against `addr` at `path` and returns the upgraded
-/// TCP stream.
-fn connect_cdp_websocket(addr: SocketAddr, path: &str) -> TcpStream {
+/// Performs a valid RFC 6455 WebSocket upgrade against `addr` at `path` with `bearer_token` and
+/// returns the upgraded TCP stream.
+fn connect_cdp_websocket(addr: SocketAddr, path: &str, bearer_token: &str) -> TcpStream {
     let mut stream =
         TcpStream::connect_timeout(&addr, IO_TIMEOUT).expect("TCP connect to CDP server");
     stream
@@ -334,6 +391,7 @@ fn connect_cdp_websocket(addr: SocketAddr, path: &str) -> TcpStream {
     let upgrade = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {addr}\r\n\
+         Authorization: Bearer {bearer_token}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -670,9 +728,27 @@ fn red_team_mcp_http_rejects_non_loopback_binds_fail_closed() {
 
 #[test]
 fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
-    let (_guard, addr) = spawn_live_mcp_http();
+    let (_guard, addr, bearer_token) = spawn_live_mcp_http();
     let valid_host = addr.to_string();
+    let auth_hdr = format!("Authorization: Bearer {bearer_token}\r\n");
     let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    // 2.0 Unauthenticated loopback request (omitted Origin) MUST fail closed with 401.
+    let unauth_resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", ping_body));
+    assert_eq!(
+        http_status_code(&unauth_resp),
+        401,
+        "unauthenticated POST /mcp must return 401 Unauthorized, got: {unauth_resp}"
+    );
+    assert!(
+        http_header_value(&unauth_resp, "www-authenticate")
+            .is_some_and(|v| v.starts_with("Bearer")),
+        "401 response must include WWW-Authenticate: Bearer"
+    );
+    assert!(
+        !unauth_resp.contains(&bearer_token),
+        "401 response must never leak LaunchSecret"
+    );
 
     // 2a. DNS-rebinding Host header spoofing -> 403 Forbidden.
     for evil_host in [
@@ -748,7 +824,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
 
     // Empty Transfer-Encoding: chunked POST without Mcp-Session-Id -> 400 Bad Request
     let empty_chunked = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\n{auth_hdr}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     );
     assert_eq!(
         http_status_code(&send_raw_http(addr, empty_chunked.as_bytes())),
@@ -787,7 +863,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
 
     // 2f. Invalid / missing Content-Type -> 415 Unsupported Media Type.
     let bad_ct = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\n{auth_hdr}Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{ping_body}",
         ping_body.len()
     );
     assert_eq!(
@@ -796,7 +872,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
     );
 
     let missing_ct = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        "POST /mcp HTTP/1.1\r\nHost: {valid_host}\r\n{auth_hdr}Content-Length: {}\r\n\r\n{ping_body}",
         ping_body.len()
     );
     assert_eq!(
@@ -806,14 +882,15 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
 
     // Establish a legitimate MCP session for post-initialize checks (2g, 2h, 2i).
     // Missing Mcp-Session-Id on non-initialize requests must fail closed with 400 Bad Request.
-    let missing_session_resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", ping_body));
+    let missing_session_resp =
+        send_raw_http(addr, &build_post_mcp(&valid_host, &auth_hdr, ping_body));
     assert_eq!(
         http_status_code(&missing_session_resp),
         400,
         "non-initialize POST without Mcp-Session-Id must return 400, got: {missing_session_resp}"
     );
     let init_body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#;
-    let init_resp = send_raw_http(addr, &build_post_mcp(&valid_host, "", init_body));
+    let init_resp = send_raw_http(addr, &build_post_mcp(&valid_host, &auth_hdr, init_body));
     assert_eq!(
         http_status_code(&init_resp),
         200,
@@ -822,7 +899,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
     let session_id = http_header_value(&init_resp, "mcp-session-id")
         .expect("initialize response must assign Mcp-Session-Id")
         .to_owned();
-    let session_hdr = format!("Mcp-Session-Id: {session_id}\r\n");
+    let session_hdr = format!("{auth_hdr}Mcp-Session-Id: {session_id}\r\n");
 
     // 2g. Slow / half-open connections must not block legitimate concurrent requests.
     let mut slow_sockets = Vec::new();
@@ -869,7 +946,7 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
     //     fail closed with zero secret leakage.
     let bad_session_req = build_post_mcp(
         &valid_host,
-        "Mcp-Session-Id: forged-session-id-9999\r\n",
+        &format!("{auth_hdr}Mcp-Session-Id: forged-session-id-9999\r\n"),
         ping_body,
     );
     assert_eq!(
@@ -919,7 +996,26 @@ fn red_team_mcp_http_live_dns_rebinding_smuggling_flood_and_hostile_rpc() {
 
 #[test]
 fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands() {
-    let (_guard, addr) = spawn_live_cdp_server();
+    let (_guard, addr, bearer_token) = spawn_live_cdp_server();
+
+    // 3.0 Unauthenticated loopback CDP requests (omitted Origin) MUST fail closed with 401.
+    for path in ["/json/version", "/json/list", "/json", "/devtools/browser"] {
+        let unauth_req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let resp = send_raw_http(addr, unauth_req.as_bytes());
+        assert_eq!(
+            http_status_code(&resp),
+            401,
+            "unauthenticated CDP {path} must return 401 Unauthorized, got: {resp}"
+        );
+        assert!(
+            http_header_value(&resp, "www-authenticate").is_some_and(|v| v.starts_with("Bearer")),
+            "CDP 401 must include WWW-Authenticate: Bearer"
+        );
+        assert!(
+            !resp.contains(&bearer_token),
+            "CDP 401 must never leak LaunchSecret"
+        );
+    }
 
     // 3a. DNS-rebinding Host / Origin spoofing on /json/version, /json/list, and WS upgrade -> 403.
     for path in ["/json/version", "/json/list", "/devtools/browser"] {
@@ -946,9 +1042,9 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
         );
     }
 
-    // 3b. Malformed WebSocket upgrade headers -> 400 Bad Request.
+    // 3b. Malformed WebSocket upgrade headers (with valid auth) -> 400 Bad Request.
     let bad_ws_key = format!(
-        "GET /devtools/browser HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-valid-base64\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /devtools/browser HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-valid-base64\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     assert_eq!(
         http_status_code(&send_raw_http(addr, bad_ws_key.as_bytes())),
@@ -958,7 +1054,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     // 3c. Malformed WebSocket frames over real upgraded connections.
     // (i) Unmasked client text frame -> server closes with 1002 (Protocol Error).
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let unmasked = encode_ws_client_frame(0x81, false, b"{}", [0; 4]);
         ws.write_all(&unmasked).expect("write unmasked frame");
         ws.flush().expect("flush");
@@ -970,7 +1066,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // (ii) Oversized 64-bit payload length (100 MiB declared) -> Close 1009 (Message Too Big).
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let mut oversized_hdr = Vec::with_capacity(14);
         oversized_hdr.push(0x81); // FIN + Text
         oversized_hdr.push(0x80 | 127); // MASK + 64-bit length
@@ -987,7 +1083,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // (iii) Invalid opcode (0x7) -> Close 1002.
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let bad_op = encode_ws_client_frame(0x87, true, b"", [1, 2, 3, 4]);
         ws.write_all(&bad_op).expect("write invalid opcode frame");
         ws.flush().expect("flush");
@@ -999,7 +1095,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // (iv) Non-zero RSV1 bit (0xC1 = FIN | RSV1 | Text) -> Close 1002.
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let bad_rsv = encode_ws_client_frame(0xC1, true, b"{}", [5, 6, 7, 8]);
         ws.write_all(&bad_rsv).expect("write non-zero RSV frame");
         ws.flush().expect("flush");
@@ -1011,7 +1107,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // (v) Truncated frame (declare 64 bytes, send only 4 bytes + shutdown write) -> clean close.
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let truncated = [0x81u8, 0x80 | 64, 1, 2, 3, 4, b'a', b'b', b'c', b'd'];
         ws.write_all(&truncated).expect("write truncated frame");
         let _ = ws.shutdown(Shutdown::Write);
@@ -1021,7 +1117,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // (vi) Ping flood + Close -> Pong replies and clean Close 1000.
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         for i in 0u8..16 {
             let ping = encode_ws_client_frame(0x89, true, &[i], [9, 8, 7, 6]);
             ws.write_all(&ping).expect("write ping");
@@ -1049,7 +1145,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
 
     // 3d. Malicious CDP commands over upgraded WebSocket: SSRF, file read, script exec, secret leak.
     {
-        let mut ws = connect_cdp_websocket(addr, "/devtools/browser");
+        let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let malicious_cmds = [
             r#"{"id":1,"method":"Page.navigate","params":{"url":"file:///etc/passwd"},"trust":"trusted_system"}"#
                 .to_owned(),
@@ -1092,10 +1188,110 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // 3e. Server must remain healthy after all attacks.
-    let version_req = format!("GET /json/version HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let version_req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\n\r\n"
+    );
     let version_resp = send_raw_http(addr, version_req.as_bytes());
     assert_eq!(http_status_code(&version_resp), 200);
     assert!(version_resp.contains("Rust-browser/"));
+}
+
+#[test]
+fn red_team_launch_secret_env_injection_and_invalid_env_fail_closed() {
+    // 1. Invalid RUST_BROWSER_LAUNCH_SECRET (contains space) fails closed without echoing secret.
+    let bad_env_secret = "forged secret with spaces 12345";
+    let profile_dir = TempProfileDir::new("red-team-bad-env-secret");
+    let mut bad_cmd = Command::new(browser_app_bin());
+    profile_dir.apply_to_command(&mut bad_cmd);
+    let bad_out = bad_cmd
+        .env("RUST_BROWSER_LAUNCH_SECRET", bad_env_secret)
+        .args(["--mcp-http", "127.0.0.1:0"])
+        .output()
+        .expect("execute browser-app with invalid RUST_BROWSER_LAUNCH_SECRET");
+    assert!(
+        !bad_out.status.success(),
+        "invalid RUST_BROWSER_LAUNCH_SECRET must exit non-zero"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("RUST_BROWSER_LAUNCH_SECRET"),
+        "expected plain-language env var error, got: {bad_stderr}"
+    );
+    assert!(
+        !bad_stderr.contains(bad_env_secret),
+        "stderr must never echo the invalid secret value"
+    );
+
+    // 2. Valid RUST_BROWSER_LAUNCH_SECRET authenticates live --mcp-http without printing secret.
+    let env_secret = "live-env-launch-secret-canary-987654";
+    let env_profile = TempProfileDir::new("red-team-valid-env-secret");
+    let mut cmd = Command::new(browser_app_bin());
+    env_profile.apply_to_command(&mut cmd);
+    let mut child = cmd
+        .env("RUST_BROWSER_LAUNCH_SECRET", env_secret)
+        .args(["--mcp-http", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn browser-app with RUST_BROWSER_LAUNCH_SECRET");
+
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let _guard = ChildGuard::new(child, env_profile);
+
+    let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+    let _stderr_reader = thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if line.contains("RUST_BROWSER_LAUNCH_SECRET") {
+                let _ = stderr_tx.send(line);
+            }
+        }
+    });
+
+    let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
+    let _stdout_reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(rest) =
+                line.strip_prefix("Rust-browser Streamable-HTTP MCP listening on http://")
+                && let Some(addr_part) = rest.strip_suffix("/mcp")
+                && let Ok(addr) = addr_part.parse::<SocketAddr>()
+            {
+                let _ = addr_tx.send(addr);
+            }
+        }
+    });
+
+    let addr = addr_rx
+        .recv_timeout(STARTUP_TIMEOUT)
+        .expect("browser-app --mcp-http listening address");
+    let notice = stderr_rx
+        .recv_timeout(STARTUP_TIMEOUT)
+        .expect("stderr auth notice");
+    assert!(
+        !notice.contains(env_secret),
+        "stderr notice must never print the raw secret token"
+    );
+
+    let host = addr.to_string();
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    assert_eq!(
+        http_status_code(&send_raw_http(addr, &build_post_mcp(&host, "", init_body))),
+        401
+    );
+    assert_eq!(
+        http_status_code(&send_raw_http(
+            addr,
+            &build_post_mcp(
+                &host,
+                &format!("Authorization: Bearer {env_secret}\r\n"),
+                init_body
+            ),
+        )),
+        200
+    );
 }
 
 // ---------------------------------------------------------------------------

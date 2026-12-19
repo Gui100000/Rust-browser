@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::protocol::SubscriptionFilter;
 
-/// High-entropy 128-bit CSPRNG bearer secret protecting a local Streamable-HTTP MCP listener
-/// against unauthorized local processes.
+/// High-entropy 256-bit CSPRNG bearer secret protecting local Streamable-HTTP MCP and CDP
+/// listeners against unauthorized local processes.
 ///
 /// Redacts its value in [`fmt::Debug`] and zeroizes its backing bytes on [`Drop`].
 #[derive(Clone)]
@@ -34,19 +34,24 @@ impl Drop for LaunchSecret {
     }
 }
 
+/// Number of CSPRNG bytes embedded in each [`LaunchSecret`] (256 bits = 64 hex chars).
+const LAUNCH_SECRET_BYTES: usize = 32;
+
 impl LaunchSecret {
-    /// Generates a fresh 128-bit CSPRNG hex launch secret via `getrandom`.
+    /// Generates a fresh 256-bit CSPRNG hex launch secret via `getrandom`.
     ///
     /// # Errors
     /// Returns [`SessionCreateError::EntropyUnavailable`] if the OS CSPRNG fails.
     pub fn generate() -> Result<Self, SessionCreateError> {
-        let mut raw = [0u8; SESSION_TOKEN_BYTES];
+        let mut raw = [0u8; LAUNCH_SECRET_BYTES];
         getrandom::fill(&mut raw)
             .map_err(|err| SessionCreateError::EntropyUnavailable(err.to_string()))?;
-        let mut hex = String::with_capacity(SESSION_TOKEN_BYTES * 2);
+        let mut hex = String::with_capacity(LAUNCH_SECRET_BYTES * 2);
         for byte in raw {
             let _ = write!(&mut hex, "{byte:02x}");
         }
+        raw.fill(0);
+        compiler_fence(Ordering::SeqCst);
         Ok(Self {
             secret: hex.into_bytes(),
         })

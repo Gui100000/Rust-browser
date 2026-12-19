@@ -1055,7 +1055,12 @@ class MainActivity : Activity() {
             return null
         }
         return try {
-            JSONObject(raw).optString("url", "").trim().ifEmpty { null }
+            val root = JSONObject(raw)
+            val nestedUrl = root.optJSONObject("active_tab")
+                ?.optString("url", "")
+                ?.trim()
+                ?.ifEmpty { null }
+            nestedUrl ?: root.optString("url", "").trim().ifEmpty { null }
         } catch (_: Exception) {
             null
         }

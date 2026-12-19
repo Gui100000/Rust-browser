@@ -1,8 +1,11 @@
 package dev.rustbrowser
 
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -75,6 +78,17 @@ class AndroidProfilePersistenceTest {
         val activity = controller.get()
 
         assertEquals(1L, fakeBridge.tabCount())
+        val activeTabPayload = fakeBridge.activeTabJson()
+        assertNotNull("activeTabJson() must return the FFI wrapper payload", activeTabPayload)
+        val root = JSONObject(activeTabPayload!!)
+        assertEquals(1, root.getInt("tab_count"))
+        assertFalse(
+            "activeTabJson() must wrap active_tab rather than exposing top-level url",
+            root.has("url")
+        )
+        val activeTab = root.optJSONObject("active_tab")
+        assertNotNull("activeTabJson() must include nested active_tab object", activeTab)
+        assertEquals("https://www.rust-lang.org/", activeTab!!.getString("url"))
         assertTrue(
             "Restored profile tabs must not be overwritten with DEFAULT_HOME_URL",
             fakeBridge.submittedOmniboxInputs.isEmpty()
@@ -84,6 +98,8 @@ class AndroidProfilePersistenceTest {
             listOf(1L),
             fakeBridge.reloadedTabIds.toList()
         )
+        assertEquals("https://www.rust-lang.org/", fakeBridge.activeTabUrl())
+        assertNotEquals(MainActivity.DEFAULT_HOME_URL, fakeBridge.activeTabUrl())
         assertEquals("https://www.rust-lang.org/", activity.activeTabUrlForTesting)
         assertEquals("https://www.rust-lang.org/", activity.urlInput.text.toString())
         assertEquals("Tabs (1)", activity.tabSwitcherButton.text.toString())

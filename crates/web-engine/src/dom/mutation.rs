@@ -484,6 +484,30 @@ fn synthesize_element_data(node: &SemanticNode) -> ElementData {
         AriaRole::TabList => ("div", Some("tablist")),
         AriaRole::TabPanel => ("div", Some("tabpanel")),
         AriaRole::Group => ("fieldset", None),
+        AriaRole::Slider => {
+            attributes
+                .entry("type".to_owned())
+                .or_insert_with(|| "range".to_owned());
+            ("input", None)
+        }
+        AriaRole::SpinButton => {
+            attributes
+                .entry("type".to_owned())
+                .or_insert_with(|| "number".to_owned());
+            ("input", None)
+        }
+        AriaRole::ProgressBar => ("progress", None),
+        AriaRole::Meter => ("meter", None),
+        AriaRole::Option => ("option", None),
+        AriaRole::ColumnHeader => ("th", None),
+        AriaRole::RowHeader => {
+            attributes
+                .entry("scope".to_owned())
+                .or_insert_with(|| "row".to_owned());
+            ("th", None)
+        }
+        AriaRole::DisclosureTriangle => ("summary", None),
+        AriaRole::Details => ("details", None),
     };
 
     if let Some(role_val) = explicit_role {

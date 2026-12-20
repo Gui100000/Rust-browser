@@ -335,3 +335,193 @@ fn aria_states_additive_fields_round_trip_backward_compat_and_merkle_hashing() {
     assert_eq!(round_tripped.current.as_deref(), Some("step"));
     assert_eq!(round_tripped.invalid.as_deref(), Some("grammar"));
 }
+
+#[test]
+fn html5_widget_roles_essential_attrs_and_table_headers_are_inferred() {
+    let html = r#"<!doctype html><html><body>
+        <input id="vol" type="range" min="0" max="100" value="42" aria-label="Volume" aria-valuetext="42 percent" />
+        <input id="qty" type="number" min="1" max="10" value="3" readonly aria-label="Quantity" />
+        <textarea id="bio" aria-label="Biography"></textarea>
+        <progress id="upload" value="60" max="100" aria-label="Upload progress"></progress>
+        <meter id="disk" min="0" max="500" value="250" aria-label="Disk usage"></meter>
+        <select id="plan" aria-label="Plan">
+            <option id="opt-free" value="free">Free</option>
+            <option id="opt-pro" value="pro" selected>Pro</option>
+        </select>
+        <table>
+            <tr><th id="th-item" scope="col">Item</th><th id="th-price">Price</th></tr>
+            <tr><th id="th-row" scope="row">Widget</th><td id="td-val" headers="th-price th-row">$10</td></tr>
+        </table>
+        <div id="custom-slider" role="slider" aria-valuemin="5" aria-valuemax="25" aria-valuenow="15"></div>
+        <div id="custom-colhdr" role="columnheader">Col</div>
+        <div id="custom-rowhdr" role="rowheader">Row</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://example.org/widgets", &doc, &bounds);
+
+    let find = |id: &str| -> &SemanticNode {
+        graph
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("expected node with id={id}"))
+    };
+
+    let vol = find("vol");
+    assert_eq!(vol.role, AriaRole::Slider);
+    assert_eq!(vol.attributes.get("min").map(String::as_str), Some("0"));
+    assert_eq!(vol.attributes.get("max").map(String::as_str), Some("100"));
+    let vol_states = vol.aria_states();
+    assert_eq!(vol_states.value.as_deref(), Some("42"));
+    assert_eq!(vol_states.value_min, Some(0.0));
+    assert_eq!(vol_states.value_max, Some(100.0));
+    assert_eq!(vol_states.value_text.as_deref(), Some("42 percent"));
+
+    let qty = find("qty");
+    assert_eq!(qty.role, AriaRole::SpinButton);
+    assert!(qty.attributes.contains_key("readonly"));
+    let qty_states = qty.aria_states();
+    assert!(qty_states.read_only);
+    assert_eq!(qty_states.value_min, Some(1.0));
+    assert_eq!(qty_states.value_max, Some(10.0));
+
+    let bio = find("bio");
+    assert_eq!(bio.role, AriaRole::TextBox);
+    assert!(bio.aria_states().multiline);
+
+    let upload = find("upload");
+    assert_eq!(upload.role, AriaRole::ProgressBar);
+    assert_eq!(upload.aria_states().value_max, Some(100.0));
+    assert_eq!(upload.aria_states().value.as_deref(), Some("60"));
+
+    let disk = find("disk");
+    assert_eq!(disk.role, AriaRole::Meter);
+    assert_eq!(disk.aria_states().value_min, Some(0.0));
+    assert_eq!(disk.aria_states().value_max, Some(500.0));
+
+    let opt_pro = find("opt-pro");
+    assert_eq!(opt_pro.role, AriaRole::Option);
+    assert_eq!(opt_pro.text, "Pro");
+    assert!(opt_pro.attributes.contains_key("selected"));
+    assert_eq!(opt_pro.aria_states().selected, Some(true));
+
+    assert_eq!(find("th-item").role, AriaRole::ColumnHeader);
+    assert_eq!(
+        find("th-item").attributes.get("scope").map(String::as_str),
+        Some("col")
+    );
+    assert_eq!(find("th-price").role, AriaRole::ColumnHeader);
+    assert_eq!(find("th-row").role, AriaRole::RowHeader);
+    assert_eq!(
+        find("td-val").attributes.get("headers").map(String::as_str),
+        Some("th-price th-row")
+    );
+    assert_eq!(find("custom-slider").role, AriaRole::Slider);
+    assert_eq!(find("custom-colhdr").role, AriaRole::ColumnHeader);
+    assert_eq!(find("custom-rowhdr").role, AriaRole::RowHeader);
+}
+
+#[test]
+fn svg_title_fallback_and_closed_details_descendant_hiding() {
+    let html = r#"<!doctype html><html><head><title>Doc Title</title></head><body>
+        <svg id="chart" role="img"><title>Quarterly Revenue Chart</title><rect width="10" height="10" /></svg>
+        <svg id="labeled-svg" role="img" aria-label="Explicit Label"><title>Ignored Title</title></svg>
+        <details id="closed-det">
+            <summary id="closed-sum">More details</summary>
+            <p id="hidden-body">Secret collapsed body</p>
+        </details>
+        <details id="open-det" open>
+            <summary id="open-sum">Visible details</summary>
+            <p id="visible-body">Expanded body text</p>
+        </details>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let bounds = compute_layout(&doc, 1280, 720);
+    let graph = extract_semantic_graph_from_dom("https://example.org/svg-details", &doc, &bounds);
+
+    let find = |id: &str| -> Option<&SemanticNode> {
+        graph
+            .nodes
+            .values()
+            .find(|n| n.attributes.get("id").map(String::as_str) == Some(id))
+    };
+
+    let chart = find("chart").expect("svg chart should be extracted");
+    assert_eq!(chart.role, AriaRole::Image);
+    assert_eq!(chart.text, "Quarterly Revenue Chart");
+
+    let labeled_svg = find("labeled-svg").expect("labeled svg should be extracted");
+    assert_eq!(labeled_svg.text, "Explicit Label");
+
+    let closed_det = find("closed-det").expect("closed details should be extracted");
+    assert_eq!(closed_det.role, AriaRole::Details);
+    assert!(!closed_det.attributes.contains_key("open"));
+
+    let closed_sum = find("closed-sum").expect("closed summary should remain visible");
+    assert_eq!(closed_sum.role, AriaRole::DisclosureTriangle);
+    assert_eq!(closed_sum.text, "More details");
+    assert_eq!(closed_sum.aria_states().expanded, Some(false));
+    assert!(
+        find("hidden-body").is_none(),
+        "non-<summary> descendants of closed <details> must be hidden"
+    );
+
+    let open_det = find("open-det").expect("open details should be extracted");
+    assert!(open_det.attributes.contains_key("open"));
+    let open_sum = find("open-sum").expect("open summary should be extracted");
+    assert_eq!(open_sum.aria_states().expanded, Some(true));
+    let visible_body = find("visible-body").expect("open details body must be visible");
+    assert_eq!(visible_body.text, "Expanded body text");
+}
+
+#[test]
+fn wai_aria_12_states_round_trip_and_merkle_diff() {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("aria-multiline".to_owned(), "true".to_owned());
+    attrs.insert("aria-readonly".to_owned(), "true".to_owned());
+    attrs.insert("aria-modal".to_owned(), "true".to_owned());
+    attrs.insert("aria-haspopup".to_owned(), "Listbox".to_owned());
+    attrs.insert("aria-valuemin".to_owned(), "0".to_owned());
+    attrs.insert("aria-valuemax".to_owned(), "10".to_owned());
+    attrs.insert("aria-valuetext".to_owned(), "High".to_owned());
+    attrs.insert("aria-posinset".to_owned(), "2".to_owned());
+    attrs.insert("aria-setsize".to_owned(), "5".to_owned());
+    attrs.insert("aria-atomic".to_owned(), "true".to_owned());
+    attrs.insert("aria-activedescendant".to_owned(), "opt-2".to_owned());
+    attrs.insert("aria-controls".to_owned(), "panel-a panel-b".to_owned());
+    attrs.insert("aria-owns".to_owned(), "owned-1 owned-2".to_owned());
+
+    let parsed = AriaStates::from_attributes(&AriaRole::ComboBox, &attrs);
+    assert!(!parsed.is_default());
+    assert!(parsed.multiline);
+    assert!(parsed.read_only);
+    assert!(parsed.modal);
+    assert_eq!(parsed.has_popup.as_deref(), Some("listbox"));
+    assert_eq!(parsed.value_min, Some(0.0));
+    assert_eq!(parsed.value_max, Some(10.0));
+    assert_eq!(parsed.value_text.as_deref(), Some("High"));
+    assert_eq!(parsed.pos_in_set, Some(2));
+    assert_eq!(parsed.set_size, Some(5));
+    assert!(parsed.live_atomic);
+    assert_eq!(parsed.active_descendant.as_deref(), Some("opt-2"));
+    assert_eq!(parsed.controls, vec!["panel-a", "panel-b"]);
+    assert_eq!(parsed.owns, vec!["owned-1", "owned-2"]);
+
+    let mut base = SemanticGraph::new("https://example.org/aria12", "ARIA 1.2");
+    let node = SemanticNode::new(NodeId(1), AriaRole::ComboBox, "Picker");
+    base.root_id = Some(NodeId(1));
+    base.upsert_node(node.clone());
+
+    let mut updated = base.clone();
+    let mut updated_node = node;
+    updated_node.set_aria_states(&parsed);
+    updated.upsert_node(updated_node);
+
+    assert_ne!(base.merkle_root_hash(), updated.merkle_root_hash());
+    let diff = base.diff(&updated);
+    assert_eq!(diff.modified.len(), 1);
+    assert_eq!(diff.modified[0].aria_states(), parsed);
+}

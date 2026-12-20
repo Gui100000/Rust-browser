@@ -70,6 +70,11 @@ mod desktop_host_commands;
     not(any(target_os = "android", target_os = "ios"))
 ))]
 mod desktop_host_sync;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod desktop_hotswap;
 mod handoff_ui;
 mod handoff_workspace;
 mod live_session;
@@ -137,9 +142,9 @@ pub use file_normalizer::{
 };
 pub use live_session::{BrowserAppSession, SessionWakeupReason};
 pub use live_transports::{
-    LAUNCH_SECRET_ENV_VAR, LaunchSecretSource, LiveTransportError, LiveTransportHandles,
-    ResolvedLaunchSecret, RuntimeLaunchSecretFile, default_cdp_server_config,
-    default_cdp_server_config_with_secret, default_mcp_http_config,
+    HeadlessWaitOutcome, LAUNCH_SECRET_ENV_VAR, LaunchSecretSource, LiveTransportError,
+    LiveTransportHandles, ResolvedLaunchSecret, RuntimeLaunchSecretFile, ShutdownForwarderGuard,
+    default_cdp_server_config, default_cdp_server_config_with_secret, default_mcp_http_config,
     default_mcp_http_config_with_secret, format_launch_secret_stderr_notice,
     format_loopback_auth_stderr_notice, parse_loopback_socket_addr, parse_remote_debugging_port,
     parse_transport_trust_ceiling, resolve_launch_secret, resolve_launch_secret_from_env_value,

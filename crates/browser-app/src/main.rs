@@ -983,12 +983,16 @@ fn run_with_options(
         #[cfg(not(feature = "updater"))]
         let on_boot_ready: Option<Box<dyn FnOnce()>> = None;
 
+        let _shutdown_forwarder = live_handles
+            .as_ref()
+            .map(browser_app::LiveTransportHandles::spawn_session_shutdown_forwarder);
         let exit = browser_app::desktop_host::run_desktop_gui_session(
             Arc::clone(&session),
             initial_viewport,
             false,
             on_boot_ready,
         );
+        drop(_shutdown_forwarder);
         if let Some(handles) = live_handles {
             handles.shutdown();
             drop(handles);
@@ -1030,9 +1034,46 @@ fn run_with_options(
     }
 
     if let Some(handles) = live_handles {
-        handles.wait_until_shutdown();
-        handles.shutdown();
-        drop(handles);
+        #[cfg(all(
+            feature = "gui-wgpu",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        {
+            let attach_trigger = browser_app::desktop_hotswap::HeadlessGuiAttachTrigger::new();
+            attach_trigger.register_on_session(&session);
+            let outcome =
+                handles.wait_until_shutdown_or_attach(|| attach_trigger.take_requested_viewport());
+            match outcome {
+                browser_app::HeadlessWaitOutcome::AttachGui(attach_viewport) => {
+                    browser_app::desktop_hotswap::prepare_session_for_gui_attach(&session);
+                    let _shutdown_forwarder = handles.spawn_session_shutdown_forwarder();
+                    let exit = browser_app::desktop_host::run_desktop_gui_session(
+                        Arc::clone(&session),
+                        attach_viewport,
+                        false,
+                        None,
+                    );
+                    drop(_shutdown_forwarder);
+                    handles.shutdown();
+                    drop(handles);
+                    return exit;
+                }
+                browser_app::HeadlessWaitOutcome::Shutdown => {
+                    session.set_attach_callback(None);
+                    handles.shutdown();
+                    drop(handles);
+                }
+            }
+        }
+        #[cfg(not(all(
+            feature = "gui-wgpu",
+            not(any(target_os = "android", target_os = "ios"))
+        )))]
+        {
+            handles.wait_until_shutdown();
+            handles.shutdown();
+            drop(handles);
+        }
     }
 
     ExitCode::SUCCESS

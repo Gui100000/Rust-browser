@@ -377,7 +377,7 @@ fn rasterize_rgba_vector_with_scratch(
             width: raw_bounds.width * zoom,
             height: raw_bounds.height * zoom,
         };
-        let Some(rect) = sanitize_bounds(bounds, viewport_w, viewport_h) else {
+        let Some((rect, clip_rect)) = project_visible_bounds(bounds, viewport_w, viewport_h) else {
             continue;
         };
         let visual = graph.visual_style(node.id).copied().unwrap_or_default();
@@ -402,8 +402,10 @@ fn rasterize_rgba_vector_with_scratch(
             &visual,
             opacity,
             rect,
+            clip_rect,
             text_to_paint,
             sanitized,
+            zoom,
         );
     }
 
@@ -499,8 +501,13 @@ fn apply_opacity(rgba: [u8; 4], opacity: f32) -> [u8; 4] {
     [rgba[0], rgba[1], rgba[2], alpha]
 }
 
-/// Sanitizes a [`BoundingBox`] and clips it to `[0, viewport_w] x [0, viewport_h]`.
-fn sanitize_bounds(bounds: BoundingBox, viewport_w: f64, viewport_h: f64) -> Option<Rect> {
+/// Validates a projected [`BoundingBox`], culls it if it does not intersect
+/// `[0, viewport_w] x [0, viewport_h]`, and returns `(unclipped_rect, viewport_clip_rect)`.
+fn project_visible_bounds(
+    bounds: BoundingBox,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Option<(Rect, Rect)> {
     if !bounds.x.is_finite()
         || !bounds.y.is_finite()
         || !bounds.width.is_finite()
@@ -510,11 +517,26 @@ fn sanitize_bounds(bounds: BoundingBox, viewport_w: f64, viewport_h: f64) -> Opt
     {
         return None;
     }
-    let x0 = f64::from(bounds.x).clamp(0.0, viewport_w);
-    let y0 = f64::from(bounds.y).clamp(0.0, viewport_h);
-    let x1 = (f64::from(bounds.x) + f64::from(bounds.width)).clamp(0.0, viewport_w);
-    let y1 = (f64::from(bounds.y) + f64::from(bounds.height)).clamp(0.0, viewport_h);
-    (x1 > x0 && y1 > y0).then_some(Rect::new(x0, y0, x1, y1))
+    let x0 = f64::from(bounds.x);
+    let y0 = f64::from(bounds.y);
+    let x1 = x0 + f64::from(bounds.width);
+    let y1 = y0 + f64::from(bounds.height);
+    if !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let clip_x0 = x0.clamp(0.0, viewport_w);
+    let clip_y0 = y0.clamp(0.0, viewport_h);
+    let clip_x1 = x1.clamp(0.0, viewport_w);
+    let clip_y1 = y1.clamp(0.0, viewport_h);
+    (clip_x1 > clip_x0 && clip_y1 > clip_y0).then_some((
+        Rect::new(x0, y0, x1, y1),
+        Rect::new(clip_x0, clip_y0, clip_x1, clip_y1),
+    ))
+}
+
+/// Sanitizes a viewport-space [`BoundingBox`] and clips it to `[0, viewport_w] x [0, viewport_h]`.
+fn sanitize_bounds(bounds: BoundingBox, viewport_w: f64, viewport_h: f64) -> Option<Rect> {
+    project_visible_bounds(bounds, viewport_w, viewport_h).map(|(_, clip_rect)| clip_rect)
 }
 
 const fn role_text_color(role: &AriaRole) -> [u8; 4] {
@@ -666,9 +688,12 @@ fn draw_semantic_node_vector(
     visual: &NodeVisualStyle,
     opacity: f32,
     rect: Rect,
+    clip_rect: Rect,
     text_to_paint: Option<&str>,
     viewport: LayoutViewport,
+    zoom: f32,
 ) {
+    let zoom_f64 = f64::from(zoom);
     let (role_fill, role_border) = role_palette(&node.role);
     let use_default_box =
         !visual.has_explicit_box_paint() && role_has_default_box_paint(&node.role);
@@ -682,21 +707,24 @@ fn draw_semantic_node_vector(
     };
 
     let border_paint = if visual.border_width.is_finite() && visual.border_width > 0.0 {
-        let stroke_w = f64::from(visual.border_width).clamp(0.5, 128.0);
+        let stroke_w = (f64::from(visual.border_width) * zoom_f64).clamp(0.5, 128.0);
         let color = visual.border_color.or(visual.color).unwrap_or(role_border);
         Some((apply_opacity(color, opacity), stroke_w))
     } else if let Some(bc) = visual.border_color {
-        Some((apply_opacity(bc, opacity), 1.0))
+        Some((apply_opacity(bc, opacity), zoom_f64.clamp(0.5, 128.0)))
     } else if use_default_box {
-        Some((apply_opacity(role_border, opacity), 1.0))
+        Some((
+            apply_opacity(role_border, opacity),
+            zoom_f64.clamp(0.5, 128.0),
+        ))
     } else {
         None
     };
 
     let raw_radius = if visual.border_radius.is_finite() && visual.border_radius > 0.0 {
-        f64::from(visual.border_radius)
+        f64::from(visual.border_radius) * zoom_f64
     } else if use_default_box {
-        role_corner_radius(&node.role)
+        role_corner_radius(&node.role) * zoom_f64
     } else {
         0.0
     };
@@ -744,24 +772,30 @@ fn draw_semantic_node_vector(
 
     let border_inset = border_paint.map_or(0.0, |(_, w)| w * 0.5);
     let css_pad = if visual.padding.is_finite() && visual.padding > 0.0 {
-        f64::from(visual.padding)
+        f64::from(visual.padding) * zoom_f64
     } else {
         0.0
     };
     let (role_pad_x, role_pad_y) = default_inner_padding(&node.role);
-    let pad_x = (css_pad.max(f64::from(role_pad_x)) + border_inset).min(rect.width() * 0.35);
-    let pad_y = (css_pad.max(f64::from(role_pad_y)) + border_inset).min(rect.height() * 0.35);
+    let pad_x =
+        (css_pad.max(f64::from(role_pad_x) * zoom_f64) + border_inset).min(rect.width() * 0.35);
+    let pad_y =
+        (css_pad.max(f64::from(role_pad_y) * zoom_f64) + border_inset).min(rect.height() * 0.35);
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0) as f32;
     let base_font_size = visual
         .font_size
         .filter(|fs| fs.is_finite() && *fs > 0.0)
         .unwrap_or_else(|| default_role_font_size(&node.role));
-    let font_size = (base_font_size * viewport.font_scale).clamp(6.0, 256.0);
+    let font_size = (base_font_size * viewport.font_scale * zoom).clamp(6.0, 256.0);
     let text_color = apply_opacity(
         visual.color.unwrap_or_else(|| role_text_color(&node.role)),
         opacity,
     );
-    let synthetic_bold = if visual.font_weight >= 600 { 0.55 } else { 0.0 };
+    let synthetic_bold = if visual.font_weight >= 600 {
+        (0.55 * zoom).clamp(0.1, 8.0)
+    } else {
+        0.0
+    };
     let underline = node.role == AriaRole::Link;
 
     if let Some(layout) = scratch.layout_cache.get_or_shape(
@@ -773,7 +807,7 @@ fn draw_semantic_node_vector(
         visual.text_align,
         Some(inner_w),
     ) {
-        ctx.push_clip_rect(&rect);
+        ctx.push_clip_rect(&clip_rect);
         draw_shaped_layout(
             ctx,
             &mut scratch.resources,

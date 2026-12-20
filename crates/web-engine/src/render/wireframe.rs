@@ -49,6 +49,20 @@ pub(super) fn rasterize_rgba_wireframe(
     (width, height, canvas.pixels, som_marker_count)
 }
 
+/// Canvas-clipped pixel bounds paired with edge-clipping flags so borders on off-screen edges
+/// are omitted instead of painting phantom strokes along viewport boundaries.
+#[derive(Debug, Clone, Copy)]
+struct ClippedBounds {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    clipped_left: bool,
+    clipped_top: bool,
+    clipped_right: bool,
+    clipped_bottom: bool,
+}
+
 /// Bounded RGBA8 pixel framebuffer for Pure-Rust 2D rasterization.
 struct RgbaCanvas {
     width: u32,
@@ -70,8 +84,9 @@ impl RgbaCanvas {
         }
     }
 
-    /// Clips a [`BoundingBox`] to canvas pixel bounds `(x0, y0, x1, y1)` where `x0 < x1` and `y0 < y1`.
-    fn clip_bounds(&self, bounds: BoundingBox) -> Option<(u32, u32, u32, u32)> {
+    /// Clips a [`BoundingBox`] to canvas pixel bounds `(x0, y0, x1, y1)` where `x0 < x1` and
+    /// `y0 < y1`, recording which edges were clipped by canvas boundaries.
+    fn clip_bounds(&self, bounds: BoundingBox) -> Option<ClippedBounds> {
         if !bounds.x.is_finite()
             || !bounds.y.is_finite()
             || !bounds.width.is_finite()
@@ -83,10 +98,17 @@ impl RgbaCanvas {
         }
         let max_w = self.width as f32;
         let max_h = self.height as f32;
-        let x0_f = bounds.x.clamp(0.0, max_w);
-        let y0_f = bounds.y.clamp(0.0, max_h);
-        let x1_f = (bounds.x + bounds.width).clamp(0.0, max_w);
-        let y1_f = (bounds.y + bounds.height).clamp(0.0, max_h);
+        let raw_x0 = bounds.x;
+        let raw_y0 = bounds.y;
+        let raw_x1 = bounds.x + bounds.width;
+        let raw_y1 = bounds.y + bounds.height;
+        if !raw_x1.is_finite() || !raw_y1.is_finite() {
+            return None;
+        }
+        let x0_f = raw_x0.clamp(0.0, max_w);
+        let y0_f = raw_y0.clamp(0.0, max_h);
+        let x1_f = raw_x1.clamp(0.0, max_w);
+        let y1_f = raw_y1.clamp(0.0, max_h);
 
         let x0 = (x0_f.floor() as u32).min(self.width);
         let y0 = (y0_f.floor() as u32).min(self.height);
@@ -96,7 +118,16 @@ impl RgbaCanvas {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
-        Some((x0, y0, x1, y1))
+        Some(ClippedBounds {
+            x0,
+            y0,
+            x1,
+            y1,
+            clipped_left: raw_x0 < 0.0,
+            clipped_top: raw_y0 < 0.0,
+            clipped_right: raw_x1 > max_w,
+            clipped_bottom: raw_y1 > max_h,
+        })
     }
 
     #[inline]
@@ -135,19 +166,59 @@ impl RgbaCanvas {
     }
 
     fn stroke_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, thickness: u32, rgba: [u8; 4]) {
+        self.stroke_rect_edges(
+            ClippedBounds {
+                x0,
+                y0,
+                x1,
+                y1,
+                clipped_left: false,
+                clipped_top: false,
+                clipped_right: false,
+                clipped_bottom: false,
+            },
+            thickness,
+            rgba,
+        );
+    }
+
+    fn stroke_rect_edges(&mut self, bounds: ClippedBounds, thickness: u32, rgba: [u8; 4]) {
+        let ClippedBounds {
+            x0,
+            y0,
+            x1,
+            y1,
+            clipped_left,
+            clipped_top,
+            clipped_right,
+            clipped_bottom,
+        } = bounds;
         if x1 <= x0 || y1 <= y0 || thickness == 0 {
             return;
         }
         let t = thickness;
-        let top_end = y0.saturating_add(t).min(y1);
-        let bot_start = y1.saturating_sub(t).max(y0);
-        let left_end = x0.saturating_add(t).min(x1);
-        let right_start = x1.saturating_sub(t).max(x0);
-
-        self.fill_rect(x0, y0, x1, top_end, rgba);
-        self.fill_rect(x0, bot_start, x1, y1, rgba);
-        self.fill_rect(x0, top_end, left_end, bot_start, rgba);
-        self.fill_rect(right_start, top_end, x1, bot_start, rgba);
+        let top_end = if clipped_top {
+            y0
+        } else {
+            let end = y0.saturating_add(t).min(y1);
+            self.fill_rect(x0, y0, x1, end, rgba);
+            end
+        };
+        let bot_start = if clipped_bottom {
+            y1
+        } else {
+            let start = y1.saturating_sub(t).max(top_end);
+            self.fill_rect(x0, start, x1, y1, rgba);
+            start
+        };
+        if !clipped_left {
+            let left_end = x0.saturating_add(t).min(x1);
+            self.fill_rect(x0, top_end, left_end, bot_start, rgba);
+        }
+        if !clipped_right {
+            let right_start = x1.saturating_sub(t).max(x0);
+            self.fill_rect(right_start, top_end, x1, bot_start, rgba);
+        }
     }
 
     /// Draws a deterministic numeric badge (e.g. `1`, `12`) at `(origin_x, origin_y)` using a
@@ -230,21 +301,35 @@ fn draw_semantic_node(
         width: raw_bounds.width * viewport_zoom,
         height: raw_bounds.height * viewport_zoom,
     };
-    let Some((x0, y0, x1, y1)) = canvas.clip_bounds(bounds) else {
+    let Some(clipped) = canvas.clip_bounds(bounds) else {
         return;
     };
     let (fill, border) = role_palette(&node.role);
-    canvas.fill_rect(x0, y0, x1, y1, fill);
-    canvas.stroke_rect(x0, y0, x1, y1, 1, border);
+    let border_thickness = viewport_zoom.round().clamp(1.0, 16.0) as u32;
+    canvas.fill_rect(clipped.x0, clipped.y0, clipped.x1, clipped.y1, fill);
+    canvas.stroke_rect_edges(clipped, border_thickness, border);
 }
 
 fn draw_som_item(canvas: &mut RgbaCanvas, item: &SetOfMarkItem) -> bool {
-    let Some((x0, y0, x1, y1)) = canvas.clip_bounds(item.bounds) else {
+    let Some(clipped) = canvas.clip_bounds(item.bounds) else {
         return false;
     };
     // Subtle translucent crimson tint + 2px high-contrast Set-of-Mark bounding box.
-    canvas.fill_rect(x0, y0, x1, y1, [239, 68, 68, 36]);
-    canvas.stroke_rect(x0, y0, x1, y1, 2, [220, 38, 38, 255]);
-    canvas.draw_marker_badge(x0, y0, item.mark_id);
+    canvas.fill_rect(
+        clipped.x0,
+        clipped.y0,
+        clipped.x1,
+        clipped.y1,
+        [239, 68, 68, 36],
+    );
+    canvas.stroke_rect(
+        clipped.x0,
+        clipped.y0,
+        clipped.x1,
+        clipped.y1,
+        2,
+        [220, 38, 38, 255],
+    );
+    canvas.draw_marker_badge(clipped.x0, clipped.y0, item.mark_id);
     true
 }

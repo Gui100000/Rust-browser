@@ -330,6 +330,7 @@ jobs:
 
   auto-merge:
     name: Auto-Merge Readiness
+    needs: [label]
     if: >-
       github.event.action != 'closed' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -346,10 +347,221 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      issues: write
       pull-requests: write
       checks: read
     steps:
+      - name: Checkout hot-surfaces.json from main
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Enforce hot-surface serialization gate
+        id: hot_surface_gate
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.setOutput("deferred", "false");
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const marker = "<!-- hot-surface-serialization-gate -->";
+
+            const escapeRegex = (s) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+            const globToRegex = (glob) => {
+              const parts = glob.split("/").map((seg) => {
+                if (seg === "**") return "(?:.*)";
+                return escapeRegex(seg).replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]");
+              });
+              return new RegExp(`^${parts.join("/").replace(/\/\(\?:\.\*\)/g, "(?:/.*)?")}$`);
+            };
+
+            const upsertGateComment = async (body) => {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              const existing = comments.find(
+                (c) => typeof c.body === "string" && c.body.includes(marker)
+              );
+              if (existing) {
+                if (existing.body !== body) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  body,
+                });
+              }
+            };
+
+            let surfaces = [];
+            if (fs.existsSync("hot-surfaces.json")) {
+              try {
+                const parsed = JSON.parse(fs.readFileSync("hot-surfaces.json", "utf8"));
+                if (!parsed || !Array.isArray(parsed.surfaces)) {
+                  throw new Error("missing surfaces array");
+                }
+                surfaces = parsed.surfaces;
+              } catch (err) {
+                core.setOutput("deferred", "true");
+                core.notice(`Could not parse hot-surfaces.json on main: ${err.message}. Deferring auto-merge fail-closed.`);
+                await upsertGateComment(
+                  `${marker}\n### Auto-Merge Deferred: Hot-Surface Registry Error\n\n` +
+                  `Auto-merge is paused for PR #${pr.number} because \`hot-surfaces.json\` on \`main\` could not be parsed. ` +
+                  `A maintainer or supervisor (\`vZa1u10O19Q\` / \`7HFVeBF7sVM\`) should fix the registry before auto-merging.`
+                );
+                return;
+              }
+            } else {
+              core.notice("hot-surfaces.json not yet present on refs/heads/main; checking hot-surface:* labels only.");
+            }
+
+            const { data: livePr } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: pr.number,
+            });
+            const prLabels = new Set((livePr.labels || []).map((l) => String(l.name || "")));
+            const prFiles = (
+              await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              })
+            ).map((f) => String(f.filename || ""));
+
+            const touched = new Map();
+            for (const surface of surfaces) {
+              const regexes = (surface.globs || []).map(globToRegex);
+              const matchedFiles = prFiles.filter((file) => regexes.some((rx) => rx.test(file)));
+              if (matchedFiles.length > 0 || prLabels.has(surface.label)) {
+                touched.set(surface.label, { surface, matchedFiles });
+              }
+            }
+            for (const label of prLabels) {
+              if (label.startsWith("hot-surface:") && !touched.has(label)) {
+                touched.set(label, {
+                  surface: { id: label.slice("hot-surface:".length), label, lease: { status: "available" } },
+                  matchedFiles: [],
+                });
+              }
+            }
+
+            if (touched.size === 0) {
+              core.setOutput("deferred", "false");
+              core.info(`PR #${pr.number} does not modify any registered hot surface.`);
+              return;
+            }
+
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+
+            const conflicts = [];
+            for (const [label, { surface, matchedFiles }] of touched.entries()) {
+              const lease = surface.lease || {};
+              const leaseActive = lease.status === "active";
+              const leasePr = Number.isInteger(lease.pr_number) ? lease.pr_number : null;
+              const leaseOwner = typeof lease.owner_loop === "string" ? lease.owner_loop : null;
+
+              if (leaseActive && leasePr !== pr.number) {
+                const holder = leasePr
+                  ? `PR #${leasePr}${leaseOwner ? ` (loop \`${leaseOwner}\`)` : ""}`
+                  : leaseOwner
+                    ? `loop \`${leaseOwner}\``
+                    : "an active registered lease holder";
+                conflicts.push({ id: surface.id, label, holder, matchedFiles });
+                continue;
+              }
+
+              if (leaseActive && leasePr === pr.number) {
+                continue;
+              }
+
+              const overlapping = openPrs
+                .filter((other) => other.number !== pr.number)
+                .filter((other) => (other.labels || []).some((l) => l.name === label))
+                .sort((a, b) => a.number - b.number);
+
+              if (overlapping.length > 0 && overlapping[0].number < pr.number) {
+                conflicts.push({
+                  id: surface.id,
+                  label,
+                  holder: `PR #${overlapping[0].number}`,
+                  matchedFiles,
+                });
+              }
+            }
+
+            if (conflicts.length > 0) {
+              core.setOutput("deferred", "true");
+              const lines = conflicts.map((c) => {
+                const paths = c.matchedFiles.length > 0
+                  ? c.matchedFiles.map((p) => `\`${p}\``).join(", ")
+                  : "matched via PR label";
+                return `- **${c.id}** (\`${c.label}\`): active slot held by ${c.holder}; conflicting paths: ${paths}`;
+              });
+              const body = [
+                marker,
+                "### Auto-Merge Deferred: Hot-Surface Serialization Gate",
+                "",
+                `Auto-merge is temporarily deferred for PR #${pr.number} because another pull request or active lease currently owns one or more overlapping hot surfaces:`,
+                "",
+                ...lines,
+                "",
+                "**Next steps:** Wait for the active pull request to merge, rebase this branch onto `main`, or have Meta-Governance (`vZa1u10O19Q`) or Human-Centric Oversight (`7HFVeBF7sVM`) update `hot-surfaces.json`.",
+              ].join("\n");
+              await upsertGateComment(body);
+              core.notice(`Deferred auto-merge for PR #${pr.number} due to ${conflicts.length} hot-surface conflict(s).`);
+              return;
+            }
+
+            core.setOutput("deferred", "false");
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => typeof c.body === "string" && c.body.includes(marker)
+            );
+            if (existing) {
+              const clearedBody = `${marker}\n### Hot-Surface Serialization Gate Cleared\n\nPR #${pr.number} is now the active slot holder for its hot surface(s); auto-merge may proceed once required CI checks pass.`;
+              if (existing.body !== clearedBody) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body: clearedBody,
+                });
+              }
+            }
+            core.info(`PR #${pr.number} holds the active hot-surface slot; proceeding to auto-merge readiness.`);
+
       - name: Enable GitHub auto-merge (squash)
+        if: steps.hot_surface_gate.outputs.deferred != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

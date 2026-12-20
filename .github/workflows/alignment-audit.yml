@@ -53,5 +53,8 @@ jobs:
       - name: Verify workflow hygiene (composite actions, SHA-pinned third-party actions, feature parity, and Node 24 actions)
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 
+      - name: Validate hot-surface lease registry, labeler parity, and C-ABI symbol uniqueness
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler
+
       - name: Verify documentation, workspace crate sync, and license notices
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

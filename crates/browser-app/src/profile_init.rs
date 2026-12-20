@@ -70,12 +70,30 @@ impl ProfileBootstrapOptions {
         viewport: ViewportSize,
         vault_master_key: browser_migrator::ZeroizingVaultPayload,
     ) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
+        let profile_dir = profile_dir.as_ref();
+        validate_profile_dir(profile_dir)?;
+        if vault_master_key.as_str().trim().is_empty() {
+            return Err(CoreError::ConfigError(
+                "OAuth vault master key must not be empty".to_owned(),
+            )
+            .into());
+        }
+        #[cfg(feature = "persistence")]
+        let explicit_cipher = Some(
+            crate::profile_vault::OAuthVaultCipher::from_explicit_master_key(vault_master_key)?,
+        );
+        #[cfg(not(feature = "persistence"))]
+        drop(vault_master_key);
+
         open_with_profile_internal(
             host_target,
-            profile_dir.as_ref(),
+            profile_dir,
             viewport,
             self,
-            VaultKeyBootstrapMode::ExplicitMasterKey(vault_master_key),
+            #[cfg(feature = "persistence")]
+            explicit_cipher,
+            #[cfg(feature = "desktop-keyring")]
+            false,
         )
     }
 }
@@ -119,16 +137,11 @@ impl BrowserApp {
             profile_dir.as_ref(),
             viewport,
             options,
-            VaultKeyBootstrapMode::DesktopOsKeyring,
+            #[cfg(feature = "persistence")]
+            None,
+            true,
         )
     }
-}
-
-enum VaultKeyBootstrapMode {
-    None,
-    ExplicitMasterKey(browser_migrator::ZeroizingVaultPayload),
-    #[cfg(feature = "desktop-keyring")]
-    DesktopOsKeyring,
 }
 
 /// Summary of files loaded, migrated, or warned about during [`BrowserApp::open_with_profile`].
@@ -268,7 +281,10 @@ pub(crate) fn open_with_profile(
         profile_dir,
         viewport,
         options,
-        VaultKeyBootstrapMode::None,
+        #[cfg(feature = "persistence")]
+        None,
+        #[cfg(feature = "desktop-keyring")]
+        false,
     )
 }
 
@@ -277,17 +293,10 @@ fn open_with_profile_internal(
     profile_dir: &Path,
     viewport: ViewportSize,
     options: &ProfileBootstrapOptions,
-    vault_key_mode: VaultKeyBootstrapMode,
+    #[cfg(feature = "persistence")] explicit_cipher: Option<crate::profile_vault::OAuthVaultCipher>,
+    #[cfg(feature = "desktop-keyring")] use_desktop_os_keyring: bool,
 ) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
     validate_profile_dir(profile_dir)?;
-
-    if let VaultKeyBootstrapMode::ExplicitMasterKey(ref master_key) = vault_key_mode
-        && master_key.as_str().trim().is_empty()
-    {
-        return Err(
-            CoreError::ConfigError("OAuth vault master key must not be empty".to_owned()).into(),
-        );
-    }
 
     #[cfg(not(feature = "persistence"))]
     if options.require_persistence {
@@ -322,22 +331,13 @@ fn open_with_profile_internal(
         app = app.with_js_worker_executable(worker_exe.clone());
     }
 
-    match vault_key_mode {
-        VaultKeyBootstrapMode::None => {}
-        VaultKeyBootstrapMode::ExplicitMasterKey(master_key) => {
-            #[cfg(feature = "persistence")]
-            {
-                app = app.with_oauth_vault_master_key(master_key)?;
-            }
-            #[cfg(not(feature = "persistence"))]
-            {
-                drop(master_key);
-            }
-        }
-        #[cfg(feature = "desktop-keyring")]
-        VaultKeyBootstrapMode::DesktopOsKeyring => {
-            app = app.with_default_os_keyring_vault()?;
-        }
+    #[cfg(feature = "persistence")]
+    if let Some(cipher) = explicit_cipher {
+        app.set_oauth_vault_cipher(cipher)?;
+    }
+    #[cfg(feature = "desktop-keyring")]
+    if use_desktop_os_keyring {
+        app = app.with_default_os_keyring_vault()?;
     }
 
     let mut warnings = Vec::new();

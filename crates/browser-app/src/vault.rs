@@ -160,6 +160,25 @@ impl BrowserApp {
         self.with_os_keyring_vault(browser_core::DEFAULT_KEYRING_SERVICE)
     }
 
+    /// Configures an explicit [`crate::profile_vault::OAuthVaultCipher`] in place, immediately
+    /// hydrating persisted OAuth and cookie records if a `profile.redb` store is already attached.
+    #[cfg(feature = "persistence")]
+    pub(crate) fn set_oauth_vault_cipher(
+        &mut self,
+        cipher: crate::profile_vault::OAuthVaultCipher,
+    ) -> Result<(), CoreError> {
+        if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
+            crate::profile_vault::rehydrate_oauth_vault_for_attached_store(
+                self,
+                store,
+                Some(cipher),
+            )?;
+        } else {
+            self.oauth_vault_cipher = Some(cipher);
+        }
+        Ok(())
+    }
+
     /// Configures an explicit zeroizing caller-provided or platform-keystore-backed master key
     /// for encrypting and decrypting `profile.redb` OAuth client secrets and authorized cookies.
     ///
@@ -176,15 +195,7 @@ impl BrowserApp {
         master_key: browser_migrator::ZeroizingVaultPayload,
     ) -> Result<Self, CoreError> {
         let cipher = crate::profile_vault::OAuthVaultCipher::from_explicit_master_key(master_key)?;
-        if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
-            crate::profile_vault::rehydrate_oauth_vault_for_attached_store(
-                &mut self,
-                store,
-                Some(cipher),
-            )?;
-        } else {
-            self.oauth_vault_cipher = Some(cipher);
-        }
+        self.set_oauth_vault_cipher(cipher)?;
         Ok(self)
     }
 

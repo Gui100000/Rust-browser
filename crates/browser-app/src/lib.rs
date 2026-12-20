@@ -208,6 +208,12 @@ pub struct AppStatusSummary {
     /// Active Pure-Rust TLS cryptography provider profile (ADR 0005).
     #[serde(default)]
     pub tls_provider_profile: TlsProviderProfile,
+    /// Whether the optional Pure-Rust adblock engine is compiled into this build.
+    #[serde(default)]
+    pub adblock_available: bool,
+    /// Whether ad and tracker blocking is currently enabled in the active session.
+    #[serde(default)]
+    pub adblock_enabled: bool,
 }
 
 /// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.

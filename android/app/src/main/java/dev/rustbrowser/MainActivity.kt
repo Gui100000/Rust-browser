@@ -1635,7 +1635,45 @@ class MainActivity : Activity() {
             }
 
             postToUi {
-                AlertDialog.Builder(this)
+                val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+                val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+                lateinit var tabDialog: AlertDialog
+
+                val actionsFooter = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(palette.rootSurface)
+                    setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
+                }
+                val privacyButton = Button(this).apply {
+                    tag = TAB_SWITCHER_PRIVACY_BUTTON_TAG
+                    text = PRIVACY_SETTINGS_DIALOG_TITLE
+                    contentDescription = "Open Privacy Settings and Ad & Tracker Blocker controls"
+                    textSize = 14f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    isAllCaps = false
+                    minHeight = touchMinPx
+                    minWidth = touchMinPx
+                    setTextColor(palette.inkPrimary)
+                    background = makePillDrawable(
+                        palette.navPillBg,
+                        palette.navPillBorder,
+                        dpToPx(12)
+                    )
+                    stateListAnimator = null
+                    setOnClickListener {
+                        tabDialog.dismiss()
+                        showPrivacySettingsDialog()
+                    }
+                }
+                actionsFooter.addView(
+                    privacyButton,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+
+                tabDialog = AlertDialog.Builder(this)
                     .setTitle("Open Tabs (${labels.size})")
                     .setItems(labels) { _, which ->
                         val chosenId = tabIds[which]
@@ -1643,6 +1681,7 @@ class MainActivity : Activity() {
                             switchToTab(chosenId)
                         }
                     }
+                    .setView(actionsFooter)
                     .setPositiveButton("Open Source Licenses") { _, _ ->
                         showOpenSourceLicensesDialog()
                     }
@@ -1656,6 +1695,43 @@ class MainActivity : Activity() {
                     .show()
             }
         }
+    }
+
+    @Volatile
+    private var cachedAdblockStatus: AdblockStatus = AdblockStatus(available = false, enabled = false)
+
+    internal fun showPrivacySettingsDialog(): AlertDialog {
+        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val controller = createAndShowPrivacySettingsDialog(
+            context = this,
+            palette = palette,
+            initialStatus = cachedAdblockStatus
+        ) { requestedEnabled, dialogController ->
+            runOnFfiThread {
+                val statusCode = bridge.setAdblockEnabled(requestedEnabled)
+                val updated = parseAdblockStatusFromSummaryJson(bridge.statusSummaryJson())
+                cachedAdblockStatus = updated
+                val bannerText = formatAdblockToggleBanner(requestedEnabled, statusCode)
+                val isError = statusCode != BrowserFfiBridge.FFI_OK
+                postToUi {
+                    dialogController.applyStatus(
+                        status = updated,
+                        overrideNotice = if (isError) bannerText else null
+                    )
+                    showStatusBanner(bannerText, isError = isError)
+                }
+            }
+        }
+
+        runOnFfiThread {
+            val latest = parseAdblockStatusFromSummaryJson(bridge.statusSummaryJson())
+            cachedAdblockStatus = latest
+            postToUi {
+                controller.applyStatus(latest)
+            }
+        }
+
+        return controller.dialog
     }
 
     internal fun showOpenSourceLicensesDialog(

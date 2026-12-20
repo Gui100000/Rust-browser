@@ -964,6 +964,7 @@ impl BrowserApp {
     /// Returns a structured status summary of the active browser instance.
     #[must_use]
     pub fn status_summary(&self) -> AppStatusSummary {
+        let adblock_available = cfg!(feature = "adblock");
         AppStatusSummary {
             host_target: self.host_target,
             execution_mode: self.config.execution_mode,
@@ -973,6 +974,8 @@ impl BrowserApp {
             handoff_badge: self.ui.handoff_switch().status_badge.clone(),
             unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
             tls_provider_profile: self.tls_provider_profile,
+            adblock_available,
+            adblock_enabled: adblock_available && self.config.privacy.adblock_enabled,
         }
     }
 }

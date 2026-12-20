@@ -75,6 +75,9 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 mod accessibility;
+mod action_log;
+mod ai_oversight;
+mod browsing;
 mod handoff;
 mod lifecycle;
 mod media_and_metadata;
@@ -87,11 +90,30 @@ mod viewport;
 mod viewport_hit_test;
 
 #[cfg(test)]
+mod oversight_tests;
+#[cfg(test)]
 mod tests;
 
 pub use accessibility::{
     browser_app_accessibility_snapshot_json, browser_app_dispatch_accessibility_action,
     browser_app_set_media_preferences,
+};
+pub use action_log::{
+    browser_app_action_log_clear_all, browser_app_action_log_delete_ids,
+    browser_app_action_log_export, browser_app_action_log_import,
+    browser_app_action_log_query_json,
+};
+pub use ai_oversight::{
+    browser_app_ai_inspector_inject_directive, browser_app_ai_inspector_pause,
+    browser_app_ai_inspector_resume, browser_app_ai_inspector_snapshot_json,
+    browser_app_list_preauth_grants_json, browser_app_pending_preauth_json,
+    browser_app_restore_checkpoint, browser_app_revoke_preauth_grant,
+    browser_app_rollback_agent_steps,
+};
+pub use browsing::{
+    browser_app_browsing_drawers_json, browser_app_cancel_download, browser_app_clear_history,
+    browser_app_remove_bookmark, browser_app_remove_download, browser_app_remove_history_entry,
+    browser_app_toggle_bookmark,
 };
 pub use handoff::{
     browser_app_emergency_stop, browser_app_handoff_mode, browser_app_handoff_state_json,
@@ -123,6 +145,10 @@ pub use types::{
     BROWSER_APP_A11Y_ACTION_CLICK, BROWSER_APP_A11Y_ACTION_COLLAPSE,
     BROWSER_APP_A11Y_ACTION_EXPAND, BROWSER_APP_A11Y_ACTION_FOCUS,
     BROWSER_APP_A11Y_ACTION_SCROLL_INTO_VIEW, BROWSER_APP_A11Y_ACTION_SET_VALUE,
+    BROWSER_APP_ACTION_LOG_FORMAT_JSON, BROWSER_APP_ACTION_LOG_FORMAT_NDJSON,
+    BROWSER_APP_ACTION_LOG_IMPORT_APPEND, BROWSER_APP_ACTION_LOG_IMPORT_REPLACE,
+    BROWSER_APP_ACTION_LOG_SEGMENT_AI_AGENT, BROWSER_APP_ACTION_LOG_SEGMENT_ALL,
+    BROWSER_APP_ACTION_LOG_SEGMENT_HUMAN, BROWSER_APP_ACTION_LOG_SEGMENT_NON_AGENTIC_LLM,
     BROWSER_APP_COLOR_SCHEME_DARK, BROWSER_APP_COLOR_SCHEME_LIGHT,
     BROWSER_APP_COLOR_SCHEME_NO_PREFERENCE, BROWSER_APP_CONTRAST_LESS, BROWSER_APP_CONTRAST_MORE,
     BROWSER_APP_CONTRAST_NO_PREFERENCE, BROWSER_APP_HANDOFF_AI_AGENT,

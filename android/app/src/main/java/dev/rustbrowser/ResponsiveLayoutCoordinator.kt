@@ -1,0 +1,287 @@
+package dev.rustbrowser
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import org.json.JSONObject
+
+/**
+ * Coordinates responsive Phone (`<600dp`, single-column + modal sheets) vs Tablet/Foldable
+ * (`>=600dp`, docked side-by-side `TabletSplitView` rail) layouts driven by Rust's
+ * `browser_app_update_viewport_geometry_json` (`layout.layout_mode` and
+ * `breakpoints.tablet_min_width_px`).
+ */
+internal class ResponsiveLayoutCoordinator(
+    private val activity: Activity,
+    private val aiInspectorController: AiInspectorSheetController,
+    private val actionLogController: ActionLogSheetController,
+    private val browsingDrawerController: BrowsingDrawerController
+) {
+    enum class LayoutMode {
+        MOBILE_SINGLE_COLUMN,
+        TABLET_SPLIT_VIEW,
+        DESKTOP_MULTI_PANE
+    }
+
+    enum class SidePaneTab {
+        AI_INSPECTOR,
+        ACTION_LOG,
+        LIBRARY
+    }
+
+    internal var currentLayoutMode: LayoutMode = LayoutMode.MOBILE_SINGLE_COLUMN
+        private set
+    internal var activeSidePaneTab: SidePaneTab = SidePaneTab.AI_INSPECTOR
+        private set
+
+    internal lateinit var phoneToolsBar: LinearLayout
+        private set
+    internal lateinit var phoneAiInspectorButton: Button
+        private set
+    internal lateinit var phoneActionLogButton: Button
+        private set
+    internal lateinit var phoneLibraryButton: Button
+        private set
+
+    internal lateinit var tabletSideRail: LinearLayout
+        private set
+    internal lateinit var railAiTabButton: Button
+        private set
+    internal lateinit var railLogTabButton: Button
+        private set
+    internal lateinit var railLibraryTabButton: Button
+        private set
+    internal lateinit var railContentScroll: ScrollView
+        private set
+    private lateinit var railContentHost: LinearLayout
+
+    fun buildPhoneQuickToolsBar(): LinearLayout {
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        phoneAiInspectorButton = makeCompactButton("AI Inspector", "Open Live AI Inspector and Rollback sheet") {
+            aiInspectorController.showModalSheet()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        phoneActionLogButton = makeCompactButton("Action Log", "Open Segmented Action Log sheet") {
+            actionLogController.showModalSheet()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        phoneLibraryButton = makeCompactButton("Library", "Open Bookmarks, History, Downloads, and Privacy sheet") {
+            browsingDrawerController.showModalSheet()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        bar.addView(phoneAiInspectorButton)
+        bar.addView(phoneActionLogButton)
+        bar.addView(phoneLibraryButton)
+        phoneToolsBar = bar
+        return bar
+    }
+
+    fun buildTabletSideRail(): LinearLayout {
+        val rail = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                dp(300),
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            contentDescription = "Tablet split-view oversight and library rail"
+        }
+
+        val tabRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), dp(6), dp(6), dp(4))
+            setBackgroundColor(Color.parseColor("#E2E8F0"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        railAiTabButton = makeCompactButton("AI", "Show Live AI Inspector in split pane") {
+            selectSidePaneTab(SidePaneTab.AI_INSPECTOR)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        railLogTabButton = makeCompactButton("Log", "Show Segmented Action Log in split pane") {
+            selectSidePaneTab(SidePaneTab.ACTION_LOG)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        railLibraryTabButton = makeCompactButton("Library", "Show Bookmarks, History, Downloads, and Privacy in split pane") {
+            selectSidePaneTab(SidePaneTab.LIBRARY)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tabRow.addView(railAiTabButton)
+        tabRow.addView(railLogTabButton)
+        tabRow.addView(railLibraryTabButton)
+        rail.addView(tabRow)
+
+        railContentHost = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        railContentScroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            addView(railContentHost)
+        }
+        rail.addView(railContentScroll)
+
+        tabletSideRail = rail
+        return rail
+    }
+
+    /**
+     * Applies the responsive layout decision from Rust's `updateViewportGeometryJson` output.
+     * Short landscape phones (`heightDp < 480`, e.g. 800x360) stay in single-column modal-sheet
+     * mode so the web viewport retains full width and no vertical rail clipping occurs.
+     */
+    fun applyGeometryJson(geometryJson: String?, widthDp: Int, heightDp: Int = 800) {
+        val parsedMode = parseLayoutMode(geometryJson, widthDp)
+        val resolvedMode = if (heightDp < MIN_SPLIT_VIEW_HEIGHT_DP) {
+            LayoutMode.MOBILE_SINGLE_COLUMN
+        } else {
+            parsedMode
+        }
+        currentLayoutMode = resolvedMode
+
+        val useSplitView = resolvedMode != LayoutMode.MOBILE_SINGLE_COLUMN
+        if (::phoneToolsBar.isInitialized) {
+            phoneToolsBar.visibility = if (useSplitView) View.GONE else View.VISIBLE
+        }
+        if (::tabletSideRail.isInitialized) {
+            tabletSideRail.visibility = if (useSplitView) View.VISIBLE else View.GONE
+            if (useSplitView) {
+                val railWidthDp = if (widthDp >= 900) 320 else 280
+                val lp = tabletSideRail.layoutParams
+                if (lp != null && lp.width != dp(railWidthDp)) {
+                    lp.width = dp(railWidthDp)
+                    tabletSideRail.layoutParams = lp
+                }
+                if (railContentHost.childCount == 0) {
+                    selectSidePaneTab(activeSidePaneTab)
+                }
+            }
+        }
+    }
+
+    fun selectSidePaneTab(tab: SidePaneTab) {
+        activeSidePaneTab = tab
+        if (!::railContentHost.isInitialized) return
+        railContentHost.removeAllViews()
+        val panel = when (tab) {
+            SidePaneTab.AI_INSPECTOR -> aiInspectorController.buildPanelView()
+            SidePaneTab.ACTION_LOG -> actionLogController.buildPanelView()
+            SidePaneTab.LIBRARY -> browsingDrawerController.buildPanelView()
+        }
+        railContentHost.addView(panel)
+        updateRailTabHighlight()
+    }
+
+    private fun updateRailTabHighlight() {
+        val pairs = listOf(
+            SidePaneTab.AI_INSPECTOR to railAiTabButton,
+            SidePaneTab.ACTION_LOG to railLogTabButton,
+            SidePaneTab.LIBRARY to railLibraryTabButton
+        )
+        for ((tab, btn) in pairs) {
+            val active = tab == activeSidePaneTab
+            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#0F172A"))
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (active) "#2563EB" else "#FFFFFF"))
+                cornerRadius = dp(8).toFloat()
+            }
+        }
+    }
+
+    private fun makeCompactButton(label: String, desc: String, onClick: () -> Unit): Button =
+        Button(activity).apply {
+            text = label
+            isAllCaps = false
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                cornerRadius = dp(8).toFloat()
+            }
+            contentDescription = desc
+            setOnClickListener { onClick() }
+        }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            activity.resources.displayMetrics
+        ).toInt()
+
+    companion object {
+        const val DEFAULT_TABLET_MIN_WIDTH_DP = 600
+        const val MIN_SPLIT_VIEW_HEIGHT_DP = 480
+
+        fun parseLayoutMode(geometryJson: String?, fallbackWidthDp: Int): LayoutMode {
+            if (!geometryJson.isNullOrBlank()) {
+                try {
+                    val root = JSONObject(geometryJson)
+                    val layout = root.optJSONObject("layout")
+                    val mode = layout?.optString("layout_mode", "")?.trim()
+                    when (mode) {
+                        "DesktopMultiPane" -> return LayoutMode.DESKTOP_MULTI_PANE
+                        "TabletSplitView" -> return LayoutMode.TABLET_SPLIT_VIEW
+                        "MobileSingleColumn" -> return LayoutMode.MOBILE_SINGLE_COLUMN
+                    }
+                    val breakpoints = root.optJSONObject("breakpoints")
+                    val tabletMin = breakpoints?.optInt("tablet_min_width_px", DEFAULT_TABLET_MIN_WIDTH_DP)
+                        ?: DEFAULT_TABLET_MIN_WIDTH_DP
+                    val desktopMin = breakpoints?.optInt("desktop_min_width_px", 1024) ?: 1024
+                    if (fallbackWidthDp >= desktopMin) return LayoutMode.DESKTOP_MULTI_PANE
+                    if (fallbackWidthDp >= tabletMin) return LayoutMode.TABLET_SPLIT_VIEW
+                    return LayoutMode.MOBILE_SINGLE_COLUMN
+                } catch (_: Exception) {
+                    // Fall through to widthDp breakpoint
+                }
+            }
+            return when {
+                fallbackWidthDp >= 1024 -> LayoutMode.DESKTOP_MULTI_PANE
+                fallbackWidthDp >= DEFAULT_TABLET_MIN_WIDTH_DP -> LayoutMode.TABLET_SPLIT_VIEW
+                else -> LayoutMode.MOBILE_SINGLE_COLUMN
+            }
+        }
+    }
+}

@@ -302,6 +302,157 @@ class BrowserFfiBridge : BrowserBridge {
         if (applied.isFinite() && applied > 0f) applied else null
     }
 
+    override fun pendingPreAuthJson(): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativePendingPreAuthJson(handle))
+    }
+
+    override fun submitPreAuthDecisionWithMessage(
+        origin: String,
+        actionKind: String,
+        decision: Int,
+        allowTimesCount: Int,
+        maxRiskLevel: Int,
+        rationale: String?,
+        humanMessage: String?
+    ): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(
+            nativeSubmitPreAuthDecisionWithMessage(
+                handle,
+                origin.toByteArray(Charsets.UTF_8),
+                actionKind.toByteArray(Charsets.UTF_8),
+                decision,
+                allowTimesCount,
+                maxRiskLevel,
+                rationale?.toByteArray(Charsets.UTF_8),
+                humanMessage?.toByteArray(Charsets.UTF_8)
+            )
+        )
+    }
+
+    override fun listPreAuthGrantsJson(): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeListPreAuthGrantsJson(handle))
+    }
+
+    override fun revokePreAuthGrant(grantId: String): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER
+        nativeRevokePreAuthGrant(handle, grantId.toByteArray(Charsets.UTF_8))
+    }
+
+    override fun aiInspectorSnapshotJson(): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeAiInspectorSnapshotJson(handle))
+    }
+
+    override fun aiInspectorPause(reason: String): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || reason.isBlank()) return null
+        decodeUtf8(nativeAiInspectorPause(handle, reason.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun aiInspectorResume(): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeAiInspectorResume(handle))
+    }
+
+    override fun aiInspectorInjectDirective(directive: String): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || directive.isBlank()) return null
+        decodeUtf8(nativeAiInspectorInjectDirective(handle, directive.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun rollbackAgentSteps(steps: Int, reason: String): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || steps <= 0 || reason.isBlank()) return null
+        decodeUtf8(nativeRollbackAgentSteps(handle, steps, reason.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun restoreCheckpoint(checkpointId: Long, reason: String): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || checkpointId < 0L || reason.isBlank()) return null
+        decodeUtf8(nativeRestoreCheckpoint(handle, checkpointId, reason.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun actionLogQueryJson(segmentFilter: Int, search: String?): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeActionLogQueryJson(handle, segmentFilter, search?.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun actionLogDeleteIds(ids: LongArray): Long = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
+        nativeActionLogDeleteIds(handle, ids)
+    }
+
+    override fun actionLogClearAll(): Long = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
+        nativeActionLogClearAll(handle)
+    }
+
+    override fun actionLogExport(format: Int, segmentFilter: Int): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeActionLogExport(handle, format, segmentFilter))
+    }
+
+    override fun actionLogImport(format: Int, importMode: Int, payload: String): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L || payload.isBlank()) return null
+        decodeUtf8(nativeActionLogImport(handle, format, importMode, payload.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun browsingDrawersJson(search: String?): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeBrowsingDrawersJson(handle, search?.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun toggleBookmark(folder: String?): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeToggleBookmark(handle, folder?.toByteArray(Charsets.UTF_8)))
+    }
+
+    override fun removeBookmark(bookmarkId: Long): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER
+        nativeRemoveBookmark(handle, bookmarkId)
+    }
+
+    override fun removeHistoryEntry(historyId: Long): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER
+        nativeRemoveHistoryEntry(handle, historyId)
+    }
+
+    override fun clearHistory(): Long = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER.toLong()
+        nativeClearHistory(handle)
+    }
+
+    override fun cancelDownload(downloadId: Long): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeCancelDownload(handle, downloadId))
+    }
+
+    override fun removeDownload(downloadId: Long): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return -FFI_ERR_NULL_POINTER
+        nativeRemoveDownload(handle, downloadId)
+    }
+
     private fun decodeUtf8(bytes: ByteArray?): String? =
         bytes?.let { String(it, Charsets.UTF_8) }
 
@@ -396,6 +547,38 @@ class BrowserFfiBridge : BrowserBridge {
         zoomFactor: Float
     ): Float
 
+    private external fun nativePendingPreAuthJson(handle: Long): ByteArray?
+    private external fun nativeSubmitPreAuthDecisionWithMessage(
+        handle: Long,
+        originUtf8: ByteArray,
+        actionKindUtf8: ByteArray,
+        decision: Int,
+        allowTimesCount: Int,
+        maxRiskLevel: Int,
+        rationaleUtf8: ByteArray?,
+        humanMessageUtf8: ByteArray?
+    ): ByteArray?
+    private external fun nativeListPreAuthGrantsJson(handle: Long): ByteArray?
+    private external fun nativeRevokePreAuthGrant(handle: Long, grantIdUtf8: ByteArray): Int
+    private external fun nativeAiInspectorSnapshotJson(handle: Long): ByteArray?
+    private external fun nativeAiInspectorPause(handle: Long, reasonUtf8: ByteArray): ByteArray?
+    private external fun nativeAiInspectorResume(handle: Long): ByteArray?
+    private external fun nativeAiInspectorInjectDirective(handle: Long, directiveUtf8: ByteArray): ByteArray?
+    private external fun nativeRollbackAgentSteps(handle: Long, steps: Int, reasonUtf8: ByteArray): ByteArray?
+    private external fun nativeRestoreCheckpoint(handle: Long, checkpointId: Long, reasonUtf8: ByteArray): ByteArray?
+    private external fun nativeActionLogQueryJson(handle: Long, segmentFilter: Int, searchUtf8: ByteArray?): ByteArray?
+    private external fun nativeActionLogDeleteIds(handle: Long, ids: LongArray): Long
+    private external fun nativeActionLogClearAll(handle: Long): Long
+    private external fun nativeActionLogExport(handle: Long, format: Int, segmentFilter: Int): ByteArray?
+    private external fun nativeActionLogImport(handle: Long, format: Int, importMode: Int, payloadUtf8: ByteArray): ByteArray?
+    private external fun nativeBrowsingDrawersJson(handle: Long, searchUtf8: ByteArray?): ByteArray?
+    private external fun nativeToggleBookmark(handle: Long, folderUtf8: ByteArray?): ByteArray?
+    private external fun nativeRemoveBookmark(handle: Long, bookmarkId: Long): Int
+    private external fun nativeRemoveHistoryEntry(handle: Long, historyId: Long): Int
+    private external fun nativeClearHistory(handle: Long): Long
+    private external fun nativeCancelDownload(handle: Long, downloadId: Long): ByteArray?
+    private external fun nativeRemoveDownload(handle: Long, downloadId: Long): Int
+
     private object NativeLibraries {
         init {
             // Load the Rust C-ABI shared library before the JNI shim so Android's dynamic
@@ -446,6 +629,28 @@ class BrowserFfiBridge : BrowserBridge {
         const val A11Y_ACTION_SET_VALUE = 3
         const val A11Y_ACTION_EXPAND = 4
         const val A11Y_ACTION_COLLAPSE = 5
+
+        const val PREAUTH_DENY = 0
+        const val PREAUTH_ALLOW_ONCE = 1
+        const val PREAUTH_ALLOW_TIMES = 2
+        const val PREAUTH_ALLOW_FOR_SESSION = 3
+        const val PREAUTH_ALLOW_PERMANENTLY = 4
+
+        const val RISK_LOW = 0
+        const val RISK_MEDIUM = 1
+        const val RISK_HIGH = 2
+        const val RISK_CRITICAL = 3
+
+        const val ACTION_LOG_SEGMENT_ALL = 0
+        const val ACTION_LOG_SEGMENT_HUMAN = 1
+        const val ACTION_LOG_SEGMENT_AI_AGENT = 2
+        const val ACTION_LOG_SEGMENT_NON_AGENTIC_LLM = 3
+
+        const val ACTION_LOG_FORMAT_JSON = 0
+        const val ACTION_LOG_FORMAT_NDJSON = 1
+
+        const val ACTION_LOG_IMPORT_APPEND = 0
+        const val ACTION_LOG_IMPORT_REPLACE = 1
 
         const val FFI_OK = 0
         const val FFI_ERR_NULL_POINTER = 1

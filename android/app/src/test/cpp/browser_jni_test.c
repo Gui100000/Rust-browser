@@ -130,6 +130,9 @@ static size_t g_last_freed_len = 0;
 static int g_fake_output_byte_array_token = 1;
 static int g_fake_int_array_token = 2;
 static int g_fake_input_byte_array_token = 3;
+static int g_fake_long_array_token = 4;
+static jlong g_input_longs[8] = { 10, 20, 30, 0, 0, 0, 0, 0 };
+static jsize g_input_longs_len = 2;
 
 static const uint8_t *g_input_bytes_ptr = NULL;
 static jsize g_input_bytes_len = 0;
@@ -340,6 +343,9 @@ static jsize JNICALL mock_get_array_length(JNIEnv *env, jarray array) {
     }
     if (array == (jarray)&g_fake_input_byte_array_token) {
         return g_override_input_array_len ? g_overridden_input_array_len : g_input_bytes_len;
+    }
+    if (array == (jarray)&g_fake_long_array_token) {
+        return g_input_longs_len;
     }
     return g_out_dims_len;
 }
@@ -1174,6 +1180,8 @@ static void test_create_with_profile(JNIEnv *env) {
     assert(g_create_with_profile_calls == 1);
 }
 
+#include "browser_jni_oversight_test.h"
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1182,6 +1190,7 @@ int main(void) {
     table.NewByteArray = mock_new_byte_array;
     table.SetByteArrayRegion = mock_set_byte_array_region;
     table.GetByteArrayRegion = mock_get_byte_array_region;
+    table.GetLongArrayRegion = mock_get_long_array_region;
     table.GetArrayLength = mock_get_array_length;
     table.SetIntArrayRegion = mock_set_int_array_region;
 
@@ -1200,6 +1209,7 @@ int main(void) {
     test_enable_experimental_tls(env, handle);
     test_set_adblock_enabled(env, handle);
     test_create_with_profile(env);
+    test_oversight_action_log_and_browsing_jni(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

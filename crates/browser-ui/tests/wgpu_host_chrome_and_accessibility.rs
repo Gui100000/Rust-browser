@@ -449,6 +449,8 @@ mod gui_wgpu_tests {
     #[derive(Clone, Default)]
     struct SharedAccessKitSink {
         updates: Arc<Mutex<Vec<accesskit::TreeUpdate>>>,
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        window_events: Arc<Mutex<Vec<String>>>,
     }
 
     impl SharedAccessKitSink {
@@ -459,12 +461,39 @@ mod gui_wgpu_tests {
         fn len(&self) -> usize {
             self.updates.lock().map(|g| g.len()).unwrap_or(0)
         }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        fn window_events(&self) -> Vec<String> {
+            self.window_events
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        }
     }
 
     impl AccessKitForwardingSink for SharedAccessKitSink {
         fn push_tree_update(&mut self, update: accesskit::TreeUpdate) {
             if let Ok(mut guard) = self.updates.lock() {
                 guard.push(update);
+            }
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        fn process_window_event(
+            &mut self,
+            _window: Option<&winit::window::Window>,
+            event: &winit::event::WindowEvent,
+        ) {
+            let label = match event {
+                winit::event::WindowEvent::Focused(focused) => format!("focused:{focused}"),
+                winit::event::WindowEvent::Resized(size) => {
+                    format!("resized:{}x{}", size.width, size.height)
+                }
+                winit::event::WindowEvent::Moved(pos) => format!("moved:{},{}", pos.x, pos.y),
+                _ => "other".to_owned(),
+            };
+            if let Ok(mut guard) = self.window_events.lock() {
+                guard.push(label);
             }
         }
     }
@@ -1412,6 +1441,136 @@ mod gui_wgpu_tests {
         shell.close_drawer();
         let (mut out4, _) = host.render_chrome_frame(&mut shell, raw_input_for(1440.0, 900.0));
         out4.textures_delta.clear();
+        assert_eq!(sink.len(), count_before_detach);
+    }
+
+    #[test]
+    fn wgpu_host_accesskit_deactivation_pauses_tree_forwards_window_events_and_reactivates() {
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let mut host = WgpuEguiUiHost::default();
+        let (mut shell, _) = build_rich_shell(viewport, ControlMode::HumanGui);
+        let _ = host
+            .attach_surface(viewport)
+            .expect("attach should succeed");
+
+        let sink = SharedAccessKitSink::default();
+        let initial_forwarded = host
+            .accesskit_adapter_mut()
+            .attach_accessibility_adapter(&mut shell, Box::new(sink.clone()));
+        assert_eq!(initial_forwarded, 1);
+        assert!(host.accesskit_adapter().is_attached());
+        assert!(host.accesskit_adapter().is_tree_active());
+
+        // Render chrome frame to populate real chrome bounds on the AccessKitBridge.
+        let (mut out1, _) = host.render_chrome_frame(&mut shell, raw_input_for(1440.0, 900.0));
+        out1.textures_delta.clear();
+        let before_pause_update = sink.snapshot().pop().expect("bounds update forwarded");
+        assert!(
+            before_pause_update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == AccessKitBridge::ROOT_NODE_ID)
+        );
+        let url_bounds_before_pause = before_pause_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == AccessKitBridge::URL_BAR_NODE_ID)
+            .and_then(|(_, node)| node.bounds())
+            .expect("URL bar bounds should be populated before deactivation");
+
+        // Deactivate tree publishing (idempotently) while keeping the sink attached.
+        host.accesskit_adapter_mut()
+            .deactivate_accessibility_tree(&mut shell);
+        host.accesskit_adapter_mut()
+            .deactivate_accessibility_tree(&mut shell);
+        assert!(host.accesskit_adapter().is_attached());
+        assert!(!host.accesskit_adapter().is_tree_active());
+        assert!(!shell.is_accessibility_attached());
+
+        // Mutations and chrome renders while paused must emit zero tree updates.
+        let count_while_paused = sink.len();
+        shell.open_drawer(BrowserDrawerKind::AiInspector);
+        let (mut out2, _) = host.render_chrome_frame(&mut shell, raw_input_for(1280.0, 720.0));
+        out2.textures_delta.clear();
+        assert_eq!(sink.len(), count_while_paused);
+
+        // Window events still reach the live sink while tree publishing is paused.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let focus_ev = winit::event::WindowEvent::Focused(false);
+            let resize_ev =
+                winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(1280, 720));
+            let move_ev =
+                winit::event::WindowEvent::Moved(winit::dpi::PhysicalPosition::new(10, 20));
+            host.accesskit_adapter_mut()
+                .process_window_event(None, &focus_ev);
+            host.accesskit_adapter_mut()
+                .process_window_event(None, &resize_ev);
+            host.accesskit_adapter_mut()
+                .process_window_event(None, &move_ev);
+            assert_eq!(
+                sink.window_events(),
+                vec![
+                    "focused:false".to_owned(),
+                    "resized:1280x720".to_owned(),
+                    "moved:10,20".to_owned(),
+                ]
+            );
+        }
+
+        // Reactivate -> pushes exactly one fresh initial tree with preserved chrome bounds.
+        assert!(
+            host.accesskit_adapter_mut()
+                .reactivate_and_push_initial_tree(&mut shell)
+        );
+        assert!(host.accesskit_adapter().is_attached());
+        assert!(host.accesskit_adapter().is_tree_active());
+        assert!(shell.is_accessibility_attached());
+        assert_eq!(sink.len(), count_while_paused + 1);
+
+        let reactivated_update = sink.snapshot().pop().expect("reactivated tree forwarded");
+        assert!(
+            reactivated_update
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == AccessKitBridge::ROOT_NODE_ID)
+        );
+        assert_eq!(
+            reactivated_update.tree.as_ref().map(|t| t.root),
+            Some(AccessKitBridge::ROOT_NODE_ID)
+        );
+        let url_bounds_after_reactivate = reactivated_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == AccessKitBridge::URL_BAR_NODE_ID)
+            .and_then(|(_, node)| node.bounds());
+        assert_eq!(url_bounds_after_reactivate, Some(url_bounds_before_pause));
+
+        // Subsequent shell mutations resume normal live forwarding.
+        shell.close_drawer();
+        assert_eq!(host.accesskit_adapter_mut().flush_pending(), 1);
+        assert_eq!(sink.len(), count_while_paused + 2);
+
+        // Full surface detach tears down the sink, stops window-event forwarding, and blocks reactivation.
+        let count_before_detach = sink.len();
+        host.accesskit_adapter_mut()
+            .detach_accessibility_adapter(&mut shell);
+        assert!(!host.accesskit_adapter().is_attached());
+        assert!(!host.accesskit_adapter().is_tree_active());
+        assert!(!shell.is_accessibility_attached());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let focus_ev = winit::event::WindowEvent::Focused(true);
+            host.accesskit_adapter_mut()
+                .process_window_event(None, &focus_ev);
+            assert_eq!(sink.window_events().len(), 3);
+        }
+        assert!(
+            !host
+                .accesskit_adapter_mut()
+                .reactivate_and_push_initial_tree(&mut shell)
+        );
+        assert!(!shell.is_accessibility_attached());
         assert_eq!(sink.len(), count_before_detach);
     }
 

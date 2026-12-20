@@ -521,12 +521,41 @@ impl HeadlessUiShell {
 
     fn cycle_focus(&mut self, forward: bool) -> InputOutcome {
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
-            if forward {
-                prompt.focus_next_action();
+            let action_count = prompt.actions.len();
+            let target = if action_count == 0 {
+                ChromeFocusTarget::SafetyPromptMessageInput
             } else {
-                prompt.focus_previous_action();
-            }
-            let target = ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index);
+                match self.focus_state.active_target {
+                    ChromeFocusTarget::SafetyPromptMessageInput => {
+                        prompt.focused_action_index = if forward { 0 } else { action_count - 1 };
+                        ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index)
+                    }
+                    ChromeFocusTarget::SafetyPromptAction(idx) => {
+                        let clamped = idx.min(action_count - 1);
+                        if forward {
+                            if clamped + 1 < action_count {
+                                prompt.focused_action_index = clamped + 1;
+                                ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index)
+                            } else {
+                                ChromeFocusTarget::SafetyPromptMessageInput
+                            }
+                        } else if clamped == 0 {
+                            ChromeFocusTarget::SafetyPromptMessageInput
+                        } else {
+                            prompt.focused_action_index = clamped - 1;
+                            ChromeFocusTarget::SafetyPromptAction(prompt.focused_action_index)
+                        }
+                    }
+                    _ => {
+                        if forward {
+                            prompt.focused_action_index = 0;
+                            ChromeFocusTarget::SafetyPromptAction(0)
+                        } else {
+                            ChromeFocusTarget::SafetyPromptMessageInput
+                        }
+                    }
+                }
+            };
             self.focus_state.move_to(target, FocusVisibleMode::Keyboard);
             return InputOutcome::FocusChanged { target };
         }
@@ -631,6 +660,9 @@ impl HeadlessUiShell {
 
     fn handle_arrow_move(&mut self, direction: ArrowDirection) -> InputOutcome {
         if let Some(prompt) = self.active_safety_prompt.as_mut() {
+            if self.focus_state.active_target == ChromeFocusTarget::SafetyPromptMessageInput {
+                return InputOutcome::Unhandled;
+            }
             match direction {
                 ArrowDirection::Left | ArrowDirection::Up => prompt.focus_previous_action(),
                 ArrowDirection::Right | ArrowDirection::Down => prompt.focus_next_action(),
@@ -735,17 +767,24 @@ impl HeadlessUiShell {
     }
 
     pub(super) fn handle_activate_focused(&mut self) -> InputOutcome {
-        if let Some((action_kind, pre_auth, has_draft)) =
-            self.active_safety_prompt.as_ref().and_then(|prompt| {
-                prompt.focused_action().map(|a| {
-                    (
-                        a.kind,
-                        a.pre_auth_decision,
-                        !prompt.human_message_draft.is_empty(),
-                    )
+        if self.active_safety_prompt.is_some() {
+            let ChromeFocusTarget::SafetyPromptAction(action_idx) = self.focus_state.active_target
+            else {
+                return InputOutcome::Unhandled;
+            };
+            let Some((action_kind, pre_auth, has_draft)) =
+                self.active_safety_prompt.as_ref().and_then(|prompt| {
+                    prompt.actions.get(action_idx).map(|a| {
+                        (
+                            a.kind,
+                            a.pre_auth_decision,
+                            !prompt.human_message_draft.is_empty(),
+                        )
+                    })
                 })
-            })
-        {
+            else {
+                return InputOutcome::Unhandled;
+            };
             let pre_auth_with_msg = if let Some(decision) = pre_auth {
                 if has_draft {
                     let Some(prompt) = self.active_safety_prompt.as_ref() else {

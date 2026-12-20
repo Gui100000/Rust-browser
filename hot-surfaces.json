@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "supervisors": [
+    "vZa1u10O19Q",
+    "7HFVeBF7sVM"
+  ],
+  "surfaces": [
+    {
+      "id": "updater",
+      "label": "hot-surface:updater",
+      "description": "Desktop self-updater and pinned update key verification modules.",
+      "globs": [
+        "crates/browser-app/src/updater.rs",
+        "crates/browser-core/src/updater.rs"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "redb-persistence",
+      "label": "hot-surface:persistence",
+      "description": "Redb persistent tab, profile, and audit stores in browser-core.",
+      "globs": [
+        "crates/browser-core/src/persistence/tab_store/**",
+        "crates/browser-core/src/persistence/profile_store/**",
+        "crates/browser-core/src/persistence/audit_store.rs",
+        "crates/browser-core/src/persistence/mod.rs"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "ffi-viewport",
+      "label": "hot-surface:ffi",
+      "description": "C-ABI FFI bridge and browser_app_ffi.h header shared by desktop, Android, and iOS shells.",
+      "globs": [
+        "crates/browser-app-ffi/**",
+        "crates/browser-app-ffi/include/browser_app_ffi.h"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "cargo-manifests",
+      "label": "hot-surface:cargo-manifests",
+      "description": "Workspace Cargo manifests, lockfile, and deny.toml supply-chain policy.",
+      "globs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny.toml",
+        "crates/*/Cargo.toml"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "android-viewport",
+      "label": "hot-surface:android-viewport",
+      "description": "Android MainActivity, accessible viewport view, and JNI FFI bridge.",
+      "globs": [
+        "android/app/src/main/java/dev/rustbrowser/MainActivity.kt",
+        "android/app/src/main/java/dev/rustbrowser/AccessibleViewportView.kt",
+        "android/app/src/main/java/dev/rustbrowser/BrowserFfiBridge.kt",
+        "android/app/src/main/cpp/browser_jni.c"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "desktop-host",
+      "label": "hot-surface:desktop-host",
+      "description": "Desktop GUI host event loop, command dispatch, and browser state sync.",
+      "globs": [
+        "crates/browser-app/src/desktop_host.rs",
+        "crates/browser-app/src/desktop_host_commands.rs",
+        "crates/browser-app/src/desktop_host_sync.rs"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    },
+    {
+      "id": "web-engine-pure-rust",
+      "label": "hot-surface:web-engine",
+      "description": "Core PureRustWebEngine backend, viewport, and capture modules.",
+      "globs": [
+        "crates/web-engine/src/backend/pure_rust.rs",
+        "crates/web-engine/src/backend/pure_rust_capture.rs",
+        "crates/web-engine/src/backend/pure_rust_viewport.rs"
+      ],
+      "lease": {
+        "status": "available",
+        "owner_loop": null,
+        "pr_number": null,
+        "notes": "No active lease."
+      }
+    }
+  ]
+}

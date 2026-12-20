@@ -114,3 +114,53 @@ architecture:
       - any-glob-to-any-file:
           - "docs/adr/**"
           - "docs/architecture.md"
+
+hot-surface:updater:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app/src/updater.rs"
+          - "crates/browser-core/src/updater.rs"
+
+hot-surface:persistence:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-core/src/persistence/tab_store/**"
+          - "crates/browser-core/src/persistence/profile_store/**"
+          - "crates/browser-core/src/persistence/audit_store.rs"
+          - "crates/browser-core/src/persistence/mod.rs"
+
+hot-surface:ffi:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app-ffi/**"
+          - "crates/browser-app-ffi/include/browser_app_ffi.h"
+
+hot-surface:cargo-manifests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "deny.toml"
+          - "crates/*/Cargo.toml"
+
+hot-surface:android-viewport:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "android/app/src/main/java/dev/rustbrowser/MainActivity.kt"
+          - "android/app/src/main/java/dev/rustbrowser/AccessibleViewportView.kt"
+          - "android/app/src/main/java/dev/rustbrowser/BrowserFfiBridge.kt"
+          - "android/app/src/main/cpp/browser_jni.c"
+
+hot-surface:desktop-host:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app/src/desktop_host.rs"
+          - "crates/browser-app/src/desktop_host_commands.rs"
+          - "crates/browser-app/src/desktop_host_sync.rs"
+
+hot-surface:web-engine:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/web-engine/src/backend/pure_rust.rs"
+          - "crates/web-engine/src/backend/pure_rust_capture.rs"
+          - "crates/web-engine/src/backend/pure_rust_viewport.rs"

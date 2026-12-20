@@ -866,7 +866,13 @@ fn safety_prompt_escape_fail_closed_dismissal_focus_restoration_and_all_five_cho
         );
         assert!(shell.focus_state().overlay_active);
 
-        // Move focus onto "Allow Permanently" (index 4), then hit Escape -> must STILL fail closed!
+        // Move focus backward through message input onto "Allow Permanently" (index 4), then hit Escape -> must STILL fail closed!
+        assert_eq!(
+            shell.handle_input_command(InputEvent::FocusPrevious),
+            InputOutcome::FocusChanged {
+                target: ChromeFocusTarget::SafetyPromptMessageInput
+            }
+        );
         assert_eq!(
             shell.handle_input_command(InputEvent::FocusPrevious),
             InputOutcome::FocusChanged {

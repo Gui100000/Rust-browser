@@ -202,13 +202,7 @@ fn process_desktop_frame_internal(
 
     for action in actions {
         if pre_auth_resolved_via_command
-            && matches!(
-                action,
-                ChromeRenderAction::ResolveSafetyPrompt {
-                    pre_auth: Some(_),
-                    ..
-                }
-            )
+            && matches!(action, ChromeRenderAction::ResolveSafetyPrompt { .. })
         {
             continue;
         }

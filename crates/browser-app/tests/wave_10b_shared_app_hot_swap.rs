@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use agent_mcp::{JsonRpcFraming, StreamableHttpConfig};
+use agent_mcp::{JsonRpcFraming, LaunchSecret, StreamableHttpConfig};
 use browser_app::{
     AppHostTarget, BrowserApp, PreAuthRequest, default_cdp_server_config, default_mcp_http_config,
     default_mcp_stdio_config, parse_transport_trust_ceiling,
@@ -78,10 +78,13 @@ fn shared_session_unites_mcp_stdio_http_cdp_and_loopback_control_endpoints() {
         Ok(())
     })));
 
+    let operator_secret = LaunchSecret::generate().expect("generate operator control secret");
+    let operator_auth = format!("Authorization: Bearer {}", operator_secret.as_str());
     let mcp_cfg = StreamableHttpConfig {
         bind_addr: "127.0.0.1:0".parse().expect("loopback ephemeral addr"),
         ..default_mcp_http_config("127.0.0.1:8787".parse().expect("loopback"))
-    };
+    }
+    .with_operator_control_secret(operator_secret);
     let mut cdp_cfg = default_cdp_server_config(1).expect("valid cdp template");
     cdp_cfg.bind_addr = "127.0.0.1:0".parse().expect("loopback ephemeral addr");
 
@@ -123,7 +126,7 @@ fn shared_session_unites_mcp_stdio_http_cdp_and_loopback_control_endpoints() {
     let attach_resp = send_http_request(
         http_addr,
         &format!(
-            "POST /control/attach HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /control/attach HTTP/1.1\r\nHost: {http_addr}\r\n{operator_auth}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     );
     assert!(
@@ -156,7 +159,7 @@ fn shared_session_unites_mcp_stdio_http_cdp_and_loopback_control_endpoints() {
     let approve_resp = send_http_request(
         http_addr,
         &format!(
-            "POST /control/approve HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_body}",
+            "POST /control/approve HTTP/1.1\r\nHost: {http_addr}\r\n{operator_auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_body}",
             approve_body.len()
         ),
     );
@@ -183,7 +186,7 @@ fn shared_session_unites_mcp_stdio_http_cdp_and_loopback_control_endpoints() {
     let shutdown_resp = send_http_request(
         http_addr,
         &format!(
-            "POST /control/shutdown HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /control/shutdown HTTP/1.1\r\nHost: {http_addr}\r\n{operator_auth}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     );
     assert!(

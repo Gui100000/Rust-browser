@@ -16,18 +16,33 @@ use browser_core::redact_sensitive_text;
 use serde_json::{Value, json};
 
 use super::http_codec::{HttpRequest, write_http_response};
+use super::session::LaunchSecret;
 use super::{MCP_PROTOCOL_VERSION, OrchestratorHost, wake_blocking_accept};
 
 /// Dispatches loopback `/control/*` requests, returning `true` if the path was handled.
+///
+/// Enforces fail-closed operator authentication using a dedicated `operator_control_secret`
+/// distinct from the agent `launch_secret`:
+/// - Returns HTTP `403 Forbidden` when `operator_control_secret` is `None`.
+/// - Returns HTTP `403 Forbidden` when `operator_control_secret` aliases `launch_secret`.
+/// - Returns HTTP `403 Forbidden` when the request presents the agent `launch_secret`.
+/// - Returns HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer realm="rust-browser-control"`
+///   when the `Authorization` header is missing or invalid.
 pub(super) fn try_handle_control_request(
     stream: &mut TcpStream,
     local_addr: SocketAddr,
     req: &HttpRequest,
     host: &dyn OrchestratorHost,
     shutdown: &AtomicBool,
+    operator_control_secret: Option<&LaunchSecret>,
+    launch_secret: Option<&LaunchSecret>,
 ) -> bool {
     if !req.path.starts_with("/control/") {
         return false;
+    }
+
+    if !authorize_operator_control_request(stream, req, operator_control_secret, launch_secret) {
+        return true;
     }
 
     if req.method != "POST" {
@@ -72,6 +87,67 @@ pub(super) fn try_handle_control_request(
             );
         }
     }
+    true
+}
+
+fn authorize_operator_control_request(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    operator_control_secret: Option<&LaunchSecret>,
+    launch_secret: Option<&LaunchSecret>,
+) -> bool {
+    let Some(op_secret) = operator_control_secret else {
+        let _ = write_http_response(
+            stream,
+            403,
+            "Forbidden",
+            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+            "application/json",
+            br#"{"error":"operator control endpoints are disabled because no operator control secret is configured"}"#,
+        );
+        return false;
+    };
+
+    if let Some(agent_secret) = launch_secret {
+        if op_secret.constant_time_eq(agent_secret) {
+            let _ = write_http_response(
+                stream,
+                403,
+                "Forbidden",
+                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+                "application/json",
+                br#"{"error":"operator control endpoints are disabled because the operator control secret must be distinct from the agent launch secret"}"#,
+            );
+            return false;
+        }
+        if agent_secret.verify_authorization_header(req.header("authorization")) {
+            let _ = write_http_response(
+                stream,
+                403,
+                "Forbidden",
+                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+                "application/json",
+                br#"{"error":"agent launch secret is not authorized to access operator control endpoints"}"#,
+            );
+            return false;
+        }
+    }
+
+    if !op_secret.verify_authorization_header(req.header("authorization")) {
+        let _ = write_http_response(
+            stream,
+            401,
+            "Unauthorized",
+            &[
+                ("WWW-Authenticate", "Bearer realm=\"rust-browser-control\""),
+                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+            ],
+            "application/json",
+            br#"{"error":"missing or invalid operator control Authorization bearer token"}"#,
+        );
+        return false;
+    }
+
     true
 }
 

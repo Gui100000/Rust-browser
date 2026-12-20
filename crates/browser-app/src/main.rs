@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use agent_mcp::JsonRpcFraming;
 use browser_app::{
-    AppHostTarget, BrowserApp, LaunchSecretSource, ProfileBootstrapOptions,
+    AppHostTarget, BrowserApp, LaunchSecretSource, ProfileBootstrapOptions, ResolvedLaunchSecret,
     RuntimeLaunchSecretFile, TlsProviderProfile, default_cdp_server_config_with_secret,
     default_mcp_http_config_with_secret, default_mcp_stdio_config,
     format_loopback_auth_stderr_notice, parse_loopback_socket_addr, parse_mcp_framing,
@@ -744,11 +744,28 @@ fn run_with_options(
         None
     };
 
+    let resolved_operator_control_secret = if options.mcp_http.is_some() {
+        match ResolvedLaunchSecret::resolve_operator_control(
+            resolved_launch_secret.as_ref().map(|r| &r.secret),
+        ) {
+            Ok(resolved) => Some(resolved),
+            Err(err) => {
+                eprintln!("Rust-browser operator control auth error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let mcp_cfg = options.mcp_http.map(|addr| {
         let mut cfg = match resolved_launch_secret.as_ref() {
             Some(resolved) => default_mcp_http_config_with_secret(addr, resolved.secret.clone()),
             None => browser_app::default_mcp_http_config(addr),
         };
+        if let Some(ref operator_resolved) = resolved_operator_control_secret {
+            cfg = cfg.with_operator_control_secret(operator_resolved.secret.clone());
+        }
         if let Some(ceiling) = options.transport_trust_ceiling {
             cfg.max_trust_level = ceiling;
         }
@@ -779,18 +796,18 @@ fn run_with_options(
     };
 
     let mut _runtime_secret_file: Option<RuntimeLaunchSecretFile> = None;
+    let mut _runtime_operator_secret_file: Option<RuntimeLaunchSecretFile> = None;
     let live_handles = if mcp_cfg.is_some() || cdp_cfg.is_some() {
         match session.start_live_transports(mcp_cfg, cdp_cfg) {
             Ok(handles) => {
+                let runtime_dir = profile_dir.clone().unwrap_or_else(|| {
+                    env::temp_dir().join(format!("rust-browser-runtime-{}", std::process::id()))
+                });
                 if let Some(ref resolved) = resolved_launch_secret {
                     let auth_from_env = matches!(resolved.source, LaunchSecretSource::Environment);
                     let notice_path = if auth_from_env {
                         None
                     } else {
-                        let runtime_dir = profile_dir.clone().unwrap_or_else(|| {
-                            env::temp_dir()
-                                .join(format!("rust-browser-runtime-{}", std::process::id()))
-                        });
                         match write_runtime_launch_secret_file(&runtime_dir, &resolved.secret) {
                             Ok(guard) => {
                                 _runtime_secret_file = Some(guard);
@@ -810,6 +827,38 @@ fn run_with_options(
                     let startup_notice =
                         format_loopback_auth_stderr_notice(auth_from_env, notice_path.as_deref());
                     eprintln!("{startup_notice}");
+                }
+                if let Some(ref operator_resolved) = resolved_operator_control_secret {
+                    let op_auth_from_env =
+                        matches!(operator_resolved.source, LaunchSecretSource::Environment);
+                    let op_notice_path = if op_auth_from_env {
+                        None
+                    } else {
+                        match RuntimeLaunchSecretFile::write_operator_control_secret(
+                            &runtime_dir,
+                            &operator_resolved.secret,
+                        ) {
+                            Ok(guard) => {
+                                let path = guard.path().to_path_buf();
+                                _runtime_operator_secret_file = Some(guard);
+                                Some(path)
+                            }
+                            Err(err) => {
+                                handles.shutdown();
+                                drop(handles);
+                                eprintln!(
+                                    "Rust-browser operator control auth error: failed to write owner-only operator token file in '{}': {err}",
+                                    runtime_dir.display()
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    };
+                    let op_notice = RuntimeLaunchSecretFile::format_operator_control_stderr_notice(
+                        op_auth_from_env,
+                        op_notice_path.as_deref(),
+                    );
+                    eprintln!("{op_notice}");
                 }
                 if let Some(mcp_handle) = handles.mcp_http() {
                     emit_status_line(

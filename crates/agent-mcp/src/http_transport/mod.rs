@@ -109,9 +109,12 @@ pub struct StreamableHttpConfig {
     pub sse_keepalive_interval: Duration,
     /// Server identity advertised during `initialize`.
     pub server_info: McpServerInfo,
-    /// Optional 128-bit CSPRNG bearer secret required in `Authorization: Bearer <secret>`
-    /// headers on all requests when configured.
+    /// Optional 256-bit CSPRNG bearer secret required in `Authorization: Bearer <secret>`
+    /// headers on `/mcp` requests when configured.
     pub launch_secret: Option<LaunchSecret>,
+    /// Optional 256-bit CSPRNG bearer secret required in `Authorization: Bearer <secret>`
+    /// headers on `/control/*` requests; defaults to `None` (fail-closed HTTP `403`).
+    pub operator_control_secret: Option<LaunchSecret>,
 }
 
 impl Default for StreamableHttpConfig {
@@ -129,6 +132,7 @@ impl Default for StreamableHttpConfig {
             sse_keepalive_interval: DEFAULT_SSE_KEEPALIVE_INTERVAL,
             server_info: McpServerInfo::default(),
             launch_secret: None,
+            operator_control_secret: None,
         }
     }
 }
@@ -141,10 +145,17 @@ impl StreamableHttpConfig {
         self
     }
 
-    /// Requires `Authorization: Bearer <secret>` authentication on all HTTP requests.
+    /// Requires `Authorization: Bearer <secret>` authentication on `/mcp` HTTP requests.
     #[must_use]
     pub fn with_launch_secret(mut self, secret: LaunchSecret) -> Self {
         self.launch_secret = Some(secret);
+        self
+    }
+
+    /// Requires a distinct `Authorization: Bearer <secret>` token on `/control/*` requests.
+    #[must_use]
+    pub fn with_operator_control_secret(mut self, secret: LaunchSecret) -> Self {
+        self.operator_control_secret = Some(secret);
         self
     }
 
@@ -480,6 +491,19 @@ fn handle_connection(
         return;
     }
 
+    if control::try_handle_control_request(
+        &mut stream,
+        local_addr,
+        &req,
+        host.as_ref(),
+        &shutdown,
+        config.operator_control_secret.as_ref(),
+        config.launch_secret.as_ref(),
+    ) {
+        close_http_gracefully(&mut stream);
+        return;
+    }
+
     // Fail-closed LaunchSecret bearer authentication when configured.
     if let Some(ref secret) = config.launch_secret
         && !secret.verify_authorization_header(req.header("authorization"))
@@ -495,12 +519,6 @@ fn handle_connection(
             "application/json",
             br#"{"error":"missing or invalid Authorization bearer token"}"#,
         );
-        close_http_gracefully(&mut stream);
-        return;
-    }
-
-    if control::try_handle_control_request(&mut stream, local_addr, &req, host.as_ref(), &shutdown)
-    {
         close_http_gracefully(&mut stream);
         return;
     }

@@ -80,6 +80,13 @@ impl LaunchSecret {
         std::str::from_utf8(&self.secret).unwrap_or("")
     }
 
+    /// Compares two [`LaunchSecret`] values in constant time to detect secret aliasing without
+    /// leaking secret bytes through timing side channels.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.secret, &other.secret)
+    }
+
     /// Verifies an HTTP `Authorization` header value (`Bearer <secret>`) using constant-time
     /// byte comparison.
     #[must_use]

@@ -15,7 +15,7 @@ use crate::html::HtmlNormalizer;
 use crate::metadata::DEFAULT_METADATA_EMBEDDED_SCAN_BYTES;
 use crate::normalizer::{
     DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer,
-    validate_source_uri,
+    canonicalize_mime_type, validate_source_uri,
 };
 use crate::video::{VideoExtractionLimits, VideoNormalizer};
 
@@ -363,12 +363,7 @@ impl UniversalNormalizer {
                 self.max_bytes
             )));
         }
-        let clean_mime = mime_type
-            .split(';')
-            .next()
-            .unwrap_or(mime_type)
-            .trim()
-            .to_ascii_lowercase();
+        let clean_mime = canonicalize_mime_type(mime_type);
 
         if HtmlNormalizer.supports_mime(&clean_mime) {
             let content = String::from_utf8_lossy(bytes);
@@ -470,7 +465,7 @@ impl UniversalNormalizer {
         }
 
         #[cfg(feature = "pdf")]
-        if clean_mime == "application/pdf" {
+        if clean_mime == "application/pdf" || bytes.starts_with(b"%PDF-") {
             let bundle = YolowPdfNormalizer.normalize_bytes_with_provenance(provenance, bytes)?;
             let manifests = bundle.default_manifests();
             return Ok(FourChannelBundle { bundle, manifests });
@@ -499,12 +494,7 @@ impl UniversalNormalizer {
 
 impl DocumentNormalizer for UniversalNormalizer {
     fn supports_mime(&self, mime_type: &str) -> bool {
-        let lower = mime_type
-            .split(';')
-            .next()
-            .unwrap_or(mime_type)
-            .trim()
-            .to_ascii_lowercase();
+        let lower = canonicalize_mime_type(mime_type);
         if HtmlNormalizer.supports_mime(&lower)
             || PlainTextNormalizer.supports_mime(&lower)
             || lower.starts_with("video/")
@@ -530,8 +520,14 @@ impl DocumentNormalizer for UniversalNormalizer {
         #[cfg(feature = "documents")]
         if lower == "text/csv"
             || lower.contains("officedocument")
-            || lower == "application/rtf"
-            || lower == "application/epub+zip"
+            || matches!(
+                lower.as_str(),
+                "application/rtf"
+                    | "application/epub+zip"
+                    | "application/vnd.oasis.opendocument.text"
+                    | "application/vnd.oasis.opendocument.spreadsheet"
+                    | "application/vnd.oasis.opendocument.presentation"
+            )
         {
             return true;
         }
@@ -555,23 +551,6 @@ impl DocumentNormalizer for UniversalNormalizer {
 
         if PlainTextNormalizer.supports_mime(&input.mime_type) {
             return PlainTextNormalizer.normalize(input);
-        }
-
-        let clean_mime = input
-            .mime_type
-            .split(';')
-            .next()
-            .unwrap_or(&input.mime_type)
-            .trim()
-            .to_ascii_lowercase();
-
-        if PlainTextNormalizer.supports_mime(&clean_mime) {
-            let normalized_input = NormalizationInput {
-                source_uri: input.source_uri.clone(),
-                mime_type: clean_mime,
-                content: input.content.clone(),
-            };
-            return PlainTextNormalizer.normalize(&normalized_input);
         }
 
         Ok(self
@@ -607,6 +586,9 @@ fn infer_mime_from_path(path: &Path) -> String {
         Some("pptx") => {
             "application/vnd.openxmlformats-officedocument.presentationml.presentation".to_owned()
         }
+        Some("odt") => "application/vnd.oasis.opendocument.text".to_owned(),
+        Some("ods") => "application/vnd.oasis.opendocument.spreadsheet".to_owned(),
+        Some("odp") => "application/vnd.oasis.opendocument.presentation".to_owned(),
         Some("rtf") => "application/rtf".to_owned(),
         Some("epub") => "application/epub+zip".to_owned(),
         Some("mp3") => "audio/mpeg".to_owned(),
@@ -887,6 +869,10 @@ mod tests {
         for mime in [
             "text/csv",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.oasis.opendocument.text",
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "application/vnd.oasis.opendocument.presentation",
+            "application/vnd.oasis.opendocument.text; charset=utf-8",
             "application/rtf",
             "application/epub+zip",
         ] {
@@ -913,6 +899,90 @@ mod tests {
                 )
                 .expect_err("compressed audio without media feature must fail closed");
             assert!(matches!(err, NormalizerError::ConversionFailed(_)));
+        }
+    }
+
+    #[test]
+    fn infers_opendocument_mime_types_from_extensions() {
+        for (file, expected) in [
+            ("report.odt", "application/vnd.oasis.opendocument.text"),
+            (
+                "BUDGET.ODS",
+                "application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            (
+                "deck.odp",
+                "application/vnd.oasis.opendocument.presentation",
+            ),
+        ] {
+            assert_eq!(infer_mime_from_path(Path::new(file)), expected);
+        }
+    }
+
+    #[test]
+    fn dispatches_pdf_magic_bytes_and_rejects_encrypted_pdfs_fail_closed() {
+        let normalizer = UniversalNormalizer::default();
+        let encrypted =
+            b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Encrypt 3 0 R >>\n%%EOF";
+        let enc_err = normalizer
+            .normalize_bytes(
+                "https://example.org/secret",
+                None,
+                "application/octet-stream",
+                encrypted,
+            )
+            .expect_err("encrypted PDF must be rejected before dispatch");
+        assert!(matches!(
+            enc_err,
+            NormalizerError::DrmOrEncryptedContent { ref format, .. } if format == "pdf"
+        ));
+
+        let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let objects: [&[u8]; 5] = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+            b"4 0 obj << /Length 44 >> stream\nBT /F1 12 Tf 10 100 Td (Hello Pure Rust PDF) Tj ET\nendstream endobj\n",
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        ];
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj);
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+        );
+
+        let octet_res = normalizer.normalize_bytes(
+            "https://example.org/download",
+            None,
+            "application/octet-stream",
+            &pdf,
+        );
+        let path = std::env::temp_dir().join(format!("rust_browser_pdf_{}", std::process::id()));
+        std::fs::write(&path, &pdf).unwrap();
+        let file_res = normalizer.normalize_file(&path);
+        let _ = std::fs::remove_file(&path);
+
+        #[cfg(feature = "pdf")]
+        {
+            for fc in [
+                octet_res.expect("application/octet-stream PDF should dispatch to yolowpdf"),
+                file_res.expect("extensionless local PDF should dispatch to yolowpdf"),
+            ] {
+                assert_eq!(fc.bundle.raw.mime_type, "application/pdf");
+                assert!(fc.bundle.markdown.contains("Hello Pure Rust PDF"));
+            }
+        }
+        #[cfg(not(feature = "pdf"))]
+        for res in [octet_res, file_res] {
+            assert!(matches!(res, Err(NormalizerError::UnsupportedMimeType(_))));
         }
     }
 }

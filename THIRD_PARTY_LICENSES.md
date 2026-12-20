@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `688`
+- **Total Third-Party Crates:** `690`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -49,7 +49,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | SPDX License Expression | Crate Count |
 | --- | ---: |
 | `MIT OR Apache-2.0` | 295 |
-| `MIT` | 137 |
+| `MIT` | 139 |
 | `Apache-2.0 OR MIT` | 86 |
 | `MIT/Apache-2.0` | 29 |
 | `Unicode-3.0` | 22 |
@@ -552,6 +552,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `rustls-rustcrypto` | `0.1.0-pre.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto) |
 | `rustls-webpki` | `0.103.17` | `ISC` | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/rustversion](https://github.com/dtolnay/rustversion) |
+| `ruzstd` | `0.9.1` | `MIT` | [https://github.com/KillingSpark/zstd-rs](https://github.com/KillingSpark/zstd-rs) |
 | `ryu` | `1.0.23` | `Apache-2.0 OR BSL-1.0` | [https://github.com/dtolnay/ryu](https://github.com/dtolnay/ryu) |
 | `ryu-js` | `1.0.4` | `Apache-2.0 OR BSL-1.0` | [https://github.com/boa-dev/ryu-js](https://github.com/boa-dev/ryu-js) |
 | `safetensors` | `0.8.0` | `Apache-2.0` | [https://github.com/huggingface/safetensors](https://github.com/huggingface/safetensors) |
@@ -663,6 +664,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `tracing-attributes` | `0.1.32` | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-core` | `0.1.37` | `MIT` | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `try-lock` | `0.2.5` | `MIT` | [https://github.com/seanmonstar/try-lock](https://github.com/seanmonstar/try-lock) |
+| `twox-hash` | `2.1.5` | `MIT` | [https://github.com/shepmaster/twox-hash](https://github.com/shepmaster/twox-hash) |
 | `type-map` | `0.5.1` | `MIT/Apache-2.0` | [https://github.com/kardeiz/type-map](https://github.com/kardeiz/type-map) |
 | `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | [https://github.com/chipsenkbeil/typed-path](https://github.com/chipsenkbeil/typed-path) |
 | `typeid` | `1.0.3` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/typeid](https://github.com/dtolnay/typeid) |

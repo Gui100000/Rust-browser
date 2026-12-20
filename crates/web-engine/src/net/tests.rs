@@ -1507,6 +1507,211 @@ fn brotli_content_encoding_is_rejected_and_not_advertised_without_net_feature() 
     handle.join().expect("server thread finished");
 }
 
+/// Encodes `payload` (up to 255 bytes) into a valid RFC 8878 single-segment raw Zstandard frame.
+#[cfg(feature = "net")]
+fn zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 255);
+    let mut out = Vec::with_capacity(9 + payload.len());
+    // RFC 8878 Zstandard magic number (0xFD2FB528 LE).
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    // Frame_Header_Descriptor: Single_Segment_flag=1 (0x20), FCS_flag=0 (1-byte FCS).
+    out.push(0x20);
+    // Frame_Content_Size (1 byte).
+    out.push(payload.len() as u8);
+    // Block_Header (3 bytes LE): Last_Block=1, Block_Type=0 (Raw), Block_Size=payload.len().
+    let block_header = 1u32 | ((payload.len() as u32) << 3);
+    out.push((block_header & 0xff) as u8);
+    out.push(((block_header >> 8) & 0xff) as u8);
+    out.push(((block_header >> 16) & 0xff) as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Encodes an RFC 8878 Zstandard frame containing `num_blocks` RLE blocks of 1024 repeated bytes
+/// each (1 KiB window descriptor so it passes the window cap and exercises output-bound bomb
+/// enforcement).
+#[cfg(feature = "net")]
+fn zstd_rle_bomb_frame(byte: u8, num_blocks: usize) -> Vec<u8> {
+    assert!(num_blocks > 0);
+    let mut out = Vec::with_capacity(6 + num_blocks * 4);
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    // FHD = 0x00 (Window_Descriptor present, no FCS, no checksum).
+    out.push(0x00);
+    // Window_Descriptor = 0x00 (1 KiB window).
+    out.push(0x00);
+    for idx in 0..num_blocks {
+        let is_last = u32::from(idx + 1 == num_blocks);
+        // Block_Type = 1 (RLE_Block), Block_Size = 1024.
+        let block_header = is_last | (1u32 << 1) | (1024u32 << 3);
+        out.push((block_header & 0xff) as u8);
+        out.push(((block_header >> 8) & 0xff) as u8);
+        out.push(((block_header >> 16) & 0xff) as u8);
+        out.push(byte);
+    }
+    out
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn zstd_content_encoding_decodes_single_empty_multi_frame_and_enforces_bounds() {
+    let payload =
+        b"<html><head><title>Zstd</title></head><body><h1>Pure-Rust zstd</h1></body></html>";
+    let encoded = zstd_raw_frame(payload);
+
+    // 1. Single-frame decode.
+    let decoded = decode_content_encoding(&encoded, "zstd", "http://example.org/zstd", 4096)
+        .expect("valid Zstandard frame must decode");
+    assert_eq!(decoded, payload);
+
+    // 2. Valid zero-byte RFC 8878 zstd frame returns Ok(Vec::new()) even with limit 0.
+    let empty_frame = zstd_raw_frame(&[]);
+    let empty_decoded =
+        decode_content_encoding(&empty_frame, "zstd", "http://example.org/empty-zstd", 0)
+            .expect("valid empty Zstandard frame must decode");
+    assert!(empty_decoded.is_empty());
+
+    // 3. Concatenated multi-frame RFC 8878 payload + cumulative max_output_bytes enforcement.
+    let part1 = b"First zstd frame. ";
+    let part2 = b"Second zstd frame! ";
+    let part3 = b"Third zstd frame.";
+    let mut multi = zstd_raw_frame(part1);
+    multi.extend_from_slice(&zstd_raw_frame(part2));
+    multi.extend_from_slice(&zstd_raw_frame(part3));
+    let expected_multi = [part1.as_slice(), part2.as_slice(), part3.as_slice()].concat();
+
+    let decoded_multi =
+        decode_content_encoding(&multi, "zstd", "http://example.org/multi-zstd", 4096)
+            .expect("multi-frame Zstandard payload must decode");
+    assert_eq!(decoded_multi, expected_multi);
+
+    let cumulative_limit = part1.len() + 5;
+    let multi_err = decode_content_encoding(
+        &multi,
+        "zstd",
+        "http://example.org/multi-zstd-limit",
+        cumulative_limit,
+    )
+    .expect_err("multi-frame Zstandard exceeding cumulative limit must fail");
+    assert!(matches!(
+        multi_err,
+        HttpFetchError::ResponseTooLarge { limit_bytes, .. } if limit_bytes == cumulative_limit
+    ));
+
+    // 4. RLE decompression bomb bounding -> ResponseTooLarge.
+    let rle_bomb = zstd_rle_bomb_frame(b'Z', 16); // 16 KiB expanded from ~70 bytes
+    let bomb_limit = 128usize;
+    let bomb_err = decode_content_encoding(
+        &rle_bomb,
+        "zstd",
+        "http://example.org/zstd-bomb",
+        bomb_limit,
+    )
+    .expect_err("Zstandard RLE bomb exceeding max_body_bytes must be rejected");
+    assert!(matches!(
+        bomb_err,
+        HttpFetchError::ResponseTooLarge { limit_bytes, .. } if limit_bytes == bomb_limit
+    ));
+
+    // 5. Oversized RFC 8878 window descriptor (3.75 GiB, Window_Descriptor = 0xFF) rejected before
+    //    allocation with DecompressionError.
+    let oversized_window = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xFF, 0x01, 0x00, 0x00];
+    let window_err = decode_content_encoding(
+        &oversized_window,
+        "zstd",
+        "http://example.org/zstd-window",
+        4096,
+    )
+    .expect_err("oversized Zstandard window descriptor must fail closed");
+    assert!(matches!(
+        window_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    // 6. Empty input, truncated frame, and corrupt trailing bytes fail closed with DecompressionError.
+    let empty_input_err =
+        decode_content_encoding(&[], "zstd", "http://example.org/zstd-empty", 1024)
+            .expect_err("empty byte slice must fail Zstandard decompression");
+    assert!(matches!(
+        empty_input_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    let truncated = &encoded[..encoded.len() - 4];
+    let trunc_err =
+        decode_content_encoding(truncated, "zstd", "http://example.org/zstd-trunc", 1024)
+            .expect_err("truncated Zstandard frame must fail");
+    assert!(matches!(
+        trunc_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    let mut corrupt_trailing = encoded.clone();
+    corrupt_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let trailing_err = decode_content_encoding(
+        &corrupt_trailing,
+        "zstd",
+        "http://example.org/zstd-trailing",
+        4096,
+    )
+    .expect_err("corrupt trailing bytes after valid Zstandard frame must fail");
+    assert!(matches!(
+        trailing_err,
+        HttpFetchError::DecompressionError { .. }
+    ));
+
+    // 7. Loopback HTTP server verifying `Accept-Encoding` advertises `zstd` and decodes `Content-Encoding: zstd`.
+    let wire_zstd = encoded.clone();
+    let (base_url, handle) = spawn_mock_server(1, move |req| {
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("accept-encoding: gzip, deflate, br, zstd"),
+            "Accept-Encoding must advertise zstd when net feature is enabled; got:\n{req}"
+        );
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\n\r\n",
+            wire_zstd.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&wire_zstd);
+        resp
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let resp = fetcher
+        .get(&format!("{base_url}/zstd-page"))
+        .expect("loopback Zstandard fetch should succeed");
+    assert_eq!(resp.body, payload);
+    assert_eq!(resp.decode_body_text(), String::from_utf8_lossy(payload));
+
+    handle.join().expect("server thread finished");
+}
+
+#[cfg(not(feature = "net"))]
+#[test]
+fn zstd_content_encoding_is_rejected_and_not_advertised_without_net_feature() {
+    let empty_zstd_frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00];
+    let err = decode_content_encoding(&empty_zstd_frame, "zstd", "http://example.org/zstd", 1024)
+        .expect_err("Zstandard must fail closed when net feature is disabled");
+    assert!(matches!(err, HttpFetchError::DecompressionError { .. }));
+
+    let (base_url, handle) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("accept-encoding: gzip, deflate\r\n"),
+            "Accept-Encoding must omit zstd when net feature is disabled; got:\n{req}"
+        );
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let resp = fetcher
+        .get(&format!("{base_url}/plain-no-zstd"))
+        .expect("loopback plain fetch should succeed");
+    assert_eq!(resp.decode_body_text(), "ok");
+
+    handle.join().expect("server thread finished");
+}
+
 #[test]
 fn charset_aware_decode_body_text_handles_content_type_and_boms() {
     use super::{HttpResponse, HttpResponseMetadata};

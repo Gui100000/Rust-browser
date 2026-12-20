@@ -54,6 +54,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
 webpki-roots = { version = "1.0", default-features = false }
 brotli-decompressor = { version = "6.4", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 encoding_rs = { version = "0.8", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 h2 = { version = "0.4.21", default-features = false }

@@ -51,6 +51,17 @@ pub enum NormalizerError {
     },
 }
 
+/// Canonicalizes a MIME type by stripping parameters after `;`, trimming surrounding
+/// whitespace, and lowercasing ASCII characters.
+pub(crate) fn canonicalize_mime_type(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// Validates an external document source URI against an explicit `http`/`https` allowlist,
 /// rejecting `file://`, `javascript:`, `data:`, `about:blank`, empty/whitespace URIs, and
 /// private/loopback SSRF targets.
@@ -200,20 +211,21 @@ impl PlainTextNormalizer {
         mime_type: &str,
         content: &str,
     ) -> Result<NormalizedBundle, NormalizerError> {
-        if !self.supports_mime(mime_type) {
+        let clean_mime = canonicalize_mime_type(mime_type);
+        if !matches!(clean_mime.as_str(), "text/plain" | "text/markdown") {
             return Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()));
         }
 
         let code_blocks = extract_fenced_code_blocks(content);
         let graph =
-            build_deduplicated_semantic_graph(&provenance, mime_type, content, &code_blocks);
+            build_deduplicated_semantic_graph(&provenance, &clean_mime, content, &code_blocks);
 
         Ok(NormalizedBundle {
             trust: TrustLevel::UntrustedWebContent,
             provenance: provenance.clone(),
             raw: RawChannel {
                 source_uri: provenance,
-                mime_type: mime_type.to_owned(),
+                mime_type: clean_mime,
                 content: content.to_owned(),
             },
             markdown: content.to_owned(),
@@ -229,7 +241,10 @@ impl PlainTextNormalizer {
 
 impl DocumentNormalizer for PlainTextNormalizer {
     fn supports_mime(&self, mime_type: &str) -> bool {
-        matches!(mime_type, "text/plain" | "text/markdown")
+        matches!(
+            canonicalize_mime_type(mime_type).as_str(),
+            "text/plain" | "text/markdown"
+        )
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
@@ -781,5 +796,42 @@ mod tests {
         assert_eq!(tainted.trust(), TrustLevel::UntrustedWebContent);
         assert_eq!(tainted.provenance(), "https://docs.example.org/guide.md");
         assert_eq!(tainted.value(), &bundle);
+    }
+
+    #[test]
+    fn canonicalize_mime_and_plain_text_accept_charset_parameters() {
+        assert_eq!(
+            canonicalize_mime_type(" TEXT/PLAIN ; charset=utf-8 "),
+            "text/plain"
+        );
+        assert_eq!(
+            canonicalize_mime_type("Text/Markdown; variant=CommonMark"),
+            "text/markdown"
+        );
+
+        let normalizer = PlainTextNormalizer;
+        assert!(normalizer.supports_mime("text/plain; charset=utf-8"));
+        assert!(normalizer.supports_mime("TEXT/PLAIN; charset=UTF-8"));
+        assert!(normalizer.supports_mime(" text/markdown ; charset=utf-8 "));
+        assert!(!normalizer.supports_mime("application/pdf; version=1.7"));
+
+        let input = NormalizationInput {
+            source_uri: "https://example.org/notes.txt".to_owned(),
+            mime_type: "text/plain; charset=utf-8".to_owned(),
+            content: "Hello parameterized text".to_owned(),
+        };
+        let bundle = normalizer
+            .normalize(&input)
+            .expect("parameterized text/plain should normalize directly");
+        assert_eq!(bundle.markdown, "Hello parameterized text");
+        assert_eq!(bundle.raw.mime_type, "text/plain");
+
+        let projected = normalizer
+            .normalize_projected(&input, ChannelSelection::llm_compact())
+            .expect("projected normalization should accept parameterized text/plain");
+        assert_eq!(
+            projected.markdown.as_deref(),
+            Some("Hello parameterized text")
+        );
     }
 }

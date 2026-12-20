@@ -18,7 +18,8 @@ use crate::bundle::{
 };
 use crate::normalizer::{
     DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,
-    compute_backtick_fence, format_inline_code_span, sanitize_fence_lang, validate_source_uri,
+    canonicalize_mime_type, compute_backtick_fence, format_inline_code_span, sanitize_fence_lang,
+    validate_source_uri,
 };
 
 mod extract;
@@ -248,13 +249,10 @@ impl HtmlNormalizer {
 
 impl DocumentNormalizer for HtmlNormalizer {
     fn supports_mime(&self, mime_type: &str) -> bool {
-        let lower = mime_type
-            .split(';')
-            .next()
-            .unwrap_or(mime_type)
-            .trim()
-            .to_ascii_lowercase();
-        matches!(lower.as_str(), "text/html" | "application/xhtml+xml")
+        matches!(
+            canonicalize_mime_type(mime_type).as_str(),
+            "text/html" | "application/xhtml+xml"
+        )
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {

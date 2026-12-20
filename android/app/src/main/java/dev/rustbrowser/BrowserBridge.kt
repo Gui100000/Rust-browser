@@ -87,6 +87,8 @@ internal interface BrowserBridge : Closeable {
 
     fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int
 
+    fun setFontScale(fontScale: Float): Int
+
     fun statusSummaryJson(): String?
 
     fun uiSnapshotJson(

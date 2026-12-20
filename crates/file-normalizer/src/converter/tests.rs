@@ -606,3 +606,131 @@ fn device_class_and_media_format_display_and_conversion_errors_omit_debug_syntax
     assert!(!denied.contains("DeviceClass"));
     assert!(!denied.contains("Phone"));
 }
+
+#[test]
+fn avi_png_zero_byte_drop_frames_decode_inspect_and_reject_leading_drop() {
+    use web_engine::recorder::{VideoContainerFormat, VideoRecordingConfig, ViewportRecorder};
+    use web_engine::render::{RenderMode, RenderedFrame};
+
+    let converter = BidirectionalFormatConverter::new();
+    let png_a = encode_rgba_png(
+        2,
+        2,
+        &[255u8, 0, 0, 255].repeat(4),
+        ConversionLimits::default(),
+    )
+    .expect("encode png_a");
+    let png_b = encode_rgba_png(
+        2,
+        2,
+        &[0u8, 0, 255, 255].repeat(4),
+        ConversionLimits::default(),
+    )
+    .expect("encode png_b");
+    let make_frame = |png: &[u8]| RenderedFrame {
+        width: 2,
+        height: 2,
+        png_bytes: png.to_vec(),
+        mode_used: RenderMode::CpuSoftware,
+        som_marker_count: 0,
+    };
+
+    // Build a real deduplicated AviPng recording from ViewportRecorder:
+    // 10 fps (100ms/tick), frame 0 held for 300ms (1 keyframe + 2 drop frames),
+    // frame 1 held for 200ms (1 keyframe + 1 drop frame) => 5 total ticks.
+    let mut recorder = ViewportRecorder::new();
+    recorder
+        .start(
+            VideoRecordingConfig::default()
+                .with_fps(10)
+                .with_deduplicate_unchanged_frames(true)
+                .with_format(VideoContainerFormat::AviPng),
+        )
+        .expect("start recorder");
+    recorder
+        .capture_rendered_frame("https://example.org", 1, make_frame(&png_a), 0)
+        .expect("t=0");
+    recorder
+        .capture_rendered_frame("https://example.org", 1, make_frame(&png_a), 100)
+        .expect("t=100 dedup");
+    recorder
+        .capture_rendered_frame("https://example.org", 1, make_frame(&png_a), 200)
+        .expect("t=200 dedup");
+    recorder
+        .capture_rendered_frame("https://example.org", 2, make_frame(&png_b), 300)
+        .expect("t=300");
+    recorder
+        .capture_rendered_frame("https://example.org", 2, make_frame(&png_b), 400)
+        .expect("t=400 dedup");
+    let recording = recorder.stop().expect("stop recorder");
+    assert_eq!(recording.frame_count, 2);
+    assert_eq!(recording.deduplicated_frame_count, 3);
+
+    // Header inspection counts all 5 ticks (keyframes + drop frames).
+    let header = inspect_avi_png_header(&recording.container_bytes, ConversionLimits::default())
+        .expect("inspect AVI with drop frames");
+    assert_eq!(header.width, 2);
+    assert_eq!(header.height, 2);
+    assert_eq!(header.fps, 10);
+    assert_eq!(header.frame_count, 5);
+
+    // Frame extraction materializes all 5 ticks with repeated keyframe payloads.
+    let frames = converter
+        .extract_frames(&MediaFormat::AviPng, &recording.container_bytes)
+        .expect("extract AVI drop frames");
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[0].png_bytes, frames[1].png_bytes);
+    assert_eq!(frames[0].png_bytes, frames[2].png_bytes);
+    assert_ne!(frames[0].png_bytes, frames[3].png_bytes);
+    assert_eq!(frames[3].png_bytes, frames[4].png_bytes);
+    assert_eq!(frames[4].timestamp_ms, 400);
+
+    // AviPng -> PFS1 round-trip preserves all 5 ticks.
+    let pfs_res = converter
+        .convert(&ConversionRequest::new(
+            MediaFormat::AviPng,
+            MediaFormat::PngFrameSequence,
+            recording.container_bytes.clone(),
+        ))
+        .expect("AviPng with drop frames -> PFS1");
+    assert_eq!(pfs_res.metadata.frame_count, Some(5));
+
+    // Leading zero-byte 00dc drop frame before any keyframe must fail closed in both
+    // header inspection and full decode.
+    let mut bad_avi = recording.container_bytes.clone();
+    let movi_pos = bad_avi
+        .windows(4)
+        .position(|w| w == b"movi")
+        .expect("movi fourcc");
+    let first_00dc_pos = movi_pos + 4;
+    assert_eq!(&bad_avi[first_00dc_pos..first_00dc_pos + 4], b"00dc");
+    let first_len = u32::from_le_bytes([
+        bad_avi[first_00dc_pos + 4],
+        bad_avi[first_00dc_pos + 5],
+        bad_avi[first_00dc_pos + 6],
+        bad_avi[first_00dc_pos + 7],
+    ]) as usize;
+    let first_padded = first_len + (first_len & 1);
+    // Replace the first 00dc chunk payload with a zero-byte 00dc chunk and shrink LIST movi + RIFF.
+    bad_avi.drain(first_00dc_pos + 8..first_00dc_pos + 8 + first_padded);
+    bad_avi[first_00dc_pos + 4..first_00dc_pos + 8].copy_from_slice(&0u32.to_le_bytes());
+    let old_movi_size = u32::from_le_bytes([
+        bad_avi[movi_pos - 4],
+        bad_avi[movi_pos - 3],
+        bad_avi[movi_pos - 2],
+        bad_avi[movi_pos - 1],
+    ]);
+    bad_avi[movi_pos - 4..movi_pos]
+        .copy_from_slice(&(old_movi_size - first_padded as u32).to_le_bytes());
+    let new_riff_size = (bad_avi.len() - 8) as u32;
+    bad_avi[4..8].copy_from_slice(&new_riff_size.to_le_bytes());
+
+    assert!(matches!(
+        inspect_avi_png_header(&bad_avi, ConversionLimits::default()),
+        Err(ConversionError::MalformedInput(_))
+    ));
+    assert!(matches!(
+        converter.extract_frames(&MediaFormat::AviPng, &bad_avi),
+        Err(ConversionError::MalformedInput(_))
+    ));
+}

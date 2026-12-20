@@ -21,8 +21,61 @@ const AVIF_HASINDEX: u32 = 0x0000_0010;
 /// Standard AVI index entry flag marking an intra-coded keyframe (`AVIIF_KEYFRAME`).
 const AVIIF_KEYFRAME: u32 = 0x0000_0010;
 
+/// Standard AVI index entry flags for a zero-byte drop frame (`0` — non-keyframe repeat).
+const AVI_DROP_FRAME_FLAGS: u32 = 0;
+
+/// Deterministic cumulative duration-to-tick quantizer for constant-FPS AVI streams.
+///
+/// Tracks cumulative elapsed milliseconds across frames so rounding error does not drift over
+/// multi-frame spans, while clamping every unique frame to at least one tick.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AviTickQuantizer {
+    fps: u128,
+    cumulative_ms: u128,
+    emitted_ticks: u128,
+}
+
+impl AviTickQuantizer {
+    /// Creates a new quantizer for the clamped target frame rate `fps`.
+    pub(super) const fn new(fps: u8) -> Self {
+        Self {
+            fps: clamp_u8(fps, MIN_RECORDING_FPS, MAX_RECORDING_FPS) as u128,
+            cumulative_ms: 0,
+            emitted_ticks: 0,
+        }
+    }
+
+    /// Advances the quantizer by `duration_ms` and returns the quantized AVI tick count (`>= 1`).
+    pub(super) fn next_ticks(&mut self, duration_ms: u64) -> usize {
+        self.cumulative_ms = self.cumulative_ms.saturating_add(u128::from(duration_ms));
+        let target_ticks = self
+            .cumulative_ms
+            .saturating_mul(self.fps)
+            .saturating_add(500)
+            / 1_000;
+        let raw_ticks = target_ticks.saturating_sub(self.emitted_ticks).max(1);
+        self.emitted_ticks = self.emitted_ticks.saturating_add(raw_ticks);
+        usize::try_from(raw_ticks).unwrap_or(usize::MAX)
+    }
+}
+
+/// Quantizes each frame's `duration_ms` into an AVI tick count (`>= 1`) using cumulative duration
+/// quantization against `fps`.
+pub(super) fn quantize_avi_frame_ticks(fps: u8, frames: &[RecordedFrame]) -> Vec<usize> {
+    let mut quantizer = AviTickQuantizer::new(fps);
+    let mut ticks_per_frame = Vec::with_capacity(frames.len());
+    for frame in frames {
+        ticks_per_frame.push(quantizer.next_ticks(frame.duration_ms));
+    }
+    ticks_per_frame
+}
+
 /// Encodes `frames` into a standard little-endian RIFF/AVI container using `MPNG` (PNG) video
 /// frames, complete `hdrl` (`avih` + `strl`/`strh`/`strf`), `movi` (`00dc`), and `idx1` index.
+///
+/// Held frame durations spanning multiple ticks at `fps` emit one full PNG `00dc` keyframe chunk
+/// (`AVIIF_KEYFRAME`) followed by `ticks - 1` standard zero-byte `00dc` drop-frame chunks
+/// (`len = 0`, `idx1` flags `0`) so constant-FPS players preserve real-time playback timing.
 pub(super) fn encode_avi_png(
     width: u32,
     height: u32,
@@ -30,7 +83,12 @@ pub(super) fn encode_avi_png(
     frames: &[RecordedFrame],
 ) -> Vec<u8> {
     let fps_u32 = u32::from(clamp_u8(fps, MIN_RECORDING_FPS, MAX_RECORDING_FPS));
-    let total_frames = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    let ticks_per_frame = quantize_avi_frame_ticks(fps, frames);
+    let total_ticks = ticks_per_frame
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let total_frames = u32::try_from(total_ticks).unwrap_or(u32::MAX);
     let max_frame_size = frames
         .iter()
         .map(|f| u32::try_from(f.payload.len()).unwrap_or(u32::MAX))
@@ -40,13 +98,17 @@ pub(super) fn encode_avi_png(
     let max_bytes_per_sec = max_frame_size.saturating_mul(fps_u32);
     let bi_size_image = width.saturating_mul(height).saturating_mul(4);
 
-    // Precompute exact movi and idx1 payload lengths.
+    // Precompute exact movi and idx1 payload lengths (including zero-byte drop frames).
     let mut movi_data_len = 4usize; // "movi" list type
-    for frame in frames {
+    for (frame, &ticks) in frames.iter().zip(&ticks_per_frame) {
         let padded = frame.payload.len().saturating_add(frame.payload.len() & 1);
-        movi_data_len = movi_data_len.saturating_add(8).saturating_add(padded);
+        let drop_ticks = ticks.saturating_sub(1);
+        movi_data_len = movi_data_len
+            .saturating_add(8)
+            .saturating_add(padded)
+            .saturating_add(drop_ticks.saturating_mul(8));
     }
-    let idx1_data_len = frames.len().saturating_mul(16);
+    let idx1_data_len = total_ticks.saturating_mul(16);
 
     // hdrl LIST payload: "hdrl" (4) + avih chunk (64) + strl LIST (124) = 192 bytes.
     const STRL_DATA_LEN: u32 = 4 + (8 + 56) + (8 + 40); // 116
@@ -142,11 +204,11 @@ pub(super) fn encode_avi_png(
     );
     out.extend_from_slice(b"movi");
 
-    let mut index_entries: Vec<(u32, u32)> = Vec::with_capacity(frames.len());
+    let mut index_entries: Vec<(u32, u32, u32)> = Vec::with_capacity(total_ticks);
     let mut movi_rel_offset = 4u32; // Offset relative to the start of "movi"
-    for frame in frames {
+    for (frame, &ticks) in frames.iter().zip(&ticks_per_frame) {
         let len_u32 = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
-        index_entries.push((movi_rel_offset, len_u32));
+        index_entries.push((AVIIF_KEYFRAME, movi_rel_offset, len_u32));
 
         out.extend_from_slice(b"00dc");
         out.extend_from_slice(&len_u32.to_le_bytes());
@@ -159,6 +221,14 @@ pub(super) fn encode_avi_png(
             .saturating_add(8)
             .saturating_add(len_u32)
             .saturating_add(pad);
+
+        // Emit zero-byte 00dc drop frames for held ticks beyond the initial keyframe tick.
+        for _ in 1..ticks {
+            index_entries.push((AVI_DROP_FRAME_FLAGS, movi_rel_offset, 0));
+            out.extend_from_slice(b"00dc");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            movi_rel_offset = movi_rel_offset.saturating_add(8);
+        }
     }
 
     // idx1 index table
@@ -168,9 +238,9 @@ pub(super) fn encode_avi_png(
             .unwrap_or(u32::MAX)
             .to_le_bytes(),
     );
-    for (offset, length) in index_entries {
+    for (flags, offset, length) in index_entries {
         out.extend_from_slice(b"00dc");
-        out.extend_from_slice(&AVIIF_KEYFRAME.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
         out.extend_from_slice(&length.to_le_bytes());
     }

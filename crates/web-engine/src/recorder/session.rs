@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{VideoContainerFormat, VideoRecordingConfig};
 use super::encode::{
-    AVI_BASE_OVERHEAD_BYTES, AVI_PER_FRAME_OVERHEAD_BYTES, PFS_HEADER_BYTES,
+    AVI_BASE_OVERHEAD_BYTES, AVI_PER_FRAME_OVERHEAD_BYTES, AviTickQuantizer, PFS_HEADER_BYTES,
     PFS_PER_FRAME_HEADER_BYTES,
 };
 /// Single unique video frame captured during a [`super::ViewportRecorder`] session.
@@ -116,17 +116,48 @@ impl ActiveSession {
         }
     }
 
-    pub(super) fn frame_container_overhead(
-        format: VideoContainerFormat,
-        payload_len: usize,
+    /// Computes the exact projected container byte length for the currently buffered frames,
+    /// optionally overriding the last buffered frame's duration and/or appending a candidate next
+    /// frame `(payload_len, duration_ms)` without mutating `self.frames`.
+    pub(super) fn projected_container_bytes(
+        &self,
+        last_duration_override: Option<u64>,
+        appended_frame: Option<(usize, u64)>,
     ) -> usize {
-        match format {
+        match self.config.format {
             VideoContainerFormat::AviPng => {
-                let padded_payload = payload_len.saturating_add(payload_len & 1);
-                AVI_PER_FRAME_OVERHEAD_BYTES.saturating_add(padded_payload)
+                let mut quantizer = AviTickQuantizer::new(self.config.fps);
+                let mut total = AVI_BASE_OVERHEAD_BYTES;
+                let last_idx = self.frames.len().checked_sub(1);
+                for (idx, frame) in self.frames.iter().enumerate() {
+                    let duration_ms = if Some(idx) == last_idx {
+                        last_duration_override.unwrap_or(frame.duration_ms)
+                    } else {
+                        frame.duration_ms
+                    };
+                    let ticks = quantizer.next_ticks(duration_ms);
+                    let padded = frame.payload.len().saturating_add(frame.payload.len() & 1);
+                    total = total
+                        .saturating_add(padded)
+                        .saturating_add(ticks.saturating_mul(AVI_PER_FRAME_OVERHEAD_BYTES));
+                }
+                if let Some((payload_len, duration_ms)) = appended_frame {
+                    let ticks = quantizer.next_ticks(duration_ms);
+                    let padded = payload_len.saturating_add(payload_len & 1);
+                    total = total
+                        .saturating_add(padded)
+                        .saturating_add(ticks.saturating_mul(AVI_PER_FRAME_OVERHEAD_BYTES));
+                }
+                total
             }
             VideoContainerFormat::PngFrameSequence => {
-                PFS_PER_FRAME_HEADER_BYTES.saturating_add(payload_len)
+                let mut total = self.encoded_bytes_estimate;
+                if let Some((payload_len, _)) = appended_frame {
+                    total = total
+                        .saturating_add(PFS_PER_FRAME_HEADER_BYTES)
+                        .saturating_add(payload_len);
+                }
+                total
             }
         }
     }

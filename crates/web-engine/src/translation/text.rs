@@ -1,4 +1,6 @@
-use crate::semantic::{AriaRole, SemanticNode};
+use std::collections::HashSet;
+
+use crate::semantic::{AriaRole, NodeId, SemanticGraph, SemanticNode};
 
 use super::TranslationPolicy;
 
@@ -57,8 +59,80 @@ pub(super) fn is_code_like_node(node: &SemanticNode) -> bool {
     false
 }
 
-pub(super) fn is_segment_translatable(
-    node: &SemanticNode,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeTranslateDirective {
+    Yes,
+    No,
+    Inherit,
+}
+
+fn node_translate_directive(node: &SemanticNode) -> NodeTranslateDirective {
+    if node
+        .attributes
+        .get("translate")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    {
+        return NodeTranslateDirective::No;
+    }
+    if node.attributes.get("class").is_some_and(|cls| {
+        cls.split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("notranslate"))
+    }) {
+        return NodeTranslateDirective::No;
+    }
+    if node.attributes.get("translate").is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.is_empty() || trimmed.eq_ignore_ascii_case("yes")
+    }) {
+        return NodeTranslateDirective::Yes;
+    }
+    NodeTranslateDirective::Inherit
+}
+
+/// Evaluates effective HTML 3.2.6.4 translation state for `node_id` by walking up
+/// [`SemanticGraph::parent_of`] with cycle protection.
+pub(super) fn effective_translate_allowed(graph: &SemanticGraph, node_id: NodeId) -> bool {
+    let mut visited = HashSet::new();
+    let mut curr = Some(node_id);
+    while let Some(id) = curr {
+        if !visited.insert(id) {
+            break;
+        }
+        if let Some(node) = graph.nodes.get(&id) {
+            match node_translate_directive(node) {
+                NodeTranslateDirective::No => return false,
+                NodeTranslateDirective::Yes => return true,
+                NodeTranslateDirective::Inherit => {}
+            }
+        }
+        curr = graph.parent_of(id);
+    }
+    true
+}
+
+/// Returns `true` if `node_id` or any of its ancestors via [`SemanticGraph::parent_of`] is a
+/// code-like element (`<code>`, `<pre>`, `<script>`, `<style>`, `<kbd>`, `<samp>`, `<var>`, or
+/// [`AriaRole::CodeBlock`]).
+pub(super) fn is_code_like_with_ancestors(graph: &SemanticGraph, node_id: NodeId) -> bool {
+    let mut visited = HashSet::new();
+    let mut curr = Some(node_id);
+    while let Some(id) = curr {
+        if !visited.insert(id) {
+            break;
+        }
+        if let Some(node) = graph.nodes.get(&id)
+            && is_code_like_node(node)
+        {
+            return true;
+        }
+        curr = graph.parent_of(id);
+    }
+    false
+}
+
+pub(super) fn is_node_translatable_in_graph(
+    graph: &SemanticGraph,
+    node_id: NodeId,
     sanitized_text: &str,
     policy: &TranslationPolicy,
 ) -> bool {
@@ -67,22 +141,13 @@ pub(super) fn is_segment_translatable(
         return false;
     }
 
-    // Honor standard HTML `translate="no"` and `.notranslate` markers.
-    if node
-        .attributes
-        .get("translate")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
-    {
-        return false;
-    }
-    if node.attributes.get("class").is_some_and(|cls| {
-        cls.split_whitespace()
-            .any(|tok| tok.eq_ignore_ascii_case("notranslate"))
-    }) {
+    // Honor standard HTML `translate="no"` / `translate="yes"` and `.notranslate` markers,
+    // including ancestor inheritance via `SemanticGraph::parent_of`.
+    if !effective_translate_allowed(graph, node_id) {
         return false;
     }
 
-    if policy.preserve_code_blocks && is_code_like_node(node) {
+    if policy.preserve_code_blocks && is_code_like_with_ancestors(graph, node_id) {
         return false;
     }
 

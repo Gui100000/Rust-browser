@@ -1008,3 +1008,230 @@ fn untrusted_web_content_readonly_is_denied_and_never_consumes_allow_once_grant(
             .expect("active check")
     );
 }
+
+#[test]
+fn evaluate_without_consuming_preserves_finite_grants_and_enforces_policy_parity() {
+    let store = PreAuthorizationStore::new();
+
+    // 1. AllowOnce stays intact across repeated read-only evaluations.
+    let once_scope = PreAuthorizationScope::new("terminal://echo", "run_terminal_command", None)
+        .expect("valid scope");
+    let once_grant = store
+        .grant(
+            TrustLevel::UserDirect,
+            once_scope,
+            GrantDuration::AllowOnce,
+            ActionRiskLevel::Critical,
+            "One-time terminal policy ceiling",
+        )
+        .expect("allow_once grant created");
+
+    for _ in 0..3 {
+        let decision = store
+            .evaluate_without_consuming(
+                "terminal://echo",
+                "run_terminal_command",
+                ActionSensitivity::PaymentOrDestructive,
+                TrustLevel::UserDirect,
+                None,
+                None,
+            )
+            .expect("read-only eval ok");
+        assert_eq!(
+            decision,
+            PreAuthorizationDecision::Allowed {
+                grant_id: once_grant.grant_id.clone(),
+                remaining_uses: Some(1),
+            }
+        );
+    }
+    assert!(store.is_grant_active(&once_grant.grant_id).expect("active"));
+    let stored_once = store
+        .list_grants()
+        .expect("list")
+        .into_iter()
+        .find(|g| g.grant_id == once_grant.grant_id)
+        .expect("grant present");
+    assert_eq!(stored_once.consumed_uses, 0);
+
+    // Exhausting via evaluate_and_consume makes evaluate_without_consuming skip it too.
+    let consumed = store
+        .evaluate_and_consume(
+            "terminal://echo",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            None,
+        )
+        .expect("consume ok");
+    assert_eq!(
+        consumed,
+        PreAuthorizationDecision::Allowed {
+            grant_id: once_grant.grant_id.clone(),
+            remaining_uses: Some(0),
+        }
+    );
+    let after_exhausted = store
+        .evaluate_without_consuming(
+            "terminal://echo",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            None,
+        )
+        .expect("read-only eval ok");
+    assert!(matches!(
+        after_exhausted,
+        PreAuthorizationDecision::RequiresHumanApproval { .. }
+    ));
+
+    // 2. AllowTimes keeps remaining budget and consumed_uses unchanged.
+    let times_scope = PreAuthorizationScope::new("terminal://ls", "run_terminal_command", None)
+        .expect("valid scope");
+    let times_grant = store
+        .grant(
+            TrustLevel::UserDirect,
+            times_scope,
+            GrantDuration::AllowTimes { remaining: 3 },
+            ActionRiskLevel::Critical,
+            "Three-use terminal grant",
+        )
+        .expect("allow_times grant created");
+
+    for _ in 0..3 {
+        let decision = store
+            .evaluate_without_consuming(
+                "terminal://ls",
+                "run_terminal_command",
+                ActionSensitivity::PaymentOrDestructive,
+                TrustLevel::UserDirect,
+                None,
+                None,
+            )
+            .expect("read-only eval ok");
+        assert_eq!(
+            decision,
+            PreAuthorizationDecision::Allowed {
+                grant_id: times_grant.grant_id.clone(),
+                remaining_uses: Some(3),
+            }
+        );
+    }
+    let stored_times = store
+        .list_grants()
+        .expect("list")
+        .into_iter()
+        .find(|g| g.grant_id == times_grant.grant_id)
+        .expect("grant present");
+    assert_eq!(stored_times.consumed_uses, 0);
+    assert_eq!(
+        stored_times.duration,
+        GrantDuration::AllowTimes { remaining: 3 }
+    );
+
+    // 3. Risk-ceiling violation and UntrustedWebContent fail closed with Denied.
+    let low_ceiling_scope =
+        PreAuthorizationScope::new("terminal://rm", "run_terminal_command", None)
+            .expect("valid scope");
+    store
+        .grant(
+            TrustLevel::UserDirect,
+            low_ceiling_scope,
+            GrantDuration::AllowTimes { remaining: 2 },
+            ActionRiskLevel::Medium,
+            "Medium ceiling only",
+        )
+        .expect("low ceiling grant created");
+    let ceiling_denied = store
+        .evaluate_without_consuming(
+            "terminal://rm",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            None,
+        )
+        .expect("read-only eval ok");
+    assert!(matches!(
+        ceiling_denied,
+        PreAuthorizationDecision::Denied { .. }
+    ));
+
+    let untrusted_denied = store
+        .evaluate_without_consuming(
+            "terminal://ls",
+            "run_terminal_command",
+            ActionSensitivity::ReadOnly,
+            TrustLevel::UntrustedWebContent,
+            None,
+            None,
+        )
+        .expect("read-only eval ok");
+    assert!(matches!(
+        untrusted_denied,
+        PreAuthorizationDecision::Denied { .. }
+    ));
+
+    // 4. Skips session-mismatched and revoked grants identically to evaluate_and_consume.
+    let sess_scope = PreAuthorizationScope::new("terminal://pwd", "run_terminal_command", None)
+        .expect("valid scope");
+    let sess_grant = store
+        .grant(
+            TrustLevel::UserDirect,
+            sess_scope,
+            GrantDuration::AllowForSession {
+                session_id: "sess-a".to_owned(),
+            },
+            ActionRiskLevel::Critical,
+            "Session-scoped grant",
+        )
+        .expect("session grant created");
+    let wrong_session = store
+        .evaluate_without_consuming(
+            "terminal://pwd",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            Some("sess-b"),
+        )
+        .expect("read-only eval ok");
+    assert!(matches!(
+        wrong_session,
+        PreAuthorizationDecision::RequiresHumanApproval { .. }
+    ));
+    let right_session = store
+        .evaluate_without_consuming(
+            "terminal://pwd",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            Some("sess-a"),
+        )
+        .expect("read-only eval ok");
+    assert_eq!(
+        right_session,
+        PreAuthorizationDecision::Allowed {
+            grant_id: sess_grant.grant_id.clone(),
+            remaining_uses: None,
+        }
+    );
+    assert!(store.revoke(&sess_grant.grant_id).expect("revoke ok"));
+    let after_revoke = store
+        .evaluate_without_consuming(
+            "terminal://pwd",
+            "run_terminal_command",
+            ActionSensitivity::PaymentOrDestructive,
+            TrustLevel::UserDirect,
+            None,
+            Some("sess-a"),
+        )
+        .expect("read-only eval ok");
+    assert!(matches!(
+        after_revoke,
+        PreAuthorizationDecision::RequiresHumanApproval { .. }
+    ));
+}

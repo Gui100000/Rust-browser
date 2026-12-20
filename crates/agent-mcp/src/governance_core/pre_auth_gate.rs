@@ -173,6 +173,84 @@ impl GovernanceCore {
         }
     }
 
+    /// Evaluates [`browser_core::PreAuthorizationStore`] in read-only mode without consuming finite
+    /// grants or recording [`AuditOutcome::Allowed`]. Records [`AuditOutcome::Denied`] and returns
+    /// [`AgentError::TaintDenied`] only on [`TrustLevel::UntrustedWebContent`] or
+    /// [`PreAuthorizationDecision::Denied`]; otherwise returns [`GateOutcome::Proceed(())`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_pre_authorization_policy(
+        &self,
+        services: &GovernanceServices,
+        origin: &str,
+        action_kind: &str,
+        sensitivity: ActionSensitivity,
+        trust: TrustLevel,
+        tab_id: TabId,
+        actor: &ActorIdentity,
+        correlation_id: Option<&str>,
+    ) -> GateOutcome<()> {
+        if trust == TrustLevel::UntrustedWebContent {
+            let reason =
+                "untrusted web content cannot match or consume pre-authorization grants".to_owned();
+            services.record_audit(
+                actor.clone(),
+                trust,
+                correlation_id,
+                Some(tab_id),
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Denied {
+                    reason: reason.clone(),
+                },
+                format!("pre-authorization denied for {action_kind} on {origin}: {reason}"),
+            );
+            return GateOutcome::Reject {
+                error: AgentError::TaintDenied(reason),
+                trigger_handoff: None,
+            };
+        }
+
+        let actor_label = Self::actor_scope_label(actor);
+        let session_id = services.active_session_id();
+        let decision = match services.pre_auth_store.evaluate_without_consuming(
+            origin,
+            action_kind,
+            sensitivity,
+            trust,
+            actor_label,
+            session_id.as_deref(),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                return GateOutcome::Reject {
+                    error: AgentError::Core(err),
+                    trigger_handoff: None,
+                };
+            }
+        };
+
+        match decision {
+            PreAuthorizationDecision::Denied { reason } => {
+                services.record_audit(
+                    actor.clone(),
+                    trust,
+                    correlation_id,
+                    Some(tab_id),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Denied {
+                        reason: reason.clone(),
+                    },
+                    format!("pre-authorization denied {action_kind} on {origin}: {reason}"),
+                );
+                GateOutcome::Reject {
+                    error: AgentError::TaintDenied(reason),
+                    trigger_handoff: None,
+                }
+            }
+            PreAuthorizationDecision::Allowed { .. }
+            | PreAuthorizationDecision::RequiresHumanApproval { .. } => GateOutcome::Proceed(()),
+        }
+    }
+
     /// Runs [`browser_core::TaintFirewall`] first and then the mandatory
     /// [`browser_core::PreAuthorizationStore`] gate for mutating actions.
     /// `TaintDecision::Deny` and `TrustLevel::UntrustedWebContent` always fail closed without

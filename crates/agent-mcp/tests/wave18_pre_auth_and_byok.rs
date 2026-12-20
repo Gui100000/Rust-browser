@@ -331,6 +331,174 @@ fn run_terminal_command_retains_mandatory_hitl_token_even_with_grant() {
 }
 
 #[test]
+fn run_terminal_command_preserves_finite_grants_and_avoids_contradictory_allowed_audit() {
+    let (mut orchestrator, _vault) = make_sync_orchestrator();
+    let tab_id = TabId(1);
+    orchestrator.register_tab(tab_id);
+    orchestrator.set_active_tab(tab_id).expect("set active tab");
+
+    let once_grant_id = grant_action(
+        &orchestrator,
+        "terminal://echo",
+        "run_terminal_command",
+        GrantDuration::AllowOnce,
+        ActionRiskLevel::Critical,
+    );
+    let times_grant_id = grant_action(
+        &orchestrator,
+        "terminal://ls",
+        "run_terminal_command",
+        GrantDuration::AllowTimes { remaining: 2 },
+        ActionRiskLevel::Critical,
+    );
+
+    // Rejected terminal call matching AllowOnce must return HumanApprovalRequired without
+    // consuming the grant or logging AuditOutcome::Allowed.
+    let echo_err = orchestrator
+        .handle_tool_call(tool_call(
+            "run_terminal_command",
+            TrustLevel::UserDirect,
+            Some(tab_id),
+            json!({
+                "program": "echo",
+                "args": ["hello"],
+                "human_approved": false
+            }),
+        ))
+        .expect_err("run_terminal_command must still require human approval");
+    assert!(
+        matches!(echo_err, AgentError::HumanApprovalRequired(_)),
+        "expected HumanApprovalRequired, got {echo_err:?}"
+    );
+    orchestrator
+        .resolve_handoff(
+            HandoffResolution::Approved,
+            Some(ControlMode::AutonomousAgent),
+        )
+        .expect("resolve handoff");
+
+    // Rejected terminal call matching AllowTimes(2) must also leave the grant completely intact.
+    let ls_err = orchestrator
+        .handle_tool_call(tool_call(
+            "run_terminal_command",
+            TrustLevel::UserDirect,
+            Some(tab_id),
+            json!({
+                "program": "ls",
+                "args": ["-la"],
+                "human_approved": false
+            }),
+        ))
+        .expect_err("run_terminal_command must still require human approval");
+    assert!(
+        matches!(ls_err, AgentError::HumanApprovalRequired(_)),
+        "expected HumanApprovalRequired, got {ls_err:?}"
+    );
+
+    let grants = orchestrator
+        .pre_authorization_store()
+        .list_grants()
+        .expect("list grants");
+    let once_grant = grants
+        .iter()
+        .find(|g| g.grant_id == once_grant_id)
+        .expect("AllowOnce grant present");
+    assert_eq!(once_grant.consumed_uses, 0);
+    assert!(
+        orchestrator
+            .pre_authorization_store()
+            .is_grant_active(&once_grant_id)
+            .expect("active check")
+    );
+
+    let times_grant = grants
+        .iter()
+        .find(|g| g.grant_id == times_grant_id)
+        .expect("AllowTimes grant present");
+    assert_eq!(times_grant.consumed_uses, 0);
+    assert_eq!(
+        times_grant.duration,
+        GrantDuration::AllowTimes { remaining: 2 }
+    );
+
+    let records = orchestrator.audit_sink().snapshot();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event == AuditEventKind::SensitiveAction
+                && r.outcome == AuditOutcome::HumanApprovalRequired),
+        "expected HumanApprovalRequired audit entry for rejected terminal commands"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.event == AuditEventKind::SensitiveAction
+                && r.outcome == AuditOutcome::Allowed),
+        "rejected terminal commands must not record contradictory AuditOutcome::Allowed entries"
+    );
+}
+
+#[test]
+fn run_terminal_command_risk_ceiling_denial_returns_taint_denied_without_allowed_audit() {
+    let (mut orchestrator, _vault) = make_sync_orchestrator();
+    let tab_id = TabId(1);
+    orchestrator.register_tab(tab_id);
+    orchestrator.set_active_tab(tab_id).expect("set active tab");
+
+    // PaymentOrDestructive exceeds Medium risk ceiling -> must return AgentError::TaintDenied.
+    let grant_id = grant_action(
+        &orchestrator,
+        "terminal://rm",
+        "run_terminal_command",
+        GrantDuration::AllowTimes { remaining: 2 },
+        ActionRiskLevel::Medium,
+    );
+
+    let err = orchestrator
+        .handle_tool_call(tool_call(
+            "run_terminal_command",
+            TrustLevel::UserDirect,
+            Some(tab_id),
+            json!({
+                "program": "rm",
+                "args": ["-rf", "/tmp/demo"],
+                "human_approved": false
+            }),
+        ))
+        .expect_err("risk-ceiling violation on run_terminal_command must fail closed");
+    assert!(
+        matches!(err, AgentError::TaintDenied(_)),
+        "expected AgentError::TaintDenied on risk-ceiling denial, got {err:?}"
+    );
+
+    let grant = orchestrator
+        .pre_authorization_store()
+        .list_grants()
+        .expect("list grants")
+        .into_iter()
+        .find(|g| g.grant_id == grant_id)
+        .expect("grant present");
+    assert_eq!(grant.consumed_uses, 0);
+    assert_eq!(grant.duration, GrantDuration::AllowTimes { remaining: 2 });
+
+    let records = orchestrator.audit_sink().snapshot();
+    assert!(
+        records.iter().any(|r| {
+            r.event == AuditEventKind::SensitiveAction
+                && matches!(r.outcome, AuditOutcome::Denied { .. })
+        }),
+        "expected AuditOutcome::Denied entry for risk-ceiling violation"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.event == AuditEventKind::SensitiveAction
+                && r.outcome == AuditOutcome::Allowed),
+        "risk-ceiling denial must not record AuditOutcome::Allowed"
+    );
+}
+
+#[test]
 fn wasi_virtual_dir_download_and_exact_copy_export_enforce_pre_auth() {
     let (mut orchestrator, _vault) = make_sync_orchestrator();
     let tab_id = TabId(1);

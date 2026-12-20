@@ -304,14 +304,15 @@ impl GovernanceCore {
                                 trigger_handoff: None,
                             };
                         }
-                        // Evaluate pre-authorization policy (rejecting risk-ceiling violations),
-                        // while preserving mandatory HITL `TerminalApprovalToken` enforcement even
-                        // when a grant matches.
+                        // Evaluate pre-authorization policy in read-only mode (rejecting
+                        // risk-ceiling violations without consuming finite grants or logging
+                        // contradictory Allowed entries), while preserving mandatory HITL
+                        // `TerminalApprovalToken` enforcement even when a grant matches.
                         let term_origin = format!("terminal://{}", request.program.trim());
                         if let GateOutcome::Reject {
                             error: AgentError::TaintDenied(reason),
                             trigger_handoff,
-                        } = self.evaluate_pre_authorization(
+                        } = self.check_pre_authorization_policy(
                             services,
                             &term_origin,
                             "run_terminal_command",

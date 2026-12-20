@@ -201,6 +201,75 @@ fn validating_runtime_detects_wasi_preview2_imports_in_core_module() {
 }
 
 #[test]
+fn validating_runtime_detects_wasi_preview1_and_mixed_imports_deterministically() {
+    let runtime = ValidatingWasmRuntime::new();
+    let limits = WasmExecutionLimits::default();
+
+    let p1_module = build_core_module_with_func_imports(&[
+        ("env", "log"),
+        ("wasi_snapshot_preview1", "fd_write"),
+        ("wasi_unstable", "proc_exit"),
+        ("wasi_snapshot_preview1", "args_get"),
+    ]);
+    let p1_report = runtime
+        .execute_module(&p1_module, &limits)
+        .expect("core module with WASI Preview 1 imports should degrade gracefully");
+    assert_eq!(p1_report.kind, WasmBinaryKind::CoreModule);
+    let p1_diag = p1_report
+        .diagnostics
+        .iter()
+        .find(|d| d.feature == "WebAssembly.WasiPreview1")
+        .expect("expected WebAssembly.WasiPreview1 diagnostic");
+    assert_eq!(p1_diag.category, WebFeatureCategory::WebAssembly);
+    assert_eq!(p1_diag.severity, CompatibilitySeverity::Unsupported);
+    assert!(
+        p1_diag
+            .message
+            .contains("(wasi_snapshot_preview1, wasi_unstable)"),
+        "expected deduplicated Preview 1 imports in encounter order, got: {}",
+        p1_diag.message
+    );
+    assert!(
+        !p1_report
+            .diagnostics
+            .iter()
+            .any(|d| d.feature == "WebAssembly.WasiPreview2")
+    );
+
+    // Mixed module importing Preview 2 before Preview 1 (with duplicates) must emit deduplicated
+    // diagnostics in deterministic order: WasiPreview1 before WasiPreview2.
+    let mixed_module = build_core_module_with_func_imports(&[
+        ("wasi:cli/stdout", "get-stdout"),
+        ("wasi_snapshot_preview1", "fd_write"),
+        ("wasi:cli/stdout", "write"),
+        ("wasi_snapshot_preview1", "proc_exit"),
+    ]);
+    let mixed_report = runtime
+        .execute_module(&mixed_module, &limits)
+        .expect("mixed WASI Preview 1 + 2 module should degrade gracefully");
+    let wasi_features: Vec<&str> = mixed_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.feature.starts_with("WebAssembly.WasiPreview"))
+        .map(|d| d.feature.as_str())
+        .collect();
+    assert_eq!(
+        wasi_features,
+        vec!["WebAssembly.WasiPreview1", "WebAssembly.WasiPreview2"]
+    );
+    assert!(
+        mixed_report.diagnostics[0]
+            .message
+            .contains("(wasi_snapshot_preview1)")
+    );
+    assert!(
+        mixed_report.diagnostics[1]
+            .message
+            .contains("(wasi:cli/stdout)")
+    );
+}
+
+#[test]
 fn malformed_sections_never_panic() {
     let runtime = ValidatingWasmRuntime::new();
     let limits = WasmExecutionLimits::default();
@@ -386,6 +455,210 @@ mod wasmi_tests {
                 && d.message.contains("wasi:cli/stdout")
                 && d.message.contains("wasi:io/streams")
         }));
+    }
+
+    /// Builds a valid Core Wasm module using `memory64` (64-bit linear memory addressing)
+    /// that stores and loads `42` at 64-bit address `0` and returns it from `main() -> i32`.
+    fn build_memory64_module(initial_pages: u8) -> Vec<u8> {
+        vec![
+            // Magic + version 1
+            0x00,
+            0x61,
+            0x73,
+            0x6d,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            // Type section (1): 1 func type `() -> i32`
+            0x01,
+            0x05,
+            0x01,
+            0x60,
+            0x00,
+            0x01,
+            0x7f,
+            // Function section (3): 1 func with typeidx 0
+            0x03,
+            0x02,
+            0x01,
+            0x00,
+            // Memory section (5): 1 memory64 (`flags = 0x04`, no max) with min=initial_pages
+            0x05,
+            0x03,
+            0x01,
+            0x04,
+            initial_pages,
+            // Export section (7): export "main" -> func 0
+            0x07,
+            0x08,
+            0x01,
+            0x04,
+            b'm',
+            b'a',
+            b'i',
+            b'n',
+            0x00,
+            0x00,
+            // Code section (10): i64.const 0, i32.const 42, i32.store, i64.const 0, i32.load, end
+            0x0a,
+            0x10,
+            0x01,
+            0x0e,
+            0x00,
+            0x42,
+            0x00,
+            0x41,
+            0x2a,
+            0x36,
+            0x02,
+            0x00,
+            0x42,
+            0x00,
+            0x28,
+            0x02,
+            0x00,
+            0x0b,
+        ]
+    }
+
+    /// Builds a valid Core Wasm module using 128-bit SIMD (`v128.const`, `i32x4.add`,
+    /// `i32x4.extract_lane 0`) that computes `10 + 32 = 42` in lane 0.
+    fn build_simd_add_42_module() -> Vec<u8> {
+        let mut body = vec![0x00]; // 0 locals
+        // v128.const [10, 20, 30, 40] (i32x4 little-endian)
+        body.extend_from_slice(&[0xfd, 0x0c]);
+        for lane in [10i32, 20, 30, 40] {
+            body.extend_from_slice(&lane.to_le_bytes());
+        }
+        // v128.const [32, 0, 0, 0] (i32x4 little-endian)
+        body.extend_from_slice(&[0xfd, 0x0c]);
+        for lane in [32i32, 0, 0, 0] {
+            body.extend_from_slice(&lane.to_le_bytes());
+        }
+        // i32x4.add (0xfd, LEB128(174) = [0xae, 0x01])
+        body.extend_from_slice(&[0xfd, 0xae, 0x01]);
+        // i32x4.extract_lane 0 (0xfd, 0x1b, 0x00)
+        body.extend_from_slice(&[0xfd, 0x1b, 0x00]);
+        // end
+        body.push(0x0b);
+
+        let mut code_section = vec![0x01]; // 1 body
+        encode_leb_u32(body.len() as u32, &mut code_section);
+        code_section.extend_from_slice(&body);
+
+        let mut wasm = vec![
+            // Magic + version 1
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            // Type section (1): 1 func type `() -> i32`
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            // Function section (3): 1 func with typeidx 0
+            0x03, 0x02, 0x01, 0x00, // Export section (7): export "main" -> func 0
+            0x07, 0x08, 0x01, 0x04, b'm', b'a', b'i', b'n', 0x00, 0x00,
+        ];
+        wasm.push(0x0a); // Code section
+        encode_leb_u32(code_section.len() as u32, &mut wasm);
+        wasm.extend_from_slice(&code_section);
+        wasm
+    }
+
+    #[test]
+    fn wasmi_runtime_executes_memory64_and_enforces_memory_cap() {
+        let runtime = WasmiRuntime::new();
+        let default_limits = WasmExecutionLimits::default();
+        let wasm_1_page = build_memory64_module(1);
+
+        let report = runtime
+            .execute_module(&wasm_1_page, &default_limits)
+            .expect("memory64 module within memory cap should execute in wasmi");
+        assert_eq!(report.kind, WasmBinaryKind::CoreModule);
+        assert_eq!(report.output.as_deref(), Some("42"));
+        assert!(report.fuel_consumed > 0);
+        assert!(report.diagnostics.is_empty());
+
+        // Cap memory to 1 page (64 KiB) while memory64 module requests 4 pages (256 KiB).
+        let tight_limits = WasmExecutionLimits::default().with_max_memory_bytes(64 * 1024);
+        let wasm_4_pages = build_memory64_module(4);
+        let err = runtime
+            .execute_module(&wasm_4_pages, &tight_limits)
+            .expect_err("memory64 allocation exceeding max_memory_bytes must be rejected");
+        assert!(matches!(err, EngineError::WasmError(_)));
+    }
+
+    #[test]
+    fn wasmi_runtime_executes_simd_module() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default();
+        let wasm = build_simd_add_42_module();
+
+        let report = runtime
+            .execute_module(&wasm, &limits)
+            .expect("SIMD Core Wasm module should execute in wasmi");
+        assert_eq!(report.kind, WasmBinaryKind::CoreModule);
+        assert_eq!(report.output.as_deref(), Some("42"));
+        assert!(report.fuel_consumed > 0);
+        assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn wasmi_runtime_degrades_gracefully_on_wasi_preview1_and_mixed_imports() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default();
+
+        for module_name in ["wasi_snapshot_preview1", "wasi_unstable"] {
+            let p1_module = build_core_module_with_func_imports(&[(module_name, "fd_write")]);
+            let report = runtime
+                .execute_module(&p1_module, &limits)
+                .expect("WASI Preview 1 module must degrade gracefully instead of linker error");
+            assert_eq!(report.kind, WasmBinaryKind::CoreModule);
+            assert_eq!(report.fuel_consumed, 0);
+            assert!(report.output.is_none());
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(
+                report.diagnostics[0].category,
+                WebFeatureCategory::WebAssembly
+            );
+            assert_eq!(
+                report.diagnostics[0].severity,
+                CompatibilitySeverity::Unsupported
+            );
+            assert_eq!(report.diagnostics[0].feature, "WebAssembly.WasiPreview1");
+            assert!(report.diagnostics[0].message.contains(module_name));
+        }
+
+        // Mixed Preview 2 + Preview 1 imports (with duplicates) must emit deduplicated
+        // diagnostics in deterministic order: WasiPreview1 before WasiPreview2.
+        let mixed = build_core_module_with_func_imports(&[
+            ("wasi:cli/stdout", "get-stdout"),
+            ("wasi_snapshot_preview1", "fd_write"),
+            ("wasi:cli/stdout", "write"),
+            ("wasi_unstable", "proc_exit"),
+            ("wasi_snapshot_preview1", "args_get"),
+        ]);
+        let mixed_report = runtime
+            .execute_module(&mixed, &limits)
+            .expect("mixed WASI Preview 1 + 2 module must degrade gracefully");
+        assert_eq!(mixed_report.fuel_consumed, 0);
+        assert!(mixed_report.output.is_none());
+        assert_eq!(mixed_report.diagnostics.len(), 2);
+        assert_eq!(
+            mixed_report.diagnostics[0].feature,
+            "WebAssembly.WasiPreview1"
+        );
+        assert!(
+            mixed_report.diagnostics[0]
+                .message
+                .contains("(wasi_snapshot_preview1, wasi_unstable)")
+        );
+        assert_eq!(
+            mixed_report.diagnostics[1].feature,
+            "WebAssembly.WasiPreview2"
+        );
+        assert!(
+            mixed_report.diagnostics[1]
+                .message
+                .contains("(wasi:cli/stdout)")
+        );
     }
 
     #[test]

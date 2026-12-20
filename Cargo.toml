@@ -40,8 +40,8 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 parley = { version = "0.13.0", default-features = false, features = ["std"] }
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
-boa_engine = { version = "0.22", default-features = false }
-wasmi = { version = "2.0", default-features = false, features = ["std", "validate"] }
+boa_engine = { version = "0.22", default-features = false, features = ["float16", "xsum", "temporal"] }
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate", "memory64", "auto-dispatch", "simd"] }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 tantivy = { version = "0.27", default-features = false, features = ["stopwords", "lz4-compression", "stemmer"] }
 yolowdoc = { version = "0.2", default-features = false }

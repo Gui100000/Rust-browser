@@ -32,6 +32,8 @@ JNIEXPORT jlong JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeCreateWithPr
     jint viewport_height, jfloat scale_factor, jbyteArray profile_dir_utf8);
 JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeEnableExperimentalTls(
     JNIEnv *env, jobject thiz, jlong handle, jboolean explicit_non_production_opt_in);
+JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+    JNIEnv *env, jobject thiz, jlong handle, jboolean enabled);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUpdateViewportGeometryJson(
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jfloat device_pixel_ratio,
     jint safe_top, jint safe_right, jint safe_bottom, jint safe_left, jint orientation);
@@ -70,6 +72,10 @@ static int g_fake_created_handle_token = 99;
 static int32_t g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
 static int g_enable_experimental_tls_calls = 0;
 static uint32_t g_last_enable_experimental_tls_opt_in = 0;
+
+static int32_t g_set_adblock_enabled_status = BROWSER_APP_FFI_OK;
+static int g_set_adblock_enabled_calls = 0;
+static uint32_t g_last_set_adblock_enabled = 0;
 
 static int32_t g_open_tab_status = BROWSER_APP_FFI_OK;
 static uint64_t g_open_tab_id = 0;
@@ -175,6 +181,10 @@ static void reset_mocks(void) {
     g_enable_experimental_tls_status = BROWSER_APP_FFI_OK;
     g_enable_experimental_tls_calls = 0;
     g_last_enable_experimental_tls_opt_in = 0;
+
+    g_set_adblock_enabled_status = BROWSER_APP_FFI_OK;
+    g_set_adblock_enabled_calls = 0;
+    g_last_set_adblock_enabled = 0;
 
     g_open_tab_status = BROWSER_APP_FFI_OK;
     g_open_tab_id = 0;
@@ -410,6 +420,12 @@ int32_t browser_app_enable_experimental_tls(
 }
 int32_t browser_app_hot_swap_mode(BrowserAppHandle *handle, uint32_t execution_mode) {
     (void)handle; (void)execution_mode; return BROWSER_APP_FFI_OK;
+}
+int32_t browser_app_set_adblock_enabled(BrowserAppHandle *handle, uint32_t enabled) {
+    (void)handle;
+    g_set_adblock_enabled_calls++;
+    g_last_set_adblock_enabled = enabled;
+    return g_set_adblock_enabled_status;
 }
 int32_t browser_app_update_viewport_geometry_json(
     BrowserAppHandle *handle, uint32_t width, uint32_t height, float device_pixel_ratio,
@@ -1081,6 +1097,38 @@ static void test_enable_experimental_tls(JNIEnv *env, jlong handle) {
     assert(g_last_enable_experimental_tls_opt_in == 1u);
 }
 
+static void test_set_adblock_enabled(JNIEnv *env, jlong handle) {
+    /* NULL handle fails closed without calling FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+        env, NULL, 0, JNI_TRUE) == BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_set_adblock_enabled_calls == 0);
+
+    /* JNI_TRUE forwards 1u and propagates OK. */
+    reset_mocks();
+    g_set_adblock_enabled_status = BROWSER_APP_FFI_OK;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+        env, NULL, handle, JNI_TRUE) == BROWSER_APP_FFI_OK);
+    assert(g_set_adblock_enabled_calls == 1);
+    assert(g_last_set_adblock_enabled == 1u);
+
+    /* JNI_FALSE forwards 0u and propagates OK. */
+    reset_mocks();
+    g_set_adblock_enabled_status = BROWSER_APP_FFI_OK;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+        env, NULL, handle, JNI_FALSE) == BROWSER_APP_FFI_OK);
+    assert(g_set_adblock_enabled_calls == 1);
+    assert(g_last_set_adblock_enabled == 0u);
+
+    /* Non-OK FFI status (e.g. InvalidArgument when adblock feature is disabled) propagates cleanly. */
+    reset_mocks();
+    g_set_adblock_enabled_status = BROWSER_APP_FFI_ERR_INVALID_ARGUMENT;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+        env, NULL, handle, JNI_TRUE) == BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+    assert(g_set_adblock_enabled_calls == 1);
+    assert(g_last_set_adblock_enabled == 1u);
+}
+
 static void test_create_with_profile(JNIEnv *env) {
     static const char kProfilePath[] = "/data/user/0/dev.rustbrowser/files/profile";
     jbyteArray profile_arg = (jbyteArray)&g_fake_input_byte_array_token;
@@ -1150,6 +1198,7 @@ int main(void) {
     test_unsigned_ffi_output_upper_bounds(env, handle);
     test_ui_snapshot_json(env, handle);
     test_enable_experimental_tls(env, handle);
+    test_set_adblock_enabled(env, handle);
     test_create_with_profile(env);
 
     printf("browser_jni_test: all assertions passed\n");

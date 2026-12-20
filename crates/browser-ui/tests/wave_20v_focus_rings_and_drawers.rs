@@ -347,21 +347,11 @@ impl DrawerCase {
             Self::MediaEditor => drawer_state.media_editor_open = true,
             Self::MetadataInspector => drawer_state.metadata_inspector_open = true,
             Self::TabContext => shell.open_tab_context_panel(),
-            Self::Bookmarks => {
-                let _ = shell.toggle_drawer(BrowserDrawerKind::Bookmarks);
-            }
-            Self::History => {
-                let _ = shell.toggle_drawer(BrowserDrawerKind::History);
-            }
-            Self::Downloads => {
-                let _ = shell.toggle_drawer(BrowserDrawerKind::Downloads);
-            }
-            Self::AiInspector => {
-                let _ = shell.toggle_drawer(BrowserDrawerKind::AiInspector);
-            }
-            Self::ActionLog => {
-                let _ = shell.toggle_drawer(BrowserDrawerKind::ActionLog);
-            }
+            Self::Bookmarks => shell.toggle_drawer(BrowserDrawerKind::Bookmarks),
+            Self::History => shell.toggle_drawer(BrowserDrawerKind::History),
+            Self::Downloads => shell.toggle_drawer(BrowserDrawerKind::Downloads),
+            Self::AiInspector => shell.toggle_drawer(BrowserDrawerKind::AiInspector),
+            Self::ActionLog => shell.toggle_drawer(BrowserDrawerKind::ActionLog),
         }
     }
 
@@ -616,7 +606,7 @@ fn drawers_have_zero_small_button_calls_and_action_log_checkbox_has_plain_langua
         taint_label: None,
         tags: Vec::new(),
     }]);
-    let _ = shell.toggle_drawer(BrowserDrawerKind::ActionLog);
+    shell.toggle_drawer(BrowserDrawerKind::ActionLog);
 
     let mut drawer_state = ChromeDrawerInputState::default();
     let (out, _) = render_with_output(&ctx, &mut shell, &mut drawer_state, Vec::new());

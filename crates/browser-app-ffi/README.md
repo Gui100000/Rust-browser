@@ -28,7 +28,7 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 
 ## Exported C-ABI Entrypoints
 
-All 43 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+All 66 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
 
 | Symbol | Responsibility |
 | --- | --- |
@@ -76,6 +76,27 @@ All 43 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_bytes_free` | Frees a heap-allocated byte buffer returned by `browser_app_render_viewport_rgba`. |
 | `browser_app_scroll_viewport` | Scrolls the active tab's rendered viewport by `(delta_x, delta_y)` in logical CSS pixels. |
 | `browser_app_set_viewport_zoom` | Updates the active tab's rendered viewport zoom factor (clamped to valid bounds). |
+| `browser_app_pending_preauth_json` | Serializes the currently pending pre-authorization prompt details (if any) as UTF-8 JSON. |
+| `browser_app_list_preauth_grants_json` | Serializes all active pre-authorization grants as UTF-8 JSON. |
+| `browser_app_revoke_preauth_grant` | Revokes an active pre-authorization grant by ID along with any bound cookies. |
+| `browser_app_ai_inspector_snapshot_json` | Synchronizes active-tab checkpoints and serializes the Live AI Inspector snapshot (pause/handoff state, activity stream, checkpoints, chat policy) as JSON. |
+| `browser_app_ai_inspector_pause` | Pauses autonomous agent execution with a mandatory non-empty human reason and returns outcome JSON. |
+| `browser_app_ai_inspector_resume` | Resumes paused autonomous agent execution and returns outcome JSON. |
+| `browser_app_ai_inspector_inject_directive` | Injects a mandatory non-empty human steering directive into the Live AI Inspector and returns outcome JSON. |
+| `browser_app_rollback_agent_steps` | Rolls back `N >= 1` recorded agent steps on the active tab with a mandatory non-empty human reason and returns `RollbackReceipt` JSON. |
+| `browser_app_restore_checkpoint` | Restores the active tab to a specific `checkpoint_id` with a mandatory non-empty human reason and returns `RollbackReceipt` JSON. |
+| `browser_app_action_log_query_json` | Queries the segmented Action Log filtered by actor segment (`BROWSER_APP_ACTION_LOG_SEGMENT_*`) and optional search query, returning entries and automated error-analysis JSON. |
+| `browser_app_action_log_delete_ids` | Deletes specific action log entries by their 64-bit entry IDs and optionally reports the removed count. |
+| `browser_app_action_log_clear_all` | Clears all user-facing action log entries while preserving the non-pausable compliance audit sink. |
+| `browser_app_action_log_export` | Exports filtered action log entries in JSON or NDJSON format (`BROWSER_APP_ACTION_LOG_FORMAT_*`). |
+| `browser_app_action_log_import` | Imports action log entries from a JSON or NDJSON payload (`BROWSER_APP_ACTION_LOG_IMPORT_*`) and returns `ImportReport` JSON. |
+| `browser_app_browsing_drawers_json` | Serializes browsing drawers (bookmarks, history, downloads, active-tab bookmark state, and adblock privacy status) with optional search filtering as JSON. |
+| `browser_app_toggle_bookmark` | Toggles the bookmark state for the active tab's URL in an optional folder and returns result JSON. |
+| `browser_app_remove_bookmark` | Removes a bookmark by numeric `bookmark_id`. |
+| `browser_app_remove_history_entry` | Removes a browsing history entry by numeric `history_id`. |
+| `browser_app_clear_history` | Clears all browsing history entries and optionally reports the cleared count. |
+| `browser_app_cancel_download` | Cancels an active tracked download by numeric `download_id` and returns updated `DownloadItem` JSON. |
+| `browser_app_remove_download` | Removes a tracked download by numeric `download_id`. |
 | `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 
 ## Header Maintenance Note

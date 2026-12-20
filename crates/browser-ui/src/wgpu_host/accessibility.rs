@@ -191,14 +191,18 @@ impl AccessKitForwardingSink for RecordingAccessKitSink {
 }
 
 /// Coordinates [`AccessKitBridge`] with a desktop [`AccessKitForwardingSink`] across
-/// `Headless <-> Gui` attach/detach transitions.
+/// `Headless <-> Gui` attach/detach transitions and OS screen-reader activation cycles.
 ///
-/// When attached, [`Self::flush_pending`] drains buffered [`accesskit::TreeUpdate`] events from
-/// [`AccessKitBridge`] and forwards them to the active sink. When detached, forwarding stops
-/// cleanly and any stale queued updates are discarded without dropping shell state.
+/// While attached (`self.sink` present), [`Self::process_window_event`] continues forwarding
+/// window focus, resize, and move events to the live OS adapter even when tree publishing is
+/// paused after `AccessibilityDeactivated`. [`Self::flush_pending`] and
+/// [`Self::update_chrome_bounds_if_attached`] forward tree updates only while both attached and
+/// tree publishing is active. When detached, forwarding stops cleanly and any stale queued
+/// updates are discarded without dropping shell state.
 pub struct DesktopAccessKitAdapter {
     bridge: AccessKitBridge,
     attached: bool,
+    tree_active: bool,
     sink: Option<Box<dyn AccessKitForwardingSink>>,
     forwarded_count: u64,
 }
@@ -207,6 +211,7 @@ impl fmt::Debug for DesktopAccessKitAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DesktopAccessKitAdapter")
             .field("attached", &self.attached)
+            .field("tree_active", &self.tree_active)
             .field("has_sink", &self.sink.is_some())
             .field("forwarded_count", &self.forwarded_count)
             .finish_non_exhaustive()
@@ -226,6 +231,7 @@ impl DesktopAccessKitAdapter {
         Self {
             bridge: AccessKitBridge::new(),
             attached: false,
+            tree_active: false,
             sink: None,
             forwarded_count: 0,
         }
@@ -254,11 +260,46 @@ impl DesktopAccessKitAdapter {
     ) -> usize {
         self.sink = Some(sink);
         self.attached = true;
+        self.tree_active = true;
         // Drain any stale pre-attach updates before publishing the fresh tree.
         let _ = self.bridge.drain_updates();
         shell.set_accessibility_bridge(Box::new(self.bridge.clone()));
         shell.attach_accessibility_adapter();
         self.flush_pending()
+    }
+
+    /// Pauses accessibility tree publishing (for example, when the OS emits
+    /// `accesskit_winit::WindowEvent::AccessibilityDeactivated`) while keeping the underlying
+    /// [`AccessKitForwardingSink`] attached and preserving recorded chrome bounds so a later
+    /// `InitialTreeRequested` reactivates cleanly.
+    ///
+    /// Repeated calls are idempotent.
+    pub fn deactivate_accessibility_tree(&mut self, shell: &mut HeadlessUiShell) {
+        shell.detach_accessibility_adapter();
+        self.tree_active = false;
+        let _ = self.bridge.drain_updates();
+    }
+
+    /// Reactivates accessibility tree publishing on an attached [`AccessKitForwardingSink`]
+    /// (for example, in response to `accesskit_winit::WindowEvent::InitialTreeRequested`),
+    /// re-attaching `shell` and forwarding exactly one fresh initial [`accesskit::TreeUpdate`].
+    ///
+    /// Returns `false` when no sink is currently attached.
+    pub fn reactivate_and_push_initial_tree(&mut self, shell: &mut HeadlessUiShell) -> bool {
+        if !self.attached || self.sink.is_none() {
+            return false;
+        }
+        self.tree_active = true;
+        // Drain any stale queued updates before publishing the fresh initial tree.
+        let _ = self.bridge.drain_updates();
+        shell.attach_accessibility_adapter();
+        let flushed = self.flush_pending();
+        if flushed > 0 {
+            true
+        } else {
+            let snapshot = shell.accessibility_snapshot();
+            self.push_initial_tree(&snapshot)
+        }
     }
 
     /// Detaches the active [`AccessKitForwardingSink`] and disables accessibility publishing on
@@ -267,6 +308,7 @@ impl DesktopAccessKitAdapter {
     pub fn detach_accessibility_adapter(&mut self, shell: &mut HeadlessUiShell) {
         shell.detach_accessibility_adapter();
         self.attached = false;
+        self.tree_active = false;
         self.sink = None;
         self.bridge.clear_chrome_bounds();
         let _ = self.bridge.drain_updates();
@@ -274,7 +316,9 @@ impl DesktopAccessKitAdapter {
 
     /// Forwards a `winit::event::WindowEvent` to the attached [`AccessKitForwardingSink`].
     ///
-    /// No-ops cleanly when the adapter is detached.
+    /// Continues forwarding while the sink is attached even if tree publishing is paused so the
+    /// OS adapter tracks window focus, resize, and move transitions. No-ops cleanly when the
+    /// adapter is detached.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn process_window_event(
         &mut self,
@@ -289,16 +333,17 @@ impl DesktopAccessKitAdapter {
         }
     }
 
-    /// Updates live `egui` chrome bounds on the underlying [`AccessKitBridge`] when attached,
-    /// pushing a refreshed [`accesskit::TreeUpdate`] only when bounds actually changed.
+    /// Updates live `egui` chrome bounds on the underlying [`AccessKitBridge`] when attached and
+    /// tree publishing is active, pushing a refreshed [`accesskit::TreeUpdate`] only when bounds
+    /// actually changed.
     ///
-    /// Returns `1` if an updated tree was forwarded, or `0` when detached or unchanged.
+    /// Returns `1` if an updated tree was forwarded, or `0` when detached, paused, or unchanged.
     pub fn update_chrome_bounds_if_attached(
         &mut self,
         bounds: &BTreeMap<accesskit::NodeId, ViewportBounds>,
         shell: &HeadlessUiShell,
     ) -> usize {
-        if !self.attached || bounds.is_empty() {
+        if !self.attached || !self.tree_active || bounds.is_empty() {
             return 0;
         }
         if !self.bridge.set_chrome_bounds(bounds) {
@@ -315,11 +360,11 @@ impl DesktopAccessKitAdapter {
     }
 
     /// Drains any pending [`accesskit::TreeUpdate`] payloads from [`AccessKitBridge`] and forwards
-    /// them to the active sink when attached.
+    /// them to the active sink when attached and tree publishing is active.
     ///
-    /// Returns the number of updates forwarded in this call (`0` when detached).
+    /// Returns the number of updates forwarded in this call (`0` when detached or paused).
     pub fn flush_pending(&mut self) -> usize {
-        if !self.attached {
+        if !self.attached || !self.tree_active {
             let _ = self.bridge.drain_updates();
             return 0;
         }
@@ -356,6 +401,12 @@ impl DesktopAccessKitAdapter {
     #[must_use]
     pub const fn is_attached(&self) -> bool {
         self.attached
+    }
+
+    /// Returns `true` when an OS accessibility sink is attached and tree publishing is active.
+    #[must_use]
+    pub const fn is_tree_active(&self) -> bool {
+        self.attached && self.tree_active
     }
 
     /// Returns the cumulative number of [`accesskit::TreeUpdate`] payloads forwarded while

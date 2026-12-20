@@ -683,13 +683,15 @@ where
             }
             WgpuHostEvent::AccessKit(ak_event) => match ak_event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {
-                    let snapshot = self.shell.accessibility_snapshot();
-                    let _ = self.host.accesskit_adapter.push_initial_tree(&snapshot);
+                    let _ = self
+                        .host
+                        .accesskit_adapter
+                        .reactivate_and_push_initial_tree(self.shell);
                 }
                 accesskit_winit::WindowEvent::AccessibilityDeactivated => {
                     self.host
                         .accesskit_adapter
-                        .detach_accessibility_adapter(self.shell);
+                        .deactivate_accessibility_tree(self.shell);
                 }
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
                     let _ = self.host.dispatch_accesskit_action_event(

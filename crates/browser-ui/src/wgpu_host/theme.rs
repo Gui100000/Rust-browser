@@ -229,6 +229,7 @@ impl ChromePalette {
         visuals.window_fill = self.window_bg;
         visuals.extreme_bg_color = self.surface_container;
         visuals.override_text_color = Some(self.on_surface);
+        visuals.weak_text_color = Some(self.on_surface_variant);
         visuals.selection.bg_fill = self.primary;
         visuals.selection.stroke = egui::Stroke::new(border_width, self.on_primary);
         visuals.widgets.noninteractive.bg_stroke =
@@ -417,6 +418,39 @@ mod tests {
                     ratio >= 3.0,
                     "palette '{name}' control pair '{pair_name}' failed WCAG AA 3.0:1 (got {ratio:.2}:1)"
                 );
+            }
+
+            // Explicit egui Visuals weak_text_color: must match on_surface_variant without 0.6 alpha fade
+            // and satisfy WCAG 2.2 AA (>= 4.5:1) and High Contrast (21.00:1) across all chrome surfaces.
+            let visuals = p.to_egui_visuals();
+            assert_eq!(
+                visuals.weak_text_color,
+                Some(p.on_surface_variant),
+                "palette '{name}' must explicitly set visuals.weak_text_color to on_surface_variant"
+            );
+            let weak_fg = visuals.weak_text_color();
+            assert_eq!(
+                weak_fg, p.on_surface_variant,
+                "palette '{name}' visuals.weak_text_color() must resolve without alpha wash"
+            );
+            let weak_surface_pairs = [
+                ("weak_text / surface_container_low", p.surface_container_low),
+                ("weak_text / surface_container", p.surface_container),
+                ("weak_text / window_bg", p.window_bg),
+                ("weak_text / notice_bg", p.notice_bg),
+            ];
+            for (pair_name, bg) in weak_surface_pairs {
+                let ratio = wcag_contrast_ratio(weak_fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "palette '{name}' weak text pair '{pair_name}' failed WCAG AA 4.5:1 (got {ratio:.2}:1)"
+                );
+                if p.is_high_contrast {
+                    assert!(
+                        (ratio - 21.0).abs() < 1e-6,
+                        "palette '{name}' high-contrast weak text pair '{pair_name}' expected 21.00:1 (got {ratio:.2}:1)"
+                    );
+                }
             }
         }
     }

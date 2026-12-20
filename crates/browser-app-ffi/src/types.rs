@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 
 use browser_app::{
-    AppHostTarget, BrowserApp, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
+    AgentError, AppHostTarget, BrowserApp, PreferredColorScheme, PreferredContrast,
+    PreferredReducedMotion,
 };
 use browser_core::{
-    ActionRiskLevel, ControlMode, CoreError, ExecutionMode, HandoffState, TabContextMode, TabId,
+    ActionActorSegment, ActionLogFileFormat, ActionRiskLevel, ControlMode, CoreError,
+    ExecutionMode, HandoffState, ImportMode, TabContextMode, TabId,
 };
 use browser_ui::safety_prompt::PreAuthDecisionCommand;
 use browser_ui::{PointerButton, SwipeDirection};
@@ -131,6 +133,25 @@ pub const BROWSER_APP_A11Y_ACTION_SET_VALUE: i32 = 3;
 pub const BROWSER_APP_A11Y_ACTION_EXPAND: i32 = 4;
 /// Assistive accessibility action constant for collapsing an expandable control or tree node.
 pub const BROWSER_APP_A11Y_ACTION_COLLAPSE: i32 = 5;
+
+/// Action log segment filter constant for all actor segments.
+pub const BROWSER_APP_ACTION_LOG_SEGMENT_ALL: u32 = 0;
+/// Action log segment filter constant for [`ActionActorSegment::Human`].
+pub const BROWSER_APP_ACTION_LOG_SEGMENT_HUMAN: u32 = 1;
+/// Action log segment filter constant for [`ActionActorSegment::AiAgent`].
+pub const BROWSER_APP_ACTION_LOG_SEGMENT_AI_AGENT: u32 = 2;
+/// Action log segment filter constant for [`ActionActorSegment::NonAgenticLlm`].
+pub const BROWSER_APP_ACTION_LOG_SEGMENT_NON_AGENTIC_LLM: u32 = 3;
+
+/// Action log serialization format constant for [`ActionLogFileFormat::Json`].
+pub const BROWSER_APP_ACTION_LOG_FORMAT_JSON: u32 = 0;
+/// Action log serialization format constant for [`ActionLogFileFormat::Ndjson`].
+pub const BROWSER_APP_ACTION_LOG_FORMAT_NDJSON: u32 = 1;
+
+/// Action log import mode constant for [`ImportMode::Append`].
+pub const BROWSER_APP_ACTION_LOG_IMPORT_APPEND: u32 = 0;
+/// Action log import mode constant for [`ImportMode::Replace`].
+pub const BROWSER_APP_ACTION_LOG_IMPORT_REPLACE: u32 = 1;
 
 /// Decoded C-ABI assistive accessibility action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,12 +420,49 @@ pub(crate) fn encode_handoff_mode(state: HandoffState) -> (u32, &'static str) {
     }
 }
 
+pub(crate) fn decode_action_log_segment(raw: u32) -> Result<Option<ActionActorSegment>, FfiStatus> {
+    match raw {
+        BROWSER_APP_ACTION_LOG_SEGMENT_ALL => Ok(None),
+        BROWSER_APP_ACTION_LOG_SEGMENT_HUMAN => Ok(Some(ActionActorSegment::Human)),
+        BROWSER_APP_ACTION_LOG_SEGMENT_AI_AGENT => Ok(Some(ActionActorSegment::AiAgent)),
+        BROWSER_APP_ACTION_LOG_SEGMENT_NON_AGENTIC_LLM => {
+            Ok(Some(ActionActorSegment::NonAgenticLlm))
+        }
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_action_log_format(raw: u32) -> Result<ActionLogFileFormat, FfiStatus> {
+    match raw {
+        BROWSER_APP_ACTION_LOG_FORMAT_JSON => Ok(ActionLogFileFormat::Json),
+        BROWSER_APP_ACTION_LOG_FORMAT_NDJSON => Ok(ActionLogFileFormat::Ndjson),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
+pub(crate) fn decode_action_log_import_mode(raw: u32) -> Result<ImportMode, FfiStatus> {
+    match raw {
+        BROWSER_APP_ACTION_LOG_IMPORT_APPEND => Ok(ImportMode::Append),
+        BROWSER_APP_ACTION_LOG_IMPORT_REPLACE => Ok(ImportMode::Replace),
+        _ => Err(FfiStatus::InvalidArgument),
+    }
+}
+
 pub(crate) fn map_core_error(err: &CoreError) -> FfiStatus {
     match err {
         CoreError::NavigationBlocked(_) => FfiStatus::NavigationBlocked,
         CoreError::NavigationFailed(_) => FfiStatus::NavigationFailed,
         CoreError::TabNotFound(_) => FfiStatus::TabNotFound,
         CoreError::ConfigError(_) => FfiStatus::InvalidArgument,
+        _ => FfiStatus::InternalError,
+    }
+}
+
+pub(crate) fn map_agent_error(err: &AgentError) -> FfiStatus {
+    match err {
+        AgentError::Core(core_err) => map_core_error(core_err),
+        AgentError::TaintDenied(_) => FfiStatus::PolicyDenied,
+        AgentError::Rollback(_) => FfiStatus::InvalidArgument,
         _ => FfiStatus::InternalError,
     }
 }

@@ -131,6 +131,18 @@ class MainActivity : Activity() {
         private set
     internal lateinit var emergencyStopButton: Button
         private set
+    internal lateinit var viewportSplitContainer: LinearLayout
+        private set
+    internal lateinit var preAuthModalController: PreAuthModalController
+        private set
+    internal lateinit var aiInspectorController: AiInspectorSheetController
+        private set
+    internal lateinit var actionLogController: ActionLogSheetController
+        private set
+    internal lateinit var browsingDrawerController: BrowsingDrawerController
+        private set
+    internal lateinit var responsiveLayoutCoordinator: ResponsiveLayoutCoordinator
+        private set
 
     internal var isAiModeActive: Boolean = false
         private set
@@ -258,6 +270,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::preAuthModalController.isInitialized) preAuthModalController.dismiss()
+        if (::aiInspectorController.isInitialized) aiInspectorController.activeDialog?.dismiss()
+        if (::actionLogController.isInitialized) actionLogController.activeDialog?.dismiss()
+        if (::browsingDrawerController.isInitialized) browsingDrawerController.activeDialog?.dismiss()
         accessibilityStateChangeListener?.let { listener ->
             accessibilityManager?.removeAccessibilityStateChangeListener(listener)
         }
@@ -649,14 +665,55 @@ class MainActivity : Activity() {
                 scheduleViewportRefresh(null, showBanner = false, preserveExistingBanner = true)
             }
         )
+        preAuthModalController = PreAuthModalController(this, bridge) { message ->
+            showStatusBanner(message, isError = false)
+        }
+        aiInspectorController = AiInspectorSheetController(
+            activity = this,
+            bridge = bridge,
+            onEmergencyStop = { triggerEmergencyStop() },
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+        )
+        actionLogController = ActionLogSheetController(this, bridge) { message ->
+            showStatusBanner(message, isError = false)
+        }
+        browsingDrawerController = BrowsingDrawerController(
+            activity = this,
+            bridge = bridge,
+            onNavigateUrl = { targetUrl ->
+                urlInput.setText(targetUrl)
+                navigateToOmniboxUrl()
+            },
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+        )
+        responsiveLayoutCoordinator = ResponsiveLayoutCoordinator(
+            activity = this,
+            aiInspectorController = aiInspectorController,
+            actionLogController = actionLogController,
+            browsingDrawerController = browsingDrawerController
+        )
+
+        viewportSplitContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                viewportSurface,
+                LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    1f
+                )
+            )
+            addView(responsiveLayoutCoordinator.buildTabletSideRail())
+        }
         rootLayout.addView(
-            viewportSurface,
+            viewportSplitContainer,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
         )
+        rootLayout.addView(responsiveLayoutCoordinator.buildPhoneQuickToolsBar())
 
         bottomDivider = View(this).apply {
             setBackgroundColor(palette.bottomDivider)
@@ -979,7 +1036,7 @@ class MainActivity : Activity() {
 
     private fun applyViewportGeometry(geometry: ViewportGeometry) {
         if (!bridge.isInitialized) return
-        bridge.updateViewportGeometryJson(
+        val geometryJson = bridge.updateViewportGeometryJson(
             width = geometry.width,
             height = geometry.height,
             devicePixelRatio = geometry.density,
@@ -989,6 +1046,11 @@ class MainActivity : Activity() {
             safeLeft = geometry.safeLeft,
             orientation = geometry.orientation
         )
+        postToUi {
+            if (::responsiveLayoutCoordinator.isInitialized) {
+                responsiveLayoutCoordinator.applyGeometryJson(geometryJson, geometry.width, geometry.height)
+            }
+        }
     }
 
     private fun reportViewportGeometry() {
@@ -2061,7 +2123,8 @@ class MainActivity : Activity() {
         val emergencyStopTriggered: Boolean,
         val a11yRevision: Long,
         val a11yUnchanged: Boolean,
-        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?
+        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?,
+        val pendingPreAuthPrompt: PreAuthModalController.PendingPreAuthPrompt? = null
     )
 
     private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
@@ -2153,6 +2216,10 @@ class MainActivity : Activity() {
             }
         }
 
+        val pendingPreAuthPrompt = bridge.pendingPreAuthJson()?.let {
+            PreAuthModalController.parsePendingPrompt(it)
+        }
+
         return UiSnapshot(
             tabCount = count,
             activeTabId = resolvedActiveTabId,
@@ -2169,7 +2236,8 @@ class MainActivity : Activity() {
             emergencyStopTriggered = emergencyStopTriggered,
             a11yRevision = reportedA11yRevision,
             a11yUnchanged = a11yUnchanged,
-            parsedA11ySnapshot = parsedA11ySnapshot
+            parsedA11ySnapshot = parsedA11ySnapshot,
+            pendingPreAuthPrompt = pendingPreAuthPrompt
         )
     }
 
@@ -2218,6 +2286,9 @@ class MainActivity : Activity() {
         forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
         if (::backNavigationController.isInitialized) {
             backNavigationController.updateCanGoBack(snapshot.canGoBack)
+        }
+        if (::preAuthModalController.isInitialized) {
+            preAuthModalController.showIfPending(snapshot.pendingPreAuthPrompt)
         }
         goReloadButton.contentDescription = if (snapshot.isLoading) {
             "Reloading active tab"

@@ -806,3 +806,5 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeSetViewportZoom(
     }
     return (jfloat)applied;
 }
+
+#include "browser_jni_oversight.h"

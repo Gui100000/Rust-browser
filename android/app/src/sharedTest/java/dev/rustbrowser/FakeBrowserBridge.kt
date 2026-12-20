@@ -206,11 +206,28 @@ internal class FakeBrowserBridge : BrowserBridge {
         safeBottom: Int,
         safeLeft: Int,
         orientation: Int
-    ): String = JSONObject()
-        .put("width", width)
-        .put("height", height)
-        .put("orientation", orientation)
-        .toString()
+    ): String {
+        val layoutMode = when {
+            width >= 1024 -> "desktop_multi_pane"
+            width >= 600 -> "tablet_split_view"
+            else -> "phone_compact_single_pane"
+        }
+        val layout = JSONObject()
+            .put("mode", layoutMode)
+            .put("viewport_width_px", width)
+            .put("viewport_height_px", height)
+        val breakpoints = JSONObject()
+            .put("tablet_min_width_px", 600)
+            .put("desktop_min_width_px", 1024)
+        return JSONObject()
+            .put("width", width)
+            .put("height", height)
+            .put("device_pixel_ratio", devicePixelRatio.toDouble())
+            .put("orientation", orientation)
+            .put("layout", layout)
+            .put("breakpoints", breakpoints)
+            .toString()
+    }
 
     override fun openTab(url: String): Long = synchronized(lock) {
         if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER.toLong()
@@ -617,6 +634,337 @@ internal class FakeBrowserBridge : BrowserBridge {
             .put("mode", modeName)
             .put("status_badge", statusBadge)
             .put("emergency_stop_triggered", emergencyStopTriggered)
+    }
+
+    // ---- Pre-Auth, AI Inspector, Action Log, and Browsing Drawers fake state ----
+    data class FakePreAuthPending(
+        val origin: String,
+        val actionKind: String,
+        val riskLevel: String = "High",
+        val agentMessage: String? = null
+    )
+    data class FakePreAuthDecision(
+        val origin: String,
+        val actionKind: String,
+        val decision: Int,
+        val allowTimesCount: Int,
+        val maxRiskLevel: Int,
+        val humanMessage: String?
+    )
+    data class FakeGrant(val id: String, val origin: String, val actionKind: String, val duration: String)
+    data class FakeCheckpoint(val checkpointId: Long, val label: String, val url: String)
+    data class FakeActionLogEntry(
+        val id: Long,
+        val segment: Int,
+        val actor: String,
+        val action: String,
+        val detail: String,
+        val outcome: String = "Success"
+    )
+    data class FakeBookmark(val id: Long, val title: String, val url: String, val folder: String = "")
+    data class FakeHistoryEntry(val id: Long, val title: String, val url: String)
+    data class FakeDownload(val id: Long, val filename: String, val url: String, var status: String = "in_progress")
+
+    var pendingPreAuth: FakePreAuthPending? = null
+    val submittedPreAuthDecisions = CopyOnWriteArrayList<FakePreAuthDecision>()
+    val preAuthGrants = CopyOnWriteArrayList<FakeGrant>()
+    var aiInspectorPaused: Boolean = false
+    val aiActivityStream = CopyOnWriteArrayList<String>()
+    val aiCheckpoints = CopyOnWriteArrayList<FakeCheckpoint>()
+    val aiDirectives = CopyOnWriteArrayList<String>()
+    val rollbackHistory = CopyOnWriteArrayList<Pair<Int, String>>()
+    val restoredCheckpoints = CopyOnWriteArrayList<Pair<Long, String>>()
+    val actionLogEntries = CopyOnWriteArrayList<FakeActionLogEntry>()
+    val bookmarks = CopyOnWriteArrayList<FakeBookmark>()
+    val browsingHistory = CopyOnWriteArrayList<FakeHistoryEntry>()
+    val downloads = CopyOnWriteArrayList<FakeDownload>()
+    private var nextBookmarkId = 100L
+    private var nextLogId = 1000L
+
+    override fun pendingPreAuthJson(): String? = synchronized(lock) {
+        if (!initialized) return null
+        val p = pendingPreAuth
+        val root = JSONObject()
+            .put("has_pending", p != null)
+            .put("handoff_waiting", handoffModeCode == BrowserFfiBridge.HANDOFF_WAITING_FOR_HUMAN)
+        if (p != null) {
+            root.put(
+                "pending",
+                JSONObject()
+                    .put("origin", p.origin)
+                    .put("action_kind", p.actionKind)
+                    .put("risk_level", p.riskLevel)
+            )
+            root.put("agent_message", p.agentMessage ?: JSONObject.NULL)
+        }
+        root.toString()
+    }
+
+    override fun submitPreAuthDecisionWithMessage(
+        origin: String,
+        actionKind: String,
+        decision: Int,
+        allowTimesCount: Int,
+        maxRiskLevel: Int,
+        rationale: String,
+        humanMessage: String?
+    ): String? = synchronized(lock) {
+        if (!initialized || rationale.isBlank()) return null
+        submittedPreAuthDecisions.add(
+            FakePreAuthDecision(origin, actionKind, decision, allowTimesCount, maxRiskLevel, humanMessage)
+        )
+        pendingPreAuth = null
+        if (decision != BrowserFfiBridge.PREAUTH_DENY) {
+            val dur = when (decision) {
+                BrowserFfiBridge.PREAUTH_ALLOW_ONCE -> "AllowOnce"
+                BrowserFfiBridge.PREAUTH_ALLOW_TIMES -> "AllowTimes($allowTimesCount)"
+                BrowserFfiBridge.PREAUTH_ALLOW_FOR_SESSION -> "AllowForSession"
+                BrowserFfiBridge.PREAUTH_ALLOW_PERMANENTLY -> "AllowPermanently"
+                else -> "Deny"
+            }
+            preAuthGrants.add(FakeGrant("grant-${preAuthGrants.size + 1}", origin, actionKind, dur))
+        }
+        JSONObject().put("decision", decision).put("origin", origin).put("action_kind", actionKind).toString()
+    }
+
+    override fun listPreAuthGrantsJson(): String? = synchronized(lock) {
+        if (!initialized) return null
+        val arr = JSONArray()
+        for (g in preAuthGrants) {
+            val scope = JSONObject().put("origin", g.origin).put("action_kind", g.actionKind)
+            arr.put(JSONObject().put("grant_id", g.id).put("scope", scope).put("duration", g.duration))
+        }
+        JSONObject().put("count", preAuthGrants.size).put("grants", arr).toString()
+    }
+
+    override fun revokePreAuthGrant(grantId: String): Int = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (grantId.isBlank()) return -BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        val existed = preAuthGrants.removeIf { it.id == grantId }
+        if (existed) 1 else 0
+    }
+
+    override fun aiInspectorSnapshotJson(): String? = synchronized(lock) {
+        if (!initialized) return null
+        val actArr = JSONArray()
+        for (item in aiActivityStream) {
+            actArr.put(JSONObject().put("summary", item))
+        }
+        val cpArr = JSONArray()
+        for (cp in aiCheckpoints) {
+            cpArr.put(JSONObject().put("checkpoint_id", cp.checkpointId).put("label", cp.label).put("url", cp.url))
+        }
+        JSONObject()
+            .put("active_tab_id", activeTabId)
+            .put("execution_mode", if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS) "headless" else "gui")
+            .put("handoff_mode_code", handoffModeCode)
+            .put("emergency_stop_triggered", emergencyStopTriggered)
+            .put("is_paused", aiInspectorPaused)
+            .put("activity_stream", actArr)
+            .put("checkpoints", cpArr)
+            .toString()
+    }
+
+    override fun aiInspectorPause(reason: String): String? = synchronized(lock) {
+        if (!initialized || reason.isBlank()) return null
+        aiInspectorPaused = true
+        aiActivityStream.add("Paused: $reason")
+        JSONObject().put("status", "paused").put("reason", reason).toString()
+    }
+
+    override fun aiInspectorResume(): String? = synchronized(lock) {
+        if (!initialized) return null
+        aiInspectorPaused = false
+        aiActivityStream.add("Resumed agent execution")
+        JSONObject().put("status", "resumed").toString()
+    }
+
+    override fun aiInspectorInjectDirective(directive: String): String? = synchronized(lock) {
+        if (!initialized || directive.isBlank()) return null
+        aiDirectives.add(directive)
+        aiActivityStream.add("Directive: $directive")
+        JSONObject().put("status", "directive_injected").put("directive", directive).toString()
+    }
+
+    override fun rollbackAgentSteps(steps: Int, reason: String): String? = synchronized(lock) {
+        if (!initialized || steps <= 0 || reason.isBlank()) return null
+        rollbackHistory.add(steps to reason)
+        aiActivityStream.add("Rolled back $steps step(s): $reason")
+        JSONObject().put("rolled_back_steps", steps).put("reason", reason).toString()
+    }
+
+    override fun restoreCheckpoint(checkpointId: Long, reason: String): String? = synchronized(lock) {
+        if (!initialized || checkpointId < 0L || reason.isBlank()) return null
+        restoredCheckpoints.add(checkpointId to reason)
+        aiActivityStream.add("Restored checkpoint #$checkpointId: $reason")
+        JSONObject().put("checkpoint_id", checkpointId).put("reason", reason).toString()
+    }
+
+    override fun actionLogQueryJson(segmentFilter: Int, search: String?): String? = synchronized(lock) {
+        if (!initialized) return null
+        val q = search?.trim()?.lowercase().orEmpty()
+        val filtered = actionLogEntries.filter { e ->
+            (segmentFilter == BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL || e.segment == segmentFilter) &&
+                (q.isEmpty() || e.action.lowercase().contains(q) || e.detail.lowercase().contains(q))
+        }
+        val arr = JSONArray()
+        val findings = JSONArray()
+        for (e in filtered) {
+            val segName = segmentName(e.segment)
+            if (e.outcome.equals("Error", ignoreCase = true) || e.outcome.equals("Failed", ignoreCase = true)) {
+                findings.put(JSONObject().put("category", "recurring_error").put("entry_id", e.id).put("detail", e.detail))
+            }
+            arr.put(
+                JSONObject().put("entry_id", e.id).put("segment", segName)
+                    .put("action_kind", e.action).put("summary", e.detail).put("outcome", e.outcome)
+            )
+        }
+        val analysis = JSONObject().put("total_entries_analyzed", filtered.size).put("findings", findings)
+            .put("policy_denial_count", 0).put("rollback_count", rollbackHistory.size)
+            .put("segment_stats", JSONArray()).put("top_error_codes", JSONArray())
+        JSONObject().put("total_count", filtered.size).put("entries", arr).put("analysis_report", analysis).toString()
+    }
+
+    override fun actionLogDeleteIds(ids: LongArray): Long = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER.toLong()
+        val idSet = ids.toSet()
+        val toRemove = actionLogEntries.filter { it.id in idSet }
+        actionLogEntries.removeAll(toRemove)
+        toRemove.size.toLong()
+    }
+
+    override fun actionLogClearAll(): Long = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER.toLong()
+        val count = actionLogEntries.size.toLong()
+        actionLogEntries.clear()
+        count
+    }
+
+    override fun actionLogExport(format: Int, segmentFilter: Int): String? = synchronized(lock) {
+        if (!initialized) return null
+        val filtered = actionLogEntries.filter {
+            segmentFilter == BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL || it.segment == segmentFilter
+        }
+        fun toObj(e: FakeActionLogEntry) = JSONObject().put("entry_id", e.id)
+            .put("segment", segmentName(e.segment)).put("action_kind", e.action).put("summary", e.detail)
+        if (format == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
+            filtered.joinToString("\n") { toObj(it).toString() }
+        } else {
+            JSONArray().apply { for (e in filtered) put(toObj(e)) }.toString()
+        }
+    }
+
+    override fun actionLogImport(format: Int, importMode: Int, payload: String): String? = synchronized(lock) {
+        if (!initialized || payload.isBlank()) return null
+        if (importMode == BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE) actionLogEntries.clear()
+        val items = try {
+            if (format == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
+                payload.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+            } else {
+                val arr = JSONArray(payload)
+                (0 until arr.length()).map { arr.getJSONObject(it) }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        for (obj in items) {
+            val segCode = parseSegmentCode(obj.optString("segment", ""))
+            actionLogEntries.add(
+                FakeActionLogEntry(
+                    id = if (obj.has("entry_id")) obj.optLong("entry_id", nextLogId++) else obj.optLong("id", nextLogId++),
+                    segment = segCode,
+                    actor = "Imported",
+                    action = obj.optString("action_kind", "").ifBlank { obj.optString("action", "imported_event") },
+                    detail = obj.optString("summary", "").ifBlank { obj.optString("detail", "") }
+                )
+            )
+        }
+        JSONObject().put("imported", items.size).toString()
+    }
+
+    private fun segmentName(segment: Int): String = when (segment) {
+        BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN -> "human"
+        BrowserFfiBridge.ACTION_LOG_SEGMENT_NON_AGENTIC_LLM -> "non_agentic_llm"
+        else -> "ai_agent"
+    }
+
+    private fun parseSegmentCode(segment: String): Int = when (segment.trim().lowercase()) {
+        "human" -> BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN
+        "non_agentic_llm" -> BrowserFfiBridge.ACTION_LOG_SEGMENT_NON_AGENTIC_LLM
+        else -> BrowserFfiBridge.ACTION_LOG_SEGMENT_AI_AGENT
+    }
+
+    override fun browsingDrawersJson(search: String?): String? = synchronized(lock) {
+        if (!initialized) return null
+        val q = search?.trim()?.lowercase().orEmpty()
+        val activeUrl = tabs.firstOrNull { it.id == activeTabId }?.currentUrl.orEmpty()
+        val bmArr = JSONArray()
+        for (b in bookmarks.filter { q.isEmpty() || it.title.lowercase().contains(q) || it.url.lowercase().contains(q) }) {
+            bmArr.put(JSONObject().put("id", b.id).put("title", b.title).put("url", b.url).put("folder", b.folder))
+        }
+        val histArr = JSONArray()
+        for (h in browsingHistory.filter { q.isEmpty() || it.title.lowercase().contains(q) || it.url.lowercase().contains(q) }) {
+            histArr.put(JSONObject().put("id", h.id).put("title", h.title).put("url", h.url))
+        }
+        val dlArr = JSONArray()
+        for (d in downloads.filter { q.isEmpty() || it.filename.lowercase().contains(q) || it.url.lowercase().contains(q) }) {
+            dlArr.put(JSONObject().put("id", d.id).put("filename", d.filename).put("url", d.url).put("state", JSONObject().put("status", d.status)))
+        }
+        JSONObject()
+            .put("active_tab_url", activeUrl)
+            .put("active_tab_bookmarked", activeUrl.isNotEmpty() && bookmarks.any { it.url == activeUrl })
+            .put("adblock_available", adblockAvailable)
+            .put("adblock_enabled", adblockEnabled)
+            .put("bookmarks", bmArr)
+            .put("history", histArr)
+            .put("downloads", dlArr)
+            .toString()
+    }
+
+    override fun toggleBookmark(folder: String?): String? = synchronized(lock) {
+        if (!initialized) return null
+        val tab = tabs.firstOrNull { it.id == activeTabId } ?: return null
+        val existing = bookmarks.firstOrNull { it.url == tab.currentUrl }
+        if (existing != null) {
+            bookmarks.remove(existing)
+            JSONObject().put("bookmarked", false).toString()
+        } else {
+            val created = FakeBookmark(nextBookmarkId++, tab.title, tab.currentUrl, folder.orEmpty())
+            bookmarks.add(created)
+            JSONObject()
+                .put("bookmarked", true)
+                .put("bookmark", JSONObject().put("id", created.id).put("title", created.title).put("url", created.url))
+                .toString()
+        }
+    }
+
+    override fun removeBookmark(bookmarkId: Long): Int = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (bookmarks.removeIf { it.id == bookmarkId }) 1 else 0
+    }
+
+    override fun removeHistoryEntry(historyId: Long): Int = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (browsingHistory.removeIf { it.id == historyId }) 1 else 0
+    }
+
+    override fun clearHistory(): Long = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER.toLong()
+        val count = browsingHistory.size.toLong()
+        browsingHistory.clear()
+        count
+    }
+
+    override fun cancelDownload(downloadId: Long): String? = synchronized(lock) {
+        if (!initialized) return null
+        val item = downloads.firstOrNull { it.id == downloadId } ?: return null
+        item.status = "canceled"
+        JSONObject().put("id", item.id).put("filename", item.filename).put("state", JSONObject().put("status", item.status)).toString()
+    }
+
+    override fun removeDownload(downloadId: Long): Int = synchronized(lock) {
+        if (!initialized) return -BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (downloads.removeIf { it.id == downloadId }) 1 else 0
     }
 
     companion object {

@@ -32,79 +32,109 @@ pub(crate) fn render_safety_prompt_modal(
     let counter_label = prompt.human_message_counter_label();
     let mut msg_gained_focus = false;
 
+    let screen = ctx.content_rect();
+    let max_content_width = (screen.width() - 32.0).clamp(120.0, 560.0);
+    let min_content_width = 420.0_f32.min(max_content_width);
+    let approx_buttons_per_row = (max_content_width / 130.0).floor().max(1.0);
+    let approx_button_rows = (prompt.actions.len() as f32 / approx_buttons_per_row)
+        .ceil()
+        .max(1.0);
+    let footer_reserve = approx_button_rows * 34.0 + 20.0;
+    let header_rows = if max_content_width < 260.0 { 3.0 } else { 2.0 };
+    let header_and_frame_reserve = header_rows * 24.0 + 48.0;
+    let max_scroll_height = (screen.height() - header_and_frame_reserve - footer_reserve)
+        .clamp(64.0, (screen.height() * 0.6).max(64.0));
+
     let modal_resp =
         egui::Modal::new(egui::Id::unique("rust_browser_safety_prompt_modal")).show(ctx, |ui| {
-            ui.set_min_width(420.0);
-            ui.set_max_width(560.0);
+            ui.set_min_width(min_content_width);
+            ui.set_max_width(max_content_width);
 
             ui.heading(&prompt.title);
             ui.separator();
-            ui.label(&prompt.description);
-            ui.add_space(6.0);
-            ui.weak(&prompt.provenance_or_reason);
 
-            if let Some(agent_msg) = &prompt.agent_message {
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.strong("Message from AI Agent");
-                    ui.label(agent_msg);
-                });
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("rust_browser_safety_prompt_scroll")
+                .max_height(max_scroll_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(&prompt.description);
+                    ui.add_space(6.0);
+                    ui.weak(&prompt.provenance_or_reason);
 
-            if let Some(details) = &prompt.pre_auth_details {
-                ui.add_space(8.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!(
-                            "Risk: {} ({}/100)",
-                            details.risk_level, details.risk_score
-                        ));
-                        ui.separator();
-                        ui.label(format!(
-                            "Trust: {}/100 ({:?})",
-                            details.trust_score, details.source_trust
-                        ));
-                    });
-                    ui.label(format!("Origin: {}", details.origin));
-                    ui.label(format!("Action: {}", details.action_kind));
-                    if let Some(taint) = &details.taint_source {
-                        ui.colored_label(palette.error_text, format!("Taint provenance: {taint}"));
+                    if let Some(agent_msg) = &prompt.agent_message {
+                        ui.add_space(8.0);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.strong("Message from AI Agent");
+                            ui.label(agent_msg);
+                        });
                     }
-                    for reason in &details.risk_reasons {
-                        ui.weak(format!("- {reason}"));
+
+                    if let Some(details) = &prompt.pre_auth_details {
+                        ui.add_space(8.0);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!(
+                                    "Risk: {} ({}/100)",
+                                    details.risk_level, details.risk_score
+                                ));
+                                ui.separator();
+                                ui.label(format!(
+                                    "Trust: {}/100 ({:?})",
+                                    details.trust_score, details.source_trust
+                                ));
+                            });
+                            ui.label(format!("Origin: {}", details.origin));
+                            ui.label(format!("Action: {}", details.action_kind));
+                            if let Some(taint) = &details.taint_source {
+                                ui.colored_label(
+                                    palette.error_text,
+                                    format!("Taint provenance: {taint}"),
+                                );
+                            }
+                            for reason in &details.risk_reasons {
+                                ui.weak(format!("- {reason}"));
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.strong("Optional Message to AI Agent (max 1,000 chars)");
+                    let msg_resp = ui.add(
+                        egui::TextEdit::multiline(&mut human_draft)
+                            .id(safety_prompt_message_egui_id())
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "Explain your decision or suggest an alternative for the agent...",
+                            ),
+                    );
+                    record_chrome_bounds(
+                        ui,
+                        shell,
+                        result,
+                        AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
+                        msg_resp.rect,
+                    );
+                    if msg_resp.gained_focus()
+                        && ui
+                            .ctx()
+                            .input(|i| i.pointer.any_pressed() || i.pointer.any_released())
+                    {
+                        msg_gained_focus = true;
+                    }
+                    if msg_resp.changed() {
+                        updated_human_draft = Some(human_draft.clone());
+                    }
+                    if is_over_limit {
+                        ui.colored_label(palette.error_text, &counter_label);
+                    } else {
+                        ui.weak(&counter_label);
                     }
                 });
-            }
 
-            ui.add_space(8.0);
-            ui.strong("Optional Message to AI Agent (max 1,000 chars)");
-            let msg_resp = ui.add(
-                egui::TextEdit::multiline(&mut human_draft)
-                    .id(safety_prompt_message_egui_id())
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Explain your decision or suggest an alternative for the agent..."),
-            );
-            record_chrome_bounds(
-                ui,
-                shell,
-                result,
-                AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
-                msg_resp.rect,
-            );
-            if msg_resp.gained_focus() {
-                msg_gained_focus = true;
-            }
-            if msg_resp.changed() {
-                updated_human_draft = Some(human_draft.clone());
-            }
-            if is_over_limit {
-                ui.colored_label(palette.error_text, &counter_label);
-            } else {
-                ui.weak(&counter_label);
-            }
-
-            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (action_idx, action) in prompt.actions.iter().enumerate() {
                     let btn = if action.is_default_safe {

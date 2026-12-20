@@ -26,6 +26,8 @@ mod pool;
 #[cfg(feature = "net")]
 mod tls;
 mod url_util;
+#[cfg(feature = "net")]
+mod zstd_codec;
 
 #[cfg(test)]
 mod tests;

@@ -779,15 +779,23 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
         let inner = Arc::clone(&self.inner);
         let spawner = Arc::clone(&self.spawner);
         Box::pin(OffloadFuture::new(spawner, move || {
-            let (graph, viewport, som) = {
+            let (graph, viewport, som, scroll_x, scroll_y, viewport_zoom) = {
                 let guard = lock_unpoisoned(&inner);
                 let viewport = guard.viewport_metrics();
                 let graph = guard.extract_semantic_graph();
                 let som =
                     include_som.then(|| guard.capture_set_of_mark(viewport.width, viewport.height));
-                (graph, viewport, som)
+                let (scroll_x, scroll_y, viewport_zoom) = guard.viewport_scroll_and_zoom();
+                (graph, viewport, som, scroll_x, scroll_y, viewport_zoom)
             };
-            AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
+            AutoFallbackRenderer::new(mode).render_png_with_scroll(
+                &graph,
+                som.as_ref(),
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+            )
         }))
     }
 }

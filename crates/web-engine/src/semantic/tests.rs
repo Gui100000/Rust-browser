@@ -2091,3 +2091,76 @@ fn stability_root_hash_2000_node_cached_lookup_is_o1() {
         "repeated stability_root_hash calls on a 2001-node graph must return from OnceLock in O(1)"
     );
 }
+
+#[test]
+fn reconcile_graph_with_dom_map_readonly_owned_preserves_bindings_without_mutating_registry() {
+    let html_v1 = r#"<html><body>
+        <main>
+            <button id="btn-a">Alpha</button>
+            <button id="btn-b">Beta</button>
+        </main>
+    </body></html>"#;
+    let doc1 = DomDocument::parse_html(html_v1);
+    let bounds = LayoutBoundsMap::new();
+    let (g1, dom_map1) = extract_semantic_graph_with_dom_map("https://ro.example", &doc1, &bounds);
+    let registry = NodeIdRegistry::from_graph_with_dom_map(&g1, &dom_map1);
+
+    let alpha_id = g1
+        .nodes
+        .values()
+        .find(|n| n.text == "Alpha")
+        .expect("Alpha button")
+        .id;
+    let alpha_dom = registry
+        .lookup_semantic_node(alpha_id)
+        .expect("Alpha DOM binding");
+    let beta_id = g1
+        .nodes
+        .values()
+        .find(|n| n.text == "Beta")
+        .expect("Beta button")
+        .id;
+    let beta_dom = registry
+        .lookup_semantic_node(beta_id)
+        .expect("Beta DOM binding");
+
+    // Simulate an alternate-viewport extraction with shifted sequential NodeIds and an unseen node.
+    let mut extracted = SemanticGraph::new("https://ro.example", "");
+    extracted.root_id = Some(NodeId(100));
+    let mut root = sample_node(100, AriaRole::Document, "");
+    root.children = vec![NodeId(101), NodeId(102), NodeId(103)];
+    extracted.upsert_node(root);
+    extracted.upsert_node(sample_node(101, AriaRole::Button, "Gamma Unseen"));
+    extracted.upsert_node(sample_node(102, AriaRole::Button, "Beta"));
+    extracted.upsert_node(sample_node(103, AriaRole::Button, "Alpha"));
+
+    let mut extracted_to_dom = BTreeMap::new();
+    extracted_to_dom.insert(NodeId(102), beta_dom);
+    extracted_to_dom.insert(NodeId(103), alpha_dom);
+
+    let first =
+        registry.reconcile_graph_with_dom_map_readonly_owned(extracted.clone(), &extracted_to_dom);
+    let second = registry.reconcile_graph_with_dom_map_readonly_owned(extracted, &extracted_to_dom);
+
+    assert_eq!(first, second, "read-only reconciliation must be idempotent");
+    assert_eq!(
+        first.nodes.get(&alpha_id).map(|n| n.text.as_str()),
+        Some("Alpha")
+    );
+    assert_eq!(
+        first.nodes.get(&beta_id).map(|n| n.text.as_str()),
+        Some("Beta")
+    );
+    let gamma_id = first
+        .nodes
+        .values()
+        .find(|n| n.text == "Gamma Unseen")
+        .expect("unseen node must be retained")
+        .id;
+    assert_ne!(gamma_id, alpha_id);
+    assert_ne!(gamma_id, beta_id);
+    assert!(
+        registry.lookup_semantic_node(gamma_id).is_none(),
+        "read-only reconciliation must not bind provisional nodes into the registry"
+    );
+}

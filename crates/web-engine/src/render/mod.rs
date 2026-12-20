@@ -341,6 +341,40 @@ impl AutoFallbackRenderer {
     pub const fn mode(&self) -> RenderMode {
         self.mode
     }
+
+    /// Renders `graph` and optional Set-of-Mark `som` overlay to a PNG [`RenderedFrame`] while
+    /// applying `(scroll_x, scroll_y)` and `viewport_zoom` directly during projection.
+    pub(crate) fn render_png_with_scroll(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_zoom: f32,
+    ) -> Result<RenderedFrame, EngineError> {
+        match self.mode {
+            RenderMode::CpuSoftware => self.cpu.render_png_with_scroll(
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+            ),
+            // Route Auto and GpuVello through the Pure-Rust CPU vector rasterizer (`vello_cpu`
+            // when `vector-render` is enabled, or wireframe fallback in minimal builds) on
+            // GPU-free hosts.
+            RenderMode::Auto | RenderMode::GpuVello => self.cpu.render_png_with_scroll(
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+            ),
+        }
+    }
 }
 
 impl ScreenshotRenderer for AutoFallbackRenderer {

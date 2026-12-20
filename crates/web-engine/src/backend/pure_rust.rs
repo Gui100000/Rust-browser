@@ -17,8 +17,8 @@ use crate::net::{
 use crate::recorder::ViewportRecorder;
 use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame};
 use crate::semantic::{
-    NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_from_dom,
-    extract_semantic_graph_with_dom_map, extract_semantic_graph_with_dom_map_unhashed,
+    NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_with_dom_map,
+    extract_semantic_graph_with_dom_map_unhashed,
 };
 use crate::translation::{
     AgentTranslationOverride, TranslatedPageResult, TranslationAudience,
@@ -518,7 +518,7 @@ impl PureRustWebEngine {
     }
 
     #[must_use]
-    fn media_context_for_viewport(
+    pub(super) fn media_context_for_viewport(
         viewport: LayoutViewport,
         color_scheme: PreferredColorScheme,
         contrast: PreferredContrast,
@@ -545,24 +545,6 @@ impl PureRustWebEngine {
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
         self.dom_revision = self.dom_revision.wrapping_add(1);
-    }
-
-    pub(super) fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
-        if self.dom.stylesheets.is_empty() {
-            let bounds = compute_layout_with_scale(&self.dom, viewport);
-            return extract_semantic_graph_from_dom(&self.url, &self.dom, &bounds);
-        }
-        let target_media = Self::media_context_for_viewport(
-            viewport,
-            self.media_query_context.prefers_color_scheme,
-            self.media_query_context.prefers_contrast,
-            self.media_query_context.prefers_reduced_motion,
-        )
-        .with_print(self.media_query_context.is_print);
-        let mut temp_dom = self.dom.clone();
-        temp_dom.compute_styles_with_media(&target_media);
-        let bounds = compute_layout_with_scale(&temp_dom, viewport);
-        extract_semantic_graph_from_dom(&self.url, &temp_dom, &bounds)
     }
 
     /// Checks whether a subresource request should be blocked by the configured [`ContentBlocker`].
@@ -824,13 +806,14 @@ impl WebEngineBackend for PureRustWebEngine {
             self.scale_factor,
             self.font_scale,
         );
-        let graph = self.extract_graph_for_viewport(target_viewport);
+        let (graph, scroll_x, scroll_y) =
+            self.extract_graph_and_clamped_scroll_for_viewport(target_viewport);
         build_set_of_mark_overlay_with_scroll(
             &graph,
             viewport_width,
             viewport_height,
-            self.scroll_x,
-            self.scroll_y,
+            scroll_x,
+            scroll_y,
             self.viewport_zoom,
         )
     }
@@ -904,6 +887,10 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn semantic_root_hash(&self) -> u64 {
         self.graph.merkle_root_hash()
+    }
+
+    fn viewport_scroll_and_zoom(&self) -> (f32, f32, f32) {
+        (self.scroll_x, self.scroll_y, self.viewport_zoom)
     }
 
     fn viewport_frame_hash(&self) -> u64 {

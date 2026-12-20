@@ -245,11 +245,15 @@ impl NodeIdRegistry {
     }
 
     fn allocate_id(&mut self) -> NodeId {
-        if self.next_id == 0 {
-            self.next_id = 1;
+        Self::allocate_id_from(&mut self.next_id)
+    }
+
+    fn allocate_id_from(next_id: &mut u64) -> NodeId {
+        if *next_id == 0 {
+            *next_id = 1;
         }
-        let id = NodeId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
+        let id = NodeId(*next_id);
+        *next_id = next_id.saturating_add(1);
         id
     }
 
@@ -369,6 +373,22 @@ impl NodeIdRegistry {
         &mut self,
         extracted: &SemanticGraph,
         extracted_to_dom: &BTreeMap<NodeId, DomNodeId>,
+    ) -> ReconciliationPlan {
+        let mut next_id = self.next_id;
+        let plan = self.compute_reconciliation_plan_with_next_id(
+            extracted,
+            extracted_to_dom,
+            &mut next_id,
+        );
+        self.next_id = next_id;
+        plan
+    }
+
+    fn compute_reconciliation_plan_with_next_id(
+        &self,
+        extracted: &SemanticGraph,
+        extracted_to_dom: &BTreeMap<NodeId, DomNodeId>,
+        next_id: &mut u64,
     ) -> ReconciliationPlan {
         let node_count = extracted.nodes.len();
         let mut parents = HashMap::with_capacity(node_count);
@@ -525,10 +545,10 @@ impl NodeIdRegistry {
                     if claimed.insert(prev_id) {
                         prev_id
                     } else {
-                        self.allocate_id()
+                        Self::allocate_id_from(next_id)
                     }
                 } else {
-                    self.allocate_id()
+                    Self::allocate_id_from(next_id)
                 };
                 claimed.insert(assigned);
                 mapping.insert(old_id, assigned);
@@ -676,6 +696,66 @@ impl NodeIdRegistry {
             }
             if let Some(&dom_id) = extracted_to_dom.get(&old_id) {
                 self.bind_dom_node_to_id(dom_id, new_id);
+            }
+        }
+        reconciled.rebuild_hash_cache();
+        reconciled
+    }
+
+    /// Read-only owning counterpart to [`Self::reconcile_graph_with_dom_map_owned`] that remaps
+    /// an extracted [`SemanticGraph`] against existing [`DomNodeId`] bindings and semantic
+    /// indices without mutating this registry.
+    ///
+    /// Nodes not yet present in the registry receive non-colliding provisional [`NodeId`] values
+    /// starting from the registry's next monotonic ID.
+    #[must_use]
+    pub fn reconcile_graph_with_dom_map_readonly_owned(
+        &self,
+        mut extracted: SemanticGraph,
+        extracted_to_dom: &BTreeMap<NodeId, DomNodeId>,
+    ) -> SemanticGraph {
+        if self.is_unseeded() {
+            if !extracted.has_fresh_subtree_cache() {
+                extracted.rebuild_hash_cache();
+            }
+            return extracted;
+        }
+
+        let mut next_id = self.next_id;
+        let plan = self.compute_reconciliation_plan_with_next_id(
+            &extracted,
+            extracted_to_dom,
+            &mut next_id,
+        );
+        let mut reconciled = SemanticGraph::new(extracted.url, extracted.title);
+        reconciled.root_id = extracted
+            .root_id
+            .and_then(|id| plan.mapping.get(&id).copied());
+        reconciled.focused_id = extracted
+            .focused_id
+            .and_then(|id| plan.mapping.get(&id).copied());
+
+        let mut extracted_styles = extracted.visual_styles;
+        let mut extracted_direct_texts = extracted.direct_texts;
+        for (old_id, mut node) in extracted.nodes {
+            let Some(&new_id) = plan.mapping.get(&old_id) else {
+                continue;
+            };
+            node.id = new_id;
+            let mut write = 0;
+            for read in 0..node.children.len() {
+                if let Some(&mapped_cid) = plan.mapping.get(&node.children[read]) {
+                    node.children[write] = mapped_cid;
+                    write += 1;
+                }
+            }
+            node.children.truncate(write);
+            reconciled.nodes.insert(new_id, node);
+            if let Some(style) = extracted_styles.remove(&old_id) {
+                reconciled.set_visual_style(new_id, style);
+            }
+            if let Some(direct) = extracted_direct_texts.remove(&old_id) {
+                reconciled.set_direct_text(new_id, direct);
             }
         }
         reconciled.rebuild_hash_cache();

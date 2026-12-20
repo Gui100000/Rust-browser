@@ -681,6 +681,8 @@ jobs:
                   "PR Check Control",
                   "Execute Authorized PR Check Control",
                   "Auto-Merge Readiness",
+                  "Workspace Check & Test (macos-latest)",
+                  "Mobile & ARM64 Cross-Check (aarch64-apple-ios)",
                 ]);
                 const latestByName = new Map();
                 for (const cr of checkRuns) {

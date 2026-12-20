@@ -1548,6 +1548,24 @@ fn extract_docs_recommended_checks(docs_text: &str) -> Option<Vec<String>> {
     }
 }
 
+fn job_has_continue_on_error_true(job_block: &str) -> bool {
+    job_block.lines().any(|raw| {
+        let line = raw.trim_end_matches('\r');
+        if let Some(after) = line.strip_prefix("    continue-on-error:") {
+            strip_yaml_scalar(after).eq_ignore_ascii_case("true")
+        } else {
+            false
+        }
+    })
+}
+
+fn job_non_comment_lines_contain(job_block: &str, needle: &str) -> bool {
+    job_block.lines().any(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.contains(needle)
+    })
+}
+
 fn check_ci_cross_workflow_parity(
     ci_text: &str,
     pr_auto_text: Option<&str>,
@@ -1557,7 +1575,24 @@ fn check_ci_cross_workflow_parity(
     let ci_jobs = parse_ci_jobs(ci_text);
     let active_display_names: BTreeSet<String> = ci_jobs.values().cloned().collect();
 
-    // 3a. ci-required-gate job must cover every other job ID in ci.yml under `needs`
+    let mut blocking_jobs = BTreeSet::new();
+    let mut advisory_jobs = BTreeSet::new();
+    for id in ci_jobs.keys() {
+        if id.as_str() == "ci-required-gate" {
+            continue;
+        }
+        let is_advisory = extract_ci_job_block(ci_text, id)
+            .map(|block| job_has_continue_on_error_true(&block))
+            .unwrap_or(false);
+        if is_advisory {
+            advisory_jobs.insert(id.clone());
+        } else {
+            blocking_jobs.insert(id.clone());
+        }
+    }
+
+    // 3a. ci-required-gate job must cover every blocking job ID in ci.yml under `needs`
+    //     and must exclude non-blocking advisory jobs (`continue-on-error: true`).
     match extract_ci_job_block(ci_text, "ci-required-gate") {
         None => errors.push(
             "CI parity drift: `.github/workflows/ci.yml` is missing aggregator job `ci-required-gate`"
@@ -1565,23 +1600,68 @@ fn check_ci_cross_workflow_parity(
         ),
         Some(gate_block) => {
             let gate_needs = extract_job_needs(&gate_block);
-            let expected_needs: BTreeSet<String> = ci_jobs
-                .keys()
-                .filter(|id| id.as_str() != "ci-required-gate")
-                .cloned()
-                .collect();
-            let missing_needs: Vec<&String> = expected_needs.difference(&gate_needs).collect();
+            let missing_needs: Vec<&String> = blocking_jobs.difference(&gate_needs).collect();
             if !missing_needs.is_empty() {
                 errors.push(format!(
                     "CI parity drift: `.github/workflows/ci.yml` `ci-required-gate` `needs` is missing job(s): {missing_needs:?}"
                 ));
             }
-            let unknown_needs: Vec<&String> = gate_needs.difference(&expected_needs).collect();
+            let gated_advisory: Vec<&String> = gate_needs.intersection(&advisory_jobs).collect();
+            if !gated_advisory.is_empty() {
+                errors.push(format!(
+                    "CI parity drift: `.github/workflows/ci.yml` `ci-required-gate` `needs` must not gate non-blocking advisory job(s): {gated_advisory:?}"
+                ));
+            }
+            let all_non_gate_jobs: BTreeSet<String> = ci_jobs
+                .keys()
+                .filter(|id| id.as_str() != "ci-required-gate")
+                .cloned()
+                .collect();
+            let unknown_needs: Vec<&String> = gate_needs.difference(&all_non_gate_jobs).collect();
             if !unknown_needs.is_empty() {
                 errors.push(format!(
                     "CI parity drift: `.github/workflows/ci.yml` `ci-required-gate` `needs` references unknown job(s): {unknown_needs:?}"
                 ));
             }
+        }
+    }
+
+    // 3a-platform. Priority platforms (Linux, Windows, Android) stay blocking;
+    //              deferred platforms (macOS, iOS) must not run inside blocking jobs.
+    if blocking_jobs.contains("workspace-matrix")
+        && let Some(ws_block) = extract_ci_job_block(ci_text, "workspace-matrix")
+    {
+        if job_non_comment_lines_contain(&ws_block, "macos-latest") {
+            errors.push(
+                "CI parity drift: `.github/workflows/ci.yml` blocking job `workspace-matrix` must not include `macos-latest` (move macOS to a non-blocking `continue-on-error: true` advisory job)."
+                    .into(),
+            );
+        }
+        if ws_block.lines().any(|raw| raw.trim() == "matrix:") {
+            for required_os in ["ubuntu-latest", "windows-latest"] {
+                if !job_non_comment_lines_contain(&ws_block, required_os) {
+                    errors.push(format!(
+                        "CI parity drift: `.github/workflows/ci.yml` blocking job `workspace-matrix` must include priority runner `{required_os}`."
+                    ));
+                }
+            }
+        }
+    }
+    if blocking_jobs.contains("mobile-and-arm64-check")
+        && let Some(mobile_block) = extract_ci_job_block(ci_text, "mobile-and-arm64-check")
+    {
+        for deferred_target in ["apple-ios", "apple-darwin"] {
+            if job_non_comment_lines_contain(&mobile_block, deferred_target) {
+                errors.push(format!(
+                    "CI parity drift: `.github/workflows/ci.yml` blocking job `mobile-and-arm64-check` must not include deferred Apple target `{deferred_target}` (move Apple targets to a non-blocking `continue-on-error: true` advisory job)."
+                ));
+            }
+        }
+        if !job_non_comment_lines_contain(&mobile_block, "aarch64-linux-android") {
+            errors.push(
+                "CI parity drift: `.github/workflows/ci.yml` blocking job `mobile-and-arm64-check` must include priority target `aarch64-linux-android`."
+                    .into(),
+            );
         }
     }
 
@@ -4218,6 +4298,128 @@ Under **Settings -> Branches -> Add branch protection rule** for `main`:
                 .any(|e| e.contains("docs/github-automation.md")
                     && e.contains("Cross-Device Portable Checks")),
             "expected stale docs/github-automation.md check error, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ci_cross_workflow_parity_allows_non_blocking_advisory_jobs_outside_gate() {
+        let ci_with_advisory = r#"name: CI
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - run: cargo test --workspace
+
+  workspace-macos-advisory:
+    name: Workspace Check & Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - run: cargo test --workspace
+
+  mobile-and-arm64-check:
+    name: Mobile & ARM64 Cross-Check (Android, Linux & Windows ARM64)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo aarch64-linux-android
+
+  mobile-ios-advisory:
+    name: Mobile & ARM64 Cross-Check (aarch64-apple-ios)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - run: echo aarch64-apple-ios
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - mobile-and-arm64-check
+    steps:
+      - run: echo ok
+"#;
+        let errors = check_ci_cross_workflow_parity(
+            ci_with_advisory,
+            Some(SAMPLE_PR_AUTOMATION_YML),
+            Some(SAMPLE_DOCS_MD),
+        );
+        assert!(
+            errors.is_empty(),
+            "expected non-blocking macOS/iOS advisory jobs outside gate to pass, got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ci_cross_workflow_parity_rejects_advisory_job_in_gate_and_apple_in_blocking_jobs() {
+        let bad_ci = r#"name: CI
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - run: cargo test --workspace
+
+  workspace-macos-advisory:
+    name: Workspace Check & Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - run: cargo test --workspace
+
+  mobile-and-arm64-check:
+    name: Mobile & ARM64 Cross-Check
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo aarch64-linux-android aarch64-apple-ios
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - workspace-macos-advisory
+      - mobile-and-arm64-check
+    steps:
+      - run: echo ok
+"#;
+        let errors = check_ci_cross_workflow_parity(
+            bad_ci,
+            Some(SAMPLE_PR_AUTOMATION_YML),
+            Some(SAMPLE_DOCS_MD),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("must not gate non-blocking advisory")
+                    && e.contains("workspace-macos-advisory")),
+            "expected gated advisory job error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("workspace-matrix") && e.contains("macos-latest")),
+            "expected macos-latest in blocking workspace-matrix error, got: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mobile-and-arm64-check") && e.contains("apple-ios")),
+            "expected apple-ios in blocking mobile-and-arm64-check error, got: {errors:?}"
         );
     }
 

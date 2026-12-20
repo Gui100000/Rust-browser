@@ -11,6 +11,7 @@ mod audit_spec;
 mod compliance_bundle;
 mod compliance_sync;
 mod docs_sync;
+mod hot_surfaces;
 mod io_cancel_lint;
 mod json;
 mod licenses;
@@ -24,6 +25,7 @@ use std::process::ExitCode;
 use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state, run_audit_workflows};
 use compliance_bundle::{ComplianceBundleOptions, ManifestSpec, run_generate_compliance_bundle};
 use docs_sync::{DocsSyncOptions, run_check_docs_sync};
+use hot_surfaces::{CheckHotSurfaceOptions, run_check_hotsurface};
 use licenses::run_generate_licenses;
 use wiki::{StageWikiOptions, run_stage_wiki};
 
@@ -45,6 +47,9 @@ fn print_usage() {
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
            audit-workflows [--repo-root PATH]\n\
            check-docs-sync [--max-commit-lag N] [--require-git-history] [README_PATH] [MAIN_RS_PATH]\n\
+           check-hotsurface [--repo-root PATH] [--registry PATH] [--header PATH]\n\
+                            [--changed-file PATH]... [--changed-files-from PATH]\n\
+                            [--pr-number N] [--loop-id ID] [--check-labeler] [--json]\n\
            generate-compliance-bundle [--repo-root PATH] [--target TRIPLE]\n\
                                       (--manifest PATH [--features CSV] [--no-default-features]\n\
                                        [--describe binaries|crate|all-cargo-targets])...\n\
@@ -74,6 +79,7 @@ fn main() -> ExitCode {
         "audit-repo-state" => parse_and_run_audit(rest),
         "audit-workflows" => parse_and_run_audit_workflows(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
+        "check-hotsurface" => parse_and_run_check_hotsurface(rest),
         "generate-compliance-bundle" => parse_and_run_generate_compliance_bundle(rest),
         "generate-licenses" => parse_and_run_licenses(rest),
         "stage-wiki" => parse_and_run_stage_wiki(rest),
@@ -227,6 +233,101 @@ fn parse_and_run_docs_sync(args: &[String]) -> i32 {
         positional.get(1).map(PathBuf::as_path),
         opts,
     )
+}
+
+fn parse_and_run_check_hotsurface(args: &[String]) -> i32 {
+    let mut opts = CheckHotSurfaceOptions {
+        repo_root: default_repo_root(),
+        registry: None,
+        header: None,
+        changed_files: Vec::new(),
+        changed_files_from: None,
+        pr_number: None,
+        loop_id: None,
+        check_labeler: false,
+        json_output: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            "--registry" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --registry requires a path argument");
+                    return 2;
+                };
+                opts.registry = Some(PathBuf::from(val));
+            }
+            "--header" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --header requires a path argument");
+                    return 2;
+                };
+                opts.header = Some(PathBuf::from(val));
+            }
+            "--changed-file" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --changed-file requires a path argument");
+                    return 2;
+                };
+                opts.changed_files.push(val.clone());
+            }
+            "--changed-files-from" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --changed-files-from requires a path argument");
+                    return 2;
+                };
+                opts.changed_files_from = Some(PathBuf::from(val));
+            }
+            "--pr-number" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --pr-number requires an integer argument");
+                    return 2;
+                };
+                match val.parse::<u64>() {
+                    Ok(n) if n > 0 => opts.pr_number = Some(n),
+                    _ => {
+                        eprintln!("ERROR: invalid positive integer for --pr-number: `{val}`");
+                        return 2;
+                    }
+                }
+            }
+            "--loop-id" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --loop-id requires a string argument");
+                    return 2;
+                };
+                opts.loop_id = Some(val.clone());
+            }
+            "--check-labeler" => opts.check_labeler = true,
+            "--json" => opts.json_output = true,
+            other => {
+                eprintln!("ERROR: unknown argument for check-hotsurface: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_check_hotsurface(opts)
 }
 
 fn parse_and_run_licenses(args: &[String]) -> i32 {

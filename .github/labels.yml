@@ -200,3 +200,32 @@
 - name: "priority:low"
   color: "6b7280"
   description: "Nice-to-have improvement or low-urgency polish"
+
+# --- Hot-Surface Serialization Labels (.github/labeler.yml & hot-surfaces.json) ---
+- name: "hot-surface:updater"
+  color: "c2410c"
+  description: "Hot surface: Ed25519 self-updater and atomic binary swap modules"
+
+- name: "hot-surface:persistence"
+  color: "b45309"
+  description: "Hot surface: redb tab, profile, and audit persistence stores"
+
+- name: "hot-surface:ffi"
+  color: "a16207"
+  description: "Hot surface: browser-app-ffi C-ABI bridge and C99 header"
+
+- name: "hot-surface:cargo-manifests"
+  color: "9a3412"
+  description: "Hot surface: workspace Cargo.toml, Cargo.lock, and deny.toml"
+
+- name: "hot-surface:android-viewport"
+  color: "ea580c"
+  description: "Hot surface: Android viewport, JNI bridge, and MainActivity shell"
+
+- name: "hot-surface:desktop-host"
+  color: "d97706"
+  description: "Hot surface: desktop host event loop, commands, and sync modules"
+
+- name: "hot-surface:web-engine"
+  color: "b91c1c"
+  description: "Hot surface: Pure-Rust web engine backend, capture, and viewport"

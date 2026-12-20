@@ -740,18 +740,8 @@ impl WebEngineBackend for PureRustWebEngine {
 
                 // For remote URLs when no network fetcher is attached (offline default / ADR 0005
                 // TLS guard), render a styled, plain-language offline notice with HTML-escaped URL
-                // text instead of a blank page showing only the raw URL/query string.
-                let escaped = escape_html(&validated_url);
-                let fallback_html = format!(
-                    "<html><head><title>Page: {escaped}</title></head>\
-                     <body style=\"background-color: #f4f6fb; color: #111827; padding: 16px;\">\
-                     <main style=\"background-color: #ffffff; border: 1px solid #cbd5e1; padding: 16px;\">\
-                     <h1 style=\"color: #1e1b4b;\">Offline Mode — Live Networking Unavailable</h1>\
-                     <p>This page could not be fetched because live HTTPS networking is currently offline or disabled by TLS policy (ADR 0005).</p>\
-                     <p>Requested address: {escaped}</p>\
-                     <p>Use a non-production build with experimental Pure-Rust TLS enabled, or open a local document to continue browsing.</p>\
-                     </main></body></html>"
-                );
+                // text instead of a minimal URL-echo placeholder.
+                let fallback_html = build_offline_mode_notice_html(&validated_url);
                 self.load_html(&validated_url, &fallback_html);
                 self.last_page_metadata = None;
                 Ok(())
@@ -933,5 +923,69 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn full_page_height_for_width(&self, viewport_width: u32, min_height: u32) -> u32 {
         self.full_page_height_for_width_inner(viewport_width, min_height)
+    }
+}
+
+/// Builds the plain-language offline-mode notice HTML rendered when `self.http_fetcher` is `None`.
+///
+/// The untrusted remote URL is strictly HTML-escaped before interpolation so attacker-controlled
+/// query or path payloads cannot break out of text nodes into executable tags or attributes.
+fn build_offline_mode_notice_html(validated_url: &str) -> String {
+    let escaped = escape_html(validated_url);
+    format!(
+        "<html><head><title>Page: {escaped}</title></head>\
+         <body style=\"background-color: #f4f6fb; color: #111827; padding: 16px;\">\
+         <main style=\"background-color: #ffffff; border: 1px solid #cbd5e1; padding: 16px;\">\
+         <h1 style=\"color: #1e1b4b;\">Offline Mode — Live Networking Unavailable</h1>\
+         <p>This page could not be fetched because live HTTPS networking is currently offline or disabled in this offline build (ADR 0005).</p>\
+         <p>Requested address: {escaped}</p>\
+         <p>To browse live websites, use a preview-net or non-production build with Pure-Rust TLS enabled, or open a local document to continue offline.</p>\
+         </main></body></html>"
+    )
+}
+
+#[cfg(test)]
+mod offline_notice_tests {
+    use super::*;
+    use crate::semantic::AriaRole;
+
+    #[test]
+    fn offline_notice_html_escapes_all_html_metacharacters() {
+        let malicious = "https://example.com/search?q=<script>alert(\"xss\")</script>&a='1'&b=2>3";
+        let html = build_offline_mode_notice_html(malicious);
+
+        assert!(html.contains("Offline Mode"));
+        assert!(html.contains("live HTTPS networking is currently offline"));
+        assert!(html.contains("preview-net"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("</script>"));
+        assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+        assert!(html.contains("&amp;a=&#x27;1&#x27;&amp;b=2&gt;3"));
+    }
+
+    #[test]
+    fn navigate_without_http_fetcher_renders_escaped_offline_notice_without_injected_elements() {
+        let mut engine = PureRustWebEngine::new();
+        let malicious = "https://example.com/?next=<a/href=\"https://evil.example\">click</a>&q=<script>1</script>";
+        engine
+            .navigate(malicious)
+            .expect("offline fallback navigation should succeed");
+
+        assert_eq!(engine.current_url(), malicious);
+        let graph = engine.extract_semantic_graph();
+        assert!(graph.nodes.values().any(|node| {
+            node.text
+                .contains("Offline Mode — Live Networking Unavailable")
+        }));
+        assert!(
+            graph
+                .nodes
+                .values()
+                .any(|node| node.text.contains("preview-net"))
+        );
+        assert!(
+            !graph.nodes.values().any(|node| node.role == AriaRole::Link),
+            "escaped URL payload must not inject interactive link nodes into the semantic graph"
+        );
     }
 }

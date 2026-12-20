@@ -137,10 +137,21 @@ impl SubscriptionEventLog {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct NotifierState {
     generation: u64,
-    wakers: Vec<Waker>,
+    next_waiter_id: u64,
+    waiters: BTreeMap<u64, Waker>,
+}
+
+impl Default for NotifierState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            next_waiter_id: 1,
+            waiters: BTreeMap::new(),
+        }
+    }
 }
 
 /// Event-driven wakeup notifier for subscription event log updates, supporting both synchronous
@@ -167,12 +178,23 @@ impl SubscriptionEventNotifier {
             .generation
     }
 
+    /// Returns the number of currently registered pending async waiters for leak verification and
+    /// observability.
+    #[must_use]
+    pub fn active_waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+            .len()
+    }
+
     /// Advances the notification generation and wakes all parked sync and async waiters.
     pub fn notify_all(&self) {
-        let wakers = {
+        let wakers: Vec<Waker> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.generation = state.generation.wrapping_add(1);
-            std::mem::take(&mut state.wakers)
+            std::mem::take(&mut state.waiters).into_values().collect()
         };
         for waker in wakers {
             waker.wake();
@@ -195,38 +217,67 @@ impl SubscriptionEventNotifier {
         guard.generation
     }
 
-    /// Returns a future that parks until the generation advances beyond `since_generation`.
+    /// Returns a cancellation-safe future that parks until the generation advances beyond
+    /// `since_generation`.
     #[must_use]
     pub fn wait_async(&self, since_generation: u64) -> SubscriptionEventWaitFuture<'_> {
         SubscriptionEventWaitFuture {
             notifier: self,
             since_generation,
+            waiter_id: None,
         }
     }
 }
 
-/// Future returned by [`SubscriptionEventNotifier::wait_async`].
+/// Cancellation-safe future returned by [`SubscriptionEventNotifier::wait_async`].
+///
+/// Dropping this future before completion immediately removes its registered [`Waker`] slot
+/// from the notifier, preventing stale waker leaks across cancelled `select!` waits.
 pub struct SubscriptionEventWaitFuture<'a> {
     notifier: &'a SubscriptionEventNotifier,
     since_generation: u64,
+    waiter_id: Option<u64>,
 }
 
 impl Future for SubscriptionEventWaitFuture<'_> {
     type Output = u64;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self
+        let this = self.get_mut();
+        let mut state = this
             .notifier
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.since_generation {
+        if state.generation != this.since_generation {
+            if let Some(id) = this.waiter_id.take() {
+                state.waiters.remove(&id);
+            }
             return Poll::Ready(state.generation);
         }
-        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            state.wakers.push(cx.waker().clone());
+        let waker = cx.waker().clone();
+        if let Some(id) = this.waiter_id {
+            state.waiters.insert(id, waker);
+        } else {
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            state.waiters.insert(id, waker);
+            this.waiter_id = Some(id);
         }
         Poll::Pending
+    }
+}
+
+impl Drop for SubscriptionEventWaitFuture<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut state = self
+                .notifier
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.waiters.remove(&id);
+        }
     }
 }
 
@@ -867,5 +918,34 @@ mod tab_governance_arc_tests {
         assert_eq!(state.last_graph.as_ref().map(Arc::as_ptr), Some(g1_ptr));
         assert_eq!(state.last_merkle_root_hash, Some(h1_merkle));
         assert_eq!(state.last_stability_root_hash, Some(h1_stab));
+    }
+
+    #[test]
+    fn subscription_event_wait_future_drop_removes_waker_across_repeated_cycles() {
+        let notifier = SubscriptionEventNotifier::new();
+        let gen0 = notifier.current_generation();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for _ in 0..64 {
+            let mut fut = notifier.wait_async(gen0);
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            assert_eq!(notifier.active_waiter_count(), 1);
+            // Re-polling updates the same waiter slot without growing the map.
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            assert_eq!(notifier.active_waiter_count(), 1);
+            drop(fut);
+            assert_eq!(notifier.active_waiter_count(), 0);
+        }
+
+        let mut fut = notifier.wait_async(gen0);
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        assert_eq!(notifier.active_waiter_count(), 1);
+        notifier.notify_all();
+        assert_eq!(notifier.active_waiter_count(), 0);
+        assert_eq!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(gen0.wrapping_add(1))
+        );
+        assert_eq!(notifier.active_waiter_count(), 0);
     }
 }

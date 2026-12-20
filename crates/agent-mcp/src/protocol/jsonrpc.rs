@@ -780,8 +780,12 @@ impl McpJsonRpcDispatcher {
                 "subscriptions/listen" => match parse_subscription_filter(req.params.as_ref()) {
                     Ok(filter) => match orchestrator.accepted_subscription_filter(&filter) {
                         Ok(()) => {
-                            let paused = !orchestrator.can_emit_any_agent_updates();
-                            let events = orchestrator.drain_subscription_events(&filter);
+                            let paused = orchestrator.is_paused_for_filter(&filter);
+                            let events = if paused {
+                                Vec::new()
+                            } else {
+                                orchestrator.drain_subscription_events(&filter)
+                            };
                             JsonRpcResponse::ok(
                                 id,
                                 encode_subscription_listen_result(&events, paused),

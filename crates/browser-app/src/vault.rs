@@ -141,6 +141,10 @@ impl BrowserApp {
             AuditOutcome::Allowed,
             format!("attached desktop OsKeyringVault service={service_label}"),
         ));
+        #[cfg(feature = "persistence")]
+        if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
+            crate::profile_vault::rehydrate_oauth_vault_for_attached_store(&mut self, store, None)?;
+        }
         Ok(self)
     }
 
@@ -148,10 +152,40 @@ impl BrowserApp {
     /// [`browser_core::DEFAULT_KEYRING_SERVICE`], wrapped in [`TaintGuardedVault`].
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if `self.host_target != AppHostTarget::Desktop`.
+    /// - Returns [`CoreError::TaintBlocked`] if `self.host_target != AppHostTarget::Desktop`.
+    /// - Returns [`CoreError::ConfigError`] if a persistent `profile.redb` store is already
+    ///   attached and reading or storing the OAuth vault master key in the OS keyring fails.
     #[cfg(feature = "desktop-keyring")]
     pub fn with_default_os_keyring_vault(self) -> Result<Self, CoreError> {
         self.with_os_keyring_vault(browser_core::DEFAULT_KEYRING_SERVICE)
+    }
+
+    /// Configures an explicit zeroizing caller-provided or platform-keystore-backed master key
+    /// for encrypting and decrypting `profile.redb` OAuth client secrets and authorized cookies.
+    ///
+    /// When a persistent `profile.redb` store is already attached, this immediately hydrates
+    /// persisted OAuth and cookie records using the supplied key (skipping legacy unreadable
+    /// records cleanly with a plain-language audit notice).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `master_key` is empty or whitespace-only, or if
+    /// reading persisted records from `profile.redb` fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_oauth_vault_master_key(
+        mut self,
+        master_key: browser_migrator::ZeroizingVaultPayload,
+    ) -> Result<Self, CoreError> {
+        let cipher = crate::profile_vault::OAuthVaultCipher::from_explicit_master_key(master_key)?;
+        if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
+            crate::profile_vault::rehydrate_oauth_vault_for_attached_store(
+                &mut self,
+                store,
+                Some(cipher),
+            )?;
+        } else {
+            self.oauth_vault_cipher = Some(cipher);
+        }
+        Ok(self)
     }
 
     fn record_vault_audit(

@@ -509,12 +509,58 @@ fn run_with_options(
             apply_desktop_homepage_default: true,
             js_worker_executable: current_exe.clone(),
         };
-        let (app, report) = match BrowserApp::open_with_profile(
+        #[cfg(feature = "desktop-keyring")]
+        let open_result = match BrowserApp::open_with_profile_and_os_keyring(
             AppHostTarget::Desktop,
             dir,
             initial_viewport,
             &bootstrap_opts,
         ) {
+            Ok(opened) => Ok((opened, true)),
+            Err(bootstrap_err) if bootstrap_err.error.to_string().contains("OS keyring") => {
+                #[cfg(feature = "updater")]
+                if let Some(ref exe_path) = pending_upgrade_exe
+                    && !bootstrap_err.migrated_backups.is_empty()
+                {
+                    let records: Vec<updater::MigratedStateBackup> = bootstrap_err
+                        .migrated_backups
+                        .iter()
+                        .map(|(target_path, backup_path)| updater::MigratedStateBackup {
+                            target_path: target_path.clone(),
+                            backup_path: backup_path.clone(),
+                        })
+                        .collect();
+                    if let Err(record_err) =
+                        updater::record_migrated_state_backups(exe_path, &records)
+                    {
+                        eprintln!(
+                            "Rust-browser warning: failed to record migrated profile backups after keyring notice: {record_err}"
+                        );
+                    }
+                }
+                eprintln!(
+                    "Rust-browser notice: desktop OS keyring is unavailable; continuing with an in-memory OAuth and cookie vault for this session (saved OAuth secrets and cookies will not be loaded or written to disk)."
+                );
+                BrowserApp::open_with_profile(
+                    AppHostTarget::Desktop,
+                    dir,
+                    initial_viewport,
+                    &bootstrap_opts,
+                )
+                .map(|opened| (opened, false))
+            }
+            Err(bootstrap_err) => Err(bootstrap_err),
+        };
+        #[cfg(not(feature = "desktop-keyring"))]
+        let open_result = BrowserApp::open_with_profile(
+            AppHostTarget::Desktop,
+            dir,
+            initial_viewport,
+            &bootstrap_opts,
+        )
+        .map(|opened| (opened, false));
+
+        let ((app, report), _keyring_attached_before_hydration) = match open_result {
             Ok(opened) => opened,
             Err(bootstrap_err) => {
                 #[cfg(feature = "updater")]
@@ -599,13 +645,6 @@ fn run_with_options(
             eprintln!("Rust-browser notice: {warning}");
         }
 
-        let app = match attach_desktop_keyring(app) {
-            Ok(wired) => wired,
-            Err(err) => {
-                eprintln!("Rust-browser profile error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
         let resolved_config = app.config().clone();
         (app, resolved_config)
     } else {
@@ -1898,9 +1937,26 @@ mod tests {
         let config = BrowserConfig::default();
         let viewport = browser_core::ViewportSize::new(1280, 720, 1.0);
         let app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
-        let wired = configure_desktop_subsystems(app, &config, Some(&profile_dir), true)
-            .expect("configure_desktop_subsystems should create private profile dir and stores");
-        drop(wired);
+        #[cfg(feature = "desktop-keyring")]
+        {
+            match configure_desktop_subsystems(app, &config, Some(&profile_dir), true) {
+                Ok(wired) => drop(wired),
+                Err(err) => {
+                    assert!(
+                        err.contains("OS keyring"),
+                        "unexpected configure_desktop_subsystems error: {err}"
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "desktop-keyring"))]
+        {
+            let wired = configure_desktop_subsystems(app, &config, Some(&profile_dir), true)
+                .expect(
+                    "configure_desktop_subsystems should create private profile dir and stores",
+                );
+            drop(wired);
+        }
 
         let dir_mode = std::fs::symlink_metadata(&profile_dir)
             .expect("stat profile dir")

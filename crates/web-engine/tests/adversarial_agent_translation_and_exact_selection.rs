@@ -532,8 +532,8 @@ fn cache_isolates_original_language_english_and_explicit_bcp47_targets_and_resto
     assert_eq!(orig_key_auto, "__original__:auto");
     assert_eq!(orig_key_en, "__original__:en");
     assert_eq!(orig_key_it, "__original__:it");
-    assert_eq!(en_key, "en");
-    assert_eq!(fr_key, "fr");
+    assert_eq!(en_key, "en:en");
+    assert_eq!(fr_key, "fr:en");
     assert_ne!(orig_key_en, en_key);
     assert_ne!(orig_key_auto, orig_key_en);
     assert_ne!(orig_key_it, orig_key_en);

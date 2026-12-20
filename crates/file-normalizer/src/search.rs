@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::normalizer::{FenceDelimiter, NormalizerError, is_closing_fence, parse_opening_fence};
 use crate::slicer::{
     MAX_MARKDOWN_HEADING_BYTES, bound_markdown_heading, cumulative_heading_byte_budget,
-    take_bounded_heading,
+    is_markdown_heading, take_bounded_heading,
 };
 
 /// Token-bounded slice of a normalized Markdown document.
@@ -82,7 +82,8 @@ pub fn slice_markdown_into_chunks(
         prose_buf.clear();
     };
 
-    for line in markdown.split('\n') {
+    for raw_line in markdown.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(fence) = open_fence {
             if is_closing_fence(line, fence) {
                 code_buf.push_str(line);
@@ -117,14 +118,15 @@ pub fn slice_markdown_into_chunks(
             continue;
         }
 
-        if line.starts_with('#') {
+        let trimmed_start = line.trim_start();
+        if is_markdown_heading(trimmed_start) {
             flush_prose(
                 &mut chunks,
                 &mut prose_buf,
                 &current_heading,
                 &mut remaining_heading_budget,
             );
-            let heading_text = line.trim_start_matches('#');
+            let heading_text = trimmed_start.trim_start_matches('#');
             current_heading = bound_markdown_heading(heading_text, MAX_MARKDOWN_HEADING_BYTES);
         }
 
@@ -970,5 +972,27 @@ General prose about layout engines.
                 );
             }
         }
+    }
+
+    #[test]
+    fn non_atx_hash_lines_and_crlf_fenced_blocks_chunk_cleanly() {
+        let atx = "# Top\n\n#include <a.h>\n#123\n#rust\n####### x\n\n  ## Sub \n\nTail.\n";
+        let c = slice_markdown_into_chunks("https://docs.test/atx", atx, 64);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].heading.as_deref(), Some("Top"));
+        for tok in ["#include", "#123", "#rust", "#######"] {
+            assert!(c[0].content.contains(tok));
+        }
+        assert_eq!(c[1].heading.as_deref(), Some("Sub"));
+
+        let crlf = "# CRLF\r\n\r\nProse\r\n\r\n```rs\r\n    let x = 1;\r\n```\r\n\r\nEnd\r\n";
+        let chunks = slice_markdown_into_chunks("https://docs.test/crlf", crlf, 64);
+        assert!(chunks.iter().all(|ch| !ch.content.contains('\r')));
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks[1].is_code && chunks[1].content.contains("    let x = 1;\n```"));
+        assert!(!chunks[2].is_code && chunks[2].heading.as_deref() == Some("CRLF"));
+        let mut idx = Bm25ChunkIndex::new().expect("bm25 index");
+        idx.index_chunks(&chunks).expect("index crlf");
+        assert!(!idx.search("CRLF Prose", 3).expect("search crlf").is_empty());
     }
 }

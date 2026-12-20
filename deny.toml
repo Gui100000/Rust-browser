@@ -27,14 +27,18 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "all"
 yanked = "deny"
 # Upstream upgrade triggers tracked for removing these triaged transitive exceptions:
-# - `rustls-rustcrypto`: drop `paste` or adopt an audited Pure-Rust `X25519MLKEM768` provider (ADR 0005).
-# - `accesskit_unix` / `atspi` / `keyring` (`secret-service`): migrate from `zbus 5` to `zbus 6.0.0+`.
+# - `rustls-rustcrypto` & `candle-core` (`gemm`/`pulp`/`tokenizers`): drop `paste` (or replace `rustls-rustcrypto` under ADR 0005).
+# - `accesskit_unix` / `atspi` / `keyring` (`zbus-secret-service-keyring-store` / `secret-service`): migrate from `zbus 5` to `zbus 6.0.0+`.
 # - `egui-wgpu`: upgrade to `wgpu 31.0.1+` once `egui-wgpu` supports `wgpu 31` (tracked in ADR 0003).
 ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "Unmaintained transitive crate `paste 1.0.15` pulled by `rustls-rustcrypto 0.1.0-pre.0` under opt-in `web-engine/net` feature; exit criterion: remove when `rustls-rustcrypto` drops `paste` or is replaced under the ADR 0005 Pure-Rust `X25519MLKEM768` review trigger." },
-    { id = "RUSTSEC-2026-0370", reason = "Unmaintained transitive crate `zvariant 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`." },
-    { id = "RUSTSEC-2026-0371", reason = "Unmaintained transitive crate `zbus_names 4.3.5` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`." },
-    { id = "RUSTSEC-2026-0372", reason = "Unmaintained transitive crate `zvariant_derive 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`." },
+    # Low-risk unmaintained notice (not a CVE); compile-time proc-macro absent from default builds.
+    { id = "RUSTSEC-2024-0436", reason = "Unmaintained notice (not a CVE) for transitive proc-macro `paste 1.0.15` pulled by `rustls-rustcrypto 0.1.0-pre.0` (opt-in `web-engine/net`) and `candle-core 0.11.1` via `gemm 0.19.0`/`pulp 0.22.3`/`tokenizers 0.23.2` (opt-in `media-describer/candle`); exit criterion: remove once both `rustls-rustcrypto` (or its ADR 0005 Pure-Rust `X25519MLKEM768` replacement) and `candle-core` (`gemm`/`pulp`/`tokenizers`) drop `paste`." },
+    # Low-risk unmaintained notice (not a CVE); Linux/Unix-only opt-in features, merged into `zbus >= 6.0.0`.
+    { id = "RUSTSEC-2026-0370", reason = "Unmaintained notice (not a CVE) for transitive crate `zvariant 5.15.1` (merged into `zbus >= 6.0.0` `wire` module) pulled via `zbus 5.19.0` by `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`." },
+    # Low-risk unmaintained notice (not a CVE); Linux/Unix-only opt-in features, merged into `zbus >= 6.0.0`.
+    { id = "RUSTSEC-2026-0371", reason = "Unmaintained notice (not a CVE) for transitive crate `zbus_names 4.3.5` (merged into `zbus >= 6.0.0` `names` module) pulled via `zbus 5.19.0` by `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`." },
+    # Low-risk unmaintained notice (not a CVE); Linux/Unix-only opt-in features, merged into `zbus >= 6.0.0`.
+    { id = "RUSTSEC-2026-0372", reason = "Unmaintained notice (not a CVE) for transitive proc-macro `zvariant_derive 5.15.1` (merged into `zbus >= 6.0.0`) pulled via `zvariant 5.15.1`/`zbus 5.19.0` by `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`) and `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`); exit criterion: remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`." },
 ]
 
 [licenses]

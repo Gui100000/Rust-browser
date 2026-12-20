@@ -6,24 +6,31 @@
 
 [advisories]
 ignore = [
-    # Unmaintained transitive crate `paste 1.0.15` pulled by `rustls-rustcrypto 0.1.0-pre.0`
-    # under opt-in `web-engine/net` feature.
-    # Exit criterion (deny.toml): remove when `rustls-rustcrypto` drops `paste` or is replaced
-    # under the ADR 0005 Pure-Rust `X25519MLKEM768` review trigger.
+    # Low-risk unmaintained notice (not a CVE) for transitive proc-macro `paste 1.0.15` pulled by:
+    # - `rustls-rustcrypto 0.1.0-pre.0` (opt-in `web-engine/net`)
+    # - `candle-core 0.11.1` via `gemm 0.19.0`/`pulp 0.22.3`/`tokenizers 0.23.2` (opt-in `media-describer/candle`)
+    # Exit criterion (deny.toml): remove once both `rustls-rustcrypto` (or its ADR 0005 Pure-Rust
+    # `X25519MLKEM768` replacement) and `candle-core` (`gemm`/`pulp`/`tokenizers`) drop `paste`.
     "RUSTSEC-2024-0436",
 
-    # Unmaintained transitive crate `zvariant 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
-    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
-    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    # Low-risk unmaintained notice (not a CVE) for transitive crate `zvariant 5.15.1` (merged into
+    # `zbus >= 6.0.0` `wire` module) pulled via `zbus 5.19.0` on Linux/Unix by:
+    # - `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`)
+    # - `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`)
+    # Exit criterion (deny.toml): remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`.
     "RUSTSEC-2026-0370",
 
-    # Unmaintained transitive crate `zbus_names 4.3.5` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
-    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
-    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    # Low-risk unmaintained notice (not a CVE) for transitive crate `zbus_names 4.3.5` (merged into
+    # `zbus >= 6.0.0` `names` module) pulled via `zbus 5.19.0` on Linux/Unix by:
+    # - `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`)
+    # - `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`)
+    # Exit criterion (deny.toml): remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`.
     "RUSTSEC-2026-0371",
 
-    # Unmaintained transitive crate `zvariant_derive 5.15.1` pulled by `accesskit_unix 0.24.2`/`atspi 0.29.0`
-    # (opt-in `browser-ui/gui-wgpu`) and `secret-service 5.2.0`/`keyring 4.2.0` (opt-in `browser-core/desktop-keyring`).
-    # Exit criterion (deny.toml): remove when `accesskit_unix`, `atspi`, and `keyring` migrate to `zbus 6.0.0+`.
+    # Low-risk unmaintained notice (not a CVE) for transitive proc-macro `zvariant_derive 5.15.1`
+    # (merged into `zbus >= 6.0.0`) pulled via `zvariant 5.15.1`/`zbus 5.19.0` on Linux/Unix by:
+    # - `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (opt-in `browser-ui/gui-wgpu`)
+    # - `keyring 4.2.0`/`zbus-secret-service-keyring-store 1.0.1`/`secret-service 5.2.0` (opt-in `browser-core/desktop-keyring`)
+    # Exit criterion (deny.toml): remove once `accesskit_unix`/`atspi` and `keyring` migrate to `zbus 6.0.0+`.
     "RUSTSEC-2026-0372",
 ]

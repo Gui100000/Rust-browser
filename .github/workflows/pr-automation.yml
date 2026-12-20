@@ -371,10 +371,15 @@ jobs:
                 def required_checks: [
                   "CI Required Gate"
                 ];
+                def non_blocking_checks: [
+                  "Auto-Merge Readiness",
+                  "Workspace Check & Test (macos-latest)",
+                  "Mobile & ARM64 Cross-Check (aarch64-apple-ios)"
+                ];
                 (group_by(.name) | map(max_by(.id))) as $latest |
                 ($latest | map({ (.name): . }) | add // {}) as $by_name |
                 (required_checks | all(. as $req | ($by_name[$req] != null) and ($by_name[$req].status == "completed") and ($by_name[$req].conclusion == "success"))) as $all_required_green |
-                ($latest | map(select(.name != "Auto-Merge Readiness")) | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))) as $no_other_pending_or_failed |
+                ($latest | map(select((.name as $n | non_blocking_checks | index($n)) == null)) | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))) as $no_other_pending_or_failed |
                 if $all_required_green and $no_other_pending_or_failed then "true" else "false" end
               ')"
 

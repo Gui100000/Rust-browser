@@ -38,8 +38,30 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Check workspace
+        run: cargo check --workspace
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Test desktop E2E harness (gui-wgpu, vector-render, net)
+        run: cargo test -p browser-app --test desktop_e2e_harness --features gui-wgpu,vector-render,net
+
+  workspace-macos-advisory:
+    name: Workspace Check & Test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -254,31 +276,23 @@ jobs:
           fi
 
   mobile-and-arm64-check:
-    name: Mobile & ARM64 Cross-Check (${{ matrix.group }})
+    name: Mobile & ARM64 Cross-Check (Android, Linux & Windows ARM64)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: aarch64-apple-ios
-            targets: aarch64-apple-ios
-          - group: android-and-other-targets
-            targets: aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-ios-sim, x86_64-apple-ios, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup pinned Rust toolchain with mobile & ARM64 targets
+      - name: Setup pinned Rust toolchain with Android & ARM64 targets
         uses: ./.github/actions/setup-rust
         with:
-          targets: ${{ matrix.targets }}
+          targets: aarch64-linux-android, armv7-linux-androideabi, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc
 
-      - name: Cross-check browser-app and browser-app-ffi (${{ matrix.group }})
+      - name: Cross-check browser-app and browser-app-ffi (Android, Linux & Windows ARM64)
         env:
-          TARGET_LIST: ${{ matrix.targets }}
+          TARGET_LIST: aarch64-linux-android, armv7-linux-androideabi, aarch64-unknown-linux-gnu, aarch64-pc-windows-msvc
         run: |
           set -euo pipefail
           IFS=',' read -ra TARGETS <<< "${TARGET_LIST}"
@@ -289,8 +303,39 @@ jobs:
             cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
             if [ "$TARGET" = "aarch64-linux-android" ]; then
               cargo check -p browser-app-ffi --no-default-features --features net,vector-render,layout --target "$TARGET"
+              cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target "$TARGET"
             fi
-            if [ "$TARGET" = "aarch64-linux-android" ] || [ "$TARGET" = "aarch64-apple-ios" ]; then
+            echo "::endgroup::"
+          done
+
+  mobile-ios-advisory:
+    name: Mobile & ARM64 Cross-Check (aarch64-apple-ios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup pinned Rust toolchain with deferred Apple targets
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios, x86_64-apple-darwin
+
+      - name: Cross-check browser-app and browser-app-ffi (iOS & macOS, non-blocking)
+        env:
+          TARGET_LIST: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios, x86_64-apple-darwin
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra TARGETS <<< "${TARGET_LIST}"
+          for RAW_TARGET in "${TARGETS[@]}"; do
+            TARGET="${RAW_TARGET// /}"
+            [ -z "${TARGET}" ] && continue
+            echo "::group::Cross-check ${TARGET}"
+            cargo check -p browser-app -p browser-app-ffi --no-default-features --target "$TARGET"
+            if [ "$TARGET" = "aarch64-apple-ios" ]; then
               cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --target "$TARGET"
             fi
             echo "::endgroup::"

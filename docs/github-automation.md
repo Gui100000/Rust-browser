@@ -11,17 +11,19 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 
 | Job ID | Display Name (Status Check) | What It Verifies |
 | --- | --- | --- |
-| `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace`, `cargo test --workspace`, and `cargo test -p browser-app --test desktop_e2e_harness --features gui-wgpu,vector-render,net` on `ubuntu-latest`, `macos-latest`, and `windows-latest` |
+| `workspace-matrix` | `Workspace Check & Test (${{ matrix.os }})` | `cargo check --workspace`, `cargo test --workspace`, and `cargo test -p browser-app --test desktop_e2e_harness --features gui-wgpu,vector-render,net` on priority desktop runners (`ubuntu-latest`, `windows-latest`; blocking) |
+| `workspace-macos-advisory` | `Workspace Check & Test (macos-latest)` | Advisory (`continue-on-error: true`, `timeout-minutes: 30`, excluded from `CI Required Gate`) workspace check, test, and desktop E2E harness on `macos-latest` so macOS runner capacity or cancellations never block merges |
 | `no-default-features-matrix` | `Minimal Build (All 9 Crates --no-default-features)` | Batched `cargo check`, `cargo test`, and `cargo clippy -D warnings` with `--no-default-features` across all 9 workspace crates |
 | `single-feature-matrix` | `Feature Matrix (${{ matrix.group }})` | Batched isolated `--no-default-features --features <feature>` check, test, and clippy across 4 logical crate groups covering every opt-in workspace feature and key combinations |
 | `all-features-and-clippy` | `Workspace All-Features Test & Clippy` | `cargo fmt --all -- --check`, workspace clippy (default and `--all-features`), and `cargo test --workspace --all-features` |
 | `minimal-dependency-graph` | `Verify Minimal Dependency Graphs (--no-default-features)` | Asserts no optional engine or desktop crates leak into `--no-default-features` `cargo tree` graphs |
-| `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (${{ matrix.group }})` | 2-group cross-compilation matrix (`aarch64-apple-ios` to preserve the required `Mobile & ARM64 Cross-Check (aarch64-apple-ios)` ruleset check, plus `android-and-other-targets` for the remaining 7 Android, iOS, ARM64 Linux/Windows, and macOS targets) checking `browser-app` and `browser-app-ffi` |
+| `mobile-and-arm64-check` | `Mobile & ARM64 Cross-Check (Android, Linux & Windows ARM64)` | Priority cross-compilation checks (`aarch64-linux-android`, `armv7-linux-androideabi`, `aarch64-unknown-linux-gnu`, `aarch64-pc-windows-msvc`; blocking) for `browser-app` and `browser-app-ffi` |
+| `mobile-ios-advisory` | `Mobile & ARM64 Cross-Check (aarch64-apple-ios)` | Advisory (`continue-on-error: true`, `timeout-minutes: 30`, excluded from `CI Required Gate`) cross-compilation checks for deferred Apple targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `x86_64-apple-darwin`) |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
 | `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
 | `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
-| `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds only when all 10 upstream CI jobs report `success` |
+| `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds when all 10 required blocking CI jobs (Linux, Windows, Android, feature matrices, clippy, minimal deps, cargo-deny, cargo-audit, compliance) report `success`, excluding non-blocking macOS/iOS advisory jobs |
 
 ### 2. `pr-automation.yml` — PR Labeling, Milestone Assignment, Hygiene, Issue Linkage, Auto-Merge & Branch Cleanup
 Triggers on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `ready_for_review`, `closed`). Pre-merge jobs (`label`, `milestone`, `hygiene`, `auto-merge`) are guarded with `github.event.action != 'closed'`.
@@ -208,7 +210,7 @@ Provides end-to-end operator and Stitch automation control over Pull Request che
 | Action | Default Target | Behavior & GitHub API Semantics |
 | --- | --- | --- |
 | `unblock` | `CI Required Gate` (`check-run`) | Posts an authorized passing (`success`) check run and/or commit status override on the PR head SHA. |
-| `reevaluate-gate` | `CI Required Gate` (`check-run`) | Inspects all latest upstream check runs on the PR head SHA and posts `success` if all upstream checks are `success`/`skipped`/`neutral`, or `failure` with a breakdown table otherwise. |
+| `reevaluate-gate` | `CI Required Gate` (`check-run`) | Inspects all latest blocking upstream check runs on the PR head SHA (excluding non-blocking macOS/iOS advisory checks) and posts `success` if all are `success`/`skipped`/`neutral`, or `failure` with a breakdown table otherwise. |
 | `rerun-failed` | `*` (`workflow-run`) | Reruns failed jobs (`reRunWorkflowFailedJobs`) on matching failed/cancelled completed workflow runs for the PR head SHA (or a specific `target_id`). |
 | `rerun-all` | `*` (`workflow-run`) | Reruns full matching completed workflow runs (`reRunWorkflow`) for the PR head SHA (latest run per workflow unless `target_id` is set). |
 | `block` | `CI Required Gate` (`check-run`) | Posts a blocking/failing check run (`failure` / `action_required` / `cancelled`) and/or commit status on the PR head SHA (or cancels active runs when `target_type=workflow-run`). |

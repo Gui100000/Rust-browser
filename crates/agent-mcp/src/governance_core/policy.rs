@@ -208,14 +208,24 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
 pub(crate) fn classify_cdp_method(method: &str) -> ActionSensitivity {
     match method {
         "DOM.getDocument"
+        | "DOM.enable"
+        | "DOM.disable"
         | "DOM.querySelector"
+        | "DOM.querySelectorAll"
+        | "Page.enable"
+        | "Page.disable"
         | "Page.captureScreenshot"
+        | "Runtime.enable"
+        | "Runtime.disable"
         | "Runtime.getProperties"
         | "Target.getTargets"
+        | "Target.setDiscoverTargets"
         | "Browser.getVersion" => ActionSensitivity::ReadOnly,
-        "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" => {
-            ActionSensitivity::Navigation
-        }
+        "Page.navigate"
+        | "Page.reload"
+        | "Page.navigateToHistoryEntry"
+        | "Target.createTarget"
+        | "Target.activateTarget" => ActionSensitivity::Navigation,
         "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
             ActionSensitivity::FormSubmission
         }
@@ -226,6 +236,7 @@ pub(crate) fn classify_cdp_method(method: &str) -> ActionSensitivity {
         | "Browser.getWindowForTarget" => ActionSensitivity::CredentialAccess,
         "Runtime.evaluate"
         | "Runtime.callFunctionOn"
+        | "Target.closeTarget"
         | "Page.addScriptToEvaluateOnNewDocument"
         | "Network.setCookie"
         | "Network.deleteCookies" => ActionSensitivity::PaymentOrDestructive,

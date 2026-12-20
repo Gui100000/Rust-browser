@@ -10,6 +10,7 @@
 mod audit;
 mod capture_page;
 mod cdp;
+mod cdp_format;
 mod core;
 mod dispatch;
 mod handlers;
@@ -24,6 +25,7 @@ mod translate_page;
 mod translation_and_copy;
 
 pub use cdp::CDP_PROTOCOL_VERSION;
+pub(crate) use cdp::PreparedCdpCommand;
 pub use services::{SubscriptionEventNotifier, TabTargetSnapshot};
 pub use tab_context::TabContextInspection;
 
@@ -58,8 +60,8 @@ pub(crate) use policy::{
 };
 pub(crate) use services::{
     ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
-    GovernanceServices, HandoffTriggerRequest, PreparedCdpCommand, PreparedGround,
-    PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
+    GovernanceServices, HandoffTriggerRequest, PreparedGround, PreparedNavigate,
+    PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
 };
 pub(crate) use tab_context::{
     apply_human_authorization_response_inner, execute_pre_auth_respond,

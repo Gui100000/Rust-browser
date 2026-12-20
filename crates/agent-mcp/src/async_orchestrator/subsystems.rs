@@ -618,6 +618,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .services
             .tab_context_registry
             .ensure_tab_context(tab_id);
+        self.services.notify_subscription_waiters();
         Ok(())
     }
 

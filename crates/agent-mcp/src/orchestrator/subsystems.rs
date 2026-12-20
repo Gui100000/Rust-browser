@@ -180,6 +180,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .services
             .tab_context_registry
             .ensure_tab_context(tab_id);
+        self.services.notify_subscription_waiters();
     }
 
     /// Tears down and removes a tab's isolated runtime context, waking any pending
@@ -202,6 +203,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         {
             self.active_tab_id = next_id;
         }
+        self.services.notify_subscription_waiters();
         Ok(())
     }
 

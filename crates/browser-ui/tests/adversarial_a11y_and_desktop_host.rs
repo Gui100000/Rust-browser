@@ -553,6 +553,7 @@ fn all_16_wcag_214_shortcuts_and_trap_free_tab_traversal_and_mutually_exclusive_
             outcome,
             InputOutcome::FocusChanged {
                 target: ChromeFocusTarget::SafetyPromptAction(_)
+                    | ChromeFocusTarget::SafetyPromptMessageInput
             }
         ));
     }

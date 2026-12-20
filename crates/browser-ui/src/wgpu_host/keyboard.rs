@@ -5,6 +5,7 @@ use crate::accessibility::{ChromeFocusTarget, ViewportBounds};
 use crate::input::{
     ArrowDirection, InputEvent, InputOutcome, ShellActionCommand, ShortcutAction, UiCommand,
 };
+use crate::safety_prompt::PreAuthDecisionCommand;
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
@@ -70,6 +71,7 @@ pub(crate) fn sync_egui_focus_from_shell(ctx: &egui::Context, shell: &HeadlessUi
     };
 
     ctx.memory_mut(|mem| {
+        mem.move_focus(egui::FocusDirection::None);
         if let Some(target_id) = desired_text_id {
             if !mem.has_focus(target_id) {
                 mem.request_focus(target_id);
@@ -133,7 +135,7 @@ pub(crate) fn route_desktop_keyboard_events(
             };
             let outcome = shell.handle_input_command(input_ev);
             if outcome != InputOutcome::Unhandled {
-                route_input_outcome(ui.ctx(), shell, outcome, result);
+                route_input_outcome(ui.ctx(), shell, outcome, None, result);
                 consumed_indices.push(idx);
                 focus_changed = true;
             }
@@ -154,7 +156,7 @@ pub(crate) fn route_desktop_keyboard_events(
             }
             let outcome = shell.handle_input_command(InputEvent::KeyboardShortcut { combo });
             if outcome != InputOutcome::Unhandled {
-                route_input_outcome(ui.ctx(), shell, outcome, result);
+                route_input_outcome(ui.ctx(), shell, outcome, None, result);
                 consumed_indices.push(idx);
                 focus_changed = true;
             }
@@ -180,9 +182,20 @@ pub(crate) fn route_desktop_keyboard_events(
                 _ => None,
             };
             if let Some(ev) = nav_event {
+                let focused_pre_auth = if matches!(ev, InputEvent::ActivateFocused) {
+                    match shell.focus_state().active_target {
+                        ChromeFocusTarget::SafetyPromptAction(action_idx) => shell
+                            .active_safety_prompt()
+                            .and_then(|prompt| prompt.actions.get(action_idx))
+                            .and_then(|action| action.pre_auth_decision),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let outcome = shell.handle_input_command(ev);
                 if outcome != InputOutcome::Unhandled {
-                    route_input_outcome(ui.ctx(), shell, outcome, result);
+                    route_input_outcome(ui.ctx(), shell, outcome, focused_pre_auth, result);
                     consumed_indices.push(idx);
                     focus_changed = true;
                 }
@@ -245,6 +258,7 @@ fn route_input_outcome(
     ctx: &egui::Context,
     shell: &mut HeadlessUiShell,
     outcome: InputOutcome,
+    pre_auth: Option<PreAuthDecisionCommand>,
     result: &mut ChromeRenderResult,
 ) {
     if let InputOutcome::Command(cmd) = outcome {
@@ -264,10 +278,7 @@ fn route_input_outcome(
             UiCommand::ResolveSafetyPrompt { action } => {
                 result
                     .actions
-                    .push(ChromeRenderAction::ResolveSafetyPrompt {
-                        action,
-                        pre_auth: None,
-                    });
+                    .push(ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth });
             }
             other => {
                 shell.push_shell_command(ShellActionCommand::Core(other));

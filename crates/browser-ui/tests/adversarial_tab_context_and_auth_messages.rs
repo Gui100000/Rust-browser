@@ -658,14 +658,25 @@ fn portable_accessibility_snapshot_and_trap_free_focus_transitions() {
         ChromeFocusTarget::SafetyPromptAction(0)
     );
 
-    for expected in [1, 2, 3, 4, 0] {
+    for expected in [
+        ChromeFocusTarget::SafetyPromptAction(1),
+        ChromeFocusTarget::SafetyPromptAction(2),
+        ChromeFocusTarget::SafetyPromptAction(3),
+        ChromeFocusTarget::SafetyPromptAction(4),
+        ChromeFocusTarget::SafetyPromptMessageInput,
+        ChromeFocusTarget::SafetyPromptAction(0),
+    ] {
         assert_eq!(
             shell.handle_input_command(InputEvent::FocusNext),
-            InputOutcome::FocusChanged {
-                target: ChromeFocusTarget::SafetyPromptAction(expected),
-            }
+            InputOutcome::FocusChanged { target: expected }
         );
     }
+    assert_eq!(
+        shell.handle_input_command(InputEvent::FocusPrevious),
+        InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::SafetyPromptMessageInput,
+        }
+    );
     assert_eq!(
         shell.handle_input_command(InputEvent::FocusPrevious),
         InputOutcome::FocusChanged {

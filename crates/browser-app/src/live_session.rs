@@ -49,6 +49,9 @@ pub type WakeupCallback = Arc<dyn Fn(SessionWakeupReason) + Send + Sync>;
 /// Callback invoked by loopback `POST /control/attach` to request desktop surface re-attachment.
 pub type AttachCallback = Arc<dyn Fn(ViewportSize) -> Result<(), String> + Send + Sync>;
 
+/// Callback invoked when loopback `POST /control/shutdown` requests clean desktop host shutdown.
+pub type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe session wrapper hosting an isolated per-tab
 /// [`AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>`] alongside a full
 /// [`BrowserApp`] behind `Arc<Mutex<BrowserApp>>` so live loopback MCP HTTP, CDP, MCP stdio,
@@ -65,6 +68,7 @@ pub struct BrowserAppSession {
     async_host: AsyncOrchestratorHost<AsyncPureRustWebEngineFactory>,
     wakeup_callback: Arc<Mutex<Option<WakeupCallback>>>,
     attach_callback: Arc<Mutex<Option<AttachCallback>>>,
+    shutdown_callback: Arc<Mutex<Option<ShutdownCallback>>>,
 }
 
 fn build_async_orchestrator_from_app(
@@ -178,6 +182,7 @@ impl BrowserAppSession {
             async_host,
             wakeup_callback: Arc::new(Mutex::new(None)),
             attach_callback: Arc::new(Mutex::new(None)),
+            shutdown_callback: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -200,6 +205,7 @@ impl BrowserAppSession {
             async_host,
             wakeup_callback: Arc::new(Mutex::new(None)),
             attach_callback: Arc::new(Mutex::new(None)),
+            shutdown_callback: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -254,6 +260,31 @@ impl BrowserAppSession {
     pub fn set_attach_callback(&self, callback: Option<AttachCallback>) {
         if let Ok(mut slot) = self.attach_callback.lock() {
             *slot = callback;
+        }
+    }
+
+    /// Registers or clears the callback used to forward loopback `POST /control/shutdown` to
+    /// `UiHostCommand::Shutdown` when a desktop GUI host is active.
+    pub fn set_shutdown_callback(&self, callback: Option<ShutdownCallback>) {
+        if let Ok(mut slot) = self.shutdown_callback.lock() {
+            *slot = callback;
+        }
+    }
+
+    /// Invokes the registered desktop host shutdown callback (if any) without holding the
+    /// [`BrowserApp`] mutex, returning `true` if a callback was active and invoked.
+    #[must_use]
+    pub fn request_host_shutdown(&self) -> bool {
+        let cb = self
+            .shutdown_callback
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone));
+        if let Some(callback) = cb {
+            callback();
+            true
+        } else {
+            false
         }
     }
 

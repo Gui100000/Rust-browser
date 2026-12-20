@@ -14,9 +14,9 @@ use browser_core::{
 };
 use browser_ui::{
     ChromeRenderAction, DesktopLoopCallbackEvent, FrameSurfaceUpdate, GraphicsStackProfile,
-    HeadlessUiShell, InputEvent, LoopbackControlBridge, PreAuthDecisionCommand,
-    PreAuthDecisionWithMessage, SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel, UiHost,
-    UiHostCommand, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
+    HeadlessUiShell, InputEvent, PreAuthDecisionCommand, PreAuthDecisionWithMessage,
+    SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel, UiHost, UiHostCommand, UiHostError,
+    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
 };
 use web_engine::WebEngineBackend;
 
@@ -30,6 +30,7 @@ use crate::desktop_host_sync::{
     desktop_display_status, format_desktop_host_startup_error, format_display_preflight_error,
     prepare_desktop_live_shell, sync_media_editor_reset_state,
 };
+use crate::desktop_hotswap::{ActiveLoopbackBridge, detach_to_background, handle_host_event};
 use crate::{BrowserApp, BrowserAppSession};
 
 static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -180,7 +181,7 @@ fn process_desktop_frame_internal(
     actions: &[ChromeRenderAction],
     host_proxy: Option<&WgpuHostProxy>,
     mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
-    mut loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
+    mut loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
 ) {
     let mut errors: Vec<String> = Vec::new();
     let mut status_announcements: Vec<String> = Vec::new();
@@ -274,7 +275,7 @@ pub(crate) fn apply_chrome_action_collecting_errors(
     action: &ChromeRenderAction,
     host_proxy: Option<&WgpuHostProxy>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
-    loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     errors: &mut Vec<String>,
 ) -> bool {
     match action {
@@ -546,54 +547,7 @@ pub(crate) fn apply_chrome_action_collecting_errors(
             !scope.is_empty()
         }
         ChromeRenderAction::DetachToBackground => {
-            if let HandoffState::WaitingForHuman { reason, .. } =
-                app.orchestrator().handoff().state()
-            {
-                app.ui_mut()
-                    .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
-                let handoff_state = app.orchestrator().handoff().state();
-                app.ui_mut().sync_handoff(handoff_state);
-                return false;
-            }
-            app.orchestrator_mut()
-                .switch_control_mode(ControlMode::HeadlessGrounding);
-            let handoff_state = app.orchestrator().handoff().state();
-            app.ui_mut().sync_handoff(handoff_state);
-            if let Some(proxy) = host_proxy {
-                if let Some(bridge_slot) = loopback_bridge
-                    && bridge_slot.is_none()
-                {
-                    match LoopbackControlBridge::bind_ephemeral(
-                        proxy.clone(),
-                        app.ui().layout().viewport,
-                        GraphicsStackProfile::UnifiedWgpu30Egui,
-                    ) {
-                        Ok(bridge) => {
-                            let addr = bridge.local_addr();
-                            eprintln!(
-                                "Rust-browser detached to background mode. Local recovery bridge listening on {addr} (send ATTACH to re-open window or SHUTDOWN to exit)."
-                            );
-                            *bridge_slot = Some(bridge);
-                        }
-                        Err(err) => {
-                            errors.push(record_redacted_desktop_error(
-                                app,
-                                "desktop.detach_background_bridge",
-                                &err.to_string(),
-                            ));
-                            return false;
-                        }
-                    }
-                }
-                if let Err(err) = proxy.send_command(UiHostCommand::DetachSurface) {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.detach_to_background",
-                        &err.to_string(),
-                    ));
-                }
-            }
-            false
+            detach_to_background(app, host_proxy, loopback_bridge, errors)
         }
         ChromeRenderAction::SelectRecentInspectedFile(idx) => {
             if !app.select_recent_inspected_file(*idx) {
@@ -664,7 +618,7 @@ fn handle_desktop_loop_event_internal(
     proxy: &WgpuHostProxy,
     on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
-    loopback_bridge: Option<&mut Option<LoopbackControlBridge>>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
 ) {
     match event {
         DesktopLoopCallbackEvent::ProxyReady => {
@@ -753,7 +707,7 @@ fn handle_desktop_loop_event_internal(
             }
         }
         DesktopLoopCallbackEvent::HostEvent(host_event) => {
-            app.process_host_event(host_event);
+            handle_host_event(app, shell, host_event, proxy, loopback_bridge);
         }
     }
 }
@@ -797,7 +751,7 @@ pub fn run_desktop_gui_session(
         }
     };
     let mut nav_coordinator = BackgroundNavigationCoordinator::new();
-    let mut loopback_bridge: Option<LoopbackControlBridge> = None;
+    let mut loopback_bridge: Option<ActiveLoopbackBridge> = None;
 
     let session_for_loop = Arc::clone(&session);
     let result =
@@ -816,6 +770,10 @@ pub fn run_desktop_gui_session(
                         })
                         .map_err(|err| err.to_string())
                 })));
+                let shutdown_proxy = proxy.clone();
+                session_for_loop.set_shutdown_callback(Some(Arc::new(move || {
+                    let _ = shutdown_proxy.send_command(UiHostCommand::Shutdown);
+                })));
             }
             if let Ok(mut app) = session_for_loop.app().lock() {
                 handle_desktop_loop_event_internal(
@@ -832,6 +790,7 @@ pub fn run_desktop_gui_session(
 
     session.set_wakeup_callback(None);
     session.set_attach_callback(None);
+    session.set_shutdown_callback(None);
 
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -872,7 +831,7 @@ pub fn run_desktop_gui(
 
     let mut live_shell = prepare_desktop_live_shell(app);
     let mut nav_coordinator = BackgroundNavigationCoordinator::new();
-    let mut loopback_bridge: Option<LoopbackControlBridge> = None;
+    let mut loopback_bridge: Option<ActiveLoopbackBridge> = None;
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
         handle_desktop_loop_event_internal(

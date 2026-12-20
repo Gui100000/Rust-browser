@@ -400,11 +400,26 @@ impl ExtractContext {
 
 fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
     enum WalkFrame {
-        Enter { node_id: DomNodeId, depth: usize },
+        Enter {
+            node_id: DomNodeId,
+            depth: usize,
+        },
         CloseLi,
         ClosePara,
+        CloseHeading {
+            start_len: usize,
+            body_start: usize,
+        },
+        CloseAnchor {
+            href: Option<String>,
+            prefix_start: usize,
+            bracket_pos: usize,
+            body_start: usize,
+        },
     }
 
+    let mut active_headings = 0usize;
+    let mut active_anchors = 0usize;
     let mut stack = vec![WalkFrame::Enter {
         node_id: root_id,
         depth: 0,
@@ -423,6 +438,76 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                     push_block_break(&mut ctx.markdown);
                 }
                 ctx.pending_prose_space = false;
+            }
+            WalkFrame::CloseHeading {
+                start_len,
+                body_start,
+            } => {
+                active_headings = active_headings.saturating_sub(1);
+                if ctx.include_markdown {
+                    let is_empty = ctx
+                        .markdown
+                        .get(body_start..)
+                        .is_none_or(|body| body.trim().is_empty());
+                    if is_empty {
+                        if start_len <= ctx.markdown.len()
+                            && ctx.markdown.is_char_boundary(start_len)
+                        {
+                            ctx.markdown.truncate(start_len);
+                        }
+                    } else {
+                        push_block_break(&mut ctx.markdown);
+                    }
+                    ctx.pending_prose_space = false;
+                }
+            }
+            WalkFrame::CloseAnchor {
+                href,
+                prefix_start,
+                bracket_pos,
+                body_start,
+            } => {
+                if let Some(href) = href {
+                    active_anchors = active_anchors.saturating_sub(1);
+                    if ctx.include_markdown {
+                        let body = ctx.markdown.get(body_start..).unwrap_or("");
+                        if body.trim().is_empty() {
+                            if body_start <= ctx.markdown.len()
+                                && ctx.markdown.is_char_boundary(body_start)
+                            {
+                                ctx.markdown.truncate(body_start);
+                            }
+                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str("](");
+                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push(')');
+                        } else if body.contains('\n') {
+                            if body.starts_with('\n') {
+                                if prefix_start <= body_start
+                                    && body_start <= ctx.markdown.len()
+                                    && ctx.markdown.is_char_boundary(prefix_start)
+                                    && ctx.markdown.is_char_boundary(body_start)
+                                {
+                                    ctx.markdown.drain(prefix_start..body_start);
+                                }
+                            } else if ctx.markdown.as_bytes().get(bracket_pos) == Some(&b'[') {
+                                ctx.markdown.remove(bracket_pos);
+                            }
+                            push_block_break(&mut ctx.markdown);
+                            ctx.markdown.push('[');
+                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str("](");
+                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push(')');
+                            push_block_break(&mut ctx.markdown);
+                        } else {
+                            ctx.markdown.push_str("](");
+                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push(')');
+                        }
+                        ctx.pending_prose_space = false;
+                    }
+                }
             }
             WalkFrame::Enter { node_id, depth } => {
                 if depth > MAX_DOM_DEPTH {
@@ -468,6 +553,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     if !ctx.markdown.is_empty()
                                         && !ctx.markdown.ends_with('\n')
                                         && !ctx.markdown.ends_with(' ')
+                                        && !ctx.markdown.ends_with('[')
                                     {
                                         ctx.markdown.push(' ');
                                     }
@@ -556,12 +642,27 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         .filter(|s| !s.is_empty())
                                         .map(str::to_owned);
                                     if ctx.include_markdown {
-                                        push_block_break(&mut ctx.markdown);
-                                        ctx.markdown.push_str(&format!(
-                                            "![{}]({})\n\n",
-                                            alt.as_deref().unwrap_or(""),
-                                            src
-                                        ));
+                                        if active_anchors > 0 || active_headings > 0 {
+                                            if !ctx.markdown.is_empty()
+                                                && !ctx.markdown.ends_with('\n')
+                                                && !ctx.markdown.ends_with(' ')
+                                                && !ctx.markdown.ends_with('[')
+                                            {
+                                                ctx.markdown.push(' ');
+                                            }
+                                            ctx.markdown.push_str(&format!(
+                                                "![{}]({})",
+                                                alt.as_deref().unwrap_or(""),
+                                                src
+                                            ));
+                                        } else {
+                                            push_block_break(&mut ctx.markdown);
+                                            ctx.markdown.push_str(&format!(
+                                                "![{}]({})\n\n",
+                                                alt.as_deref().unwrap_or(""),
+                                                src
+                                            ));
+                                        }
                                         ctx.pending_prose_space = false;
                                     }
                                     if ctx.include_media_manifests || ctx.manifests.is_some() {
@@ -725,6 +826,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                     if !ctx.markdown.is_empty()
                                         && !ctx.markdown.ends_with('\n')
                                         && !ctx.markdown.ends_with(' ')
+                                        && !ctx.markdown.ends_with('[')
                                     {
                                         ctx.markdown.push(' ');
                                     }
@@ -741,35 +843,62 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                 if ctx.include_markdown {
                                     let level =
                                         el.tag_name[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
-                                    let text = collapse_prose(&doc.collect_visible_text(node_id));
-                                    if !text.is_empty() {
-                                        push_block_break(&mut ctx.markdown);
-                                        for _ in 0..level {
-                                            ctx.markdown.push('#');
-                                        }
-                                        ctx.markdown.push(' ');
-                                        ctx.markdown.push_str(&text);
-                                        ctx.markdown.push_str("\n\n");
-                                        ctx.pending_prose_space = false;
+                                    let start_len = ctx.markdown.len();
+                                    push_block_break(&mut ctx.markdown);
+                                    for _ in 0..level {
+                                        ctx.markdown.push('#');
+                                    }
+                                    ctx.markdown.push(' ');
+                                    let body_start = ctx.markdown.len();
+                                    ctx.pending_prose_space = false;
+                                    active_headings += 1;
+                                    stack.push(WalkFrame::CloseHeading {
+                                        start_len,
+                                        body_start,
+                                    });
+                                }
+                                if depth < MAX_DOM_DEPTH {
+                                    for &child in node.children.iter().rev() {
+                                        stack.push(WalkFrame::Enter {
+                                            node_id: child,
+                                            depth: depth + 1,
+                                        });
                                     }
                                 }
                             }
                             "a" => {
                                 if ctx.include_markdown {
-                                    let text = collapse_prose(&doc.collect_visible_text(node_id));
-                                    if let Some(href) = el.attr("href") {
+                                    let prefix_start = ctx.markdown.len();
+                                    let href = el.attr("href").map(str::to_owned);
+                                    let (bracket_pos, body_start) = if href.is_some() {
                                         if !ctx.markdown.is_empty()
                                             && !ctx.markdown.ends_with('\n')
                                             && !ctx.markdown.ends_with(' ')
+                                            && !ctx.markdown.ends_with('[')
                                         {
                                             ctx.markdown.push(' ');
                                         }
-                                        let label = if text.is_empty() { href } else { &text };
-                                        ctx.markdown.push_str(&format!("[{label}]({href})"));
+                                        let bracket_pos = ctx.markdown.len();
+                                        ctx.markdown.push('[');
                                         ctx.pending_prose_space = false;
-                                    } else if !text.is_empty() {
-                                        ctx.markdown.push_str(&text);
-                                        ctx.pending_prose_space = false;
+                                        active_anchors += 1;
+                                        (bracket_pos, ctx.markdown.len())
+                                    } else {
+                                        (prefix_start, prefix_start)
+                                    };
+                                    stack.push(WalkFrame::CloseAnchor {
+                                        href,
+                                        prefix_start,
+                                        bracket_pos,
+                                        body_start,
+                                    });
+                                }
+                                if depth < MAX_DOM_DEPTH {
+                                    for &child in node.children.iter().rev() {
+                                        stack.push(WalkFrame::Enter {
+                                            node_id: child,
+                                            depth: depth + 1,
+                                        });
                                     }
                                 }
                             }
@@ -1328,5 +1457,219 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1].source_style, CodeSourceStyle::MonospaceEditor);
         assert_eq!(blocks[1].content, "fn main() {\n    println!(\"ok\");\n}");
+    }
+
+    #[test]
+    fn traverses_linked_images_and_empty_alt_badges_with_manifests() {
+        let html = r#"<html><body>
+            <p>
+                <a href="https://ci.example.org/runs"><img src="https://img.example.org/ci.svg" alt="CI Status" width="100" height="20" /></a>
+                <a href="https://example.org/logo"><img src="https://img.example.org/logo.png" alt="" /></a>
+                <a href="https://example.org/empty">   </a>
+                <a id="anchor-only">Plain target</a>
+            </p>
+        </body></html>"#;
+
+        let fc = HtmlNormalizer
+            .normalize_four_channel(&html_input(html))
+            .expect("linked images HTML should normalize");
+
+        assert!(
+            fc.bundle.markdown.contains(
+                "[![CI Status](https://img.example.org/ci.svg)](https://ci.example.org/runs)"
+            ),
+            "expected compact linked image badge markdown, got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            fc.bundle
+                .markdown
+                .contains("[![](https://img.example.org/logo.png)](https://example.org/logo)"),
+            "expected empty-alt linked image markdown, got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            fc.bundle
+                .markdown
+                .contains("[https://example.org/empty](https://example.org/empty)"),
+            "expected empty anchor fallback to [href](href), got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            fc.bundle.markdown.contains("Plain target"),
+            "expected anchor without href text to be preserved, got:\n{}",
+            fc.bundle.markdown
+        );
+
+        assert_eq!(fc.manifests.images.len(), 2);
+        assert_eq!(fc.manifests.images[0].uri, "https://img.example.org/ci.svg");
+        assert_eq!(
+            fc.manifests.images[0].alt_text.as_deref(),
+            Some("CI Status")
+        );
+        assert_eq!(fc.manifests.images[0].width, Some(100));
+        assert_eq!(fc.manifests.images[0].height, Some(20));
+        assert_eq!(
+            fc.manifests.images[1].uri,
+            "https://img.example.org/logo.png"
+        );
+        assert_eq!(fc.manifests.images[1].alt_text, None);
+        assert_eq!(fc.bundle.images.len(), 2);
+    }
+
+    #[test]
+    fn traverses_headings_containing_images_and_inline_code() {
+        let html = r#"<html><body>
+            <h1><img src="https://cdn.example.org/rust.png" alt="Rust" /> Using <code>HtmlNormalizer</code></h1>
+            <h2><a href="https://example.org/docs"><img src="https://cdn.example.org/badge.svg" alt="Docs" /></a> API</h2>
+            <h3>   </h3>
+        </body></html>"#;
+
+        let fc = HtmlNormalizer
+            .normalize_four_channel(&html_input(html))
+            .expect("headings with img and code should normalize");
+
+        assert!(
+            fc.bundle
+                .markdown
+                .contains("# ![Rust](https://cdn.example.org/rust.png) Using `HtmlNormalizer`"),
+            "expected inline image and code inside h1, got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            fc.bundle.markdown.contains(
+                "## [![Docs](https://cdn.example.org/badge.svg)](https://example.org/docs) API"
+            ),
+            "expected linked image inside h2, got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            !fc.bundle.markdown.contains("###"),
+            "empty heading should not emit dangling hashes, got:\n{}",
+            fc.bundle.markdown
+        );
+
+        assert_eq!(fc.manifests.images.len(), 2);
+        assert_eq!(
+            fc.manifests.images[0].uri,
+            "https://cdn.example.org/rust.png"
+        );
+        assert_eq!(
+            fc.manifests.images[1].uri,
+            "https://cdn.example.org/badge.svg"
+        );
+    }
+
+    #[test]
+    fn traverses_html5_flow_content_anchor_wrapping_pre_code_without_malformed_links() {
+        let html = r#"<html><body>
+            <a href="https://example.org/snippet">
+                <pre><code class="language-rust">fn greet() {
+    println!("hello");
+}</code></pre>
+            </a>
+        </body></html>"#;
+
+        let bundle = HtmlNormalizer
+            .normalize(&html_input(html))
+            .expect("flow-content anchor wrapping pre/code should normalize");
+
+        assert_eq!(bundle.code_blocks.len(), 1);
+        assert_eq!(bundle.code_blocks[0].language.as_deref(), Some("rust"));
+        assert_eq!(
+            bundle.code_blocks[0].content,
+            "fn greet() {\n    println!(\"hello\");\n}"
+        );
+        assert!(
+            bundle
+                .markdown
+                .contains("```rust\nfn greet() {\n    println!(\"hello\");\n}\n```"),
+            "expected intact fenced code block in markdown, got:\n{}",
+            bundle.markdown
+        );
+        assert!(
+            bundle
+                .markdown
+                .contains("[https://example.org/snippet](https://example.org/snippet)"),
+            "expected clean standalone link for flow-content anchor, got:\n{}",
+            bundle.markdown
+        );
+        assert!(
+            !bundle.markdown.contains("[\n") && !bundle.markdown.contains("\n]("),
+            "must not emit malformed multi-line markdown link brackets, got:\n{}",
+            bundle.markdown
+        );
+    }
+
+    #[test]
+    fn projected_without_markdown_extracts_media_and_code_inside_headings_and_anchors() {
+        let html = r#"<html><body>
+            <h1>
+                <img src="https://cdn.example.org/heading.png" alt="Heading Icon" />
+                Title
+            </h1>
+            <a href="https://example.org/gallery">
+                <img src="https://cdn.example.org/linked.webp" alt="Linked" />
+                <video poster="https://cdn.example.org/poster.jpg">
+                    <source src="https://cdn.example.org/clip.mp4" type="video/mp4" />
+                </video>
+                <audio title="Intro">
+                    <source src="https://cdn.example.org/intro.ogg" type="audio/ogg" />
+                </audio>
+                <pre><code class="language-python">def run():
+    return 42</code></pre>
+            </a>
+        </body></html>"#;
+
+        let input = html_input(html);
+        let projected = HtmlNormalizer
+            .normalize_projected(
+                &input,
+                ChannelSelection {
+                    raw: false,
+                    markdown: false,
+                    semantic_graph: false,
+                    code_blocks: true,
+                    media_manifests: true,
+                },
+            )
+            .expect("projected normalization without markdown should succeed");
+
+        assert!(projected.markdown.is_none());
+        let images = projected.images.as_ref().expect("images should be present");
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].uri, "https://cdn.example.org/heading.png");
+        assert_eq!(images[1].uri, "https://cdn.example.org/linked.webp");
+
+        let videos = projected.videos.as_ref().expect("videos should be present");
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].uri, "https://cdn.example.org/clip.mp4");
+
+        let audios = projected.audios.as_ref().expect("audios should be present");
+        assert_eq!(audios.len(), 1);
+        assert_eq!(audios[0].uri, "https://cdn.example.org/intro.ogg");
+
+        let blocks = projected
+            .code_blocks
+            .as_ref()
+            .expect("code_blocks should be present");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].language.as_deref(), Some("python"));
+        assert_eq!(blocks[0].content, "def run():\n    return 42");
+
+        // Verify exact parity with full.project(selection).
+        let full = HtmlNormalizer
+            .normalize(&input)
+            .expect("full normalization should succeed");
+        assert_eq!(
+            projected,
+            full.project(ChannelSelection {
+                raw: false,
+                markdown: false,
+                semantic_graph: false,
+                code_blocks: true,
+                media_manifests: true,
+            })
+        );
     }
 }

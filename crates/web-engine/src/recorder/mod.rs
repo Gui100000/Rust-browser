@@ -177,15 +177,26 @@ impl ViewportRecorder {
         }
 
         if session.config.deduplicate_unchanged_frames
-            && let Some(last_frame) = session.frames.last_mut()
+            && let Some(last_frame) = session.frames.last()
             && last_frame.semantic_root_hash == semantic_root_hash
             && last_frame.width == width
             && last_frame.height == height
         {
             let nominal_interval = session.config.nominal_frame_duration_ms();
             let span_since_start = elapsed_ms.saturating_sub(last_frame.timestamp_ms);
-            last_frame.duration_ms = span_since_start.saturating_add(nominal_interval);
-            let extended_duration_ms = last_frame.duration_ms;
+            let extended_duration_ms = span_since_start.saturating_add(nominal_interval);
+            let projected_bytes =
+                session.projected_container_bytes(Some(extended_duration_ms), None);
+            if projected_bytes > session.config.max_bytes {
+                return Err(RecordingError::ByteBudgetExceeded {
+                    attempted_bytes: projected_bytes,
+                    max_bytes: session.config.max_bytes,
+                });
+            }
+            if let Some(last_frame) = session.frames.last_mut() {
+                last_frame.duration_ms = extended_duration_ms;
+            }
+            session.encoded_bytes_estimate = projected_bytes;
             session.deduplicated_frame_count = session.deduplicated_frame_count.saturating_add(1);
             session.last_sample_ms = Some(elapsed_ms);
             if !source_url.is_empty() {
@@ -276,10 +287,11 @@ impl ViewportRecorder {
         let pixel_hash = fnv1a_64(&frame.png_bytes);
         let nominal_interval = session.config.nominal_frame_duration_ms();
 
-        // Check static-frame deduplication before frame/byte caps: extending the previous frame's
-        // duration allocates zero additional bytes and zero additional frame slots.
+        // Check static-frame deduplication before frame caps: extending the previous frame's
+        // duration consumes zero additional frame slots and avoids duplicating PNG payloads, while
+        // still enforcing `max_bytes` for any AVI zero-byte drop-frame ticks.
         if session.config.deduplicate_unchanged_frames
-            && let Some(last_frame) = session.frames.last_mut()
+            && let Some(last_frame) = session.frames.last()
             && last_frame.semantic_root_hash == semantic_root_hash
             && last_frame.pixel_hash == pixel_hash
             && last_frame.width == frame.width
@@ -287,8 +299,19 @@ impl ViewportRecorder {
             && last_frame.som_marker_count == frame.som_marker_count
         {
             let span_since_start = elapsed_ms.saturating_sub(last_frame.timestamp_ms);
-            last_frame.duration_ms = span_since_start.saturating_add(nominal_interval);
-            let extended_duration_ms = last_frame.duration_ms;
+            let extended_duration_ms = span_since_start.saturating_add(nominal_interval);
+            let projected_bytes =
+                session.projected_container_bytes(Some(extended_duration_ms), None);
+            if projected_bytes > session.config.max_bytes {
+                return Err(RecordingError::ByteBudgetExceeded {
+                    attempted_bytes: projected_bytes,
+                    max_bytes: session.config.max_bytes,
+                });
+            }
+            if let Some(last_frame) = session.frames.last_mut() {
+                last_frame.duration_ms = extended_duration_ms;
+            }
+            session.encoded_bytes_estimate = projected_bytes;
             session.deduplicated_frame_count = session.deduplicated_frame_count.saturating_add(1);
             session.last_sample_ms = Some(elapsed_ms);
             if !source_url.is_empty() {
@@ -306,10 +329,15 @@ impl ViewportRecorder {
             });
         }
 
+        let prev_duration_override = session.frames.last().and_then(|prev| {
+            let delta = elapsed_ms.saturating_sub(prev.timestamp_ms);
+            (delta > 0).then_some(delta)
+        });
         let frame_bytes = frame.png_bytes.len();
-        let added_bytes =
-            ActiveSession::frame_container_overhead(session.config.format, frame_bytes);
-        let projected_bytes = session.encoded_bytes_estimate.saturating_add(added_bytes);
+        let projected_bytes = session.projected_container_bytes(
+            prev_duration_override,
+            Some((frame_bytes, nominal_interval)),
+        );
         if projected_bytes > session.config.max_bytes {
             return Err(RecordingError::ByteBudgetExceeded {
                 attempted_bytes: projected_bytes,
@@ -318,11 +346,10 @@ impl ViewportRecorder {
         }
 
         // Adjust the previous frame's duration to span up to this new frame's timestamp.
-        if let Some(prev) = session.frames.last_mut() {
-            let delta = elapsed_ms.saturating_sub(prev.timestamp_ms);
-            if delta > 0 {
-                prev.duration_ms = delta;
-            }
+        if let Some(delta) = prev_duration_override
+            && let Some(prev) = session.frames.last_mut()
+        {
+            prev.duration_ms = delta;
         }
 
         if session.dimensions.is_none() {

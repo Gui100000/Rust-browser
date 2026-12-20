@@ -103,6 +103,7 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
 
     let mut next = prev.clone();
     assert!(next.remove_node(NodeId(2)).is_some());
+    assert!(!next.nodes[&NodeId(1)].children.contains(&NodeId(2)));
     assert_eq!(next.node_hashes.len(), next.nodes.len());
     assert!(!next.node_hashes.contains_key(&NodeId(2)));
     next.upsert_node(sample_node(3, AriaRole::Button, "New Action"));
@@ -119,7 +120,7 @@ fn diff_preserves_ordering_cache_invalidation_and_uncached_fallback() {
             .iter()
             .map(|n| n.id)
             .collect::<Vec<_>>(),
-        vec![NodeId(3)]
+        vec![NodeId(1), NodeId(3)]
     );
     assert_eq!(
         cached_diff.added.iter().map(|n| n.id).collect::<Vec<_>>(),
@@ -289,6 +290,15 @@ fn extracts_aria_roles_links_attributes_and_respects_token_budget() {
             .any(|n| n.text.contains("Hidden Button"))
     );
 
+    let mut graph = graph;
+    let home_link_id = graph
+        .nodes
+        .values()
+        .find(|n| n.role == AriaRole::Link && n.text == "Home")
+        .expect("Home link should exist")
+        .id;
+    graph.focused_id = Some(home_link_id);
+
     let interactive_only = graph.filtered_view(&TokenBudgetFilter {
         max_tokens: Some(80),
         interactive_only: true,
@@ -296,6 +306,40 @@ fn extracts_aria_roles_links_attributes_and_respects_token_budget() {
         include_attributes: true,
     });
     assert!(interactive_only.nodes.len() < graph.nodes.len());
+    assert_eq!(interactive_only.root_id, graph.root_id);
+    assert_eq!(interactive_only.focused_id, Some(home_link_id));
+    assert!(
+        !interactive_only
+            .nodes
+            .values()
+            .any(|n| n.role == AriaRole::Heading),
+        "non-ancestor headings should be excluded from interactive_only view"
+    );
+    let root_id = interactive_only.root_id.expect("root_id must be retained");
+    assert!(
+        !interactive_only.nodes[&root_id].children.is_empty(),
+        "root must retain ancestor container children"
+    );
+    assert!(
+        interactive_only.nodes.contains_key(&home_link_id),
+        "focused interactive link should be retained"
+    );
+    let mut cursor = Some(home_link_id);
+    let mut reached_root = false;
+    let mut steps = 0;
+    while let Some(curr) = cursor {
+        if curr == root_id {
+            reached_root = true;
+            break;
+        }
+        steps += 1;
+        assert!(steps <= MAX_DOM_DEPTH);
+        cursor = interactive_only.parent_of(curr);
+    }
+    assert!(
+        reached_root,
+        "retained interactive control must connect back to root_id via ancestor containers"
+    );
 }
 
 #[test]
@@ -2163,4 +2207,230 @@ fn reconcile_graph_with_dom_map_readonly_owned_preserves_bindings_without_mutati
         registry.lookup_semantic_node(gamma_id).is_none(),
         "read-only reconciliation must not bind provisional nodes into the registry"
     );
+}
+
+fn reachable_from_root(graph: &SemanticGraph) -> HashSet<NodeId> {
+    let mut visited = HashSet::new();
+    let Some(root) = graph.root_id else {
+        return visited;
+    };
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(node) = graph.nodes.get(&id) {
+            for &cid in &node.children {
+                stack.push(cid);
+            }
+        }
+    }
+    visited
+}
+
+#[test]
+fn filtered_view_retains_ancestor_paths_root_focus_and_respects_max_tokens() {
+    let mut graph = SemanticGraph::new("https://app.example/dashboard", "Dashboard");
+    let mut root = sample_node(1, AriaRole::Document, "Dashboard");
+    root.children = vec![NodeId(2), NodeId(4)];
+    let mut nav = sample_node(2, AriaRole::Navigation, "Nav");
+    nav.children = vec![NodeId(3)];
+    let link = sample_node(3, AriaRole::Link, "Home");
+    let mut main = sample_node(4, AriaRole::Main, "Main");
+    main.children = vec![NodeId(5), NodeId(6), NodeId(8)];
+    let heading = sample_node(5, AriaRole::Heading, "Overview");
+    let mut region_a = sample_node(6, AriaRole::Region, "Toolbar");
+    region_a.children = vec![NodeId(7)];
+    let btn_a = sample_node(7, AriaRole::Button, "Save");
+    let mut region_b = sample_node(8, AriaRole::Region, "Danger Zone");
+    region_b.children = vec![NodeId(9)];
+    let btn_b = sample_node(
+        9,
+        AriaRole::Button,
+        "Delete entire workspace permanently with confirmation",
+    );
+
+    for node in [
+        link, heading, btn_a, btn_b, nav, region_a, region_b, main, root,
+    ] {
+        graph.upsert_node(node);
+    }
+    graph.root_id = Some(NodeId(1));
+    graph.focused_id = Some(NodeId(7));
+    graph.rebuild_hash_cache();
+
+    // Unbounded interactive_only retains all interactive controls and their container ancestors.
+    let full_interactive = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: None,
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: true,
+    });
+    assert_eq!(full_interactive.root_id, Some(NodeId(1)));
+    assert_eq!(full_interactive.focused_id, Some(NodeId(7)));
+    assert!(!full_interactive.nodes.contains_key(&NodeId(5)));
+    for expected in [1, 2, 3, 4, 6, 7, 8, 9] {
+        assert!(
+            full_interactive.nodes.contains_key(&NodeId(expected)),
+            "expected NodeId({expected}) to be retained"
+        );
+    }
+    let reachable = reachable_from_root(&full_interactive);
+    assert_eq!(
+        reachable.len(),
+        full_interactive.nodes.len(),
+        "every retained node must be reachable from root_id"
+    );
+    assert_eq!(full_interactive.parent_of(NodeId(7)), Some(NodeId(6)));
+    assert_eq!(full_interactive.parent_of(NodeId(6)), Some(NodeId(4)));
+    assert_eq!(full_interactive.parent_of(NodeId(4)), Some(NodeId(1)));
+
+    // Tight max_tokens keeps only whole connected chains within budget and drops excluded focus.
+    let tight_budget = 45;
+    let budgeted = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: Some(tight_budget),
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: true,
+    });
+    assert!(
+        budgeted.estimated_tokens() <= tight_budget,
+        "budgeted tokens {} exceeded {tight_budget}",
+        budgeted.estimated_tokens()
+    );
+    assert_eq!(budgeted.root_id, Some(NodeId(1)));
+    assert!(budgeted.nodes.contains_key(&NodeId(3)));
+    assert!(!budgeted.nodes.contains_key(&NodeId(9)));
+    assert_eq!(
+        budgeted.focused_id,
+        budgeted.nodes.contains_key(&NodeId(7)).then_some(NodeId(7))
+    );
+    let budgeted_reachable = reachable_from_root(&budgeted);
+    assert_eq!(
+        budgeted_reachable.len(),
+        budgeted.nodes.len(),
+        "token-budgeted filtered_view must never break root-to-control chains"
+    );
+
+    // allowed_roles retains matched roles plus their ancestor containers.
+    let buttons_only = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: None,
+        interactive_only: false,
+        allowed_roles: Some(vec![AriaRole::Button]),
+        include_attributes: true,
+    });
+    assert_eq!(buttons_only.root_id, Some(NodeId(1)));
+    assert_eq!(buttons_only.focused_id, Some(NodeId(7)));
+    assert!(!buttons_only.nodes.contains_key(&NodeId(2)));
+    assert!(!buttons_only.nodes.contains_key(&NodeId(3)));
+    assert!(!buttons_only.nodes.contains_key(&NodeId(5)));
+    assert!(buttons_only.nodes.contains_key(&NodeId(4)));
+    assert!(buttons_only.nodes.contains_key(&NodeId(6)));
+    assert!(buttons_only.nodes.contains_key(&NodeId(7)));
+    assert!(buttons_only.nodes.contains_key(&NodeId(8)));
+    assert!(buttons_only.nodes.contains_key(&NodeId(9)));
+    assert_eq!(
+        reachable_from_root(&buttons_only).len(),
+        buttons_only.nodes.len()
+    );
+
+    // root_id == None falls back cleanly while preserving ancestor chains.
+    let mut no_root = graph.clone();
+    no_root.root_id = None;
+    let no_root_view = no_root.filtered_view(&TokenBudgetFilter {
+        max_tokens: None,
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: true,
+    });
+    assert_eq!(no_root_view.root_id, None);
+    assert_eq!(no_root_view.focused_id, Some(NodeId(7)));
+    assert!(no_root_view.nodes.contains_key(&NodeId(1)));
+    assert!(no_root_view.nodes.contains_key(&NodeId(6)));
+    assert!(no_root_view.nodes.contains_key(&NodeId(7)));
+}
+
+#[test]
+fn filtered_view_handles_cyclic_and_malformed_parent_links_safely() {
+    let mut graph = SemanticGraph::new("https://cycle.example", "Cycle");
+    let mut container = sample_node(2, AriaRole::Region, "Container");
+    container.children = vec![NodeId(3)];
+    let btn_cyclic = sample_node(3, AriaRole::Button, "Cyclic Button");
+    let btn_dangling = sample_node(4, AriaRole::Button, "Dangling Parent Button");
+
+    graph.upsert_node(container);
+    graph.upsert_node(btn_cyclic);
+    graph.upsert_node(btn_dangling);
+    graph.root_id = Some(NodeId(1)); // Missing root node.
+    // Inject a cycle (2 <-> 3) and a dangling parent pointer (4 -> 999).
+    graph.parent_links.insert(NodeId(3), NodeId(2));
+    graph.parent_links.insert(NodeId(2), NodeId(3));
+    graph.parent_links.insert(NodeId(4), NodeId(999));
+
+    let view = graph.filtered_view(&TokenBudgetFilter {
+        max_tokens: None,
+        interactive_only: true,
+        allowed_roles: None,
+        include_attributes: true,
+    });
+    assert_eq!(view.root_id, None);
+    assert!(view.nodes.contains_key(&NodeId(2)));
+    assert!(view.nodes.contains_key(&NodeId(3)));
+    assert!(view.nodes.contains_key(&NodeId(4)));
+    assert!(!view.nodes.contains_key(&NodeId(999)));
+    assert_eq!(view.parent_of(NodeId(3)), Some(NodeId(2)));
+}
+
+#[test]
+fn remove_node_cleans_parent_children_merkle_hashes_and_graph_pointers() {
+    let mut graph = SemanticGraph::new("https://remove.example", "Remove");
+    let mut root = sample_node(1, AriaRole::Document, "Remove");
+    root.children = vec![NodeId(2)];
+    let mut region = sample_node(2, AriaRole::Region, "Panel");
+    region.children = vec![NodeId(3), NodeId(4)];
+    let btn_a = sample_node(3, AriaRole::Button, "Alpha");
+    let btn_b = sample_node(4, AriaRole::Button, "Beta");
+
+    graph.upsert_node(btn_a);
+    graph.upsert_node(btn_b);
+    graph.upsert_node(region);
+    graph.upsert_node(root);
+    graph.root_id = Some(NodeId(1));
+    graph.focused_id = Some(NodeId(3));
+    graph.rebuild_hash_cache();
+
+    let prev_root_hash = graph.merkle_root_hash();
+    let prev_region_hash = graph.subtree_hash(NodeId(2)).expect("region hash");
+
+    // Removing the focused child must prune it from parent.children, clear focused_id,
+    // invalidate/update parent hashes, and match a fresh uncached Merkle computation.
+    let removed = graph.remove_node(NodeId(3));
+    assert!(removed.is_some());
+    assert_eq!(graph.nodes[&NodeId(2)].children, vec![NodeId(4)]);
+    assert_eq!(graph.focused_id, None);
+    assert_eq!(graph.root_id, Some(NodeId(1)));
+    assert!(graph.is_dirty(NodeId(2)));
+    assert!(graph.is_dirty(NodeId(1)));
+    assert_ne!(graph.merkle_root_hash(), prev_root_hash);
+    assert_ne!(
+        graph.subtree_hash(NodeId(2)).expect("updated region hash"),
+        prev_region_hash
+    );
+    assert_eq!(
+        graph.merkle_root_hash(),
+        uncached_clone(&graph).merkle_root_hash(),
+        "dirty merkle_root_hash after remove_node must match uncached fallback"
+    );
+
+    let recomputed = graph.recompute_dirty_hashes();
+    assert_eq!(recomputed, 2, "only parent and root should recompute");
+    assert_eq!(
+        graph.merkle_root_hash(),
+        uncached_clone(&graph).merkle_root_hash()
+    );
+
+    // Removing the root node must clear root_id and detach its children's parent links.
+    assert!(graph.remove_node(NodeId(1)).is_some());
+    assert_eq!(graph.root_id, None);
+    assert_eq!(graph.parent_of(NodeId(2)), None);
 }

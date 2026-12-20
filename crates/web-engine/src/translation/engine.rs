@@ -5,7 +5,9 @@ use crate::semantic::{NodeId, SemanticGraph};
 
 use super::cache::{CachedTranslation, TranslationCache};
 use super::language::resolve_source_language;
-use super::text::{is_code_like_node, is_segment_translatable, sanitize_untrusted_text};
+use super::text::{
+    is_code_like_with_ancestors, is_node_translatable_in_graph, sanitize_untrusted_text,
+};
 use super::{
     AgentTranslationOverride, AuthorizedAgentTranslationOverride,
     DEFAULT_TRANSLATION_CACHE_CAPACITY, DictionaryPageTranslator, PageTranslator,
@@ -176,9 +178,13 @@ impl WebPageTranslationEngine {
             provenance,
         );
 
-        let sanitized_hint = source_lang_hint
+        let canonical_hint = source_lang_hint
             .map(str::trim)
-            .filter(|h| !h.is_empty() && TranslationTargetLanguage::parse(h).is_ok());
+            .filter(|h| !h.is_empty())
+            .and_then(|h| TranslationTargetLanguage::parse(h).ok());
+        let sanitized_hint = canonical_hint
+            .as_ref()
+            .map(TranslationTargetLanguage::as_str);
 
         let root_hash = graph.merkle_root_hash();
         let cache_key = (root_hash, resolved_target.cache_key_tag(sanitized_hint));
@@ -209,7 +215,7 @@ impl WebPageTranslationEngine {
         let mut total_bytes = 0usize;
 
         for (&node_id, node) in &graph.nodes {
-            let preserve_whitespace = is_code_like_node(node);
+            let preserve_whitespace = is_code_like_with_ancestors(graph, node_id);
             let sanitized = sanitize_untrusted_text(&node.text, preserve_whitespace);
             total_bytes = total_bytes.saturating_add(sanitized.len());
             if total_bytes > self.policy.max_total_bytes {
@@ -219,7 +225,8 @@ impl WebPageTranslationEngine {
                 )));
             }
 
-            let translatable = is_segment_translatable(node, &sanitized, &self.policy);
+            let translatable =
+                is_node_translatable_in_graph(graph, node_id, &sanitized, &self.policy);
             segments.push(TranslationSegment {
                 node_id: node_id.0,
                 original_text: sanitized,
@@ -284,10 +291,8 @@ impl WebPageTranslationEngine {
                         )));
                     }
 
-                    let preserve_ws = translated_graph
-                        .nodes
-                        .get(&NodeId(input.node_id))
-                        .is_some_and(is_code_like_node);
+                    let preserve_ws =
+                        is_code_like_with_ancestors(&translated_graph, NodeId(input.node_id));
 
                     // Enforce verbatim preservation even if a custom translator modified a non-translatable segment.
                     let (final_text, preserved_verbatim) =

@@ -13,6 +13,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(feature = "net")]
+mod charset;
 mod client;
 mod codec;
 mod cookies;
@@ -415,9 +417,10 @@ impl HttpResponse {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// Decodes the response body into a UTF-8 `String`, respecting UTF-8/UTF-16 BOMs and
-    /// `Content-Type` `charset=` parameters via Pure-Rust `encoding_rs` when the `net` feature
-    /// is enabled, and falling back cleanly to UTF-8 lossy decoding otherwise.
+    /// Decodes the response body into a UTF-8 `String`, respecting UTF-8/UTF-16 BOMs, unfolded
+    /// HTTP `Content-Type` `charset=` parameters, and bounded HTML `<meta>` charset declarations
+    /// via Pure-Rust `encoding_rs` when the `net` feature is enabled, and falling back cleanly to
+    /// UTF-8 lossy decoding otherwise.
     #[must_use]
     pub fn decode_body_text(&self) -> String {
         #[cfg(feature = "net")]
@@ -426,12 +429,14 @@ impl HttpResponse {
                 return decode_with_encoding_rs(encoding, &self.body[bom_len..]);
             }
 
-            let encoding = self
-                .metadata
-                .content_type
-                .as_deref()
-                .and_then(parse_content_type_charset)
-                .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            let encoding = resolve_content_type_encoding(&self.metadata)
+                .or_else(|| {
+                    if charset::should_prescan_html_meta(&self.metadata) {
+                        charset::prescan_html_meta_charset(&self.body)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(encoding_rs::UTF_8);
 
             decode_with_encoding_rs(encoding, &self.body)
@@ -449,22 +454,56 @@ impl HttpResponse {
 }
 
 #[cfg(feature = "net")]
+fn resolve_content_type_encoding(
+    metadata: &HttpResponseMetadata,
+) -> Option<&'static encoding_rs::Encoding> {
+    let values = metadata.header_values("content-type");
+    if !values.is_empty() {
+        for raw in values.into_iter().rev() {
+            if let Some(enc) = parse_content_type_encoding(raw) {
+                return Some(enc);
+            }
+        }
+        return None;
+    }
+
+    metadata
+        .content_type
+        .as_deref()
+        .and_then(parse_content_type_encoding)
+}
+
+#[cfg(feature = "net")]
+fn parse_content_type_encoding(content_type: &str) -> Option<&'static encoding_rs::Encoding> {
+    for part in content_type.rsplit(',') {
+        if let Some(label) = parse_content_type_charset(part)
+            && let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes())
+        {
+            return Some(enc);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "net")]
 fn parse_content_type_charset(content_type: &str) -> Option<&str> {
-    for param in content_type.split(';').skip(1) {
-        let trimmed = param.trim();
-        let Some((key, raw_val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("charset") {
-            let val = raw_val.trim();
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(val)
-                .trim();
-            if !unquoted.is_empty() {
-                return Some(unquoted);
+    for segment in content_type.rsplit(',') {
+        for param in segment.split(';').skip(1) {
+            let trimmed = param.trim();
+            let Some((key, raw_val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("charset") {
+                let val = raw_val.trim();
+                let unquoted = val
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                    .unwrap_or(val)
+                    .trim();
+                if !unquoted.is_empty() {
+                    return Some(unquoted);
+                }
             }
         }
     }

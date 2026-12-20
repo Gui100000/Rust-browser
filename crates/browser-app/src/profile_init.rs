@@ -54,6 +54,83 @@ impl Default for ProfileBootstrapOptions {
     }
 }
 
+impl ProfileBootstrapOptions {
+    /// Opens a [`BrowserApp`] profile using these bootstrap options and an explicit zeroizing
+    /// caller-provided or platform-keystore-backed OAuth vault master key (for mobile FFI
+    /// keystores or deterministic tests).
+    ///
+    /// # Errors
+    /// Returns [`ProfileBootstrapError`] if `profile_dir` fails validation, `config.toml` cannot
+    /// be loaded or migrated, `vault_master_key` is empty, or a required persistent store fails to
+    /// open.
+    pub fn open_with_vault_master_key(
+        &self,
+        host_target: AppHostTarget,
+        profile_dir: impl AsRef<Path>,
+        viewport: ViewportSize,
+        vault_master_key: browser_migrator::ZeroizingVaultPayload,
+    ) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
+        open_with_profile_internal(
+            host_target,
+            profile_dir.as_ref(),
+            viewport,
+            self,
+            VaultKeyBootstrapMode::ExplicitMasterKey(vault_master_key),
+        )
+    }
+}
+
+impl BrowserApp {
+    /// Bootstraps a [`BrowserApp`] backed by `profile_dir` using an explicit zeroizing
+    /// caller-provided or platform-keystore-backed OAuth vault master key (for mobile FFI
+    /// keystores or deterministic tests).
+    ///
+    /// # Errors
+    /// Returns [`ProfileBootstrapError`] if `profile_dir` fails validation, `config.toml` cannot
+    /// be loaded or migrated, `vault_master_key` is empty, or a required persistent store fails to
+    /// open.
+    pub fn open_with_profile_and_vault_key(
+        host_target: AppHostTarget,
+        profile_dir: impl AsRef<Path>,
+        viewport: ViewportSize,
+        options: &ProfileBootstrapOptions,
+        vault_master_key: browser_migrator::ZeroizingVaultPayload,
+    ) -> Result<(Self, ProfileBootstrapReport), ProfileBootstrapError> {
+        options.open_with_vault_master_key(host_target, profile_dir, viewport, vault_master_key)
+    }
+
+    /// Bootstraps a desktop [`BrowserApp`] backed by `profile_dir`, attaching the default desktop
+    /// OS keyring before hydrating `profile.redb` OAuth and cookie records.
+    ///
+    /// # Errors
+    /// Returns [`ProfileBootstrapError`] if `host_target` is not [`AppHostTarget::Desktop`],
+    /// `profile_dir` fails validation, `config.toml` cannot be loaded or migrated, a required
+    /// persistent store fails to open, or reading/storing the OAuth vault master key in the OS
+    /// keyring fails.
+    #[cfg(feature = "desktop-keyring")]
+    pub fn open_with_profile_and_os_keyring(
+        host_target: AppHostTarget,
+        profile_dir: impl AsRef<Path>,
+        viewport: ViewportSize,
+        options: &ProfileBootstrapOptions,
+    ) -> Result<(Self, ProfileBootstrapReport), ProfileBootstrapError> {
+        open_with_profile_internal(
+            host_target,
+            profile_dir.as_ref(),
+            viewport,
+            options,
+            VaultKeyBootstrapMode::DesktopOsKeyring,
+        )
+    }
+}
+
+enum VaultKeyBootstrapMode {
+    None,
+    ExplicitMasterKey(browser_migrator::ZeroizingVaultPayload),
+    #[cfg(feature = "desktop-keyring")]
+    DesktopOsKeyring,
+}
+
 /// Summary of files loaded, migrated, or warned about during [`BrowserApp::open_with_profile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileBootstrapReport {
@@ -186,7 +263,31 @@ pub(crate) fn open_with_profile(
     viewport: ViewportSize,
     options: &ProfileBootstrapOptions,
 ) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
+    open_with_profile_internal(
+        host_target,
+        profile_dir,
+        viewport,
+        options,
+        VaultKeyBootstrapMode::None,
+    )
+}
+
+fn open_with_profile_internal(
+    host_target: AppHostTarget,
+    profile_dir: &Path,
+    viewport: ViewportSize,
+    options: &ProfileBootstrapOptions,
+    vault_key_mode: VaultKeyBootstrapMode,
+) -> Result<(BrowserApp, ProfileBootstrapReport), ProfileBootstrapError> {
     validate_profile_dir(profile_dir)?;
+
+    if let VaultKeyBootstrapMode::ExplicitMasterKey(ref master_key) = vault_key_mode
+        && master_key.as_str().trim().is_empty()
+    {
+        return Err(
+            CoreError::ConfigError("OAuth vault master key must not be empty".to_owned()).into(),
+        );
+    }
 
     #[cfg(not(feature = "persistence"))]
     if options.require_persistence {
@@ -219,6 +320,24 @@ pub(crate) fn open_with_profile(
         .with_config_path(config_path.clone());
     if let Some(ref worker_exe) = options.js_worker_executable {
         app = app.with_js_worker_executable(worker_exe.clone());
+    }
+
+    match vault_key_mode {
+        VaultKeyBootstrapMode::None => {}
+        VaultKeyBootstrapMode::ExplicitMasterKey(master_key) => {
+            #[cfg(feature = "persistence")]
+            {
+                app = app.with_oauth_vault_master_key(master_key)?;
+            }
+            #[cfg(not(feature = "persistence"))]
+            {
+                drop(master_key);
+            }
+        }
+        #[cfg(feature = "desktop-keyring")]
+        VaultKeyBootstrapMode::DesktopOsKeyring => {
+            app = app.with_default_os_keyring_vault()?;
+        }
     }
 
     let mut warnings = Vec::new();
@@ -396,6 +515,16 @@ fn attach_all_redb_stores(
         }
     }
     app = app.with_attached_redb_profile_store(profile_store)?;
+    if let Some(cipher) = app.oauth_vault_cipher.as_ref() {
+        let skipped = cipher.skipped_unreadable_records();
+        if skipped > 0 {
+            warnings.push(crate::profile_vault::format_legacy_envelope_reauth_warning(
+                skipped,
+            ));
+        }
+    } else {
+        warnings.push(crate::profile_vault::EPHEMERAL_OAUTH_VAULT_WARNING.to_owned());
+    }
 
     Ok((app, true))
 }

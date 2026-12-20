@@ -61,6 +61,7 @@ internal class AccessibleViewportView(
         val childVirtualIds: List<Int> = emptyList(),
         val role: String,
         val label: String,
+        val description: String? = null,
         val value: String?,
         val logicalBounds: LogicalBounds?,
         val focusable: Boolean,
@@ -68,6 +69,15 @@ internal class AccessibleViewportView(
         val editable: Boolean,
         val disabled: Boolean,
         val checked: Boolean?,
+        val checkedMixed: Boolean = false,
+        val pressed: Boolean? = null,
+        val pressedMixed: Boolean = false,
+        val required: Boolean = false,
+        val invalid: String? = null,
+        val current: String? = null,
+        val level: Int? = null,
+        val live: String? = null,
+        val lang: String? = null,
         val expanded: Boolean?,
         val selected: Boolean?,
         val heading: Boolean
@@ -83,6 +93,7 @@ internal class AccessibleViewportView(
         val virtualNodes: Map<Int, VirtualA11yNode>,
         val rootVirtualIds: List<Int>,
         val viewportTitle: String,
+        val viewportLang: String? = null,
         val viewportScrollX: Float,
         val viewportScrollY: Float,
         val viewportMaxScrollX: Float,
@@ -96,6 +107,7 @@ internal class AccessibleViewportView(
     private var lastAnnouncedMessage: String = ""
 
     private var viewportTitle: String = "Browser viewport"
+    private var viewportLang: String? = null
     private var displayUrl: String = ""
     private var displayHandoff: String = ""
     private var viewportScrollX: Float = 0f
@@ -311,6 +323,7 @@ internal class AccessibleViewportView(
 
         a11yTreeState.applyParsed(parsed)
         viewportTitle = parsed.viewportTitle
+        viewportLang = parsed.viewportLang
         viewportScrollX = parsed.viewportScrollX
         viewportScrollY = parsed.viewportScrollY
         viewportMaxScrollX = parsed.viewportMaxScrollX
@@ -329,6 +342,7 @@ internal class AccessibleViewportView(
      */
     fun clearAccessibilityTree() {
         a11yTreeState.clear()
+        viewportLang = null
         invalidate()
     }
 
@@ -932,12 +946,23 @@ internal class AccessibleViewportView(
                 info.setParent(this@AccessibleViewportView, node.parentVirtualId)
             }
 
-            if (node.editable) {
-                info.text = node.value ?: ""
-                info.contentDescription = node.label
+            val rawText = if (node.editable) {
+                node.value ?: ""
             } else {
-                info.text = node.value?.takeIf { it.isNotEmpty() } ?: node.label
-                info.contentDescription = node.label
+                node.value?.takeIf { it.isNotEmpty() } ?: node.label
+            }
+            val stateSummary = buildStateSummary(node)
+            val rawContentDescription = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && stateSummary.isNotEmpty()) {
+                if (node.label.isNotEmpty()) "${node.label}, $stateSummary" else stateSummary
+            } else {
+                node.label
+            }
+            val effectiveLocale = ViewportAriaMetadata.resolveEffectiveLocale(node.lang, viewportLang)
+            info.text = ViewportAriaMetadata.wrapWithLocaleSpan(rawText, effectiveLocale)
+            info.contentDescription = ViewportAriaMetadata.wrapWithLocaleSpan(rawContentDescription, effectiveLocale)
+
+            node.description?.trim()?.takeIf { it.isNotEmpty() }?.let { desc ->
+                info.hintText = desc
             }
 
             info.isEnabled = !node.disabled
@@ -948,21 +973,30 @@ internal class AccessibleViewportView(
             info.isAccessibilityFocused = (virtualViewId == a11yTreeState.accessibilityFocusedVirtualId)
             info.isFocused = (virtualViewId == a11yTreeState.inputFocusedVirtualId)
 
-            if (node.checked != null) {
+            val isCheckableControl =
+                node.checkedMixed || node.pressedMixed || node.checked != null || node.pressed != null
+            if (isCheckableControl) {
                 info.isCheckable = true
-                info.isChecked = node.checked
+                info.isChecked = when {
+                    node.checkedMixed || node.pressedMixed -> false
+                    node.checked != null -> node.checked
+                    else -> node.pressed == true
+                }
             }
+            val invalidError = ViewportAriaMetadata.mapInvalidErrorMessage(node.invalid)
+            if (invalidError != null) {
+                info.isContentInvalid = true
+                info.error = invalidError
+            }
+            info.liveRegion = ViewportAriaMetadata.mapLiveRegionMode(node.live)
             if (node.selected != null) {
                 info.isSelected = node.selected
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.isHeading = node.heading
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val stateSummary = buildStateSummary(node)
-                if (stateSummary.isNotEmpty()) {
-                    info.stateDescription = stateSummary
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && stateSummary.isNotEmpty()) {
+                info.stateDescription = stateSummary
             }
 
             info.setBoundsInScreen(computeNodeBoundsInScreen(node))
@@ -1130,16 +1164,8 @@ internal class AccessibleViewportView(
         }
     }
 
-    private fun buildStateSummary(node: VirtualA11yNode): String {
-        val parts = mutableListOf<String>()
-        if (node.disabled) parts.add("disabled")
-        if (node.checked == true) parts.add("checked")
-        if (node.checked == false) parts.add("unchecked")
-        if (node.expanded == true) parts.add("expanded")
-        if (node.expanded == false) parts.add("collapsed")
-        if (node.selected == true) parts.add("selected")
-        return parts.joinToString(", ")
-    }
+    private fun buildStateSummary(node: VirtualA11yNode): String =
+        ViewportAriaMetadata.buildStateSummary(node)
 
     companion object {
         private const val URL_BAR_NODE_ID = 2L
@@ -1157,6 +1183,7 @@ internal class AccessibleViewportView(
             virtualNodes = emptyMap(),
             rootVirtualIds = emptyList(),
             viewportTitle = "Browser viewport",
+            viewportLang = null,
             viewportScrollX = 0f,
             viewportScrollY = 0f,
             viewportMaxScrollX = 0f,
@@ -1215,11 +1242,21 @@ internal class AccessibleViewportView(
         internal data class RawViewportNode(
             val role: String,
             val name: String,
+            val description: String? = null,
             val value: String? = null,
             val hidden: Boolean = false,
             val disabled: Boolean = false,
             val focusable: Boolean = isInteractiveRole(role),
             val checked: Boolean? = null,
+            val checkedMixed: Boolean = false,
+            val pressed: Boolean? = null,
+            val pressedMixed: Boolean = false,
+            val required: Boolean = false,
+            val invalid: String? = null,
+            val current: String? = null,
+            val level: Int? = null,
+            val live: String? = null,
+            val lang: String? = null,
             val expanded: Boolean? = null,
             val selected: Boolean? = null,
             val logicalBounds: LogicalBounds? = null,
@@ -1249,6 +1286,7 @@ internal class AccessibleViewportView(
             private var nextVirtualId = 1
 
             private var viewportTitle: String = "Browser viewport"
+            private var viewportLang: String? = null
             private var viewportScrollX: Float = 0f
             private var viewportScrollY: Float = 0f
             private var viewportMaxScrollX: Float = 0f
@@ -1292,6 +1330,7 @@ internal class AccessibleViewportView(
                     virtualNodes = nodes,
                     rootVirtualIds = rootIds,
                     viewportTitle = viewportTitle,
+                    viewportLang = viewportLang,
                     viewportScrollX = viewportScrollX,
                     viewportScrollY = viewportScrollY,
                     viewportMaxScrollX = viewportMaxScrollX,
@@ -1366,6 +1405,9 @@ internal class AccessibleViewportView(
             private fun projectViewportSubtree(subtree: JSONObject) {
                 val title = subtree.optString("title", "").trim()
                 viewportTitle = if (title.isNotEmpty()) title else "Web viewport"
+                viewportLang = ViewportAriaMetadata.normalizeBcp47Tag(
+                    ViewportAriaMetadata.optTrimmedNonBlankString(subtree, "lang")
+                )
                 viewportScrollX = sanitizeNonNegativeFloat(subtree.optDouble("scroll_x", 0.0).toFloat())
                 viewportScrollY = sanitizeNonNegativeFloat(subtree.optDouble("scroll_y", 0.0).toFloat())
                 viewportMaxScrollX = sanitizeNonNegativeFloat(subtree.optDouble("max_scroll_x", 0.0).toFloat())
@@ -1400,13 +1442,32 @@ internal class AccessibleViewportView(
                     nodesById[id] = RawViewportNode(
                         role = role,
                         name = raw.optString("name", "").trim(),
+                        description = ViewportAriaMetadata.optTrimmedNonBlankString(raw, "description"),
                         value = if (raw.has("value") && !raw.isNull("value")) raw.optString("value", "") else null,
-                        hidden = raw.optBoolean("hidden", false),
-                        disabled = raw.optBoolean("disabled", false),
-                        focusable = raw.optBoolean("focusable", isInteractiveRole(role)),
-                        checked = if (raw.has("checked") && !raw.isNull("checked")) raw.optBoolean("checked") else null,
-                        expanded = if (raw.has("expanded") && !raw.isNull("expanded")) raw.optBoolean("expanded") else null,
-                        selected = if (raw.has("selected") && !raw.isNull("selected")) raw.optBoolean("selected") else null,
+                        hidden = ViewportAriaMetadata.optStrictBoolean(raw, "hidden"),
+                        disabled = ViewportAriaMetadata.optStrictBoolean(raw, "disabled"),
+                        focusable = ViewportAriaMetadata.optStrictNullableBoolean(raw, "focusable")
+                            ?: isInteractiveRole(role),
+                        checked = ViewportAriaMetadata.optStrictNullableBoolean(raw, "checked"),
+                        checkedMixed = ViewportAriaMetadata.optStrictBoolean(raw, "checked_mixed"),
+                        pressed = ViewportAriaMetadata.optStrictNullableBoolean(raw, "pressed"),
+                        pressedMixed = ViewportAriaMetadata.optStrictBoolean(raw, "pressed_mixed"),
+                        required = ViewportAriaMetadata.optStrictBoolean(raw, "required"),
+                        invalid = ViewportAriaMetadata.normalizeInvalidToken(
+                            ViewportAriaMetadata.optTrimmedNonBlankString(raw, "invalid")
+                        ),
+                        current = ViewportAriaMetadata.normalizeCurrentToken(
+                            ViewportAriaMetadata.optTrimmedNonBlankString(raw, "current")
+                        ),
+                        level = ViewportAriaMetadata.optPositiveInt(raw, "level"),
+                        live = ViewportAriaMetadata.normalizeLiveToken(
+                            ViewportAriaMetadata.optTrimmedNonBlankString(raw, "live")
+                        ),
+                        lang = ViewportAriaMetadata.normalizeBcp47Tag(
+                            ViewportAriaMetadata.optTrimmedNonBlankString(raw, "lang")
+                        ),
+                        expanded = ViewportAriaMetadata.optStrictNullableBoolean(raw, "expanded"),
+                        selected = ViewportAriaMetadata.optStrictNullableBoolean(raw, "selected"),
                         logicalBounds = logicalBounds,
                         children = childLocalIds
                     )
@@ -1464,6 +1525,7 @@ internal class AccessibleViewportView(
                     childVirtualIds = emptyList(),
                     role = role,
                     label = raw.name.ifEmpty { role.replace('_', ' ') },
+                    description = raw.description?.trim()?.takeIf { it.isNotEmpty() },
                     value = raw.value,
                     logicalBounds = raw.logicalBounds,
                     focusable = raw.focusable,
@@ -1471,6 +1533,15 @@ internal class AccessibleViewportView(
                     editable = editable,
                     disabled = raw.disabled,
                     checked = raw.checked,
+                    checkedMixed = raw.checkedMixed,
+                    pressed = raw.pressed,
+                    pressedMixed = raw.pressedMixed,
+                    required = raw.required,
+                    invalid = ViewportAriaMetadata.normalizeInvalidToken(raw.invalid),
+                    current = ViewportAriaMetadata.normalizeCurrentToken(raw.current),
+                    level = raw.level?.takeIf { it > 0 },
+                    live = ViewportAriaMetadata.normalizeLiveToken(raw.live),
+                    lang = ViewportAriaMetadata.normalizeBcp47Tag(raw.lang),
                     expanded = raw.expanded,
                     selected = raw.selected,
                     heading = heading

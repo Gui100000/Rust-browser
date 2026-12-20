@@ -93,52 +93,109 @@ impl BridgeBanPersistenceBackend for RedbBridgeBanBackend {
 pub(crate) struct OAuthVaultCipher {
     master_secret: ZeroizingVaultPayload,
     keyring_backed: bool,
+    skipped_unreadable_records: usize,
 }
 
 impl OAuthVaultCipher {
-    /// Resolves the vault master secret for this profile, preferring [`browser_core::OsKeyringVault`]
-    /// when `desktop-keyring` is active and accessible, and falling back to a profile-scoped
-    /// zeroizing secret for headless/CI/mobile runtimes.
-    fn resolve(app: &BrowserApp) -> Result<Self, CoreError> {
+    /// Constructs a cipher from an explicit caller-provided or platform-keystore-backed zeroizing
+    /// master key.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if the supplied master key is empty or whitespace-only.
+    pub(crate) fn from_explicit_master_key(
+        master_secret: ZeroizingVaultPayload,
+    ) -> Result<Self, CoreError> {
+        if master_secret.as_str().trim().is_empty() {
+            return Err(CoreError::ConfigError(
+                "OAuth vault master key must not be empty".to_owned(),
+            ));
+        }
+        Ok(Self {
+            master_secret,
+            keyring_backed: false,
+            skipped_unreadable_records: 0,
+        })
+    }
+
+    /// Returns how many persisted `profile.redb` OAuth/cookie envelopes could not be unsealed
+    /// during the most recent hydration pass (for example, legacy records sealed with an older
+    /// key).
+    #[must_use]
+    pub(crate) const fn skipped_unreadable_records(&self) -> usize {
+        self.skipped_unreadable_records
+    }
+
+    /// Resolves the vault master secret for this profile from [`browser_core::OsKeyringVault`]
+    /// when `desktop-keyring` is active.
+    ///
+    /// - When `desktop-keyring` is active (`app.os_keyring_vault_active`), fails closed with an
+    ///   explicit [`CoreError::ConfigError`] on any keyring lookup, approval, or storage failure
+    ///   instead of silently downgrading to a predictable key.
+    /// - When no OS keyring is active (headless, CI, or mobile without a platform keystore),
+    ///   returns `Ok(None)` so `BrowserApp::oauth_cookie_vault` stays strictly in-memory and
+    ///   refuses to persist OAuth secrets or authorized cookies to `profile.redb`.
+    fn resolve(app: &BrowserApp) -> Result<Option<Self>, CoreError> {
         #[cfg(feature = "desktop-keyring")]
-        if app.os_keyring_vault_active
-            && let Ok(handle) = browser_core::VaultKeyHandle::new(OAUTH_MASTER_KEY_HANDLE)
-        {
-            if let Ok(browser_core::VaultAccessOutcome::Allowed(Some(existing))) =
-                app.byok_vault.get_key(TrustLevel::TrustedSystem, &handle)
-            {
-                return Ok(Self {
-                    master_secret: ZeroizingVaultPayload::new(existing.expose_secret().to_owned()),
-                    keyring_backed: true,
-                });
-            }
-            if let Ok(generated) = browser_migrator::generate_vault_master_secret_hex()
-                && let Ok(api_key) = browser_core::SecretApiKey::new(generated.as_str())
-                && matches!(
-                    app.byok_vault
-                        .store_key(TrustLevel::TrustedSystem, &handle, api_key),
-                    Ok(browser_core::VaultAccessOutcome::Allowed(()))
-                )
-            {
-                return Ok(Self {
-                    master_secret: generated,
-                    keyring_backed: true,
-                });
+        if app.os_keyring_vault_active {
+            let handle = browser_core::VaultKeyHandle::new(OAUTH_MASTER_KEY_HANDLE)?;
+            match app.byok_vault.get_key(TrustLevel::TrustedSystem, &handle) {
+                Ok(browser_core::VaultAccessOutcome::Allowed(Some(existing))) => {
+                    return Ok(Some(Self {
+                        master_secret: ZeroizingVaultPayload::new(
+                            existing.expose_secret().to_owned(),
+                        ),
+                        keyring_backed: true,
+                        skipped_unreadable_records: 0,
+                    }));
+                }
+                Ok(browser_core::VaultAccessOutcome::Allowed(None)) => {
+                    let generated =
+                        browser_migrator::generate_vault_master_secret_hex().map_err(|err| {
+                            CoreError::ConfigError(format!(
+                                "failed to generate OAuth vault master key: {err}"
+                            ))
+                        })?;
+                    let api_key = browser_core::SecretApiKey::new(generated.as_str())?;
+                    match app
+                        .byok_vault
+                        .store_key(TrustLevel::TrustedSystem, &handle, api_key)
+                    {
+                        Ok(browser_core::VaultAccessOutcome::Allowed(())) => {
+                            return Ok(Some(Self {
+                                master_secret: generated,
+                                keyring_backed: true,
+                                skipped_unreadable_records: 0,
+                            }));
+                        }
+                        Ok(browser_core::VaultAccessOutcome::RequireHumanApproval { reason }) => {
+                            return Err(CoreError::ConfigError(format!(
+                                "OS keyring requires approval before storing the OAuth vault master key: {reason}"
+                            )));
+                        }
+                        Err(err) => {
+                            return Err(CoreError::ConfigError(format!(
+                                "failed to store OAuth vault master key in the OS keyring: {err}"
+                            )));
+                        }
+                    }
+                }
+                Ok(browser_core::VaultAccessOutcome::RequireHumanApproval { reason }) => {
+                    return Err(CoreError::ConfigError(format!(
+                        "OS keyring requires approval before reading the OAuth vault master key: {reason}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(CoreError::ConfigError(format!(
+                        "failed to read OAuth vault master key from the OS keyring: {err}"
+                    )));
+                }
             }
         }
 
-        let scope = app
-            .config_path
-            .as_deref()
-            .and_then(|path| path.parent())
-            .map(|parent| parent.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "default-profile".to_owned());
-        Ok(Self {
-            master_secret: ZeroizingVaultPayload::new(format!(
-                "rust-browser-profile-oauth-vault-v2:{scope}"
-            )),
-            keyring_backed: false,
-        })
+        #[cfg(not(feature = "desktop-keyring"))]
+        let _ = app;
+
+        Ok(None)
     }
 
     fn seal_oauth_client(
@@ -180,50 +237,94 @@ impl OAuthVaultCipher {
     }
 
     fn hydrate_into(
-        &self,
+        &mut self,
         store: &RedbProfileStore,
         vault: &browser_core::authorization::ZeroizingOAuthCookieVault,
-    ) -> Result<(usize, usize), CoreError> {
+    ) -> Result<(usize, usize, usize), CoreError> {
         let records = store.list_encrypted_oauth_records()?;
         let mut oauth_clients = 0usize;
         let mut cookies = 0usize;
+        let mut skipped_unreadable = 0usize;
 
         for (record_key, envelope_json) in records {
             if let Some(provider_id) = record_key.strip_prefix(OAUTH_RECORD_PREFIX) {
                 let aad = format!("{OAUTH_AAD_PREFIX}{provider_id}");
-                let (registration, secret) =
-                    unseal_oauth_client_record(&envelope_json, self.master_secret.as_str(), &aad)
-                        .map_err(|err| {
-                        CoreError::ConfigError(format!(
-                            "failed to unseal persisted OAuth client '{provider_id}': {err}"
-                        ))
-                    })?;
-                vault.register_oauth_client(registration, secret)?;
-                oauth_clients = oauth_clients.saturating_add(1);
+                match unseal_oauth_client_record(&envelope_json, self.master_secret.as_str(), &aad)
+                {
+                    Ok((registration, secret)) => {
+                        vault.register_oauth_client(registration, secret)?;
+                        oauth_clients = oauth_clients.saturating_add(1);
+                    }
+                    Err(_) => {
+                        skipped_unreadable = skipped_unreadable.saturating_add(1);
+                    }
+                }
             } else if let Some(cookie_id) = record_key.strip_prefix(COOKIE_RECORD_PREFIX) {
                 let aad = format!("{COOKIE_AAD_PREFIX}{cookie_id}");
-                let (metadata, value) = unseal_authorized_cookie_record(
+                match unseal_authorized_cookie_record(
                     &envelope_json,
                     self.master_secret.as_str(),
                     &aad,
-                )
-                .map_err(|err| {
-                    CoreError::ConfigError(format!(
-                        "failed to unseal persisted authorized cookie '{cookie_id}': {err}"
-                    ))
-                })?;
-                vault.store_authorized_cookie(metadata, value)?;
-                cookies = cookies.saturating_add(1);
+                ) {
+                    Ok((metadata, value)) => {
+                        vault.store_authorized_cookie(metadata, value)?;
+                        cookies = cookies.saturating_add(1);
+                    }
+                    Err(_) => {
+                        skipped_unreadable = skipped_unreadable.saturating_add(1);
+                    }
+                }
             }
         }
 
-        Ok((oauth_clients, cookies))
+        self.skipped_unreadable_records = skipped_unreadable;
+        Ok((oauth_clients, cookies, skipped_unreadable))
     }
+}
+
+/// Formats a plain-language warning for unreadable/legacy persisted OAuth or cookie envelopes.
+#[must_use]
+pub(crate) fn format_legacy_envelope_reauth_warning(skipped_unreadable: usize) -> String {
+    format!(
+        "Skipped {skipped_unreadable} saved OAuth or cookie record(s) in profile.redb that could not be unlocked with the current vault key (for example, legacy records saved before OS keyring protection). Please sign in again to re-authenticate."
+    )
+}
+
+/// Plain-language notice emitted when no OS keyring or explicit vault master key is configured.
+pub(crate) const EPHEMERAL_OAUTH_VAULT_WARNING: &str = "No OS keyring or explicit vault master key is configured; OAuth client secrets and authorized cookies will stay in memory for this session only and will not be saved to disk.";
+
+fn hydrate_with_cipher_and_audit(
+    app: &mut BrowserApp,
+    store: &RedbProfileStore,
+    mut cipher: OAuthVaultCipher,
+) -> Result<(usize, usize, usize, bool), CoreError> {
+    let (hydrated_oauth_clients, hydrated_cookies, skipped_unreadable) =
+        cipher.hydrate_into(store, &app.oauth_cookie_vault)?;
+    let keyring_backed = cipher.keyring_backed;
+    app.oauth_vault_cipher = Some(cipher);
+
+    if skipped_unreadable > 0 {
+        app.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format_legacy_envelope_reauth_warning(skipped_unreadable),
+        ));
+    }
+
+    Ok((
+        hydrated_oauth_clients,
+        hydrated_cookies,
+        skipped_unreadable,
+        keyring_backed,
+    ))
 }
 
 /// Attaches the unified `profile.redb` store to all governance subsystems (`BrowserActionLogStore`,
 /// `PreAuthorizationStore`, `SessionHandoffWorkspace`, `MultiAgentBridge`) and hydrates encrypted
-/// OAuth client secrets & authorized cookies into [`BrowserApp::oauth_cookie_vault`].
+/// OAuth client secrets & authorized cookies into [`BrowserApp::oauth_cookie_vault`] when a real
+/// OS keyring or explicit caller-supplied vault master key is configured.
 pub(crate) fn attach_governance_and_oauth_vault(
     app: &mut BrowserApp,
     store: Arc<RedbProfileStore>,
@@ -254,11 +355,25 @@ pub(crate) fn attach_governance_and_oauth_vault(
         }))
         .map_err(CoreError::ConfigError)?;
 
-    let cipher = OAuthVaultCipher::resolve(app)?;
-    let (hydrated_oauth_clients, hydrated_cookies) =
-        cipher.hydrate_into(&store, &app.oauth_cookie_vault)?;
-    let keyring_backed = cipher.keyring_backed;
-    app.oauth_vault_cipher = Some(cipher);
+    let resolved_cipher = match app.oauth_vault_cipher.take() {
+        Some(existing_cipher) => Some(existing_cipher),
+        None => OAuthVaultCipher::resolve(app)?,
+    };
+
+    let (hydrated_oauth_clients, hydrated_cookies, skipped_unreadable, keyring_backed) =
+        if let Some(cipher) = resolved_cipher {
+            hydrate_with_cipher_and_audit(app, &store, cipher)?
+        } else {
+            app.oauth_vault_cipher = None;
+            app.orchestrator.audit_sink().record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::TrustedSystem,
+                AuditEventKind::SensitiveAction,
+                AuditOutcome::Allowed,
+                EPHEMERAL_OAUTH_VAULT_WARNING,
+            ));
+            (0, 0, 0, false)
+        };
 
     app.orchestrator.audit_sink().record(AuditRecord::new(
         ActorIdentity::Human,
@@ -266,45 +381,89 @@ pub(crate) fn attach_governance_and_oauth_vault(
         AuditEventKind::SensitiveAction,
         AuditOutcome::Allowed,
         format!(
-            "attached unified profile.redb governance & encrypted OAuth vault (action_logs={hydrated_action_logs}, grants={hydrated_grants}, pruned_session_grants={pruned_session_grants}, handoffs={hydrated_handoffs}, bridge_bans={hydrated_bans}, oauth_clients={hydrated_oauth_clients}, cookies={hydrated_cookies}, keyring_backed={keyring_backed})"
+            "attached unified profile.redb governance & OAuth vault (action_logs={hydrated_action_logs}, grants={hydrated_grants}, pruned_session_grants={pruned_session_grants}, handoffs={hydrated_handoffs}, bridge_bans={hydrated_bans}, oauth_clients={hydrated_oauth_clients}, cookies={hydrated_cookies}, skipped_unreadable={skipped_unreadable}, keyring_backed={keyring_backed}, persistence_enabled={})",
+            app.oauth_vault_cipher.is_some()
         ),
     ));
     Ok(())
 }
 
+/// Re-resolves and hydrates [`BrowserApp::oauth_vault_cipher`] against an already-attached
+/// `profile.redb` store after an OS keyring or explicit vault master key is configured.
+pub(crate) fn rehydrate_oauth_vault_for_attached_store(
+    app: &mut BrowserApp,
+    store: Arc<RedbProfileStore>,
+    explicit_cipher: Option<OAuthVaultCipher>,
+) -> Result<(), CoreError> {
+    let cipher = match explicit_cipher {
+        Some(explicit) => Some(explicit),
+        None => OAuthVaultCipher::resolve(app)?,
+    };
+
+    if let Some(cipher) = cipher {
+        let (hydrated_oauth_clients, hydrated_cookies, skipped_unreadable, keyring_backed) =
+            hydrate_with_cipher_and_audit(app, &store, cipher)?;
+        app.orchestrator.audit_sink().record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::TrustedSystem,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            format!(
+                "hydrated encrypted OAuth vault for attached profile.redb (oauth_clients={hydrated_oauth_clients}, cookies={hydrated_cookies}, skipped_unreadable={skipped_unreadable}, keyring_backed={keyring_backed})"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 impl BrowserApp {
-    /// Seals and persists an OAuth client registration + secret into `profile.redb` when a
-    /// persistent profile store is attached.
+    /// Seals and persists an OAuth client registration + secret into `profile.redb` when both a
+    /// persistent profile store and a real vault master key cipher are attached.
     pub(crate) fn persist_oauth_client_if_attached(
         &self,
         registration: &OAuthClientRegistration,
         client_secret: &SecretOAuthClientSecret,
     ) -> Result<(), CoreError> {
-        if let (Some(store), Some(cipher)) = (
-            self.profile_store.as_ref(),
-            self.oauth_vault_cipher.as_ref(),
-        ) {
-            registration.validate()?;
-            let (key, envelope) = cipher.seal_oauth_client(registration, client_secret)?;
-            store.put_encrypted_oauth_record(&key, &envelope)?;
+        if let Some(store) = self.profile_store.as_ref() {
+            if let Some(cipher) = self.oauth_vault_cipher.as_ref() {
+                registration.validate()?;
+                let (key, envelope) = cipher.seal_oauth_client(registration, client_secret)?;
+                store.put_encrypted_oauth_record(&key, &envelope)?;
+            } else {
+                self.orchestrator.audit_sink().record(AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::TrustedSystem,
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    "Kept OAuth client secret in memory only because no OS keyring or explicit vault master key is configured.",
+                ));
+            }
         }
         Ok(())
     }
 
-    /// Seals and persists an authorized cookie metadata + value into `profile.redb` when a
-    /// persistent profile store is attached.
+    /// Seals and persists an authorized cookie metadata + value into `profile.redb` when both a
+    /// persistent profile store and a real vault master key cipher are attached.
     pub(crate) fn persist_authorized_cookie_if_attached(
         &self,
         metadata: &AuthorizedCookieMetadata,
         cookie_value: &SecretCookieValue,
     ) -> Result<(), CoreError> {
-        if let (Some(store), Some(cipher)) = (
-            self.profile_store.as_ref(),
-            self.oauth_vault_cipher.as_ref(),
-        ) {
-            metadata.validate()?;
-            let (key, envelope) = cipher.seal_authorized_cookie(metadata, cookie_value)?;
-            store.put_encrypted_oauth_record(&key, &envelope)?;
+        if let Some(store) = self.profile_store.as_ref() {
+            if let Some(cipher) = self.oauth_vault_cipher.as_ref() {
+                metadata.validate()?;
+                let (key, envelope) = cipher.seal_authorized_cookie(metadata, cookie_value)?;
+                store.put_encrypted_oauth_record(&key, &envelope)?;
+            } else {
+                self.orchestrator.audit_sink().record(AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::TrustedSystem,
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    "Kept authorized cookie in memory only because no OS keyring or explicit vault master key is configured.",
+                ));
+            }
         }
         Ok(())
     }

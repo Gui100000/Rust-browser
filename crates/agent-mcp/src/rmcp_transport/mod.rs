@@ -84,8 +84,7 @@ impl<F: WebEngineFactory + Send + Sync + 'static> RmcpDispatchTarget
         cursor: &mut u64,
         filter: &SubscriptionFilter,
     ) -> Option<(bool, Vec<SubscriptionEvent>)> {
-        let paused = !self.can_emit_any_agent_updates();
-        if paused {
+        if self.is_paused_for_filter(filter) {
             Some((true, Vec::new()))
         } else {
             let events = self.read_subscription_events_since(cursor, filter);
@@ -362,7 +361,7 @@ where
     loop {
         match read_next_async_frame(&mut reader, config.framing, max_bytes).await? {
             AsyncFrameOutcome::Eof => break,
-            AsyncFrameOutcome::Oversized { framing } => {
+            AsyncFrameOutcome::Oversized { framing, terminate } => {
                 stats.oversized_frames_rejected = stats.oversized_frames_rejected.saturating_add(1);
                 stats.errors_returned = stats.errors_returned.saturating_add(1);
                 let resp = JsonRpcResponse::err(
@@ -373,6 +372,9 @@ where
                 );
                 if let Ok(json_text) = resp.to_json_string() {
                     write_async_frame(&mut writer, framing, &json_text).await?;
+                }
+                if terminate {
+                    break;
                 }
             }
             AsyncFrameOutcome::InvalidFrame { framing, message } => {
@@ -410,10 +412,16 @@ where
     Ok(stats)
 }
 
+const MAX_HEADER_LINE_BYTES: usize = 4096;
+const MAX_HEADER_COUNT: usize = 32;
+const MAX_OVERFLOW_HEADER_DRAIN_LINES: usize = 256;
+const MAX_OVERSIZED_BODY_DRAIN_BYTES: usize = 64 * 1024;
+
 enum AsyncFrameOutcome {
     Eof,
     Oversized {
         framing: JsonRpcFraming,
+        terminate: bool,
     },
     InvalidFrame {
         framing: JsonRpcFraming,
@@ -447,6 +455,7 @@ async fn read_next_async_frame<R: AsyncBufRead + Unpin>(
             };
             return Ok(AsyncFrameOutcome::Oversized {
                 framing: reply_framing,
+                terminate: false,
             });
         }
         let trimmed = trim_ascii_whitespace(&line_buf);
@@ -466,6 +475,7 @@ async fn read_next_async_frame<R: AsyncBufRead + Unpin>(
         if line_buf.len() > max_bytes {
             return Ok(AsyncFrameOutcome::Oversized {
                 framing: JsonRpcFraming::NewlineDelimited,
+                terminate: false,
             });
         }
         let payload = match String::from_utf8(line_buf) {
@@ -482,6 +492,26 @@ async fn read_next_async_frame<R: AsyncBufRead + Unpin>(
             framing: JsonRpcFraming::NewlineDelimited,
         });
     }
+}
+
+async fn drain_bounded_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    content_len: usize,
+) -> std::io::Result<bool> {
+    if content_len > MAX_OVERSIZED_BODY_DRAIN_BYTES {
+        return Ok(false);
+    }
+    let mut remaining = content_len;
+    let mut sink = [0u8; 4096];
+    while remaining > 0 {
+        let chunk = remaining.min(sink.len());
+        let n = reader.read(&mut sink[..chunk]).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        remaining -= n;
+    }
+    Ok(true)
 }
 
 async fn read_content_length_frame<R: AsyncBufRead + Unpin>(
@@ -508,33 +538,59 @@ async fn read_content_length_frame<R: AsyncBufRead + Unpin>(
         });
     };
 
-    // Consume remaining header lines until blank separator line.
+    // Consume remaining header lines until blank separator line, enforcing MAX_HEADER_COUNT.
+    let mut header_count: usize = 1;
     let mut header_line = Vec::new();
     loop {
         header_line.clear();
-        let n = read_bounded_line(reader, &mut header_line, 4096).await?;
+        let n = read_bounded_line(reader, &mut header_line, MAX_HEADER_LINE_BYTES).await?;
         if n == 0 {
             return Ok(AsyncFrameOutcome::Eof);
+        }
+        if header_line.len() > MAX_HEADER_LINE_BYTES {
+            return Ok(AsyncFrameOutcome::Oversized {
+                framing: JsonRpcFraming::ContentLength,
+                terminate: true,
+            });
         }
         if trim_ascii_whitespace(&header_line).is_empty() {
             break;
         }
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_HEADER_COUNT {
+            let mut drained_lines: usize = 0;
+            let mut saw_header_end = false;
+            while drained_lines < MAX_OVERFLOW_HEADER_DRAIN_LINES {
+                drained_lines = drained_lines.saturating_add(1);
+                header_line.clear();
+                let n = read_bounded_line(reader, &mut header_line, MAX_HEADER_LINE_BYTES).await?;
+                if n == 0 {
+                    break;
+                }
+                if header_line.len() <= MAX_HEADER_LINE_BYTES
+                    && trim_ascii_whitespace(&header_line).is_empty()
+                {
+                    saw_header_end = true;
+                    break;
+                }
+            }
+            let aligned = if saw_header_end {
+                drain_bounded_body(reader, content_len).await?
+            } else {
+                false
+            };
+            return Ok(AsyncFrameOutcome::Oversized {
+                framing: JsonRpcFraming::ContentLength,
+                terminate: !aligned,
+            });
+        }
     }
 
     if content_len > max_bytes {
-        // Drain oversized body in bounded chunks so stream stays aligned.
-        let mut remaining = content_len;
-        let mut sink = [0u8; 4096];
-        while remaining > 0 {
-            let chunk = remaining.min(sink.len());
-            let n = reader.read(&mut sink[..chunk]).await?;
-            if n == 0 {
-                break;
-            }
-            remaining -= n;
-        }
+        let aligned = drain_bounded_body(reader, content_len).await?;
         return Ok(AsyncFrameOutcome::Oversized {
             framing: JsonRpcFraming::ContentLength,
+            terminate: !aligned,
         });
     }
 

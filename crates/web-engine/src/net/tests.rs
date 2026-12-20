@@ -4517,3 +4517,302 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
         "POST cross-site after HTTPS->HTTP downgrade must block both Strict and Lax cookies"
     );
 }
+
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_and_folded_content_type_headers_resolve_last_valid_charset() {
+    use super::{HttpResponse, HttpResponseMetadata, parse_content_type_charset};
+
+    // Direct comma-folded fallback in `parse_content_type_charset`.
+    assert_eq!(
+        parse_content_type_charset("text/html; charset=windows-1252, text/html"),
+        Some("windows-1252")
+    );
+    assert_eq!(
+        parse_content_type_charset("text/html; charset=windows-1252, text/html; charset=shift_jis"),
+        Some("shift_jis")
+    );
+
+    // 1. Duplicate Content-Type headers via `from_raw_headers`:
+    //    `text/html; charset=windows-1252` followed by `text/html`.
+    let dup_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/dup".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            ("content-type".to_owned(), "text/html".to_owned()),
+        ],
+    );
+    let dup_resp = HttpResponse {
+        metadata: dup_meta,
+        body: b"<p>Caf\xE9 10\x80</p>".to_vec(),
+    };
+    assert_eq!(dup_resp.decode_body_text(), "<p>Café 10€</p>");
+
+    // 2. Duplicate Content-Type headers where the last header specifies a valid charset (Shift_JIS
+    //    overrides earlier windows-1252 per Fetch MIME sniffing rules).
+    //    Shift_JIS bytes for "こんにちは": 0x82 0xB1 0x82 0xF1 0x82 0xC9 0x82 0xBF 0x82 0xCD
+    let override_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/override".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            (
+                "content-type".to_owned(),
+                "text/html; charset=shift_jis".to_owned(),
+            ),
+        ],
+    );
+    let override_resp = HttpResponse {
+        metadata: override_meta,
+        body: b"<p>\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD</p>".to_vec(),
+    };
+    assert_eq!(override_resp.decode_body_text(), "<p>こんにちは</p>");
+
+    // 3. Duplicate Content-Type where the last header has an unknown charset falls back to the
+    //    preceding valid charset.
+    let invalid_last_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/invalid-last".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            (
+                "content-type".to_owned(),
+                "text/html; charset=not-a-real-charset".to_owned(),
+            ),
+        ],
+    );
+    let invalid_last_resp = HttpResponse {
+        metadata: invalid_last_meta,
+        body: b"<p>R\xE9sum\xE9</p>".to_vec(),
+    };
+    assert_eq!(invalid_last_resp.decode_body_text(), "<p>Résumé</p>");
+
+    // 4. Manually constructed `HttpResponseMetadata` with a comma-folded `content_type` and empty
+    //    `raw_headers` / `headers`.
+    let manual_meta = HttpResponseMetadata {
+        final_url: "http://example.org/manual".to_owned(),
+        status_code: 200,
+        content_type: Some("text/html; charset=windows-1252, text/html".to_owned()),
+        content_language: None,
+        x_robots_tag: None,
+        tdm_reservation: None,
+        tdm_policy: None,
+        headers: BTreeMap::new(),
+        raw_headers: Vec::new(),
+    };
+    let manual_resp = HttpResponse {
+        metadata: manual_meta,
+        body: b"<p>Caf\xE9 10\x80</p>".to_vec(),
+    };
+    assert_eq!(manual_resp.decode_body_text(), "<p>Café 10€</p>");
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn html_meta_charset_prescan_decodes_shift_jis_and_windows_1252_variants() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let make_resp = |content_type: Option<&str>, body: Vec<u8>| {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = content_type {
+            headers.insert("content-type".to_owned(), ct.to_owned());
+        }
+        HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(
+                "http://example.org/meta".to_owned(),
+                200,
+                headers,
+            ),
+            body,
+        }
+    };
+
+    // 1. Shift_JIS via `<meta charset="Shift_JIS">` (double-quoted).
+    let sjis_meta = make_resp(
+        Some("text/html"),
+        b"<!DOCTYPE html><html><head><meta charset=\"Shift_JIS\"></head><body>\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        sjis_meta
+            .decode_body_text()
+            .contains("<body>こんにちは</body>")
+    );
+
+    // 2. Windows-1252 via single-quoted `<META CHARSET='windows-1252'>` (case-insensitive).
+    let win1252_single = make_resp(
+        Some("text/html"),
+        b"<html><head><META CHARSET='windows-1252'></head><body>Caf\xE9 10\x80</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        win1252_single
+            .decode_body_text()
+            .contains("<body>Café 10€</body>")
+    );
+
+    // 3. Windows-1252 via unquoted `<meta charset=windows-1252/>` with absent Content-Type.
+    let win1252_unquoted = make_resp(
+        None,
+        b"<html><head><meta charset=windows-1252/></head><body>R\xE9sum\xE9</body></html>".to_vec(),
+    );
+    assert!(
+        win1252_unquoted
+            .decode_body_text()
+            .contains("<body>Résumé</body>")
+    );
+
+    // 4. Shift_JIS via `<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">`.
+    let sjis_http_equiv = make_resp(
+        Some("text/html"),
+        b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=shift_jis\"></head><body>\x93\xFA\x96\x7B\x8C\xEA</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        sjis_http_equiv
+            .decode_body_text()
+            .contains("<body>日本語</body>")
+    );
+
+    // 5. Reversed attribute order + `application/xhtml+xml` MIME type.
+    let xhtml_reversed = make_resp(
+        Some("application/xhtml+xml"),
+        b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><meta content='text/html; charset=windows-1252' http-equiv=CONTENT-TYPE /></head><body>10\x80</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        xhtml_reversed
+            .decode_body_text()
+            .contains("<body>10€</body>")
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn html_meta_charset_prescan_respects_precedence_comments_bounds_utf16_and_mime_types() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let make_resp = |content_type: Option<&str>, body: Vec<u8>| {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = content_type {
+            headers.insert("content-type".to_owned(), ct.to_owned());
+        }
+        HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(
+                "http://example.org/edge".to_owned(),
+                200,
+                headers,
+            ),
+            body,
+        }
+    };
+
+    // 1. BOM takes precedence over both HTTP Content-Type and `<meta>`.
+    let mut utf8_bom_body = b"\xEF\xBB\xBF<meta charset=\"windows-1252\"><p>".to_vec();
+    utf8_bom_body.extend_from_slice("Café €".as_bytes());
+    utf8_bom_body.extend_from_slice(b"</p>");
+    let bom_resp = make_resp(Some("text/html; charset=windows-1252"), utf8_bom_body);
+    assert!(bom_resp.decode_body_text().contains("<p>Café €</p>"));
+
+    // 2. HTTP Content-Type charset takes precedence over `<meta charset>`.
+    let header_wins = make_resp(
+        Some("text/html; charset=windows-1252"),
+        b"<meta charset=\"utf-8\"><p>Caf\xE9 10\x80</p>".to_vec(),
+    );
+    assert!(header_wins.decode_body_text().contains("<p>Café 10€</p>"));
+
+    // 3. Commented-out `<meta>` tags are ignored, while a real `<meta>` after the comment works.
+    let commented_only = make_resp(
+        Some("text/html"),
+        b"<!-- <meta charset=\"windows-1252\"> --><p>Caf\xE9</p>".to_vec(),
+    );
+    assert!(
+        commented_only.decode_body_text().contains('\u{FFFD}'),
+        "commented-out <meta> must not activate windows-1252"
+    );
+    let commented_then_real = make_resp(
+        Some("text/html"),
+        b"<!-- <meta charset=\"shift_jis\"> --><meta charset=\"windows-1252\"><p>Caf\xE9</p>"
+            .to_vec(),
+    );
+    assert!(
+        commented_then_real
+            .decode_body_text()
+            .contains("<p>Café</p>")
+    );
+
+    // 4. `<meta>` inside another element's attribute is ignored.
+    let attr_spoof = make_resp(
+        Some("text/html"),
+        b"<div data-meta=\"<meta charset='windows-1252'>\"><p>Caf\xE9</p></div>".to_vec(),
+    );
+    assert!(
+        attr_spoof.decode_body_text().contains('\u{FFFD}'),
+        "<meta> inside another element attribute must be ignored"
+    );
+
+    // 5. `<meta>` beyond byte 1,024 is ignored.
+    let mut late_meta = b"<html><head>".to_vec();
+    late_meta.extend(std::iter::repeat_n(b' ', 1024));
+    late_meta
+        .extend_from_slice(b"<meta charset=\"windows-1252\"></head><body>Caf\xE9</body></html>");
+    let late_resp = make_resp(Some("text/html"), late_meta);
+    assert!(
+        late_resp.decode_body_text().contains('\u{FFFD}'),
+        "<meta> beyond byte 1,024 must be ignored"
+    );
+
+    // 6. UTF-16 labels in `<meta>` map to UTF-8 per WHATWG HTML encoding sniffing rules.
+    for label in ["utf-16", "utf-16le", "utf-16be"] {
+        let html = format!("<meta charset=\"{label}\"><p>Café € 日本語</p>");
+        let utf16_meta = make_resp(Some("text/html"), html.into_bytes());
+        assert_eq!(
+            utf16_meta.decode_body_text(),
+            format!("<meta charset=\"{label}\"><p>Café € 日本語</p>"),
+            "UTF-16 label `{label}` in <meta> must decode as UTF-8"
+        );
+    }
+
+    // 7. Non-HTML MIME types (`text/css`, `application/javascript`, `text/plain`) skip prescan.
+    for mime in ["text/css", "application/javascript", "text/plain"] {
+        let non_html = make_resp(
+            Some(mime),
+            b"/* <meta charset=\"windows-1252\"> */ Caf\xE9".to_vec(),
+        );
+        assert!(
+            non_html.decode_body_text().contains('\u{FFFD}'),
+            "non-HTML MIME `{mime}` must skip HTML <meta> prescan"
+        );
+    }
+}
+
+#[cfg(not(feature = "net"))]
+#[test]
+fn decode_body_text_without_net_feature_strips_utf8_bom_and_falls_back_lossily() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_raw_headers(
+            "http://example.org/no-net".to_owned(),
+            200,
+            vec![(
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            )],
+        ),
+        body: b"\xEF\xBB\xBF<meta charset=\"windows-1252\"><p>Caf\xE9</p>".to_vec(),
+    };
+    let decoded = resp.decode_body_text();
+    assert!(decoded.starts_with("<meta charset=\"windows-1252\">"));
+    assert!(decoded.contains("Caf\u{FFFD}"));
+}

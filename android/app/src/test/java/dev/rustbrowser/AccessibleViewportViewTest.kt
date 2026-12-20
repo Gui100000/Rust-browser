@@ -1,9 +1,23 @@
 package dev.rustbrowser
 
+import android.text.Spanned
+import android.text.style.LocaleSpan
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.util.concurrent.Executors
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class AccessibleViewportViewTest {
 
     @Test
@@ -356,5 +370,543 @@ class AccessibleViewportViewTest {
         )
         val tree = tabSnapshot.virtualNodes.values.first()
         assertEquals(2, tree.childVirtualIds.size)
+    }
+
+    private fun createViewportView(): Pair<AccessibleViewportView, java.util.concurrent.ExecutorService> {
+        val executor = Executors.newSingleThreadExecutor()
+        val view = AccessibleViewportView(
+            context = RuntimeEnvironment.getApplication(),
+            bridge = FakeBrowserBridge(),
+            ffiExecutor = executor,
+            onActionDispatched = {}
+        )
+        return view to executor
+    }
+
+    private fun extractLocaleSpanTag(text: CharSequence?): String? {
+        val spanned = text as? Spanned ?: return null
+        val spans = spanned.getSpans(0, spanned.length, LocaleSpan::class.java)
+        return spans.firstOrNull()?.locale?.toLanguageTag()
+    }
+
+    private fun findVirtualNodeByLabel(
+        snapshot: AccessibleViewportView.ParsedA11ySnapshot,
+        label: String
+    ): AccessibleViewportView.VirtualA11yNode =
+        snapshot.virtualNodes.values.first { it.label == label }
+
+    @Test
+    fun parsesAllTenPr457AriaFieldsAndSubtreeLangFromSnapshotJson() {
+        val snapshotJson = """
+            {
+              "viewport_subtree": {
+                "title": "Checkout Form",
+                "lang": "en-US",
+                "root_ids": [1, 2, 3, 4, 5],
+                "nodes": {
+                  "1": {
+                    "role": "heading",
+                    "name": "Payment Details",
+                    "level": 2,
+                    "lang": "fr-FR"
+                  },
+                  "2": {
+                    "role": "check_box",
+                    "name": "Select all items",
+                    "checked": null,
+                    "checked_mixed": true,
+                    "description": "Applies to all cart lines"
+                  },
+                  "3": {
+                    "role": "button",
+                    "name": "Bold",
+                    "pressed": true,
+                    "pressed_mixed": false
+                  },
+                  "4": {
+                    "role": "text_box",
+                    "name": "Email",
+                    "value": "bad@",
+                    "description": "Enter a valid work email",
+                    "required": true,
+                    "invalid": "spelling"
+                  },
+                  "5": {
+                    "role": "link",
+                    "name": "Billing Step",
+                    "current": "step",
+                    "live": "polite"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+        assertEquals("Checkout Form", parsed.viewportTitle)
+        assertEquals("en-US", parsed.viewportLang)
+        assertEquals(5, parsed.virtualNodes.size)
+
+        val heading = findVirtualNodeByLabel(parsed, "Payment Details")
+        assertTrue(heading.heading)
+        assertEquals(2, heading.level)
+        assertEquals("fr-FR", heading.lang)
+
+        val checkbox = findVirtualNodeByLabel(parsed, "Select all items")
+        assertNull(checkbox.checked)
+        assertTrue(checkbox.checkedMixed)
+        assertEquals("Applies to all cart lines", checkbox.description)
+        assertNull(checkbox.lang)
+
+        val toggle = findVirtualNodeByLabel(parsed, "Bold")
+        assertEquals(true, toggle.pressed)
+        assertFalse(toggle.pressedMixed)
+
+        val email = findVirtualNodeByLabel(parsed, "Email")
+        assertEquals("bad@", email.value)
+        assertEquals("Enter a valid work email", email.description)
+        assertTrue(email.required)
+        assertEquals("spelling", email.invalid)
+
+        val link = findVirtualNodeByLabel(parsed, "Billing Step")
+        assertEquals("step", link.current)
+        assertEquals("polite", link.live)
+    }
+
+    @Test
+    fun parsesAriaFieldsFailClosedAgainstNullBlankMalformedAndUnknownTokens() {
+        val snapshotJson = """
+            {
+              "viewport_subtree": {
+                "title": "Malformed Test",
+                "lang": "not a valid tag!!!",
+                "root_ids": [1, 2],
+                "nodes": {
+                  "1": {
+                    "role": "text_box",
+                    "name": "Field A",
+                    "description": "   ",
+                    "checked": "yes",
+                    "checked_mixed": "true",
+                    "pressed": 1,
+                    "pressed_mixed": null,
+                    "required": "true",
+                    "invalid": "false",
+                    "current": "false",
+                    "level": 0,
+                    "live": "off",
+                    "lang": "und"
+                  },
+                  "2": {
+                    "role": "heading",
+                    "name": "Field B",
+                    "description": 42,
+                    "invalid": "totally_unknown",
+                    "current": "unknown_token",
+                    "level": -3,
+                    "live": "screaming",
+                    "lang": "en_US"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+        assertNull(parsed.viewportLang)
+
+        val fieldA = findVirtualNodeByLabel(parsed, "Field A")
+        assertNull(fieldA.description)
+        assertNull(fieldA.checked)
+        assertFalse(fieldA.checkedMixed)
+        assertNull(fieldA.pressed)
+        assertFalse(fieldA.pressedMixed)
+        assertFalse(fieldA.required)
+        assertNull(fieldA.invalid)
+        assertNull(fieldA.current)
+        assertNull(fieldA.level)
+        assertNull(fieldA.live)
+        assertNull(fieldA.lang)
+
+        val fieldB = findVirtualNodeByLabel(parsed, "Field B")
+        assertNull(fieldB.description)
+        assertNull(fieldB.invalid)
+        assertNull(fieldB.current)
+        assertNull(fieldB.level)
+        assertNull(fieldB.live)
+        assertNull(fieldB.lang)
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun projectsTriStateCheckboxToggleButtonsInvalidLiveHintAndCurrentOnApi35() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Interactive Controls",
+                    "lang": "en-US",
+                    "root_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+                    "nodes": {
+                      "1": {
+                        "role": "check_box",
+                        "name": "Select all",
+                        "checked": null,
+                        "checked_mixed": true
+                      },
+                      "2": {
+                        "role": "button",
+                        "name": "Mute",
+                        "pressed": true
+                      },
+                      "3": {
+                        "role": "button",
+                        "name": "Italic",
+                        "pressed": false
+                      },
+                      "4": {
+                        "role": "button",
+                        "name": "Align",
+                        "pressed": null,
+                        "pressed_mixed": true
+                      },
+                      "5": {
+                        "role": "text_box",
+                        "name": "Email",
+                        "value": "not-an-email",
+                        "description": "Must include @ symbol",
+                        "required": true,
+                        "invalid": "true"
+                      },
+                      "6": {
+                        "role": "text_box",
+                        "name": "Bio",
+                        "value": "teh fox",
+                        "invalid": "spelling"
+                      },
+                      "7": {
+                        "role": "text_box",
+                        "name": "Summary",
+                        "value": "Me is here",
+                        "invalid": "grammar"
+                      },
+                      "8": {
+                        "role": "text_box",
+                        "name": "Valid Field",
+                        "value": "ok",
+                        "invalid": "false"
+                      },
+                      "9": {
+                        "role": "status",
+                        "name": "Saved",
+                        "live": "polite"
+                      },
+                      "10": {
+                        "role": "alert",
+                        "name": "Connection lost",
+                        "live": "assertive"
+                      },
+                      "11": {
+                        "role": "heading",
+                        "name": "Overview",
+                        "level": 2,
+                        "current": "page"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com", "")
+            val provider = view.accessibilityNodeProvider
+
+            fun nodeInfoFor(label: String): AccessibilityNodeInfo {
+                val vid = findVirtualNodeByLabel(parsed, label).virtualId
+                return requireNotNull(provider.createAccessibilityNodeInfo(vid))
+            }
+
+            // Tri-state checkbox: checked_mixed = true, checked = null
+            val mixedCheckbox = nodeInfoFor("Select all")
+            assertTrue(mixedCheckbox.isCheckable)
+            assertFalse(mixedCheckbox.isChecked)
+            assertEquals("partially checked", mixedCheckbox.stateDescription?.toString())
+
+            // Toggle buttons: pressed = true, false, mixed
+            val pressedTrue = nodeInfoFor("Mute")
+            assertTrue(pressedTrue.isCheckable)
+            assertTrue(pressedTrue.isChecked)
+            assertEquals("pressed", pressedTrue.stateDescription?.toString())
+
+            val pressedFalse = nodeInfoFor("Italic")
+            assertTrue(pressedFalse.isCheckable)
+            assertFalse(pressedFalse.isChecked)
+            assertEquals("not pressed", pressedFalse.stateDescription?.toString())
+
+            val pressedMixed = nodeInfoFor("Align")
+            assertTrue(pressedMixed.isCheckable)
+            assertFalse(pressedMixed.isChecked)
+            assertEquals("partially pressed", pressedMixed.stateDescription?.toString())
+
+            // Invalid inputs + required + description -> hintText
+            val invalidEmail = nodeInfoFor("Email")
+            assertTrue(invalidEmail.isContentInvalid)
+            assertEquals("Invalid input", invalidEmail.error?.toString())
+            assertEquals("Must include @ symbol", invalidEmail.hintText?.toString())
+            assertEquals("required", invalidEmail.stateDescription?.toString())
+
+            val spellingBio = nodeInfoFor("Bio")
+            assertTrue(spellingBio.isContentInvalid)
+            assertEquals("Spelling error", spellingBio.error?.toString())
+
+            val grammarSummary = nodeInfoFor("Summary")
+            assertTrue(grammarSummary.isContentInvalid)
+            assertEquals("Grammar error", grammarSummary.error?.toString())
+
+            val validField = nodeInfoFor("Valid Field")
+            assertFalse(validField.isContentInvalid)
+            assertNull(validField.error)
+            assertNull(validField.hintText)
+
+            // Live regions
+            val politeStatus = nodeInfoFor("Saved")
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, politeStatus.liveRegion)
+
+            val assertiveAlert = nodeInfoFor("Connection lost")
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE, assertiveAlert.liveRegion)
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_NONE, validField.liveRegion)
+
+            // Heading level + aria-current on API 35: stateDescription set, contentDescription clean
+            val heading = nodeInfoFor("Overview")
+            assertTrue(heading.isHeading)
+            assertEquals("current page, heading level 2", heading.stateDescription?.toString())
+            assertEquals("Overview", heading.contentDescription?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun appendsStateSummaryToContentDescriptionAndProjectsHintAndLocaleOnApi26() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "API 26 Form",
+                    "lang": "de-DE",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "role": "check_box",
+                        "name": "AGB akzeptieren",
+                        "checked": null,
+                        "checked_mixed": true,
+                        "required": true,
+                        "description": "Pflichtfeld"
+                      },
+                      "2": {
+                        "role": "heading",
+                        "name": "Abschnitt",
+                        "level": 3,
+                        "current": "location"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.de", "")
+            val provider = view.accessibilityNodeProvider
+
+            val cbInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "AGB akzeptieren").virtualId)
+            )
+            assertTrue(cbInfo.isCheckable)
+            assertFalse(cbInfo.isChecked)
+            assertEquals("Pflichtfeld", cbInfo.hintText?.toString())
+            assertEquals(
+                "AGB akzeptieren, partially checked, required",
+                cbInfo.contentDescription?.toString()
+            )
+            assertEquals("de-DE", extractLocaleSpanTag(cbInfo.text))
+            assertEquals("de-DE", extractLocaleSpanTag(cbInfo.contentDescription))
+
+            val headingInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Abschnitt").virtualId)
+            )
+            assertEquals(
+                "Abschnitt, current location, heading level 3",
+                headingInfo.contentDescription?.toString()
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [29])
+    fun appendsStateSummaryToContentDescriptionOnApi29() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "API 29 Toggle",
+                    "root_ids": [1],
+                    "nodes": {
+                      "1": {
+                        "role": "button",
+                        "name": "Notifications",
+                        "pressed": true,
+                        "current": "true"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com", "")
+            val provider = view.accessibilityNodeProvider
+            val info = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Notifications").virtualId)
+            )
+            assertTrue(info.isCheckable)
+            assertTrue(info.isChecked)
+            assertEquals("Notifications, pressed, current", info.contentDescription?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun setsStateDescriptionWithoutMutatingContentDescriptionOnApi30() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "API 30 Nav",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "role": "link",
+                        "name": "Today",
+                        "current": "date"
+                      },
+                      "2": {
+                        "role": "link",
+                        "name": "3 PM",
+                        "current": "time"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com", "")
+            val provider = view.accessibilityNodeProvider
+
+            val dateInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Today").virtualId)
+            )
+            assertEquals("current date", dateInfo.stateDescription?.toString())
+            assertEquals("Today", dateInfo.contentDescription?.toString())
+
+            val timeInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "3 PM").virtualId)
+            )
+            assertEquals("current time", timeInfo.stateDescription?.toString())
+            assertEquals("3 PM", timeInfo.contentDescription?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun attachesLocaleSpanFromNodeLangWithSubtreeFallbackAndOmitsWhenAbsent() {
+        val (view, executor) = createViewportView()
+        try {
+            val multilingualSnapshot = """
+                {
+                  "viewport_subtree": {
+                    "title": "Multilingual",
+                    "lang": "en-US",
+                    "root_ids": [1, 2, 3],
+                    "nodes": {
+                      "1": {
+                        "role": "paragraph",
+                        "name": "Bonjour le monde",
+                        "lang": "fr-FR"
+                      },
+                      "2": {
+                        "role": "paragraph",
+                        "name": "Inherited English text"
+                      },
+                      "3": {
+                        "role": "paragraph",
+                        "name": "Malformed node lang falls back",
+                        "lang": "bad tag!"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(multilingualSnapshot)
+            view.applyParsedSnapshot(parsed, "https://example.com", "")
+            val provider = view.accessibilityNodeProvider
+
+            val frenchInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Bonjour le monde").virtualId)
+            )
+            assertEquals("fr-FR", extractLocaleSpanTag(frenchInfo.text))
+            assertEquals("fr-FR", extractLocaleSpanTag(frenchInfo.contentDescription))
+
+            val inheritedInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Inherited English text").virtualId)
+            )
+            assertEquals("en-US", extractLocaleSpanTag(inheritedInfo.text))
+            assertEquals("en-US", extractLocaleSpanTag(inheritedInfo.contentDescription))
+
+            val fallbackInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsed, "Malformed node lang falls back").virtualId)
+            )
+            assertEquals("en-US", extractLocaleSpanTag(fallbackInfo.text))
+            assertEquals("en-US", extractLocaleSpanTag(fallbackInfo.contentDescription))
+
+            // Snapshot without any valid lang attaches no LocaleSpan.
+            val noLangSnapshot = """
+                {
+                  "viewport_subtree": {
+                    "title": "No Lang",
+                    "root_ids": [1],
+                    "nodes": {
+                      "1": {
+                        "role": "paragraph",
+                        "name": "Plain text"
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsedNoLang = AccessibleViewportView.parseAccessibilitySnapshotJson(noLangSnapshot)
+            view.applyParsedSnapshot(parsedNoLang, "https://example.com", "")
+            val plainInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(findVirtualNodeByLabel(parsedNoLang, "Plain text").virtualId)
+            )
+            assertNotNull(plainInfo.text)
+            assertNull(extractLocaleSpanTag(plainInfo.text))
+            assertNull(extractLocaleSpanTag(plainInfo.contentDescription))
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

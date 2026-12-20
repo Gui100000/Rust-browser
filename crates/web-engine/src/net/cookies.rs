@@ -1025,6 +1025,38 @@ pub(crate) fn registrable_domain_key(normalized_host: &str, is_ip: bool) -> &str
     normalized_host
 }
 
+/// Derives the schemeful same-site host key for `normalized_host`.
+///
+/// Returns `normalized_host` unchanged for empty hosts, IP literals, trailing-dot hosts,
+/// single-label hosts, and exact public suffixes. For DNS domains with a registrable domain,
+/// uses `psl::List` under `feature = "net"` and [`registrable_domain_key`] under minimal builds.
+pub(crate) fn site_registrable_domain(normalized_host: &str, is_ip: bool) -> &str {
+    if normalized_host.is_empty()
+        || is_ip
+        || normalized_host.ends_with('.')
+        || !normalized_host.contains('.')
+    {
+        return normalized_host;
+    }
+
+    #[cfg(feature = "net")]
+    {
+        use psl::Psl;
+
+        if let Some(domain) = psl::List.domain(normalized_host.as_bytes())
+            && let Ok(domain_str) = std::str::from_utf8(domain.as_bytes())
+        {
+            return domain_str;
+        }
+        normalized_host
+    }
+
+    #[cfg(not(feature = "net"))]
+    {
+        registrable_domain_key(normalized_host, is_ip)
+    }
+}
+
 /// Zero-allocation RFC 6265 §5.1.3 domain-matching on pre-normalized lowercase slices.
 ///
 /// Assumes `cookie_domain_lower` was already normalized and validated at insertion time by

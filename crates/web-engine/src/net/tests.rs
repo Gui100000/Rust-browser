@@ -847,12 +847,15 @@ fn multi_value_set_cookie_headers_are_not_comma_folded_and_cookie_jar_enforces_r
 #[test]
 fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
     use super::CookieJar;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    // Server B (different port => different origin).
-    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
-        let has_auth = req.to_ascii_lowercase().contains("authorization:");
-        let has_cookie = req.to_ascii_lowercase().contains("cookie:");
+    // Server C (app.example.com — same registrable domain as Server A, reached after a cross-site
+    // hop through evil.org, so `is_cross_site` must remain `true` and suppress `SameSite=Strict`).
+    let (origin_c, handle_c) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        let has_auth = lower.contains("authorization:");
+        let has_cookie = lower.contains("cookie:");
         let out = format!("auth={has_auth};cookie={has_cookie}");
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
@@ -860,34 +863,75 @@ fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
         )
         .into_bytes()
     });
+    let port_c = origin_c
+        .rsplit_once(':')
+        .expect("origin_c port")
+        .1
+        .to_owned();
 
-    let origin_b_clone = origin_b.clone();
-    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+    // Server B (evil.org — cross-site hop that must receive neither Authorization nor Cookie).
+    let port_c_for_b = port_c.clone();
+    let (origin_b, handle_b) = spawn_mock_server(1, move |req| {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            !lower.contains("authorization:"),
+            "cross-site hop must strip Authorization header"
+        );
+        assert!(
+            !lower.contains("cookie:"),
+            "cross-site hop must strip explicit Cookie header"
+        );
         format!(
             "HTTP/1.1 302 Found\r\n\
-             Set-Cookie: strict_sid=secret; Path=/; SameSite=Strict\r\n\
-             Location: {origin_b_clone}/dest\r\n\
+             Location: http://app.example.com:{port_c_for_b}/dest\r\n\
              Content-Length: 0\r\n\r\n"
         )
         .into_bytes()
     });
+    let port_b = origin_b
+        .rsplit_once(':')
+        .expect("origin_b port")
+        .1
+        .to_owned();
 
+    // Server A (login.example.com — sets a Domain=example.com SameSite=Strict cookie and redirects
+    // cross-site to evil.org).
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: strict_sid=val1; Domain=example.com; Path=/; SameSite=Strict\r\n\
+             Location: http://evil.org:{port_b}/bounce\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    let port_a = origin_a
+        .rsplit_once(':')
+        .expect("origin_a port")
+        .1
+        .to_owned();
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let jar = Arc::new(CookieJar::new());
     let fetcher = PureRustHttpFetcher::new()
         .with_cookie_jar(jar)
-        .with_allow_loopback_for_tests(true);
+        .with_allow_loopback_for_tests(true)
+        .with_test_dns_override("login.example.com", loopback)
+        .with_test_dns_override("evil.org", loopback)
+        .with_test_dns_override("app.example.com", loopback);
 
     let resp = fetcher
         .fetch(
-            &HttpRequest::get(format!("{origin_a}/start"))
-                .with_header("Authorization", "Bearer TOP_SECRET")
-                .with_header("Cookie", "explicit=secret"),
+            &HttpRequest::get(format!("http://login.example.com:{port_a}/start"))
+                .with_header("Authorization", "Bearer header_val")
+                .with_header("Cookie", "explicit=val0"),
         )
-        .expect("cross-origin redirect should succeed");
+        .expect("cross-site redirect chain should succeed");
 
     assert_eq!(resp.body_text_lossy(), "auth=false;cookie=false");
     handle_a.join().expect("server A finished");
     handle_b.join().expect("server B finished");
+    handle_c.join().expect("server C finished");
 }
 
 #[test]
@@ -4181,4 +4225,295 @@ fn fetch_cancellation_cancelled_async_never_loses_concurrent_wakeup() {
         canceller.join().expect("canceller thread finished");
         assert!(cancel.is_cancelled());
     }
+}
+
+#[test]
+fn prg_post_to_303_and_302_same_url_succeeds_without_redirect_loop() {
+    for status in [303u16, 302] {
+        let (base_url, handle) = spawn_mock_server(2, move |req| {
+            if req.starts_with("POST /login ") {
+                format!(
+                    "HTTP/1.1 {status} Redirect\r\n\
+                     Location: /login\r\n\
+                     Content-Length: 0\r\n\r\n"
+                )
+                .into_bytes()
+            } else if req.starts_with("GET /login ") {
+                let lower = req.to_ascii_lowercase();
+                let has_cl = lower.contains("content-length:");
+                let has_ct = lower.contains("content-type:");
+                let body = format!("method=GET;has_cl={has_cl};has_ct={has_ct}");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+
+        let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+        let resp = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{base_url}/login"),
+                "application/x-www-form-urlencoded",
+                b"user=alice".to_vec(),
+            ))
+            .expect("PRG redirect to same URL must succeed");
+        assert_eq!(resp.metadata.status_code, 200);
+        assert_eq!(resp.metadata.final_url, format!("{base_url}/login"));
+        assert_eq!(
+            resp.body_text_lossy(),
+            "method=GET;has_cl=false;has_ct=false"
+        );
+        handle.join().expect("PRG server finished");
+    }
+
+    // A POST -> 303 GET -> 302 GET cycle on the same URL without cookie changes must still fail
+    // immediately with RedirectLoop on the second GET.
+    let (loop_url, loop_handle) = spawn_mock_server(2, |req| {
+        if req.starts_with("POST /login ") {
+            b"HTTP/1.1 303 See Other\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
+    });
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let err = fetcher
+        .fetch(&HttpRequest::post(
+            format!("{loop_url}/login"),
+            "application/x-www-form-urlencoded",
+            b"user=alice".to_vec(),
+        ))
+        .expect_err("repeated GET /login redirect without state change must fail");
+    assert!(matches!(err, HttpFetchError::RedirectLoop { .. }));
+    loop_handle.join().expect("PRG loop server finished");
+}
+
+#[test]
+fn redirect_cookie_bounce_succeeds_when_intermediate_set_cookie_changes_state() {
+    use super::CookieJar;
+    use std::sync::Arc;
+
+    let (base_url, handle) = spawn_mock_server(3, |req| {
+        if req.starts_with("GET /article ") {
+            if req.to_ascii_lowercase().contains("cookie: consent=ok") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\narticle".to_vec()
+            } else {
+                b"HTTP/1.1 302 Found\r\nLocation: /set-cookie\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        } else if req.starts_with("GET /set-cookie ") {
+            b"HTTP/1.1 302 Found\r\n\
+              Set-Cookie: consent=ok; Path=/\r\n\
+              Location: /article\r\n\
+              Content-Length: 0\r\n\r\n"
+                .to_vec()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true);
+
+    let resp = fetcher
+        .get(&format!("{base_url}/article"))
+        .expect("cookie-setting bounce must succeed");
+    assert_eq!(resp.metadata.status_code, 200);
+    assert_eq!(resp.metadata.final_url, format!("{base_url}/article"));
+    assert_eq!(resp.body_text_lossy(), "article");
+    handle.join().expect("cookie bounce server finished");
+}
+
+#[test]
+fn redirect_cookie_churn_loop_aborts_at_max_redirects() {
+    use super::CookieJar;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let (base_url, handle) = spawn_mock_server(4, move |_| {
+        let step = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: churn=v{step}; Path=/\r\n\
+             Location: /churn\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_limits(HttpFetchLimits {
+            max_redirects: 3,
+            ..HttpFetchLimits::default()
+        })
+        .with_allow_loopback_for_tests(true);
+
+    let err = fetcher
+        .get(&format!("{base_url}/churn"))
+        .expect_err("cookie-churning loop must abort at max_redirects");
+    assert!(matches!(
+        err,
+        HttpFetchError::TooManyRedirects {
+            max_redirects: 3,
+            ..
+        }
+    ));
+    assert_eq!(counter.load(Ordering::Relaxed), 4);
+    handle.join().expect("cookie churn server finished");
+}
+
+#[test]
+fn same_site_subdomain_redirect_retains_cookies_while_stripping_cross_origin_headers() {
+    use super::CookieJar;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    // Server B (app.example.com — same registrable domain as login.example.com, different origin).
+    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        let has_auth = lower.contains("authorization:");
+        let has_explicit = lower.contains("explicit=initial");
+        let has_strict = lower.contains("strict_sid=s1");
+        let has_lax = lower.contains("lax_sid=l1");
+        let out =
+            format!("auth={has_auth};explicit={has_explicit};strict={has_strict};lax={has_lax}");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+    let port_b = origin_b
+        .rsplit_once(':')
+        .expect("origin_b port")
+        .1
+        .to_owned();
+
+    // Server A (login.example.com — sets SameSite=Strict and SameSite=Lax cookies for example.com).
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: strict_sid=s1; Domain=example.com; Path=/; SameSite=Strict\r\n\
+             Set-Cookie: lax_sid=l1; Domain=example.com; Path=/; SameSite=Lax\r\n\
+             Location: http://app.example.com:{port_b}/dashboard\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    let port_a = origin_a
+        .rsplit_once(':')
+        .expect("origin_a port")
+        .1
+        .to_owned();
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true)
+        .with_test_dns_override("login.example.com", loopback)
+        .with_test_dns_override("app.example.com", loopback);
+
+    let resp = fetcher
+        .fetch(
+            &HttpRequest::get(format!("http://login.example.com:{port_a}/login"))
+                .with_header("Authorization", "Bearer hdr_val")
+                .with_header("Cookie", "explicit=initial"),
+        )
+        .expect("same-site subdomain redirect should succeed");
+
+    assert_eq!(
+        resp.body_text_lossy(),
+        "auth=false;explicit=false;strict=true;lax=true"
+    );
+    handle_a.join().expect("server A finished");
+    handle_b.join().expect("server B finished");
+}
+
+#[test]
+fn schemeful_same_site_classification_and_cookie_enforcement() {
+    use super::url_util::ParsedHttpUrl;
+    use super::{CookieJar, HttpMethod};
+
+    let parse = |u: &str| ParsedHttpUrl::parse(u).expect("valid URL");
+
+    // 1. Same-site subdomain and HTTP -> HTTPS upgrade return same_site = true, same_origin = false.
+    let http_root = parse("http://example.com/start");
+    let https_www = parse("https://www.example.com/app");
+    assert!(!http_root.same_origin(&https_www));
+    assert!(http_root.same_site(&https_www));
+
+    let https_auth = parse("https://auth.example.com/login");
+    let https_app = parse("https://app.example.com/home");
+    assert!(!https_auth.same_origin(&https_app));
+    assert!(https_auth.same_site(&https_app));
+
+    let co_uk_a = parse("https://a.shop.co.uk/");
+    let co_uk_b = parse("https://b.shop.co.uk/");
+    assert!(co_uk_a.same_site(&co_uk_b));
+
+    // 2. HTTPS -> HTTP downgrade is cross-site even on identical host.
+    let https_origin = parse("https://example.com/secure");
+    let http_origin = parse("http://example.com/plain");
+    assert!(!https_origin.same_site(&http_origin));
+
+    // 3. Cross-registrable-domain, PSL shared-hosting boundaries, and IP-literal host changes are
+    // cross-site.
+    let other_domain = parse("https://other.org/");
+    assert!(!https_app.same_site(&other_domain));
+
+    let alice_gh = parse("https://alice.github.io/");
+    let bob_gh = parse("https://bob.github.io/");
+    assert!(!alice_gh.same_site(&bob_gh));
+
+    let ip_a = parse("http://127.0.0.1:8080/a");
+    let ip_b = parse("http://127.0.0.2:8080/b");
+    let ip_v6 = parse("http://[::1]:8080/b");
+    assert!(!ip_a.same_site(&ip_b));
+    assert!(!ip_a.same_site(&ip_v6));
+    assert!(!ip_a.same_site(&http_root));
+
+    // 4. Verify CookieJar behavior under HTTP -> HTTPS upgrade (is_cross_site = false) vs
+    // HTTPS -> HTTP downgrade (is_cross_site = true).
+    let jar = CookieJar::new();
+    let now = 1_750_000_000i64;
+    jar.store_set_cookies_for_url(
+        &http_root,
+        [
+            "strict_c=s; Domain=example.com; Path=/; SameSite=Strict",
+            "lax_c=l; Domain=example.com; Path=/; SameSite=Lax",
+        ],
+        now,
+    );
+
+    // HTTP -> HTTPS upgrade keeps is_cross_site = false, retaining Strict and Lax cookies.
+    let upgrade_cross_site = !http_root.same_site(&https_www);
+    assert!(!upgrade_cross_site);
+    let upgrade_cookie = jar
+        .cookie_header_for_parsed_url(&https_www, HttpMethod::Post, upgrade_cross_site, now)
+        .expect("HTTP->HTTPS upgrade must retain SameSite=Strict and Lax cookies");
+    assert!(upgrade_cookie.contains("strict_c=s"));
+    assert!(upgrade_cookie.contains("lax_c=l"));
+
+    // HTTPS -> HTTP downgrade sets is_cross_site = true, blocking Strict on GET and both on POST.
+    let downgrade_cross_site = !https_origin.same_site(&http_origin);
+    assert!(downgrade_cross_site);
+    let downgrade_get = jar
+        .cookie_header_for_parsed_url(&http_origin, HttpMethod::Get, downgrade_cross_site, now)
+        .expect("GET cross-site still permits SameSite=Lax");
+    assert!(!downgrade_get.contains("strict_c=s"));
+    assert!(downgrade_get.contains("lax_c=l"));
+    assert_eq!(
+        jar.cookie_header_for_parsed_url(&http_origin, HttpMethod::Post, downgrade_cross_site, now),
+        None,
+        "POST cross-site after HTTPS->HTTP downgrade must block both Strict and Lax cookies"
+    );
 }

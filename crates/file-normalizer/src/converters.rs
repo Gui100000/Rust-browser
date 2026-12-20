@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 
 use crate::audio::{AudioDecodeLimits, default_audio_decoder};
 use crate::bundle::{
-    AudioManifestEntry, FourChannelBundle, FourChannelManifests, MediaManifestEntry,
-    NormalizedBundle,
+    AudioManifestEntry, ChannelSelection, FourChannelBundle, FourChannelManifests,
+    MediaManifestEntry, NormalizedBundle, ProjectedNormalizedBundle,
 };
 use crate::diagnostics;
 use crate::html::HtmlNormalizer;
 use crate::metadata::DEFAULT_METADATA_EMBEDDED_SCAN_BYTES;
 use crate::normalizer::{
-    DocumentNormalizer, NormalizationInput, NormalizerError, PlainTextNormalizer,
-    canonicalize_mime_type, validate_source_uri,
+    DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,
+    PlainTextNormalizer, canonicalize_mime_type, validate_source_uri,
 };
 use crate::video::{VideoExtractionLimits, VideoNormalizer};
 
@@ -490,6 +490,21 @@ impl UniversalNormalizer {
 
         Err(NormalizerError::UnsupportedMimeType(mime_type.to_owned()))
     }
+
+    fn validate_normalization_input(
+        &self,
+        input: &NormalizationInput,
+    ) -> Result<(), NormalizerError> {
+        let _ = validate_source_uri(&input.source_uri)?;
+        if input.content.len() > self.max_bytes {
+            return Err(NormalizerError::ConversionFailed(format!(
+                "payload size {} bytes exceeds maximum allowed size of {} bytes",
+                input.content.len(),
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl DocumentNormalizer for UniversalNormalizer {
@@ -536,14 +551,7 @@ impl DocumentNormalizer for UniversalNormalizer {
     }
 
     fn normalize(&self, input: &NormalizationInput) -> Result<NormalizedBundle, NormalizerError> {
-        let _ = validate_source_uri(&input.source_uri)?;
-        if input.content.len() > self.max_bytes {
-            return Err(NormalizerError::ConversionFailed(format!(
-                "payload size {} bytes exceeds maximum allowed size of {} bytes",
-                input.content.len(),
-                self.max_bytes
-            )));
-        }
+        self.validate_normalization_input(input)?;
 
         if HtmlNormalizer.supports_mime(&input.mime_type) {
             return HtmlNormalizer.normalize(input);
@@ -561,6 +569,61 @@ impl DocumentNormalizer for UniversalNormalizer {
                 input.content.as_bytes(),
             )?
             .bundle)
+    }
+
+    fn normalize_projected(
+        &self,
+        input: &NormalizationInput,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        self.validate_normalization_input(input)?;
+
+        if HtmlNormalizer.supports_mime(&input.mime_type) {
+            return HtmlNormalizer.normalize_projected(input, selection);
+        }
+
+        if PlainTextNormalizer.supports_mime(&input.mime_type) {
+            return PlainTextNormalizer.normalize_projected(input, selection);
+        }
+
+        Ok(self
+            .normalize_bytes(
+                &input.source_uri,
+                None,
+                &input.mime_type,
+                input.content.as_bytes(),
+            )?
+            .bundle
+            .project(selection))
+    }
+
+    fn normalize_projected_with_headers(
+        &self,
+        input: &NormalizationInput,
+        response_headers: &NormalizationHeaders,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
+        self.validate_normalization_input(input)?;
+
+        if HtmlNormalizer.supports_mime(&input.mime_type) {
+            return HtmlNormalizer.normalize_projected_with_headers(
+                input,
+                response_headers,
+                selection,
+            );
+        }
+
+        if PlainTextNormalizer.supports_mime(&input.mime_type) {
+            return PlainTextNormalizer.normalize_projected_with_headers(
+                input,
+                response_headers,
+                selection,
+            );
+        }
+
+        Ok(self
+            .normalize_with_headers(input, response_headers)?
+            .project(selection))
     }
 }
 

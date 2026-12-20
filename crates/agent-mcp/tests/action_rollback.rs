@@ -168,6 +168,8 @@ fn restore_to_specific_checkpoint_and_bounds_errors() {
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: Some(tab),
+        channel_selection: None,
+        include_full_bundle: false,
     })
     .expect("ground b");
     orch.handle_tool_call(McpToolCall::navigate(

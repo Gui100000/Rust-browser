@@ -86,6 +86,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("trusted grounding should succeed");
     assert_eq!(ground_resp.url, "https://crates.io");
@@ -133,6 +135,8 @@ fn integration_orchestrator_with_pure_rust_web_engine_full_lifecycle() {
             viewport_height: 720,
             trust: TrustLevel::UntrustedWebContent,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("untrusted navigation must require human approval");
     assert!(matches!(hitl, AgentError::HumanApprovalRequired(_)));
@@ -275,6 +279,8 @@ fn fuzz_orchestrator_with_pure_rust_web_engine_invariants() {
                     viewport_height: 720,
                     trust,
                     tab_id: None,
+                    channel_selection: None,
+                    include_full_bundle: false,
                 });
             }
             3 => {

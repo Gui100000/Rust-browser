@@ -1,5 +1,5 @@
 use browser_core::{ActorIdentity, TabId, TrustLevel};
-use file_normalizer::NormalizedBundle;
+use file_normalizer::{ChannelSelection, NormalizedBundle, ProjectedNormalizedBundle};
 use serde::{Deserialize, Serialize};
 use web_engine::{CompatibilityDiagnostic, SemanticDiff, SetOfMarkOverlay};
 
@@ -24,6 +24,14 @@ pub struct GroundingRequest {
     /// Optional target [`TabId`]; defaults to the orchestrator's active tab when `None`.
     #[serde(default)]
     pub tab_id: Option<TabId>,
+    /// Optional [`ChannelSelection`] projection applied when `include_full_bundle` is `false`;
+    /// defaults to [`ChannelSelection::llm_compact()`] when omitted.
+    #[serde(default)]
+    pub channel_selection: Option<ChannelSelection>,
+    /// When `true`, populates legacy [`GroundingResponse::normalized_bundle`] with the full
+    /// 4-channel bundle and omits [`GroundingResponse::projected_bundle`].
+    #[serde(default)]
+    pub include_full_bundle: bool,
 }
 
 impl GroundingRequest {
@@ -31,6 +39,20 @@ impl GroundingRequest {
     #[must_use]
     pub const fn with_tab_id(mut self, tab_id: TabId) -> Self {
         self.tab_id = Some(tab_id);
+        self
+    }
+
+    /// Sets an explicit [`ChannelSelection`] projection for this grounding request.
+    #[must_use]
+    pub const fn with_channel_selection(mut self, selection: ChannelSelection) -> Self {
+        self.channel_selection = Some(selection);
+        self
+    }
+
+    /// Requests the full 4-channel [`NormalizedBundle`] instead of a compact projection.
+    #[must_use]
+    pub const fn with_full_bundle(mut self, include_full_bundle: bool) -> Self {
+        self.include_full_bundle = include_full_bundle;
         self
     }
 
@@ -119,8 +141,13 @@ pub struct GroundingResponse {
     pub semantic_diff: SemanticDiff,
     /// Optional [`SetOfMarkOverlay`] interactive element overlay when requested.
     pub set_of_mark: Option<SetOfMarkOverlay>,
-    /// Optional 4-channel [`NormalizedBundle`] produced from the extracted page text.
+    /// Optional full 4-channel [`NormalizedBundle`] populated only when `include_full_bundle` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalized_bundle: Option<NormalizedBundle>,
+    /// Optional compact [`ProjectedNormalizedBundle`] populated by default via
+    /// [`ChannelSelection::llm_compact()`] (mutually exclusive with `normalized_bundle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_bundle: Option<ProjectedNormalizedBundle>,
     /// Structured web platform compatibility diagnostics emitted by the engine for this page.
     #[serde(default)]
     pub compatibility_diagnostics: Vec<CompatibilityDiagnostic>,

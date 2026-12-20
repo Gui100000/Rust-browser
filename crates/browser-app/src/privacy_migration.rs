@@ -11,7 +11,9 @@ use browser_core::{
 };
 use browser_migrator::{ExportSelection, PortableMigrationBundle, PortableMigrator};
 use browser_ui::UiShell;
-use file_normalizer::{NormalizationInput, NormalizedBundle};
+use file_normalizer::{
+    ChannelSelection, NormalizationInput, NormalizedBundle, ProjectedNormalizedBundle,
+};
 
 use crate::BrowserApp;
 use crate::bootstrap::build_web_engine;
@@ -257,6 +259,39 @@ impl BrowserApp {
                 mime_type: bundle.raw.mime_type.clone(),
                 markdown_len: bundle.markdown.len(),
                 code_block_count: bundle.code_blocks.len(),
+            });
+        Ok(bundle)
+    }
+
+    /// Normalizes a document into a compact [`ProjectedNormalizedBundle`] using `selection`
+    /// through the unified `file-normalizer` [`file_normalizer::UniversalNormalizer`] configured
+    /// inside [`agent_mcp::SharedStateOrchestrator`] and emits
+    /// [`LifecycleEvent::On4ChannelNormalized`] on the lifecycle hook bus.
+    pub fn normalize_document_projected(
+        &self,
+        input: &NormalizationInput,
+        selection: ChannelSelection,
+    ) -> Result<ProjectedNormalizedBundle, file_normalizer::NormalizerError> {
+        let bundle = self
+            .orchestrator
+            .normalizer()
+            .normalize_projected(input, selection)?;
+        let source_uri = bundle
+            .raw
+            .as_ref()
+            .map_or_else(|| bundle.provenance.clone(), |raw| raw.source_uri.clone());
+        let mime_type = bundle
+            .raw
+            .as_ref()
+            .map_or_else(|| input.mime_type.clone(), |raw| raw.mime_type.clone());
+        let _ = self
+            .orchestrator
+            .hook_bus()
+            .dispatch(&LifecycleEvent::On4ChannelNormalized {
+                source_uri,
+                mime_type,
+                markdown_len: bundle.markdown.as_ref().map_or(0, String::len),
+                code_block_count: bundle.code_blocks.as_ref().map_or(0, Vec::len),
             });
         Ok(bundle)
     }

@@ -169,120 +169,57 @@ impl SemanticNode {
 
     /// Updates this node's canonical ARIA state attributes from `states`, omitting default values.
     pub fn set_aria_states(&mut self, states: &AriaStates) {
-        if states.checked_mixed {
-            self.attributes
-                .insert("aria-checked".to_owned(), "mixed".to_owned());
-            self.attributes.remove("checked");
-        } else if let Some(v) = states.checked {
-            self.attributes
-                .insert("aria-checked".to_owned(), v.to_string());
-            self.attributes.remove("checked");
-        } else {
-            self.attributes.remove("aria-checked");
-            self.attributes.remove("checked");
-        }
-        if states.pressed_mixed {
-            self.attributes
-                .insert("aria-pressed".to_owned(), "mixed".to_owned());
-        } else if let Some(v) = states.pressed {
-            self.attributes
-                .insert("aria-pressed".to_owned(), v.to_string());
-        } else {
-            self.attributes.remove("aria-pressed");
-        }
-        match states.expanded {
-            Some(v) => {
-                self.attributes
-                    .insert("aria-expanded".to_owned(), v.to_string());
+        let attrs = &mut self.attributes;
+        let tri = |mixed: bool, val: Option<bool>| {
+            if mixed {
+                Some("mixed".to_owned())
+            } else {
+                val.map(|v| v.to_string())
             }
-            None => {
-                self.attributes.remove("aria-expanded");
-            }
+        };
+        set_opt_attr(
+            attrs,
+            "aria-checked",
+            tri(states.checked_mixed, states.checked),
+        );
+        attrs.remove("checked");
+        set_opt_attr(
+            attrs,
+            "aria-pressed",
+            tri(states.pressed_mixed, states.pressed),
+        );
+        set_opt_attr(
+            attrs,
+            "aria-expanded",
+            states.expanded.map(|v| v.to_string()),
+        );
+        set_bool_attr(attrs, "aria-disabled", "disabled", states.disabled);
+        set_bool_attr(attrs, "aria-focused", "focused", states.focused);
+        set_opt_attr(
+            attrs,
+            "aria-selected",
+            states.selected.map(|v| v.to_string()),
+        );
+        set_bool_attr(attrs, "aria-required", "required", states.required);
+        set_bool_attr(attrs, "aria-hidden", "hidden", states.hidden);
+        set_opt_attr(attrs, "aria-level", states.level.map(|lvl| lvl.to_string()));
+        set_opt_attr(attrs, "aria-valuenow", states.value.clone());
+        if states.value.is_none() {
+            attrs.remove("value");
         }
-        if states.disabled {
-            self.attributes
-                .insert("aria-disabled".to_owned(), "true".to_owned());
-        } else {
-            self.attributes.remove("aria-disabled");
-            self.attributes.remove("disabled");
-        }
-        if states.focused {
-            self.attributes
-                .insert("aria-focused".to_owned(), "true".to_owned());
-        } else {
-            self.attributes.remove("aria-focused");
-            self.attributes.remove("focused");
-        }
-        match states.selected {
-            Some(v) => {
-                self.attributes
-                    .insert("aria-selected".to_owned(), v.to_string());
-            }
-            None => {
-                self.attributes.remove("aria-selected");
-            }
-        }
-        if states.required {
-            self.attributes
-                .insert("aria-required".to_owned(), "true".to_owned());
-        } else {
-            self.attributes.remove("aria-required");
-            self.attributes.remove("required");
-        }
-        if states.hidden {
-            self.attributes
-                .insert("aria-hidden".to_owned(), "true".to_owned());
-        } else {
-            self.attributes.remove("aria-hidden");
-            self.attributes.remove("hidden");
-        }
-        match states.level {
-            Some(lvl) => {
-                self.attributes
-                    .insert("aria-level".to_owned(), lvl.to_string());
-            }
-            None => {
-                self.attributes.remove("aria-level");
-            }
-        }
-        match &states.value {
-            Some(val) => {
-                self.attributes
-                    .insert("aria-valuenow".to_owned(), val.clone());
-            }
-            None => {
-                self.attributes.remove("aria-valuenow");
-                self.attributes.remove("value");
-            }
-        }
-        if !states.live.is_off() {
-            self.attributes
-                .insert("aria-live".to_owned(), states.live.as_str().to_owned());
-        } else {
-            self.attributes.remove("aria-live");
-        }
-        if let Some(cur) = states
-            .current
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.attributes
-                .insert("aria-current".to_owned(), cur.to_ascii_lowercase());
-        } else {
-            self.attributes.remove("aria-current");
-        }
-        if let Some(inv) = states
-            .invalid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.attributes
-                .insert("aria-invalid".to_owned(), inv.to_ascii_lowercase());
-        } else {
-            self.attributes.remove("aria-invalid");
-        }
+        set_opt_attr(
+            attrs,
+            "aria-live",
+            (!states.live.is_off()).then(|| states.live.as_str().to_owned()),
+        );
+        let trim_lower = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+        set_opt_attr(attrs, "aria-current", trim_lower(&states.current));
+        set_opt_attr(attrs, "aria-invalid", trim_lower(&states.invalid));
     }
 
     /// Returns `true` if this node is marked hidden via ARIA or HTML `hidden` state.
@@ -428,8 +365,9 @@ impl SemanticGraph {
         self.direct_texts.insert(id, text.into());
     }
 
-    /// Removes a semantic node from the graph, clears its parent links, invalidates its cached
-    /// content hash, and marks its former parent chain dirty.
+    /// Removes a semantic node from the graph, prunes its reference from its parent's children,
+    /// clears matching `root_id`/`focused_id` pointers, invalidates cached content hashes, and
+    /// marks its former parent chain dirty.
     pub fn remove_node(&mut self, id: NodeId) -> Option<SemanticNode> {
         let parent = self.parent_links.remove(&id);
         self.visual_styles.remove(&id);
@@ -438,6 +376,12 @@ impl SemanticGraph {
         self.subtree_hash_cache.remove(&id);
         self.dirty_nodes.remove(&id);
         self.stability_root_hash_cache = OnceLock::new();
+        if self.root_id == Some(id) {
+            self.root_id = None;
+        }
+        if self.focused_id == Some(id) {
+            self.focused_id = None;
+        }
         let removed = self.nodes.remove(&id);
         if let Some(ref node) = removed {
             for &child_id in &node.children {
@@ -447,6 +391,15 @@ impl SemanticGraph {
             }
         }
         if let Some(parent_id) = parent {
+            self.node_hashes.remove(&parent_id);
+            let remaining_nodes = self.nodes.len();
+            if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+                parent_node.children.retain(|&cid| cid != id);
+                if self.node_hashes.len() + 1 == remaining_nodes {
+                    let parent_hash = Self::node_hash(parent_node);
+                    self.node_hashes.insert(parent_id, parent_hash);
+                }
+            }
             self.mark_dirty(parent_id);
         }
         removed
@@ -819,12 +772,15 @@ impl SemanticGraph {
     pub fn filtered_view(&self, filter: &TokenBudgetFilter) -> Self {
         let mut view = Self::new(self.url.clone(), self.title.clone());
         let mut used_tokens = (self.url.len() + self.title.len() + 16).div_ceil(4);
+        let fallback_parents = self.parent_links.is_empty().then(|| self.parent_map());
+        let parent_of = |id: NodeId| {
+            self.parent_of(id)
+                .or_else(|| fallback_parents.as_ref().and_then(|m| m.get(&id).copied()))
+        };
 
-        for (id, node) in &self.nodes {
-            if filter.interactive_only
-                && !node.role.is_interactive()
-                && node.role != AriaRole::Document
-            {
+        let mut matched_ids = Vec::new();
+        for (&id, node) in &self.nodes {
+            if filter.interactive_only && !node.role.is_interactive() {
                 continue;
             }
             if let Some(ref allowed) = filter.allowed_roles
@@ -832,23 +788,56 @@ impl SemanticGraph {
             {
                 continue;
             }
+            matched_ids.push(id);
+        }
 
-            let mut cloned = node.clone();
-            if !filter.include_attributes {
-                cloned.attributes.clear();
+        for matched_id in matched_ids {
+            let mut chain = Vec::new();
+            let mut visited = HashSet::new();
+            let mut cursor = Some(matched_id);
+            while let Some(curr) = cursor {
+                if chain.len() > MAX_DOM_DEPTH
+                    || !visited.insert(curr)
+                    || !self.nodes.contains_key(&curr)
+                {
+                    break;
+                }
+                chain.push(curr);
+                if self.root_id == Some(curr) {
+                    break;
+                }
+                cursor = parent_of(curr);
             }
 
-            let cost = cloned.estimated_tokens();
+            let mut pending: Vec<(NodeId, SemanticNode)> = Vec::new();
+            let mut chain_cost = 0usize;
+            for cid in chain.into_iter().rev() {
+                if view.nodes.contains_key(&cid) {
+                    continue;
+                }
+                if let Some(node) = self.nodes.get(&cid) {
+                    let mut cloned = node.clone();
+                    if !filter.include_attributes {
+                        cloned.attributes.clear();
+                    }
+                    chain_cost = chain_cost.saturating_add(cloned.estimated_tokens());
+                    pending.push((cid, cloned));
+                }
+            }
+
             if let Some(budget) = filter.max_tokens
-                && used_tokens + cost > budget
+                && used_tokens.saturating_add(chain_cost) > budget
                 && !view.nodes.is_empty()
             {
-                break;
+                continue;
             }
-            used_tokens += cost;
-            view.nodes.insert(*id, cloned);
-            if let Some(&style) = self.visual_styles.get(id) {
-                view.visual_styles.insert(*id, style);
+
+            used_tokens = used_tokens.saturating_add(chain_cost);
+            for (cid, cloned) in pending {
+                view.nodes.insert(cid, cloned);
+                if let Some(&style) = self.visual_styles.get(&cid) {
+                    view.visual_styles.insert(cid, style);
+                }
             }
         }
 
@@ -857,7 +846,8 @@ impl SemanticGraph {
         for node in view.nodes.values_mut() {
             node.children.retain(|cid| retained.contains(cid));
         }
-
+        view.root_id = self.root_id.filter(|id| retained.contains(id));
+        view.focused_id = self.focused_id.filter(|id| retained.contains(id));
         view.rebuild_hash_cache();
         view
     }
@@ -945,6 +935,23 @@ impl SemanticGraph {
         view.focused_id = self.focused_id.filter(|id| retained.contains(id));
         view.rebuild_hash_cache();
         view
+    }
+}
+
+fn set_opt_attr(attrs: &mut BTreeMap<String, String>, key: &str, value: Option<String>) {
+    if let Some(v) = value {
+        attrs.insert(key.to_owned(), v);
+    } else {
+        attrs.remove(key);
+    }
+}
+
+fn set_bool_attr(attrs: &mut BTreeMap<String, String>, aria_key: &str, html_key: &str, set: bool) {
+    if set {
+        attrs.insert(aria_key.to_owned(), "true".to_owned());
+    } else {
+        attrs.remove(aria_key);
+        attrs.remove(html_key);
     }
 }
 

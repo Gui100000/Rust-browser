@@ -21,6 +21,7 @@
 //!   callers can route execution through `DesktopOsTerminalRunner` only after explicit
 //!   human-in-the-loop (HITL) approval.
 
+mod avi_png;
 mod fallback;
 mod image;
 mod structured;
@@ -47,6 +48,7 @@ use crate::metadata::{FileMetadataInspector, FileMetadataReport, MetadataInspect
 use crate::normalizer::{DocumentNormalizer, NormalizationInput, PlainTextNormalizer};
 use browser_core::TrustLevel;
 
+use self::avi_png::{AviPngHeader, decode_avi_png, encode_avi_png, inspect_avi_png_header};
 use self::fallback::handle_external_codec;
 use self::image::{
     checked_pixel_bytes, decode_image_to_rgba, decode_png_to_rgba, encode_rgba_png,
@@ -58,10 +60,7 @@ use self::text::{
     non_empty_provenance, normalize_line_endings, plain_text_to_html, require_utf8, sanitize_html,
     strip_fenced_code_indentation,
 };
-use self::video_audio::{
-    AviPngHeader, ParsedFrameContainer, decode_avi_png, decode_pfs1, encode_avi_png, encode_pfs1,
-    encode_wav_with_format, inspect_avi_png_header,
-};
+use self::video_audio::{ParsedFrameContainer, decode_pfs1, encode_pfs1, encode_wav_with_format};
 
 pub(crate) fn decode_png_to_rgba_for_internal(
     bytes: &[u8],

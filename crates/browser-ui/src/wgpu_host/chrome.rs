@@ -9,10 +9,9 @@ use std::collections::BTreeMap;
 
 use browser_core::{ClearBrowsingDataScope, ControlMode, TabId};
 
-use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
+use crate::accessibility::{AccessKitBridge, ViewportBounds};
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
-use crate::input::InputEvent;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 use crate::settings::GranularSettingsModel;
 use crate::shell::{HeadlessUiShell, UiShell};
@@ -21,7 +20,6 @@ use crate::wgpu_host::drawers::{
 };
 use crate::wgpu_host::keyboard::{
     record_chrome_bounds, route_desktop_keyboard_events, sync_egui_focus_from_shell,
-    url_bar_egui_id,
 };
 use crate::wgpu_host::media_and_metadata::{
     render_media_editor_drawer, render_metadata_inspector_drawer,
@@ -32,6 +30,9 @@ use crate::wgpu_host::mode_chrome::{
 use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::theme::ChromePalette;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
+
+#[path = "top_nav.rs"]
+mod top_nav;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
@@ -337,323 +338,14 @@ fn render_top_nav_bar(
     result: &mut ChromeRenderResult,
     keyboard_moved_focus: bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.strong("Rust-browser");
-        ui.add_space(4.0);
-
-        let nav = shell.navigation_state();
-        let back_resp = ui
-            .add_enabled(
-                nav.can_go_back,
-                egui::Button::new("<").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-            )
-            .on_hover_text("Back");
-        record_chrome_bounds(
-            ui,
-            shell,
-            result,
-            AccessKitBridge::BACK_BUTTON_NODE_ID,
-            back_resp.rect,
-        );
-        if back_resp.clicked() {
-            let _ = shell.navigate_back();
-        }
-        let fwd_resp = ui
-            .add_enabled(
-                nav.can_go_forward,
-                egui::Button::new(">").min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-            )
-            .on_hover_text("Forward");
-        record_chrome_bounds(
-            ui,
-            shell,
-            result,
-            AccessKitBridge::FORWARD_BUTTON_NODE_ID,
-            fwd_resp.rect,
-        );
-        if fwd_resp.clicked() {
-            let _ = shell.navigate_forward();
-        }
-        let reload_label = if nav.is_loading { "Stop" } else { "Reload" };
-        let reload_tip = if nav.is_loading {
-            "Stop loading"
-        } else {
-            "Reload"
-        };
-        let reload_resp = ui
-            .add(egui::Button::new(reload_label).min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)))
-            .on_hover_text(reload_tip);
-        record_chrome_bounds(
-            ui,
-            shell,
-            result,
-            AccessKitBridge::RELOAD_STOP_BUTTON_NODE_ID,
-            reload_resp.rect,
-        );
-        if reload_resp.clicked() {
-            let _ = shell.reload_or_stop();
-        }
-
-        // Security lock indicator + Address Bar omnibox
-        let lock_text = if shell.url_bar().is_secure {
-            "HTTPS"
-        } else {
-            "URL"
-        };
-        ui.colored_label(
-            if shell.url_bar().is_secure {
-                palette.primary_accent
-            } else {
-                palette.on_surface_variant
-            },
-            lock_text,
-        );
-
-        let mut url_draft = shell.url_bar().value.clone();
-        let address_width = (ui.available_width() - 900.0).max(120.0);
-        let url_resp = ui.add_sized(
-            [address_width, 28.0],
-            egui::TextEdit::singleline(&mut url_draft)
-                .id(url_bar_egui_id())
-                .hint_text("Enter URL or search..."),
-        );
-        record_chrome_bounds(
-            ui,
-            shell,
-            result,
-            AccessKitBridge::URL_BAR_NODE_ID,
-            url_resp.rect,
-        );
-        if !keyboard_moved_focus && url_resp.gained_focus() {
-            shell.set_focus(ChromeFocusTarget::UrlBar);
-        }
-        if url_resp.changed() {
-            shell.set_url_bar_draft(url_draft);
-        }
-        if url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let _ = shell.submit_url_bar();
-        }
-        let is_bookmarked = shell
-            .bookmarks()
-            .entries
-            .iter()
-            .any(|b| b.url == shell.url_bar().value);
-        if ui
-            .add(
-                egui::Button::new(selectable_button_text(
-                    if is_bookmarked { "★" } else { "☆" },
-                    is_bookmarked,
-                    palette,
-                ))
-                .selected(is_bookmarked)
-                .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-            )
-            .on_hover_text(if is_bookmarked {
-                "Remove bookmark for this page"
-            } else {
-                "Bookmark this page"
-            })
-            .clicked()
-        {
-            result
-                .actions
-                .push(ChromeRenderAction::ToggleActiveTabBookmark);
-        }
-
-        // Right-aligned Handoff Switch, Crimson Emergency Stop, Drawers, and Settings
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Host-owned right-hand drawer toggle buttons (Settings, Meta, Media)
-            for (idx, label, tip, focus_target) in [
-                (
-                    0u8,
-                    "Settings",
-                    "Settings",
-                    ChromeFocusTarget::SettingsPanel,
-                ),
-                (
-                    1,
-                    "Meta",
-                    "Universal File Metadata & Properties Inspector",
-                    ChromeFocusTarget::MetadataInspectorPanel,
-                ),
-                (
-                    2,
-                    "Media",
-                    "Post-Capture Screenshot & Video Editor",
-                    ChromeFocusTarget::MediaEditorPanel,
-                ),
-            ] {
-                let is_open = match idx {
-                    0 => drawer_state.settings_open,
-                    1 => drawer_state.metadata_inspector_open,
-                    _ => drawer_state.media_editor_open,
-                };
-                if ui
-                    .add(
-                        egui::Button::new(selectable_button_text(label, is_open, palette))
-                            .selected(is_open)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    let now_open = !is_open;
-                    drawer_state.settings_open = idx == 0 && now_open;
-                    drawer_state.metadata_inspector_open = idx == 1 && now_open;
-                    drawer_state.media_editor_open = idx == 2 && now_open;
-                    if now_open {
-                        if drawer_state.previous_focus.is_none() {
-                            drawer_state.previous_focus = Some(shell.focus_state().active_target);
-                        }
-                        shell.set_focus(focus_target);
-                    } else if let Some(prev) = drawer_state.previous_focus.take() {
-                        shell.set_focus(prev);
-                    }
-                }
-            }
-
-            // Dual/Secondary Tab Context toggle button
-            let ctx_open = !drawer_state.settings_open
-                && !drawer_state.media_editor_open
-                && !drawer_state.metadata_inspector_open
-                && shell.is_tab_context_panel_open();
-            let ctx_tip = format!(
-                "Dual Tab Context: {} | {}",
-                shell.tab_context_panel().active_mode_badge(),
-                shell.tab_context_panel().sandbox_invariant_badge()
-            );
-            if ui
-                .add(
-                    egui::Button::new(selectable_button_text("Ctx", ctx_open, palette))
-                        .selected(ctx_open)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                )
-                .on_hover_text(ctx_tip)
-                .clicked()
-            {
-                drawer_state.settings_open = false;
-                drawer_state.media_editor_open = false;
-                drawer_state.metadata_inspector_open = false;
-                if ctx_open {
-                    shell.close_tab_context_panel();
-                } else {
-                    shell.open_tab_context_panel();
-                }
-            }
-
-            // Utility & AI drawer toggles
-            for (drawer, short_label) in [
-                (BrowserDrawerKind::ActionLog, "Log"),
-                (BrowserDrawerKind::AiInspector, "AI"),
-                (BrowserDrawerKind::Downloads, "DL"),
-                (BrowserDrawerKind::History, "Hist"),
-                (BrowserDrawerKind::Bookmarks, "BM"),
-            ] {
-                let is_open = !drawer_state.settings_open
-                    && !drawer_state.media_editor_open
-                    && !drawer_state.metadata_inspector_open
-                    && !shell.is_tab_context_panel_open()
-                    && shell.active_drawer() == Some(drawer);
-                if ui
-                    .add(
-                        egui::Button::new(selectable_button_text(short_label, is_open, palette))
-                            .selected(is_open)
-                            .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .on_hover_text(drawer.accessible_name())
-                    .clicked()
-                {
-                    drawer_state.settings_open = false;
-                    drawer_state.media_editor_open = false;
-                    drawer_state.metadata_inspector_open = false;
-                    if shell.is_tab_context_panel_open() {
-                        shell.close_tab_context_panel();
-                    }
-                    if is_open {
-                        shell.close_drawer();
-                    } else {
-                        shell.open_drawer(drawer);
-                    }
-                }
-            }
-
-            // Crimson Emergency Stop button
-            let stop_btn = egui::Button::new(
-                egui::RichText::new("Emergency Stop")
-                    .color(palette.on_emergency)
-                    .strong(),
-            )
-            .fill(palette.emergency_crimson)
-            .min_size(egui::vec2(MIN_TARGET_PX, 28.0));
-            let stop_resp = ui
-                .add(stop_btn)
-                .on_hover_text("Halt AI agent immediately and activate Zero-Token Sleep");
-            record_chrome_bounds(
-                ui,
-                shell,
-                result,
-                AccessKitBridge::EMERGENCY_STOP_NODE_ID,
-                stop_resp.rect,
-            );
-            if stop_resp.clicked() {
-                let _ = shell.handle_input_command(InputEvent::EmergencyStopHotkey);
-                result.actions.push(ChromeRenderAction::EmergencyStop);
-            }
-
-            // Segmented Handoff Switch (Human vs Collaborative vs AI Agent Mode vs Headless Grounding)
-            let handoff_switch = shell.handoff_switch();
-            let is_waiting = handoff_switch.waiting_for_human;
-            let active_mode = handoff_switch.active_mode;
-            let mut handoff_union = egui::Rect::NOTHING;
-            for (mode, label, hover_tip) in [
-                (
-                    ControlMode::HeadlessGrounding,
-                    "Headless",
-                    Some(
-                        "Switch to Headless Grounding mode (keeps window open and preserves tabs)",
-                    ),
-                ),
-                (
-                    ControlMode::AutonomousAgent,
-                    "AI Agent Mode",
-                    Some("Switch to AI Agent Mode with live agent controls and Emergency Stop"),
-                ),
-                (
-                    ControlMode::Collaborative,
-                    "Collab",
-                    Some("Switch to Collaborative mode for shared Human + AI co-browsing"),
-                ),
-                (
-                    ControlMode::HumanGui,
-                    "Human",
-                    Some("Interactive Human browsing mode"),
-                ),
-            ] {
-                let is_active = !is_waiting && active_mode == mode;
-                let mut resp = ui.add(
-                    egui::Button::new(muted_selectable_text(label, is_active, palette))
-                        .selected(is_active)
-                        .min_size(egui::vec2(MIN_TARGET_PX, 26.0)),
-                );
-                if let Some(tip) = hover_tip {
-                    resp = resp.on_hover_text(tip);
-                }
-                if resp.clicked() && !is_active {
-                    result
-                        .actions
-                        .push(ChromeRenderAction::RequestControlMode(mode));
-                }
-                handoff_union = handoff_union.union(resp.rect);
-            }
-            record_chrome_bounds(
-                ui,
-                shell,
-                result,
-                AccessKitBridge::HANDOFF_SWITCH_NODE_ID,
-                handoff_union,
-            );
-        });
-    });
+    top_nav::render_top_nav_bar(
+        ui,
+        shell,
+        palette,
+        drawer_state,
+        result,
+        keyboard_moved_focus,
+    );
 }
 
 fn render_tab_tree_sidebar(

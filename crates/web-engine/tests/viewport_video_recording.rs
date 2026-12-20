@@ -26,7 +26,7 @@ fn parse_and_verify_avi_png(bytes: &[u8]) -> (u32, u32, u32, Vec<&[u8]>) {
     let mut saw_movi = false;
     let mut saw_idx1 = false;
     let mut movi_frames: Vec<(u32, &[u8])> = Vec::new();
-    let mut idx_entries: Vec<(u32, u32)> = Vec::new();
+    let mut idx_entries: Vec<(u32, u32, u32)> = Vec::new();
 
     while pos < bytes.len() {
         assert!(pos + 8 <= bytes.len(), "truncated top-level chunk");
@@ -120,10 +120,12 @@ fn parse_and_verify_avi_png(bytes: &[u8]) -> (u32, u32, u32, Vec<&[u8]>) {
                                     as usize;
                             let rel_offset = (mpos - movi_start) as u32;
                             let frame_slice = &bytes[mpos + 8..mpos + 8 + msize];
-                            assert!(
-                                frame_slice.starts_with(PNG_SIGNATURE),
-                                "00dc frame must contain a valid PNG signature"
-                            );
+                            if msize > 0 {
+                                assert!(
+                                    frame_slice.starts_with(PNG_SIGNATURE),
+                                    "non-empty 00dc frame must contain a valid PNG signature"
+                                );
+                            }
                             movi_frames.push((rel_offset, frame_slice));
                             mpos += 8 + msize + (msize & 1);
                         }
@@ -138,11 +140,10 @@ fn parse_and_verify_avi_png(bytes: &[u8]) -> (u32, u32, u32, Vec<&[u8]>) {
                 while ipos < payload_end {
                     assert_eq!(&bytes[ipos..ipos + 4], b"00dc");
                     let flags = u32::from_le_bytes(bytes[ipos + 4..ipos + 8].try_into().unwrap());
-                    assert_eq!(flags, 0x10, "expected AVIIF_KEYFRAME flag");
                     let offset = u32::from_le_bytes(bytes[ipos + 8..ipos + 12].try_into().unwrap());
                     let length =
                         u32::from_le_bytes(bytes[ipos + 12..ipos + 16].try_into().unwrap());
-                    idx_entries.push((offset, length));
+                    idx_entries.push((flags, offset, length));
                     ipos += 16;
                 }
             }
@@ -158,10 +159,19 @@ fn parse_and_verify_avi_png(bytes: &[u8]) -> (u32, u32, u32, Vec<&[u8]>) {
     assert_eq!(avih_frames as usize, movi_frames.len());
     assert_eq!(strh_frames as usize, movi_frames.len());
     assert_eq!(idx_entries.len(), movi_frames.len());
-    for ((rel_offset, payload), (idx_offset, idx_len)) in movi_frames.iter().zip(idx_entries.iter())
+    for ((rel_offset, payload), (idx_flags, idx_offset, idx_len)) in
+        movi_frames.iter().zip(idx_entries.iter())
     {
         assert_eq!(*rel_offset, *idx_offset, "idx1 offset mismatch");
         assert_eq!(payload.len() as u32, *idx_len, "idx1 length mismatch");
+        if payload.is_empty() {
+            assert_eq!(*idx_flags, 0, "zero-byte drop frame must have flags == 0");
+        } else {
+            assert_eq!(
+                *idx_flags, 0x10,
+                "keyframe PNG chunk must have AVIIF_KEYFRAME flag"
+            );
+        }
     }
 
     (
@@ -265,9 +275,11 @@ fn multi_frame_capture_and_static_deduplication_with_avi_png() {
 
     let (w, h, fps, avi_frames) = parse_and_verify_avi_png(&recording.container_bytes);
     assert_eq!((w, h, fps), (320, 180, 10));
-    assert_eq!(avi_frames.len(), 2);
+    assert_eq!(avi_frames.len(), 4);
     assert_eq!(avi_frames[0], recording.frames[0].payload.as_slice());
-    assert_eq!(avi_frames[1], recording.frames[1].payload.as_slice());
+    assert!(avi_frames[1].is_empty());
+    assert!(avi_frames[2].is_empty());
+    assert_eq!(avi_frames[3], recording.frames[1].payload.as_slice());
 }
 
 #[test]

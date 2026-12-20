@@ -45,6 +45,28 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .map(|entry| entry.ticket.clone())
     }
 
+    /// Returns `true` if `tab_id` exists and is permitted to emit agent updates.
+    #[must_use]
+    pub fn can_emit_agent_updates_for_tab(&self, tab_id: TabId) -> bool {
+        self.tab_session(tab_id)
+            .is_ok_and(|session| session.lock_state().handoff.can_emit_agent_updates())
+    }
+
+    /// Returns `true` when Zero-Token Sleep or human-only control pauses subscription delivery
+    /// for `filter`.
+    ///
+    /// When `filter.tab_id` is `Some(tab_id)`, evaluates strictly that tab's emission status.
+    /// When `filter.tab_id` is `None`, returns `true` when at least one tab exists and no tab can
+    /// emit agent updates.
+    #[must_use]
+    pub fn is_paused_for_filter(&self, filter: &SubscriptionFilter) -> bool {
+        if let Some(tab_id) = filter.tab_id {
+            !self.can_emit_agent_updates_for_tab(tab_id)
+        } else {
+            self.tab_count() > 0 && !self.can_emit_any_agent_updates()
+        }
+    }
+
     /// Validates an MCP `2026-07-28` [`SubscriptionFilter`] without queuing events.
     ///
     /// # Errors
@@ -613,6 +635,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         // Wake parked waiters strictly outside any state mutex.
         session.handoff_gate.notify_resumed();
+        self.services.subscription_notifier.notify_all();
         Ok((new_state, pending_handoff_id, pending_agent_message))
     }
 

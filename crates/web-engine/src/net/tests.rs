@@ -847,12 +847,15 @@ fn multi_value_set_cookie_headers_are_not_comma_folded_and_cookie_jar_enforces_r
 #[test]
 fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
     use super::CookieJar;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
-    // Server B (different port => different origin).
-    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
-        let has_auth = req.to_ascii_lowercase().contains("authorization:");
-        let has_cookie = req.to_ascii_lowercase().contains("cookie:");
+    // Server C (app.example.com — same registrable domain as Server A, reached after a cross-site
+    // hop through evil.org, so `is_cross_site` must remain `true` and suppress `SameSite=Strict`).
+    let (origin_c, handle_c) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        let has_auth = lower.contains("authorization:");
+        let has_cookie = lower.contains("cookie:");
         let out = format!("auth={has_auth};cookie={has_cookie}");
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
@@ -860,34 +863,75 @@ fn cross_origin_redirect_strips_authorization_and_strict_cookies() {
         )
         .into_bytes()
     });
+    let port_c = origin_c
+        .rsplit_once(':')
+        .expect("origin_c port")
+        .1
+        .to_owned();
 
-    let origin_b_clone = origin_b.clone();
-    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+    // Server B (evil.org — cross-site hop that must receive neither Authorization nor Cookie).
+    let port_c_for_b = port_c.clone();
+    let (origin_b, handle_b) = spawn_mock_server(1, move |req| {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            !lower.contains("authorization:"),
+            "cross-site hop must strip Authorization header"
+        );
+        assert!(
+            !lower.contains("cookie:"),
+            "cross-site hop must strip explicit Cookie header"
+        );
         format!(
             "HTTP/1.1 302 Found\r\n\
-             Set-Cookie: strict_sid=secret; Path=/; SameSite=Strict\r\n\
-             Location: {origin_b_clone}/dest\r\n\
+             Location: http://app.example.com:{port_c_for_b}/dest\r\n\
              Content-Length: 0\r\n\r\n"
         )
         .into_bytes()
     });
+    let port_b = origin_b
+        .rsplit_once(':')
+        .expect("origin_b port")
+        .1
+        .to_owned();
 
+    // Server A (login.example.com — sets a Domain=example.com SameSite=Strict cookie and redirects
+    // cross-site to evil.org).
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: strict_sid=val1; Domain=example.com; Path=/; SameSite=Strict\r\n\
+             Location: http://evil.org:{port_b}/bounce\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    let port_a = origin_a
+        .rsplit_once(':')
+        .expect("origin_a port")
+        .1
+        .to_owned();
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let jar = Arc::new(CookieJar::new());
     let fetcher = PureRustHttpFetcher::new()
         .with_cookie_jar(jar)
-        .with_allow_loopback_for_tests(true);
+        .with_allow_loopback_for_tests(true)
+        .with_test_dns_override("login.example.com", loopback)
+        .with_test_dns_override("evil.org", loopback)
+        .with_test_dns_override("app.example.com", loopback);
 
     let resp = fetcher
         .fetch(
-            &HttpRequest::get(format!("{origin_a}/start"))
-                .with_header("Authorization", "Bearer TOP_SECRET")
-                .with_header("Cookie", "explicit=secret"),
+            &HttpRequest::get(format!("http://login.example.com:{port_a}/start"))
+                .with_header("Authorization", "Bearer header_val")
+                .with_header("Cookie", "explicit=val0"),
         )
-        .expect("cross-origin redirect should succeed");
+        .expect("cross-site redirect chain should succeed");
 
     assert_eq!(resp.body_text_lossy(), "auth=false;cookie=false");
     handle_a.join().expect("server A finished");
     handle_b.join().expect("server B finished");
+    handle_c.join().expect("server C finished");
 }
 
 #[test]
@@ -4181,4 +4225,594 @@ fn fetch_cancellation_cancelled_async_never_loses_concurrent_wakeup() {
         canceller.join().expect("canceller thread finished");
         assert!(cancel.is_cancelled());
     }
+}
+
+#[test]
+fn prg_post_to_303_and_302_same_url_succeeds_without_redirect_loop() {
+    for status in [303u16, 302] {
+        let (base_url, handle) = spawn_mock_server(2, move |req| {
+            if req.starts_with("POST /login ") {
+                format!(
+                    "HTTP/1.1 {status} Redirect\r\n\
+                     Location: /login\r\n\
+                     Content-Length: 0\r\n\r\n"
+                )
+                .into_bytes()
+            } else if req.starts_with("GET /login ") {
+                let lower = req.to_ascii_lowercase();
+                let has_cl = lower.contains("content-length:");
+                let has_ct = lower.contains("content-type:");
+                let body = format!("method=GET;has_cl={has_cl};has_ct={has_ct}");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+
+        let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+        let resp = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{base_url}/login"),
+                "application/x-www-form-urlencoded",
+                b"user=alice".to_vec(),
+            ))
+            .expect("PRG redirect to same URL must succeed");
+        assert_eq!(resp.metadata.status_code, 200);
+        assert_eq!(resp.metadata.final_url, format!("{base_url}/login"));
+        assert_eq!(
+            resp.body_text_lossy(),
+            "method=GET;has_cl=false;has_ct=false"
+        );
+        handle.join().expect("PRG server finished");
+    }
+
+    // A POST -> 303 GET -> 302 GET cycle on the same URL without cookie changes must still fail
+    // immediately with RedirectLoop on the second GET.
+    let (loop_url, loop_handle) = spawn_mock_server(2, |req| {
+        if req.starts_with("POST /login ") {
+            b"HTTP/1.1 303 See Other\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
+    });
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let err = fetcher
+        .fetch(&HttpRequest::post(
+            format!("{loop_url}/login"),
+            "application/x-www-form-urlencoded",
+            b"user=alice".to_vec(),
+        ))
+        .expect_err("repeated GET /login redirect without state change must fail");
+    assert!(matches!(err, HttpFetchError::RedirectLoop { .. }));
+    loop_handle.join().expect("PRG loop server finished");
+}
+
+#[test]
+fn redirect_cookie_bounce_succeeds_when_intermediate_set_cookie_changes_state() {
+    use super::CookieJar;
+    use std::sync::Arc;
+
+    let (base_url, handle) = spawn_mock_server(3, |req| {
+        if req.starts_with("GET /article ") {
+            if req.to_ascii_lowercase().contains("cookie: consent=ok") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\narticle".to_vec()
+            } else {
+                b"HTTP/1.1 302 Found\r\nLocation: /set-cookie\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        } else if req.starts_with("GET /set-cookie ") {
+            b"HTTP/1.1 302 Found\r\n\
+              Set-Cookie: consent=ok; Path=/\r\n\
+              Location: /article\r\n\
+              Content-Length: 0\r\n\r\n"
+                .to_vec()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+        }
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true);
+
+    let resp = fetcher
+        .get(&format!("{base_url}/article"))
+        .expect("cookie-setting bounce must succeed");
+    assert_eq!(resp.metadata.status_code, 200);
+    assert_eq!(resp.metadata.final_url, format!("{base_url}/article"));
+    assert_eq!(resp.body_text_lossy(), "article");
+    handle.join().expect("cookie bounce server finished");
+}
+
+#[test]
+fn redirect_cookie_churn_loop_aborts_at_max_redirects() {
+    use super::CookieJar;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let (base_url, handle) = spawn_mock_server(4, move |_| {
+        let step = counter_clone.fetch_add(1, Ordering::Relaxed) + 1;
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: churn=v{step}; Path=/\r\n\
+             Location: /churn\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_limits(HttpFetchLimits {
+            max_redirects: 3,
+            ..HttpFetchLimits::default()
+        })
+        .with_allow_loopback_for_tests(true);
+
+    let err = fetcher
+        .get(&format!("{base_url}/churn"))
+        .expect_err("cookie-churning loop must abort at max_redirects");
+    assert!(matches!(
+        err,
+        HttpFetchError::TooManyRedirects {
+            max_redirects: 3,
+            ..
+        }
+    ));
+    assert_eq!(counter.load(Ordering::Relaxed), 4);
+    handle.join().expect("cookie churn server finished");
+}
+
+#[test]
+fn same_site_subdomain_redirect_retains_cookies_while_stripping_cross_origin_headers() {
+    use super::CookieJar;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    // Server B (app.example.com — same registrable domain as login.example.com, different origin).
+    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
+        let lower = req.to_ascii_lowercase();
+        let has_auth = lower.contains("authorization:");
+        let has_explicit = lower.contains("explicit=initial");
+        let has_strict = lower.contains("strict_sid=s1");
+        let has_lax = lower.contains("lax_sid=l1");
+        let out =
+            format!("auth={has_auth};explicit={has_explicit};strict={has_strict};lax={has_lax}");
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+    let port_b = origin_b
+        .rsplit_once(':')
+        .expect("origin_b port")
+        .1
+        .to_owned();
+
+    // Server A (login.example.com — sets SameSite=Strict and SameSite=Lax cookies for example.com).
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\n\
+             Set-Cookie: strict_sid=s1; Domain=example.com; Path=/; SameSite=Strict\r\n\
+             Set-Cookie: lax_sid=l1; Domain=example.com; Path=/; SameSite=Lax\r\n\
+             Location: http://app.example.com:{port_b}/dashboard\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+    let port_a = origin_a
+        .rsplit_once(':')
+        .expect("origin_a port")
+        .1
+        .to_owned();
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let jar = Arc::new(CookieJar::new());
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true)
+        .with_test_dns_override("login.example.com", loopback)
+        .with_test_dns_override("app.example.com", loopback);
+
+    let resp = fetcher
+        .fetch(
+            &HttpRequest::get(format!("http://login.example.com:{port_a}/login"))
+                .with_header("Authorization", "Bearer hdr_val")
+                .with_header("Cookie", "explicit=initial"),
+        )
+        .expect("same-site subdomain redirect should succeed");
+
+    assert_eq!(
+        resp.body_text_lossy(),
+        "auth=false;explicit=false;strict=true;lax=true"
+    );
+    handle_a.join().expect("server A finished");
+    handle_b.join().expect("server B finished");
+}
+
+#[test]
+fn schemeful_same_site_classification_and_cookie_enforcement() {
+    use super::url_util::ParsedHttpUrl;
+    use super::{CookieJar, HttpMethod};
+
+    let parse = |u: &str| ParsedHttpUrl::parse(u).expect("valid URL");
+
+    // 1. Same-site subdomain and HTTP -> HTTPS upgrade return same_site = true, same_origin = false.
+    let http_root = parse("http://example.com/start");
+    let https_www = parse("https://www.example.com/app");
+    assert!(!http_root.same_origin(&https_www));
+    assert!(http_root.same_site(&https_www));
+
+    let https_auth = parse("https://auth.example.com/login");
+    let https_app = parse("https://app.example.com/home");
+    assert!(!https_auth.same_origin(&https_app));
+    assert!(https_auth.same_site(&https_app));
+
+    let co_uk_a = parse("https://a.shop.co.uk/");
+    let co_uk_b = parse("https://b.shop.co.uk/");
+    assert!(co_uk_a.same_site(&co_uk_b));
+
+    // 2. HTTPS -> HTTP downgrade is cross-site even on identical host.
+    let https_origin = parse("https://example.com/secure");
+    let http_origin = parse("http://example.com/plain");
+    assert!(!https_origin.same_site(&http_origin));
+
+    // 3. Cross-registrable-domain, PSL shared-hosting boundaries, and IP-literal host changes are
+    // cross-site.
+    let other_domain = parse("https://other.org/");
+    assert!(!https_app.same_site(&other_domain));
+
+    let alice_gh = parse("https://alice.github.io/");
+    let bob_gh = parse("https://bob.github.io/");
+    assert!(!alice_gh.same_site(&bob_gh));
+
+    let ip_a = parse("http://127.0.0.1:8080/a");
+    let ip_b = parse("http://127.0.0.2:8080/b");
+    let ip_v6 = parse("http://[::1]:8080/b");
+    assert!(!ip_a.same_site(&ip_b));
+    assert!(!ip_a.same_site(&ip_v6));
+    assert!(!ip_a.same_site(&http_root));
+
+    // 4. Verify CookieJar behavior under HTTP -> HTTPS upgrade (is_cross_site = false) vs
+    // HTTPS -> HTTP downgrade (is_cross_site = true).
+    let jar = CookieJar::new();
+    let now = 1_750_000_000i64;
+    jar.store_set_cookies_for_url(
+        &http_root,
+        [
+            "strict_c=s; Domain=example.com; Path=/; SameSite=Strict",
+            "lax_c=l; Domain=example.com; Path=/; SameSite=Lax",
+        ],
+        now,
+    );
+
+    // HTTP -> HTTPS upgrade keeps is_cross_site = false, retaining Strict and Lax cookies.
+    let upgrade_cross_site = !http_root.same_site(&https_www);
+    assert!(!upgrade_cross_site);
+    let upgrade_cookie = jar
+        .cookie_header_for_parsed_url(&https_www, HttpMethod::Post, upgrade_cross_site, now)
+        .expect("HTTP->HTTPS upgrade must retain SameSite=Strict and Lax cookies");
+    assert!(upgrade_cookie.contains("strict_c=s"));
+    assert!(upgrade_cookie.contains("lax_c=l"));
+
+    // HTTPS -> HTTP downgrade sets is_cross_site = true, blocking Strict on GET and both on POST.
+    let downgrade_cross_site = !https_origin.same_site(&http_origin);
+    assert!(downgrade_cross_site);
+    let downgrade_get = jar
+        .cookie_header_for_parsed_url(&http_origin, HttpMethod::Get, downgrade_cross_site, now)
+        .expect("GET cross-site still permits SameSite=Lax");
+    assert!(!downgrade_get.contains("strict_c=s"));
+    assert!(downgrade_get.contains("lax_c=l"));
+    assert_eq!(
+        jar.cookie_header_for_parsed_url(&http_origin, HttpMethod::Post, downgrade_cross_site, now),
+        None,
+        "POST cross-site after HTTPS->HTTP downgrade must block both Strict and Lax cookies"
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_and_folded_content_type_headers_resolve_last_valid_charset() {
+    use super::{HttpResponse, HttpResponseMetadata, parse_content_type_charset};
+
+    // Direct comma-folded fallback in `parse_content_type_charset`.
+    assert_eq!(
+        parse_content_type_charset("text/html; charset=windows-1252, text/html"),
+        Some("windows-1252")
+    );
+    assert_eq!(
+        parse_content_type_charset("text/html; charset=windows-1252, text/html; charset=shift_jis"),
+        Some("shift_jis")
+    );
+
+    // 1. Duplicate Content-Type headers via `from_raw_headers`:
+    //    `text/html; charset=windows-1252` followed by `text/html`.
+    let dup_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/dup".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            ("content-type".to_owned(), "text/html".to_owned()),
+        ],
+    );
+    let dup_resp = HttpResponse {
+        metadata: dup_meta,
+        body: b"<p>Caf\xE9 10\x80</p>".to_vec(),
+    };
+    assert_eq!(dup_resp.decode_body_text(), "<p>Café 10€</p>");
+
+    // 2. Duplicate Content-Type headers where the last header specifies a valid charset (Shift_JIS
+    //    overrides earlier windows-1252 per Fetch MIME sniffing rules).
+    //    Shift_JIS bytes for "こんにちは": 0x82 0xB1 0x82 0xF1 0x82 0xC9 0x82 0xBF 0x82 0xCD
+    let override_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/override".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            (
+                "content-type".to_owned(),
+                "text/html; charset=shift_jis".to_owned(),
+            ),
+        ],
+    );
+    let override_resp = HttpResponse {
+        metadata: override_meta,
+        body: b"<p>\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD</p>".to_vec(),
+    };
+    assert_eq!(override_resp.decode_body_text(), "<p>こんにちは</p>");
+
+    // 3. Duplicate Content-Type where the last header has an unknown charset falls back to the
+    //    preceding valid charset.
+    let invalid_last_meta = HttpResponseMetadata::from_raw_headers(
+        "http://example.org/invalid-last".to_owned(),
+        200,
+        vec![
+            (
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            ),
+            (
+                "content-type".to_owned(),
+                "text/html; charset=not-a-real-charset".to_owned(),
+            ),
+        ],
+    );
+    let invalid_last_resp = HttpResponse {
+        metadata: invalid_last_meta,
+        body: b"<p>R\xE9sum\xE9</p>".to_vec(),
+    };
+    assert_eq!(invalid_last_resp.decode_body_text(), "<p>Résumé</p>");
+
+    // 4. Manually constructed `HttpResponseMetadata` with a comma-folded `content_type` and empty
+    //    `raw_headers` / `headers`.
+    let manual_meta = HttpResponseMetadata {
+        final_url: "http://example.org/manual".to_owned(),
+        status_code: 200,
+        content_type: Some("text/html; charset=windows-1252, text/html".to_owned()),
+        content_language: None,
+        x_robots_tag: None,
+        tdm_reservation: None,
+        tdm_policy: None,
+        headers: BTreeMap::new(),
+        raw_headers: Vec::new(),
+    };
+    let manual_resp = HttpResponse {
+        metadata: manual_meta,
+        body: b"<p>Caf\xE9 10\x80</p>".to_vec(),
+    };
+    assert_eq!(manual_resp.decode_body_text(), "<p>Café 10€</p>");
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn html_meta_charset_prescan_decodes_shift_jis_and_windows_1252_variants() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let make_resp = |content_type: Option<&str>, body: Vec<u8>| {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = content_type {
+            headers.insert("content-type".to_owned(), ct.to_owned());
+        }
+        HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(
+                "http://example.org/meta".to_owned(),
+                200,
+                headers,
+            ),
+            body,
+        }
+    };
+
+    // 1. Shift_JIS via `<meta charset="Shift_JIS">` (double-quoted).
+    let sjis_meta = make_resp(
+        Some("text/html"),
+        b"<!DOCTYPE html><html><head><meta charset=\"Shift_JIS\"></head><body>\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        sjis_meta
+            .decode_body_text()
+            .contains("<body>こんにちは</body>")
+    );
+
+    // 2. Windows-1252 via single-quoted `<META CHARSET='windows-1252'>` (case-insensitive).
+    let win1252_single = make_resp(
+        Some("text/html"),
+        b"<html><head><META CHARSET='windows-1252'></head><body>Caf\xE9 10\x80</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        win1252_single
+            .decode_body_text()
+            .contains("<body>Café 10€</body>")
+    );
+
+    // 3. Windows-1252 via unquoted `<meta charset=windows-1252/>` with absent Content-Type.
+    let win1252_unquoted = make_resp(
+        None,
+        b"<html><head><meta charset=windows-1252/></head><body>R\xE9sum\xE9</body></html>".to_vec(),
+    );
+    assert!(
+        win1252_unquoted
+            .decode_body_text()
+            .contains("<body>Résumé</body>")
+    );
+
+    // 4. Shift_JIS via `<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">`.
+    let sjis_http_equiv = make_resp(
+        Some("text/html"),
+        b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=shift_jis\"></head><body>\x93\xFA\x96\x7B\x8C\xEA</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        sjis_http_equiv
+            .decode_body_text()
+            .contains("<body>日本語</body>")
+    );
+
+    // 5. Reversed attribute order + `application/xhtml+xml` MIME type.
+    let xhtml_reversed = make_resp(
+        Some("application/xhtml+xml"),
+        b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><meta content='text/html; charset=windows-1252' http-equiv=CONTENT-TYPE /></head><body>10\x80</body></html>"
+            .to_vec(),
+    );
+    assert!(
+        xhtml_reversed
+            .decode_body_text()
+            .contains("<body>10€</body>")
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn html_meta_charset_prescan_respects_precedence_comments_bounds_utf16_and_mime_types() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let make_resp = |content_type: Option<&str>, body: Vec<u8>| {
+        let mut headers = BTreeMap::new();
+        if let Some(ct) = content_type {
+            headers.insert("content-type".to_owned(), ct.to_owned());
+        }
+        HttpResponse {
+            metadata: HttpResponseMetadata::from_headers(
+                "http://example.org/edge".to_owned(),
+                200,
+                headers,
+            ),
+            body,
+        }
+    };
+
+    // 1. BOM takes precedence over both HTTP Content-Type and `<meta>`.
+    let mut utf8_bom_body = b"\xEF\xBB\xBF<meta charset=\"windows-1252\"><p>".to_vec();
+    utf8_bom_body.extend_from_slice("Café €".as_bytes());
+    utf8_bom_body.extend_from_slice(b"</p>");
+    let bom_resp = make_resp(Some("text/html; charset=windows-1252"), utf8_bom_body);
+    assert!(bom_resp.decode_body_text().contains("<p>Café €</p>"));
+
+    // 2. HTTP Content-Type charset takes precedence over `<meta charset>`.
+    let header_wins = make_resp(
+        Some("text/html; charset=windows-1252"),
+        b"<meta charset=\"utf-8\"><p>Caf\xE9 10\x80</p>".to_vec(),
+    );
+    assert!(header_wins.decode_body_text().contains("<p>Café 10€</p>"));
+
+    // 3. Commented-out `<meta>` tags are ignored, while a real `<meta>` after the comment works.
+    let commented_only = make_resp(
+        Some("text/html"),
+        b"<!-- <meta charset=\"windows-1252\"> --><p>Caf\xE9</p>".to_vec(),
+    );
+    assert!(
+        commented_only.decode_body_text().contains('\u{FFFD}'),
+        "commented-out <meta> must not activate windows-1252"
+    );
+    let commented_then_real = make_resp(
+        Some("text/html"),
+        b"<!-- <meta charset=\"shift_jis\"> --><meta charset=\"windows-1252\"><p>Caf\xE9</p>"
+            .to_vec(),
+    );
+    assert!(
+        commented_then_real
+            .decode_body_text()
+            .contains("<p>Café</p>")
+    );
+
+    // 4. `<meta>` inside another element's attribute is ignored.
+    let attr_spoof = make_resp(
+        Some("text/html"),
+        b"<div data-meta=\"<meta charset='windows-1252'>\"><p>Caf\xE9</p></div>".to_vec(),
+    );
+    assert!(
+        attr_spoof.decode_body_text().contains('\u{FFFD}'),
+        "<meta> inside another element attribute must be ignored"
+    );
+
+    // 5. `<meta>` beyond byte 1,024 is ignored.
+    let mut late_meta = b"<html><head>".to_vec();
+    late_meta.extend(std::iter::repeat_n(b' ', 1024));
+    late_meta
+        .extend_from_slice(b"<meta charset=\"windows-1252\"></head><body>Caf\xE9</body></html>");
+    let late_resp = make_resp(Some("text/html"), late_meta);
+    assert!(
+        late_resp.decode_body_text().contains('\u{FFFD}'),
+        "<meta> beyond byte 1,024 must be ignored"
+    );
+
+    // 6. UTF-16 labels in `<meta>` map to UTF-8 per WHATWG HTML encoding sniffing rules.
+    for label in ["utf-16", "utf-16le", "utf-16be"] {
+        let html = format!("<meta charset=\"{label}\"><p>Café € 日本語</p>");
+        let utf16_meta = make_resp(Some("text/html"), html.into_bytes());
+        assert_eq!(
+            utf16_meta.decode_body_text(),
+            format!("<meta charset=\"{label}\"><p>Café € 日本語</p>"),
+            "UTF-16 label `{label}` in <meta> must decode as UTF-8"
+        );
+    }
+
+    // 7. Non-HTML MIME types (`text/css`, `application/javascript`, `text/plain`) skip prescan.
+    for mime in ["text/css", "application/javascript", "text/plain"] {
+        let non_html = make_resp(
+            Some(mime),
+            b"/* <meta charset=\"windows-1252\"> */ Caf\xE9".to_vec(),
+        );
+        assert!(
+            non_html.decode_body_text().contains('\u{FFFD}'),
+            "non-HTML MIME `{mime}` must skip HTML <meta> prescan"
+        );
+    }
+}
+
+#[cfg(not(feature = "net"))]
+#[test]
+fn decode_body_text_without_net_feature_strips_utf8_bom_and_falls_back_lossily() {
+    use super::{HttpResponse, HttpResponseMetadata};
+
+    let resp = HttpResponse {
+        metadata: HttpResponseMetadata::from_raw_headers(
+            "http://example.org/no-net".to_owned(),
+            200,
+            vec![(
+                "content-type".to_owned(),
+                "text/html; charset=windows-1252".to_owned(),
+            )],
+        ),
+        body: b"\xEF\xBB\xBF<meta charset=\"windows-1252\"><p>Caf\xE9</p>".to_vec(),
+    };
+    let decoded = resp.decode_body_text();
+    assert!(decoded.starts_with("<meta charset=\"windows-1252\">"));
+    assert!(decoded.contains("Caf\u{FFFD}"));
 }

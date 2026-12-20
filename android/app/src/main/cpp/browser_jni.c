@@ -213,6 +213,22 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeHotSwapMode(
     return (jint)browser_app_hot_swap_mode(ptr, (uint32_t)execution_mode);
 }
 
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeSetAdblockEnabled(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jboolean enabled
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_set_adblock_enabled(ptr, enabled ? 1u : 0u);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeUpdateViewportGeometryJson(
     JNIEnv *env,

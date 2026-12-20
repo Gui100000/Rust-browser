@@ -92,6 +92,12 @@ class BrowserFfiBridge : BrowserBridge {
         nativeHotSwapMode(handle, executionMode)
     }
 
+    override fun setAdblockEnabled(enabled: Boolean): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeSetAdblockEnabled(handle, enabled)
+    }
+
     override fun updateViewportGeometryJson(
         width: Int,
         height: Int,
@@ -322,6 +328,7 @@ class BrowserFfiBridge : BrowserBridge {
         explicitNonProductionOptIn: Boolean
     ): Int
     private external fun nativeHotSwapMode(handle: Long, executionMode: Int): Int
+    private external fun nativeSetAdblockEnabled(handle: Long, enabled: Boolean): Int
     private external fun nativeUpdateViewportGeometryJson(
         handle: Long,
         width: Int,

@@ -206,6 +206,31 @@ impl ParsedHttpUrl {
         self.scheme == other.scheme && self.host == other.host && self.port == other.port
     }
 
+    /// Returns `true` when transitioning from `self` to `other` remains schemefully same-site.
+    ///
+    /// Two URLs are same-site when they share the same registrable domain (or identical IP-literal
+    /// host) and either keep the same scheme or upgrade from `http` to `https`. Cross-registrable-
+    /// domain hops, IP-literal host changes, and `https` to `http` downgrades return `false`.
+    pub(crate) fn same_site(&self, other: &Self) -> bool {
+        let scheme_compatible = self.scheme == other.scheme
+            || (self.scheme == HttpScheme::Http && other.scheme == HttpScheme::Https);
+        if !scheme_compatible {
+            return false;
+        }
+
+        let self_host = self.host.to_ascii_lowercase();
+        let other_host = other.host.to_ascii_lowercase();
+        let self_is_ip = self.is_ipv6_literal || self_host.parse::<std::net::IpAddr>().is_ok();
+        let other_is_ip = other.is_ipv6_literal || other_host.parse::<std::net::IpAddr>().is_ok();
+
+        if self_is_ip || other_is_ip {
+            return self_is_ip && other_is_ip && self_host == other_host;
+        }
+
+        super::cookies::site_registrable_domain(&self_host, false)
+            == super::cookies::site_registrable_domain(&other_host, false)
+    }
+
     /// Returns the canonical origin `robots.txt` URL (`scheme://host[:port]/robots.txt`).
     pub(crate) fn origin_robots_txt_url(&self) -> String {
         format!(

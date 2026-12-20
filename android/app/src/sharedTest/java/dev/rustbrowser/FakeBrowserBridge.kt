@@ -55,6 +55,10 @@ internal class FakeBrowserBridge : BrowserBridge {
     var tlsProviderProfile: String = "PureRustOfflineDefault"
     var tlsBuildChannel: String = "non_production"
     val enableExperimentalTlsCalls = CopyOnWriteArrayList<Boolean>()
+    var adblockAvailable: Boolean = true
+    var adblockEnabled: Boolean = false
+    var setAdblockEnabledResult: Int? = null
+    val setAdblockEnabledCalls = CopyOnWriteArrayList<Boolean>()
     private var a11yRevision: Long = 1L
 
     /** Interactive link hit-regions registered for webpage touch hit-testing. */
@@ -176,6 +180,20 @@ internal class FakeBrowserBridge : BrowserBridge {
         } else {
             handoffModeCode = BrowserFfiBridge.HANDOFF_HUMAN
         }
+        BrowserFfiBridge.FFI_OK
+    }
+
+    override fun setAdblockEnabled(enabled: Boolean): Int = synchronized(lock) {
+        if (!initialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        setAdblockEnabledCalls.add(enabled)
+        setAdblockEnabledResult?.let { forced ->
+            return forced
+        }
+        if (enabled && !adblockAvailable) {
+            adblockEnabled = false
+            return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        }
+        adblockEnabled = enabled
         BrowserFfiBridge.FFI_OK
     }
 
@@ -396,7 +414,18 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
         BrowserFfiBridge.FFI_OK
 
-    override fun statusSummaryJson(): String = "{}"
+    override fun statusSummaryJson(): String = synchronized(lock) {
+        JSONObject()
+            .put("host_target", "android")
+            .put(
+                "execution_mode",
+                if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS) "headless" else "gui"
+            )
+            .put("active_tab_count", tabs.size)
+            .put("adblock_available", adblockAvailable)
+            .put("adblock_enabled", adblockAvailable && adblockEnabled)
+            .toString()
+    }
 
     override fun uiSnapshotJson(
         includeTabs: Boolean,

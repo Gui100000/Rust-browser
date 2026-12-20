@@ -265,6 +265,8 @@ fn sync_orchestrator_async_adapter_completes_protocols_and_awaits_gate_without_h
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     });
     let ground_resp = match poll_once(&mut ground_fut, &counter) {
         Poll::Ready(Ok(resp)) => resp,

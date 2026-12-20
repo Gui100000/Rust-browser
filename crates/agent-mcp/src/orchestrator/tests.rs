@@ -123,6 +123,8 @@ fn grounding_trips_circuit_breaker_and_requests_human_handoff() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         };
         assert!(orch.ground(req).is_ok());
     }
@@ -135,6 +137,8 @@ fn grounding_trips_circuit_breaker_and_requests_human_handoff() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("4th consecutive identical ground call must trip breaker");
     assert_eq!(tripped, AgentError::CircuitBreakerTripped);
@@ -199,6 +203,8 @@ fn ground_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("initial ground should succeed");
     assert_eq!(
@@ -220,6 +226,8 @@ fn ground_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                channel_selection: None,
+                include_full_bundle: false,
             })
             .is_ok()
         );
@@ -245,6 +253,8 @@ fn ground_circuit_breaker_trip_preserves_last_graph_and_triggers_handoff() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("4th consecutive identical ground call must trip breaker");
     assert_eq!(err, AgentError::CircuitBreakerTripped);
@@ -498,6 +508,8 @@ fn taint_firewall_triggers_hitl_and_zero_token_sleep_across_mcp_cdp_and_groundin
             viewport_height: 600,
             trust: TrustLevel::UntrustedWebContent,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("untrusted grounding must require human approval");
     assert!(matches!(ground_err, AgentError::HumanApprovalRequired(_)));
@@ -582,6 +594,8 @@ fn switch_control_mode_syncs_subscriptions_and_preserves_waiting_for_human() {
             viewport_height: 600,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         }),
         Err(AgentError::ZeroTokenSleepActive)
     );
@@ -675,6 +689,8 @@ fn navigation_policy_blocks_ssrf_and_dangerous_schemes_across_mcp_cdp_and_ground
                     viewport_height: 720,
                     trust,
                     tab_id: None,
+                    channel_selection: None,
+                    include_full_bundle: false,
                 })
                 .expect_err(&format!("ground must block '{bad_url}'"));
             assert!(
@@ -749,6 +765,8 @@ fn lifecycle_hooks_fire_for_navigate_dom_ready_download_handoff_and_circuit_brea
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     })
     .expect("grounding should succeed");
 
@@ -1354,6 +1372,8 @@ fn per_tab_isolation_prevents_cross_tab_merkle_root_and_diff_leakage() {
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                channel_selection: None,
+                include_full_bundle: false,
             }
             .with_tab_id(TabId(2)),
         )
@@ -1368,11 +1388,17 @@ fn per_tab_isolation_prevents_cross_tab_merkle_root_and_diff_leakage() {
         SemanticGraph::default().merkle_root_hash()
     );
     assert!(!grounding_resp.semantic_diff.added.is_empty());
+    assert!(grounding_resp.normalized_bundle.is_none());
     let bundle = grounding_resp
-        .normalized_bundle
-        .expect("grounding should populate normalized_bundle");
-    assert_eq!(bundle.raw.source_uri, "https://untrusted.example");
-    assert!(bundle.markdown.contains("untrusted.example"));
+        .projected_bundle
+        .expect("grounding should populate projected_bundle by default");
+    assert_eq!(bundle.provenance, "https://untrusted.example");
+    assert!(
+        bundle
+            .markdown
+            .as_deref()
+            .is_some_and(|md| md.contains("untrusted.example"))
+    );
 }
 
 #[test]
@@ -1400,6 +1426,8 @@ fn cross_origin_navigation_within_same_tab_resets_diff_baseline() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(TabId(1)),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("same-origin grounding");
     assert_eq!(same_origin.semantic_diff.previous_root_hash, bank_hash);
@@ -1414,6 +1442,8 @@ fn cross_origin_navigation_within_same_tab_resets_diff_baseline() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(TabId(1)),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("cross-port grounding");
     assert_ne!(diff_port.semantic_diff.previous_root_hash, settings_hash);
@@ -1433,6 +1463,8 @@ fn cross_origin_navigation_within_same_tab_resets_diff_baseline() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(TabId(1)),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("cross-scheme grounding");
     assert_ne!(diff_scheme.semantic_diff.previous_root_hash, port_hash);
@@ -1479,6 +1511,8 @@ fn closed_or_unknown_tab_id_is_rejected_with_tab_not_found() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(TabId(99)),
+            channel_selection: None,
+            include_full_bundle: false,
         }),
         Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
     );
@@ -1636,6 +1670,8 @@ fn orchestrator_exposes_drm_diagnostics_in_accessor_mcp_navigate_and_grounding()
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("grounding should succeed");
     assert_eq!(grounded.compatibility_diagnostics.len(), 1);
@@ -1663,6 +1699,8 @@ fn orchestrator_exposes_drm_diagnostics_in_accessor_mcp_navigate_and_grounding()
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("clean grounding should succeed");
     assert!(clean_ground.compatibility_diagnostics.is_empty());
@@ -1848,6 +1886,8 @@ fn rights_policy_gate_blocks_robots_and_tdmrep_across_mcp_cdp_and_grounding() {
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                channel_selection: None,
+                include_full_bundle: false,
             })
             .expect_err("GroundingEndpoint::ground must block robots.txt-disallowed path");
         assert!(
@@ -1891,6 +1931,8 @@ fn rights_policy_gate_blocks_robots_and_tdmrep_across_mcp_cdp_and_grounding() {
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                channel_selection: None,
+                include_full_bundle: false,
             })
             .expect_err("GroundingEndpoint::ground must block tdmrep.json-reserved path");
         assert!(matches!(
@@ -1931,6 +1973,8 @@ fn rights_policy_gate_blocks_robots_and_tdmrep_across_mcp_cdp_and_grounding() {
                 viewport_height: 720,
                 trust: TrustLevel::UserDirect,
                 tab_id: None,
+                channel_selection: None,
+                include_full_bundle: false,
             })
             .expect("permitted path must succeed via GroundingEndpoint");
         assert_eq!(ground_ok.url, "https://blocked.example/public/guide");
@@ -1979,6 +2023,8 @@ fn grounding_blocks_when_normalized_bundle_carries_noai_or_tdm_reservation() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("bundle with noai rights_metadata must fail closed");
     assert!(
@@ -2004,6 +2050,8 @@ fn grounding_blocks_when_normalized_bundle_carries_noai_or_tdm_reservation() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("bundle with tdm-reservation=1 rights_metadata must fail closed");
     assert!(
@@ -2031,11 +2079,35 @@ fn grounding_blocks_when_normalized_bundle_carries_noai_or_tdm_reservation() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: Some(file_normalizer::ChannelSelection::all()),
+            include_full_bundle: false,
         })
         .expect("noimageai should allow textual grounding");
-    let bundle = resp
+    assert!(resp.normalized_bundle.is_none());
+    let projected = resp
+        .projected_bundle
+        .expect("projected_bundle should be present");
+    assert!(
+        projected.images.as_ref().is_some_and(Vec::is_empty),
+        "noimageai must redact projected_bundle images"
+    );
+
+    let full_resp = orch
+        .ground(GroundingRequest {
+            url: "https://publisher.example/gallery?full=1".to_owned(),
+            include_set_of_mark: false,
+            viewport_width: 1280,
+            viewport_height: 720,
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+            channel_selection: None,
+            include_full_bundle: true,
+        })
+        .expect("noimageai should allow full textual grounding");
+    assert!(full_resp.projected_bundle.is_none());
+    let bundle = full_resp
         .normalized_bundle
-        .expect("normalized_bundle should be present");
+        .expect("normalized_bundle should be present when include_full_bundle is true");
     assert!(
         bundle.images.is_empty(),
         "noimageai must redact normalized_bundle images"
@@ -2085,6 +2157,8 @@ fn human_gui_mode_is_never_blocked_by_robots_or_tdm_opt_outs() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("automated grounding must still block opted-out URL after HumanGui browse");
     assert!(matches!(err, AgentError::RightsOptOutBlocked { .. }));

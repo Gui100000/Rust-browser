@@ -541,6 +541,8 @@ fn parity_diagnostics_and_attributed_grounding() {
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: Some(TabId(1)),
+        channel_selection: None,
+        include_full_bundle: false,
     };
 
     let sync_resp = sync_orch

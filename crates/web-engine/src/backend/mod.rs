@@ -5,6 +5,8 @@
 //! viewport-clipped [`SetOfMarkOverlay`] visual grounding.
 
 mod async_adapter;
+mod async_factory;
+mod capture_helpers;
 mod mock;
 mod page_load;
 pub(crate) mod policy;
@@ -22,6 +24,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::capture::{CaptureError, PixelCropRect};
 use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
 use crate::dom::MAX_DOM_DEPTH;
 use crate::layout::LayoutViewport;
@@ -30,10 +33,10 @@ use crate::render::{CpuSoftwareRenderer, RenderedFrame};
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
 
 pub use self::async_adapter::{
-    AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncPureRustWebEngine,
-    AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool, BlockingSpawner,
-    BoxFuture, SyncToAsyncEngine, WebEngineFactory, default_blocking_pool,
+    AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool,
+    BlockingSpawner, BoxFuture, SyncToAsyncEngine, WebEngineFactory, default_blocking_pool,
 };
+pub use self::async_factory::{AsyncPureRustWebEngine, AsyncPureRustWebEngineFactory};
 pub use self::mock::MockWebEngine;
 pub use self::page_load::PreparedDocument;
 pub use self::policy::EngineNavigationPolicy;
@@ -548,6 +551,18 @@ pub trait WebEngineBackend: Send + Sync {
     /// Generates a Set-of-Mark overlay for interactive elements within the current viewport.
     fn capture_set_of_mark(&self, viewport_width: u32, viewport_height: u32) -> SetOfMarkOverlay;
 
+    /// Generates a Set-of-Mark overlay for interactive elements at an explicit
+    /// `(viewport_width, viewport_height)` size.
+    ///
+    /// Defaults to delegating to [`Self::capture_set_of_mark`].
+    fn capture_set_of_mark_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> SetOfMarkOverlay {
+        self.capture_set_of_mark(viewport_width, viewport_height)
+    }
+
     /// Returns any structured compatibility diagnostics collected during page load.
     fn diagnostics(&self) -> Vec<CompatibilityDiagnostic>;
 
@@ -632,8 +647,27 @@ pub trait WebEngineBackend: Send + Sync {
     /// [`CpuSoftwareRenderer`], optionally overlaying Set-of-Mark visual grounding badges.
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
         let viewport = self.viewport_metrics();
+        self.render_viewport_png_for_size(viewport.width, viewport.height, include_som)
+    }
+
+    /// Renders the page at an explicit `(viewport_width, viewport_height)` size to a PNG
+    /// [`RenderedFrame`], optionally overlaying Set-of-Mark visual grounding badges.
+    fn render_viewport_png_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> Result<RenderedFrame, EngineError> {
+        let metrics = self.viewport_metrics();
+        let viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            metrics.scale_factor,
+            metrics.font_scale,
+        );
         let graph = self.extract_semantic_graph();
-        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
+        let som =
+            include_som.then(|| self.capture_set_of_mark_for_size(viewport.width, viewport.height));
         let (scroll_x, scroll_y, viewport_zoom) = self.viewport_scroll_and_zoom();
         CpuSoftwareRenderer::new().render_png_with_scroll(
             &graph,
@@ -643,6 +677,45 @@ pub trait WebEngineBackend: Send + Sync {
             scroll_y,
             viewport_zoom,
         )
+    }
+
+    /// Renders the page at `(viewport_width, viewport_height)` and crops the resulting RGBA8
+    /// framebuffer to `crop_rect` before encoding a PNG [`RenderedFrame`].
+    fn render_region_png_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: PixelCropRect,
+        include_som: bool,
+    ) -> Result<RenderedFrame, CaptureError> {
+        let metrics = self.viewport_metrics();
+        let viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            metrics.scale_factor,
+            metrics.font_scale,
+        );
+        let graph = self.extract_semantic_graph();
+        let som =
+            include_som.then(|| self.capture_set_of_mark_for_size(viewport.width, viewport.height));
+        let (scroll_x, scroll_y, viewport_zoom) = self.viewport_scroll_and_zoom();
+        capture_helpers::render_region_png_with_scroll(
+            &graph,
+            som.as_ref(),
+            viewport,
+            crop_rect,
+            scroll_x,
+            scroll_y,
+            viewport_zoom,
+        )
+    }
+
+    /// Computes a bounded full-page height in pixels for `viewport_width`, expanding to cover
+    /// semantic content bounds while clamping to `min_height.clamp(1, 4096)..=4096`.
+    fn full_page_height_for_width(&self, _viewport_width: u32, min_height: u32) -> u32 {
+        let graph = self.extract_semantic_graph();
+        let (_, _, viewport_zoom) = self.viewport_scroll_and_zoom();
+        capture_helpers::compute_full_page_height(&graph, min_height, viewport_zoom)
     }
 
     /// Captures the current viewport as a video frame into an active [`ViewportRecorder`] at

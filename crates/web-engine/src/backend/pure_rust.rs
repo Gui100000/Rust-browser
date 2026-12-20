@@ -15,7 +15,7 @@ use crate::net::{
     redact_url_for_error,
 };
 use crate::recorder::ViewportRecorder;
-use crate::render::{CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderedFrame};
+use crate::render::{MAX_RENDER_DIMENSION, RenderedFrame};
 use crate::semantic::{
     NodeIdRegistry, SemanticDiff, SemanticGraph, extract_semantic_graph_with_dom_map,
     extract_semantic_graph_with_dom_map_unhashed,
@@ -904,14 +904,34 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn render_viewport_png(&self, include_som: bool) -> Result<RenderedFrame, EngineError> {
         let viewport = self.viewport_metrics();
-        let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
-        CpuSoftwareRenderer::new().render_png_with_scroll(
-            &self.graph,
-            som.as_ref(),
-            viewport,
-            self.scroll_x,
-            self.scroll_y,
-            self.viewport_zoom,
+        self.render_viewport_png_for_size_inner(viewport.width, viewport.height, include_som)
+    }
+
+    fn render_viewport_png_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> Result<RenderedFrame, EngineError> {
+        self.render_viewport_png_for_size_inner(viewport_width, viewport_height, include_som)
+    }
+
+    fn render_region_png_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: crate::capture::PixelCropRect,
+        include_som: bool,
+    ) -> Result<RenderedFrame, crate::capture::CaptureError> {
+        self.render_region_png_for_size_inner(
+            viewport_width,
+            viewport_height,
+            crop_rect,
+            include_som,
         )
+    }
+
+    fn full_page_height_for_width(&self, viewport_width: u32, min_height: u32) -> u32 {
+        self.full_page_height_for_width_inner(viewport_width, min_height)
     }
 }

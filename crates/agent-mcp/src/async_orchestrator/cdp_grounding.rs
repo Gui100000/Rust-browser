@@ -511,8 +511,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         };
 
-        let set_of_mark = if request.include_set_of_mark {
-            Some(engine.capture_set_of_mark().await)
+        let set_of_mark = if prepared.include_set_of_mark {
+            Some(
+                engine
+                    .capture_set_of_mark_for_size(prepared.viewport_width, prepared.viewport_height)
+                    .await,
+            )
         } else {
             None
         };

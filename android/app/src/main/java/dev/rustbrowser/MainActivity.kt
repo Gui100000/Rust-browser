@@ -2123,7 +2123,8 @@ class MainActivity : Activity() {
         val emergencyStopTriggered: Boolean,
         val a11yRevision: Long,
         val a11yUnchanged: Boolean,
-        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?
+        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?,
+        val pendingPreAuthPrompt: PreAuthModalController.PendingPreAuthPrompt? = null
     )
 
     private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
@@ -2215,6 +2216,10 @@ class MainActivity : Activity() {
             }
         }
 
+        val pendingPreAuthPrompt = bridge.pendingPreAuthJson()?.let {
+            PreAuthModalController.parsePendingPrompt(it)
+        }
+
         return UiSnapshot(
             tabCount = count,
             activeTabId = resolvedActiveTabId,
@@ -2231,7 +2236,8 @@ class MainActivity : Activity() {
             emergencyStopTriggered = emergencyStopTriggered,
             a11yRevision = reportedA11yRevision,
             a11yUnchanged = a11yUnchanged,
-            parsedA11ySnapshot = parsedA11ySnapshot
+            parsedA11ySnapshot = parsedA11ySnapshot,
+            pendingPreAuthPrompt = pendingPreAuthPrompt
         )
     }
 
@@ -2282,7 +2288,7 @@ class MainActivity : Activity() {
             backNavigationController.updateCanGoBack(snapshot.canGoBack)
         }
         if (::preAuthModalController.isInitialized) {
-            preAuthModalController.pollAndShowIfPending()
+            preAuthModalController.showIfPending(snapshot.pendingPreAuthPrompt)
         }
         goReloadButton.contentDescription = if (snapshot.isLoading) {
             "Reloading active tab"

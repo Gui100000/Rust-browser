@@ -350,7 +350,10 @@ fn preauth_and_ai_inspector_round_trip_json() {
         assert_eq!(pending["has_pending"], Value::Bool(false));
 
         // Pre-auth grants list initially empty
-        assert_eq!(browser_app_list_preauth_grants_json(handle, &mut out_ptr), OK);
+        assert_eq!(
+            browser_app_list_preauth_grants_json(handle, &mut out_ptr),
+            OK
+        );
         let grants = take_json(out_ptr);
         assert_eq!(grants["count"], Value::from(0));
 
@@ -364,7 +367,10 @@ fn preauth_and_ai_inspector_round_trip_json() {
         assert_eq!(revoked, 0);
 
         // AI Inspector snapshot
-        assert_eq!(browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr), OK);
+        assert_eq!(
+            browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr),
+            OK
+        );
         let snap = take_json(out_ptr);
         assert_eq!(snap["is_paused"], Value::Bool(false));
         assert!(snap["activity_stream"].is_array());
@@ -378,7 +384,10 @@ fn preauth_and_ai_inspector_round_trip_json() {
         );
         let _pause_out = take_json(out_ptr);
 
-        assert_eq!(browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr), OK);
+        assert_eq!(
+            browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr),
+            OK
+        );
         let snap_paused = take_json(out_ptr);
         assert_eq!(snap_paused["is_paused"], Value::Bool(true));
 
@@ -393,13 +402,17 @@ fn preauth_and_ai_inspector_round_trip_json() {
         // Resume agent
         assert_eq!(browser_app_ai_inspector_resume(handle, &mut out_ptr), OK);
         let _resume_out = take_json(out_ptr);
-        assert_eq!(browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr), OK);
+        assert_eq!(
+            browser_app_ai_inspector_snapshot_json(handle, &mut out_ptr),
+            OK
+        );
         let snap_resumed = take_json(out_ptr);
         assert_eq!(snap_resumed["is_paused"], Value::Bool(false));
 
         // Rollback with no checkpoints fails cleanly without panicking
         let rb_reason = CString::new("Undo last navigation").unwrap();
-        let rb_status = browser_app_rollback_agent_steps(handle, 1, rb_reason.as_ptr(), &mut out_ptr);
+        let rb_status =
+            browser_app_rollback_agent_steps(handle, 1, rb_reason.as_ptr(), &mut out_ptr);
         if rb_status == OK {
             let _ = take_json(out_ptr);
         } else {
@@ -407,7 +420,8 @@ fn preauth_and_ai_inspector_round_trip_json() {
         }
 
         // Restore unknown checkpoint fails cleanly without panicking
-        let cp_status = browser_app_restore_checkpoint(handle, 9999, rb_reason.as_ptr(), &mut out_ptr);
+        let cp_status =
+            browser_app_restore_checkpoint(handle, 9999, rb_reason.as_ptr(), &mut out_ptr);
         if cp_status == OK {
             let _ = take_json(out_ptr);
         } else {

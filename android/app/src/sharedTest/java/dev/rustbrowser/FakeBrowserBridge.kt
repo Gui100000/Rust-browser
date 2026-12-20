@@ -208,12 +208,12 @@ internal class FakeBrowserBridge : BrowserBridge {
         orientation: Int
     ): String {
         val layoutMode = when {
-            width >= 1024 -> "DesktopMultiPane"
-            width >= 600 -> "TabletSplitView"
-            else -> "MobileSingleColumn"
+            width >= 1024 -> "desktop_multi_pane"
+            width >= 600 -> "tablet_split_view"
+            else -> "phone_compact_single_pane"
         }
         val layout = JSONObject()
-            .put("layout_mode", layoutMode)
+            .put("mode", layoutMode)
             .put("viewport_width_px", width)
             .put("viewport_height_px", height)
         val breakpoints = JSONObject()
@@ -663,7 +663,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     )
     data class FakeBookmark(val id: Long, val title: String, val url: String, val folder: String = "")
     data class FakeHistoryEntry(val id: Long, val title: String, val url: String)
-    data class FakeDownload(val id: Long, val filename: String, val url: String, var status: String = "InProgress")
+    data class FakeDownload(val id: Long, val filename: String, val url: String, var status: String = "in_progress")
 
     var pendingPreAuth: FakePreAuthPending? = null
     val submittedPreAuthDecisions = CopyOnWriteArrayList<FakePreAuthDecision>()
@@ -695,7 +695,7 @@ internal class FakeBrowserBridge : BrowserBridge {
                     .put("action_kind", p.actionKind)
                     .put("risk_level", p.riskLevel)
             )
-            if (p.agentMessage != null) root.put("agent_message", p.agentMessage)
+            root.put("agent_message", p.agentMessage ?: JSONObject.NULL)
         }
         root.toString()
     }
@@ -706,10 +706,10 @@ internal class FakeBrowserBridge : BrowserBridge {
         decision: Int,
         allowTimesCount: Int,
         maxRiskLevel: Int,
-        rationale: String?,
+        rationale: String,
         humanMessage: String?
     ): String? = synchronized(lock) {
-        if (!initialized) return null
+        if (!initialized || rationale.isBlank()) return null
         submittedPreAuthDecisions.add(
             FakePreAuthDecision(origin, actionKind, decision, allowTimesCount, maxRiskLevel, humanMessage)
         )
@@ -731,7 +731,8 @@ internal class FakeBrowserBridge : BrowserBridge {
         if (!initialized) return null
         val arr = JSONArray()
         for (g in preAuthGrants) {
-            arr.put(JSONObject().put("id", g.id).put("origin", g.origin).put("action_kind", g.actionKind).put("duration", g.duration))
+            val scope = JSONObject().put("origin", g.origin).put("action_kind", g.actionKind)
+            arr.put(JSONObject().put("grant_id", g.id).put("scope", scope).put("duration", g.duration))
         }
         JSONObject().put("count", preAuthGrants.size).put("grants", arr).toString()
     }
@@ -807,30 +808,21 @@ internal class FakeBrowserBridge : BrowserBridge {
                 (q.isEmpty() || e.action.lowercase().contains(q) || e.detail.lowercase().contains(q))
         }
         val arr = JSONArray()
-        var errorCount = 0
+        val findings = JSONArray()
         for (e in filtered) {
+            val segName = segmentName(e.segment)
             if (e.outcome.equals("Error", ignoreCase = true) || e.outcome.equals("Failed", ignoreCase = true)) {
-                errorCount++
+                findings.put(JSONObject().put("category", "recurring_error").put("entry_id", e.id).put("detail", e.detail))
             }
             arr.put(
-                JSONObject()
-                    .put("id", e.id)
-                    .put("segment", e.segment)
-                    .put("actor", e.actor)
-                    .put("action", e.action)
-                    .put("detail", e.detail)
-                    .put("outcome", e.outcome)
+                JSONObject().put("entry_id", e.id).put("segment", segName)
+                    .put("action_kind", e.action).put("summary", e.detail).put("outcome", e.outcome)
             )
         }
-        val analysis = JSONObject()
-            .put("total_entries", filtered.size)
-            .put("error_count", errorCount)
-            .put("summary", if (errorCount == 0) "No recurring errors detected." else "$errorCount error(s) detected in selected segment.")
-        JSONObject()
-            .put("total_count", filtered.size)
-            .put("entries", arr)
-            .put("analysis_report", analysis)
-            .toString()
+        val analysis = JSONObject().put("total_entries_analyzed", filtered.size).put("findings", findings)
+            .put("policy_denial_count", 0).put("rollback_count", rollbackHistory.size)
+            .put("segment_stats", JSONArray()).put("top_error_codes", JSONArray())
+        JSONObject().put("total_count", filtered.size).put("entries", arr).put("analysis_report", analysis).toString()
     }
 
     override fun actionLogDeleteIds(ids: LongArray): Long = synchronized(lock) {
@@ -853,38 +845,53 @@ internal class FakeBrowserBridge : BrowserBridge {
         val filtered = actionLogEntries.filter {
             segmentFilter == BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL || it.segment == segmentFilter
         }
+        fun toObj(e: FakeActionLogEntry) = JSONObject().put("entry_id", e.id)
+            .put("segment", segmentName(e.segment)).put("action_kind", e.action).put("summary", e.detail)
         if (format == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
-            filtered.joinToString("\n") {
-                JSONObject().put("id", it.id).put("action", it.action).put("detail", it.detail).toString()
-            }
+            filtered.joinToString("\n") { toObj(it).toString() }
         } else {
-            JSONArray().apply {
-                for (e in filtered) put(JSONObject().put("id", e.id).put("action", e.action).put("detail", e.detail))
-            }.toString()
+            JSONArray().apply { for (e in filtered) put(toObj(e)) }.toString()
         }
     }
 
     override fun actionLogImport(format: Int, importMode: Int, payload: String): String? = synchronized(lock) {
         if (!initialized || payload.isBlank()) return null
         if (importMode == BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE) actionLogEntries.clear()
-        val items = if (format == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
-            payload.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
-        } else {
-            val arr = JSONArray(payload)
-            (0 until arr.length()).map { arr.getJSONObject(it) }
+        val items = try {
+            if (format == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
+                payload.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+            } else {
+                val arr = JSONArray(payload)
+                (0 until arr.length()).map { arr.getJSONObject(it) }
+            }
+        } catch (_: Exception) {
+            return null
         }
         for (obj in items) {
+            val segCode = parseSegmentCode(obj.optString("segment", ""))
             actionLogEntries.add(
                 FakeActionLogEntry(
-                    id = obj.optLong("id", nextLogId++),
-                    segment = BrowserFfiBridge.ACTION_LOG_SEGMENT_AI_AGENT,
+                    id = if (obj.has("entry_id")) obj.optLong("entry_id", nextLogId++) else obj.optLong("id", nextLogId++),
+                    segment = segCode,
                     actor = "Imported",
-                    action = obj.optString("action", "imported_event"),
-                    detail = obj.optString("detail", "")
+                    action = obj.optString("action_kind", "").ifBlank { obj.optString("action", "imported_event") },
+                    detail = obj.optString("summary", "").ifBlank { obj.optString("detail", "") }
                 )
             )
         }
         JSONObject().put("imported", items.size).toString()
+    }
+
+    private fun segmentName(segment: Int): String = when (segment) {
+        BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN -> "human"
+        BrowserFfiBridge.ACTION_LOG_SEGMENT_NON_AGENTIC_LLM -> "non_agentic_llm"
+        else -> "ai_agent"
+    }
+
+    private fun parseSegmentCode(segment: String): Int = when (segment.trim().lowercase()) {
+        "human" -> BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN
+        "non_agentic_llm" -> BrowserFfiBridge.ACTION_LOG_SEGMENT_NON_AGENTIC_LLM
+        else -> BrowserFfiBridge.ACTION_LOG_SEGMENT_AI_AGENT
     }
 
     override fun browsingDrawersJson(search: String?): String? = synchronized(lock) {
@@ -901,7 +908,7 @@ internal class FakeBrowserBridge : BrowserBridge {
         }
         val dlArr = JSONArray()
         for (d in downloads.filter { q.isEmpty() || it.filename.lowercase().contains(q) || it.url.lowercase().contains(q) }) {
-            dlArr.put(JSONObject().put("id", d.id).put("filename", d.filename).put("url", d.url).put("status", d.status))
+            dlArr.put(JSONObject().put("id", d.id).put("filename", d.filename).put("url", d.url).put("state", JSONObject().put("status", d.status)))
         }
         JSONObject()
             .put("active_tab_url", activeUrl)
@@ -951,8 +958,8 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun cancelDownload(downloadId: Long): String? = synchronized(lock) {
         if (!initialized) return null
         val item = downloads.firstOrNull { it.id == downloadId } ?: return null
-        item.status = "Cancelled"
-        JSONObject().put("id", item.id).put("filename", item.filename).put("status", item.status).toString()
+        item.status = "canceled"
+        JSONObject().put("id", item.id).put("filename", item.filename).put("state", JSONObject().put("status", item.status)).toString()
     }
 
     override fun removeDownload(downloadId: Long): Int = synchronized(lock) {

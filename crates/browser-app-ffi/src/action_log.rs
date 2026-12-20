@@ -282,7 +282,10 @@ pub unsafe extern "C" fn browser_app_action_log_import(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let report = match handle_ref.app.import_action_logs(file_format, payload, mode) {
+        let report = match handle_ref
+            .app
+            .import_action_logs(file_format, payload, mode)
+        {
             Ok(report) => report,
             Err(_) => return FfiStatus::InvalidArgument,
         };

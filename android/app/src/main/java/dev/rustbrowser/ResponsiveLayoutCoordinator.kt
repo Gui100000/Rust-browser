@@ -169,6 +169,7 @@ internal class ResponsiveLayoutCoordinator(
      * mode so the web viewport retains full width and no vertical rail clipping occurs.
      */
     fun applyGeometryJson(geometryJson: String?, widthDp: Int, heightDp: Int = 800) {
+        val wasSplitView = currentLayoutMode != LayoutMode.MOBILE_SINGLE_COLUMN
         val parsedMode = parseLayoutMode(geometryJson, widthDp)
         val resolvedMode = if (heightDp < MIN_SPLIT_VIEW_HEIGHT_DP) {
             LayoutMode.MOBILE_SINGLE_COLUMN
@@ -184,13 +185,18 @@ internal class ResponsiveLayoutCoordinator(
         if (::tabletSideRail.isInitialized) {
             tabletSideRail.visibility = if (useSplitView) View.VISIBLE else View.GONE
             if (useSplitView) {
+                if (!wasSplitView) {
+                    aiInspectorController.activeDialog?.dismiss()
+                    actionLogController.activeDialog?.dismiss()
+                    browsingDrawerController.activeDialog?.dismiss()
+                }
                 val railWidthDp = if (widthDp >= 900) 320 else 280
                 val lp = tabletSideRail.layoutParams
                 if (lp != null && lp.width != dp(railWidthDp)) {
                     lp.width = dp(railWidthDp)
                     tabletSideRail.layoutParams = lp
                 }
-                if (railContentHost.childCount == 0) {
+                if (!wasSplitView || railContentHost.childCount == 0) {
                     selectSidePaneTab(activeSidePaneTab)
                 }
             }
@@ -260,11 +266,13 @@ internal class ResponsiveLayoutCoordinator(
                 try {
                     val root = JSONObject(geometryJson)
                     val layout = root.optJSONObject("layout")
-                    val mode = layout?.optString("layout_mode", "")?.trim()
+                    val mode = layout?.optString("mode", "")?.trim()?.ifEmpty {
+                        layout.optString("layout_mode", "").trim()
+                    }
                     when (mode) {
-                        "DesktopMultiPane" -> return LayoutMode.DESKTOP_MULTI_PANE
-                        "TabletSplitView" -> return LayoutMode.TABLET_SPLIT_VIEW
-                        "MobileSingleColumn" -> return LayoutMode.MOBILE_SINGLE_COLUMN
+                        "desktop_multi_pane", "DesktopMultiPane" -> return LayoutMode.DESKTOP_MULTI_PANE
+                        "tablet_split_view", "TabletSplitView" -> return LayoutMode.TABLET_SPLIT_VIEW
+                        "phone_compact_single_pane", "MobileSingleColumn" -> return LayoutMode.MOBILE_SINGLE_COLUMN
                     }
                     val breakpoints = root.optJSONObject("breakpoints")
                     val tabletMin = breakpoints?.optInt("tablet_min_width_px", DEFAULT_TABLET_MIN_WIDTH_DP)

@@ -166,19 +166,23 @@ class AndroidAiSheetsAndTabletSplitTest {
             val logSheet = harness.activity.actionLogController
             logSheet.showModalSheet()
             assertTrue(logSheet.activeDialog?.isShowing == true)
-            assertTrue(logSheet.analysisSummaryView.text.toString().contains("1 error(s)"))
+            assertTrue(
+                "Expected findings summary, got: ${logSheet.analysisSummaryView.text}",
+                logSheet.analysisSummaryView.text.toString().contains("1 finding(s)")
+            )
 
             // Filter by AI Agent segment
             logSheet.segmentButtons[BrowserFfiBridge.ACTION_LOG_SEGMENT_AI_AGENT]!!.performClick()
             assertEquals(1, logSheet.entriesContainer.childCount)
 
-            // Export JSON & NDJSON
+            // Export JSON & NDJSON and verify format tracking
             logSheet.exportJsonButton.performClick()
             assertFalse(logSheet.lastExportedPayload.isNullOrBlank())
-            val savedJson = logSheet.lastExportedPayload!!
+            assertEquals(BrowserFfiBridge.ACTION_LOG_FORMAT_JSON, logSheet.lastExportedFormat)
 
             logSheet.exportNdjsonButton.performClick()
             assertFalse(logSheet.lastExportedPayload.isNullOrBlank())
+            assertEquals(BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON, logSheet.lastExportedFormat)
 
             // Delete single entry
             val delBtn = findButtonByText(logSheet.entriesContainer, "Delete")
@@ -190,15 +194,9 @@ class AndroidAiSheetsAndTabletSplitTest {
             logSheet.clearAllButton.performClick()
             assertTrue(bridge.actionLogEntries.isEmpty())
 
-            // Import JSON back
+            // Import NDJSON back via UI button (uses tracked lastExportedFormat = NDJSON)
             logSheet.segmentButtons[BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL]!!.performClick()
-            // Re-seed export payload for JSON import
-            val importedReport = bridge.actionLogImport(
-                BrowserFfiBridge.ACTION_LOG_FORMAT_JSON,
-                BrowserFfiBridge.ACTION_LOG_IMPORT_APPEND,
-                savedJson
-            )
-            assertNotNull(importedReport)
+            logSheet.importJsonButton.performClick()
             assertEquals(1, bridge.actionLogEntries.size)
         }
     }
@@ -211,7 +209,7 @@ class AndroidAiSheetsAndTabletSplitTest {
                 FakeBrowserBridge.FakeHistoryEntry(11L, "Rust Docs", "https://docs.rs")
             )
             bridge.downloads.add(
-                FakeBrowserBridge.FakeDownload(21L, "release.tar.gz", "https://example.com/release.tar.gz", "InProgress")
+                FakeBrowserBridge.FakeDownload(21L, "release.tar.gz", "https://example.com/release.tar.gz", "in_progress")
             )
             bridge.preAuthGrants.add(
                 FakeBrowserBridge.FakeGrant("grant-99", "https://shop.example.com", "Click", "AllowForSession")
@@ -239,7 +237,7 @@ class AndroidAiSheetsAndTabletSplitTest {
             val cancelBtn = findButtonByText(drawer.contentContainer, "Cancel")
             assertNotNull(cancelBtn)
             cancelBtn!!.performClick()
-            assertEquals("Cancelled", bridge.downloads.first().status)
+            assertEquals("canceled", bridge.downloads.first().status)
 
             val removeDlBtn = findButtonByText(drawer.contentContainer, "Remove")
             assertNotNull(removeDlBtn)
@@ -314,6 +312,68 @@ class AndroidAiSheetsAndTabletSplitTest {
                 checkTextTruncation = true
             )
             assertTrue("Tablet landscape split-view audit failed:\n${report.formatViolations()}", report.passed)
+        }
+    }
+
+    @Test
+    fun preAuthNullAgentMessageDoesNotRenderLiteralNullAndBlankRationaleFailsClosed() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val bridge = harness.bridge
+            bridge.pendingPreAuth = FakeBrowserBridge.FakePreAuthPending(
+                origin = "https://bank.example.com",
+                actionKind = "TransferFunds",
+                riskLevel = "Critical",
+                agentMessage = null
+            )
+            val rawJson = bridge.pendingPreAuthJson()
+            assertNotNull(rawJson)
+            val parsed = PreAuthModalController.parsePendingPrompt(rawJson!!)
+            assertNotNull(parsed)
+            assertNull("JSON null agent_message must parse to Kotlin null", parsed!!.agentMessage)
+
+            // Blank rationale must fail closed (returns null and records no decision)
+            val rejected = bridge.submitPreAuthDecisionWithMessage(
+                origin = "https://bank.example.com",
+                actionKind = "TransferFunds",
+                decision = BrowserFfiBridge.PREAUTH_ALLOW_ONCE,
+                rationale = "   "
+            )
+            assertNull("Blank rationale must fail closed", rejected)
+            assertTrue(bridge.submittedPreAuthDecisions.isEmpty())
+        }
+    }
+
+    @Test
+    fun phoneToTabletTransitionDismissesOpenModalDialogsAndRebindsSideRail() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val coord = harness.activity.responsiveLayoutCoordinator
+            val inspector = harness.activity.aiInspectorController
+
+            // Open AI Inspector modal sheet while in Phone mode
+            inspector.showModalSheet()
+            assertTrue(inspector.activeDialog?.isShowing == true)
+
+            // Transition to TabletSplitView using real Rust snake_case layout.mode JSON
+            val tabletGeoJson = harness.bridge.updateViewportGeometryJson(
+                width = 820,
+                height = 1180,
+                devicePixelRatio = 2.0f,
+                safeTop = 0,
+                safeRight = 0,
+                safeBottom = 0,
+                safeLeft = 0,
+                orientation = BrowserFfiBridge.ORIENTATION_PORTRAIT
+            )
+            assertTrue(tabletGeoJson.contains("\"tablet_split_view\""))
+            coord.applyGeometryJson(tabletGeoJson, widthDp = 820, heightDp = 1180)
+
+            assertEquals(ResponsiveLayoutCoordinator.LayoutMode.TABLET_SPLIT_VIEW, coord.currentLayoutMode)
+            assertFalse(
+                "Open phone modal dialog must be dismissed on TabletSplitView transition",
+                inspector.activeDialog?.isShowing == true
+            )
+            assertEquals(View.VISIBLE, coord.tabletSideRail.visibility)
+            assertEquals(View.GONE, coord.phoneToolsBar.visibility)
         }
     }
 

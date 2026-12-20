@@ -51,6 +51,8 @@ internal class ActionLogSheetController(
 
     internal var lastExportedPayload: String? = null
         private set
+    internal var lastExportedFormat: Int = BrowserFfiBridge.ACTION_LOG_FORMAT_JSON
+        private set
     private var selectedSegment: Int = BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL
 
     fun buildPanelView(): View {
@@ -136,6 +138,7 @@ internal class ActionLogSheetController(
         exportJsonButton = makeButton("JSON", "#E2E8F0", "#0F172A", "Export action log as JSON") {
             val exported = bridge.actionLogExport(BrowserFfiBridge.ACTION_LOG_FORMAT_JSON, selectedSegment)
             if (exported != null) {
+                lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_JSON
                 lastExportedPayload = exported
                 showStatus("Exported JSON (${exported.length} chars).")
             } else {
@@ -149,6 +152,7 @@ internal class ActionLogSheetController(
         exportNdjsonButton = makeButton("NDJSON", "#E2E8F0", "#0F172A", "Export action log as NDJSON") {
             val exported = bridge.actionLogExport(BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON, selectedSegment)
             if (exported != null) {
+                lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON
                 lastExportedPayload = exported
                 showStatus("Exported NDJSON (${exported.length} chars).")
             } else {
@@ -159,14 +163,14 @@ internal class ActionLogSheetController(
                 marginEnd = dp(4)
             }
         }
-        importJsonButton = makeButton("Import", "#DBEAFE", "#1D4ED8", "Import last exported JSON log") {
+        importJsonButton = makeButton("Import", "#DBEAFE", "#1D4ED8", "Import last exported action log") {
             val payload = lastExportedPayload
             if (payload.isNullOrBlank()) {
                 showStatus("Export a log first or provide JSON to import.")
                 return@makeButton
             }
             val rep = bridge.actionLogImport(
-                BrowserFfiBridge.ACTION_LOG_FORMAT_JSON,
+                lastExportedFormat,
                 BrowserFfiBridge.ACTION_LOG_IMPORT_APPEND,
                 payload
             )
@@ -242,8 +246,7 @@ internal class ActionLogSheetController(
         try {
             val obj = JSONObject(raw)
             val analysis = obj.optJSONObject("analysis_report")
-            val summaryText = analysis?.optString("summary", "")?.takeIf { it.isNotBlank() }
-                ?: "Total entries: ${obj.optInt("total_count", 0)}"
+            val summaryText = formatAnalysisSummary(analysis, obj.optInt("total_count", 0))
             analysisSummaryView.text = "Analysis: $summaryText"
 
             entriesContainer.removeAllViews()
@@ -258,10 +261,18 @@ internal class ActionLogSheetController(
             }
             for (i in 0 until entries.length()) {
                 val entry = entries.getJSONObject(i)
-                val entryId = entry.optLong("id", -1L)
-                val actor = entry.optString("actor", "System")
-                val action = entry.optString("action", "event")
-                val detail = entry.optString("detail", "")
+                val entryId = if (entry.has("entry_id") && !entry.isNull("entry_id")) {
+                    entry.optLong("entry_id", -1L)
+                } else {
+                    entry.optLong("id", -1L)
+                }
+                val actor = formatSegmentActor(entry)
+                val action = entry.optString("action_kind", "").ifBlank {
+                    entry.optString("action", "event")
+                }
+                val detail = entry.optString("summary", "").ifBlank {
+                    entry.optString("detail", "")
+                }
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = matchWrap(topMarginDp = 6)
@@ -288,6 +299,34 @@ internal class ActionLogSheetController(
         } catch (_: Exception) {
             analysisSummaryView.text = "Unable to parse action log data."
         }
+    }
+
+    private fun formatAnalysisSummary(analysis: JSONObject?, fallbackTotal: Int): String {
+        if (analysis == null) return "Total entries: $fallbackTotal"
+        if (!analysis.isNull("summary")) {
+            val explicit = analysis.optString("summary", "").trim()
+            if (explicit.isNotEmpty()) return explicit
+        }
+        val findingsCount = analysis.optJSONArray("findings")?.length() ?: 0
+        val denials = analysis.optInt("policy_denial_count", 0)
+        val rollbacks = analysis.optInt("rollback_count", 0)
+        val analyzed = analysis.optInt("total_entries_analyzed", fallbackTotal)
+        return if (findingsCount == 0 && denials == 0 && rollbacks == 0) {
+            "No recurring issues ($analyzed analyzed)."
+        } else {
+            "$findingsCount finding(s), $denials policy denial(s), $rollbacks rollback(s) ($analyzed analyzed)."
+        }
+    }
+
+    private fun formatSegmentActor(entry: JSONObject): String {
+        if (!entry.isNull("segment")) {
+            when (entry.optString("segment", "").trim().lowercase()) {
+                "human" -> return "Human"
+                "ai_agent" -> return "AI Agent"
+                "non_agentic_llm" -> return "Non-Agentic LLM"
+            }
+        }
+        return entry.optString("actor", "").ifBlank { "System" }
     }
 
     private fun updateSegmentHighlight() {

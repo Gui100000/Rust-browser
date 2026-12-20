@@ -198,7 +198,10 @@ pub unsafe extern "C" fn browser_app_remove_bookmark(
         }
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let removed = handle_ref.app.remove_bookmark(BookmarkId(bookmark_id)).is_some();
+        let removed = handle_ref
+            .app
+            .remove_bookmark(BookmarkId(bookmark_id))
+            .is_some();
         if removed {
             handle_ref.bump_accessibility_revision();
         }
@@ -362,7 +365,10 @@ pub unsafe extern "C" fn browser_app_remove_download(
         }
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let removed = handle_ref.app.remove_download(DownloadId(download_id)).is_some();
+        let removed = handle_ref
+            .app
+            .remove_download(DownloadId(download_id))
+            .is_some();
         if removed {
             handle_ref.bump_accessibility_revision();
         }

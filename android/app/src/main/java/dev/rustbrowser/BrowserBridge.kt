@@ -110,7 +110,7 @@ internal interface BrowserBridge : Closeable {
         decision: Int,
         allowTimesCount: Int = 1,
         maxRiskLevel: Int = BrowserFfiBridge.RISK_HIGH,
-        rationale: String? = null,
+        rationale: String = "Human pre-authorization decision",
         humanMessage: String? = null
     ): String?
 

@@ -280,19 +280,24 @@ internal class BrowsingDrawerController(
             val item = arr.getJSONObject(i)
             val id = item.optLong("id", -1L)
             val filename = item.optString("filename", "download")
-            val status = item.optString("status", "Unknown")
+            val rawStatus = item.optJSONObject("state")?.optString("status", "")?.takeIf { it.isNotBlank() }
+                ?: item.optString("status", "unknown")
+            val displayStatus = formatDownloadStatus(rawStatus)
+            val canCancel = rawStatus.equals("pending", ignoreCase = true) ||
+                rawStatus.equals("in_progress", ignoreCase = true) ||
+                rawStatus.equals("InProgress", ignoreCase = true)
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = matchWrap(topMarginDp = 6)
             }
             val label = TextView(activity).apply {
-                text = "$filename ($status)"
+                text = "$filename ($displayStatus)"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTextColor(Color.parseColor("#1E293B"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             row.addView(label)
-            if (id >= 0L && status.equals("InProgress", ignoreCase = true)) {
+            if (id >= 0L && canCancel) {
                 val cancelBtn = makeButton("Cancel", "#FEF3C7", "#92400E", "Cancel download $filename") {
                     if (bridge.cancelDownload(id) != null) {
                         showStatus("Cancelled $filename.")
@@ -360,9 +365,12 @@ internal class BrowsingDrawerController(
         }
         for (i in 0 until grantsArr.length()) {
             val g = grantsArr.getJSONObject(i)
-            val id = g.optString("id", "")
-            val origin = g.optString("origin", "site")
-            val action = g.optString("action_kind", "action")
+            val id = g.optString("grant_id", "").ifBlank { g.optString("id", "") }
+            val scope = g.optJSONObject("scope")
+            val origin = scope?.optString("origin", "")?.takeIf { it.isNotBlank() }
+                ?: g.optString("origin", "site")
+            val action = scope?.optString("action_kind", "")?.takeIf { it.isNotBlank() }
+                ?: g.optString("action_kind", "action")
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = matchWrap(topMarginDp = 6)
@@ -385,6 +393,15 @@ internal class BrowsingDrawerController(
             }
             contentContainer.addView(row)
         }
+    }
+
+    private fun formatDownloadStatus(rawStatus: String): String = when (rawStatus.trim().lowercase()) {
+        "pending" -> "Pending"
+        "in_progress", "inprogress" -> "In Progress"
+        "completed" -> "Completed"
+        "canceled", "cancelled" -> "Canceled"
+        "failed" -> "Failed"
+        else -> rawStatus.ifBlank { "Unknown" }
     }
 
     private fun updateTabHighlight() {

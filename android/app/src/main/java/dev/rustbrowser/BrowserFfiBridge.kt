@@ -314,11 +314,11 @@ class BrowserFfiBridge : BrowserBridge {
         decision: Int,
         allowTimesCount: Int,
         maxRiskLevel: Int,
-        rationale: String?,
+        rationale: String,
         humanMessage: String?
     ): String? = synchronized(ffiLock) {
         val handle = nativeHandle
-        if (handle == 0L) return null
+        if (handle == 0L || rationale.isBlank()) return null
         decodeUtf8(
             nativeSubmitPreAuthDecisionWithMessage(
                 handle,
@@ -327,7 +327,7 @@ class BrowserFfiBridge : BrowserBridge {
                 decision,
                 allowTimesCount,
                 maxRiskLevel,
-                rationale?.toByteArray(Charsets.UTF_8),
+                rationale.toByteArray(Charsets.UTF_8),
                 humanMessage?.toByteArray(Charsets.UTF_8)
             )
         )
@@ -555,7 +555,7 @@ class BrowserFfiBridge : BrowserBridge {
         decision: Int,
         allowTimesCount: Int,
         maxRiskLevel: Int,
-        rationaleUtf8: ByteArray?,
+        rationaleUtf8: ByteArray,
         humanMessageUtf8: ByteArray?
     ): ByteArray?
     private external fun nativeListPreAuthGrantsJson(handle: Long): ByteArray?

@@ -61,7 +61,11 @@ internal class PreAuthModalController(
 
     fun pollAndShowIfPending(): Boolean {
         val raw = bridge.pendingPreAuthJson() ?: return false
-        val prompt = parsePendingPrompt(raw) ?: return false
+        return showIfPending(parsePendingPrompt(raw))
+    }
+
+    fun showIfPending(prompt: PendingPreAuthPrompt?): Boolean {
+        if (prompt == null) return false
         val key = "${prompt.origin}|${prompt.actionKind}|${prompt.riskLevel}"
         if (activeDialog?.isShowing == true && lastShownKey == key) {
             return true
@@ -352,7 +356,11 @@ internal class PreAuthModalController(
                 val actionKind = pending.optString("action_kind", "").trim()
                 if (origin.isEmpty() || actionKind.isEmpty()) return null
                 val riskLevel = pending.optString("risk_level", "High")
-                val agentMessage = root.optString("agent_message", "").takeIf { it.isNotBlank() }
+                val agentMessage = if (root.isNull("agent_message")) {
+                    null
+                } else {
+                    root.optString("agent_message", "").takeIf { it.isNotBlank() }
+                }
                 PendingPreAuthPrompt(origin, actionKind, riskLevel, agentMessage)
             } catch (_: Exception) {
                 null

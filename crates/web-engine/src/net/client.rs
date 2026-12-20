@@ -63,6 +63,8 @@ pub struct PureRustHttpFetcher {
     tls_config_cache: OnceLock<Arc<ClientConfig>>,
     #[cfg(test)]
     allow_loopback_for_tests: bool,
+    #[cfg(test)]
+    test_dns_overrides: BTreeMap<String, IpAddr>,
 }
 
 impl std::fmt::Debug for PureRustHttpFetcher {
@@ -422,6 +424,8 @@ impl PureRustHttpFetcher {
             tls_config_cache: OnceLock::new(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
+            #[cfg(test)]
+            test_dns_overrides: BTreeMap::new(),
         }
     }
 
@@ -535,6 +539,16 @@ impl PureRustHttpFetcher {
     #[must_use]
     pub(crate) fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
         self.allow_loopback_for_tests = allow;
+        self
+    }
+
+    /// Test-only helper mapping a hostname directly to a resolved [`IpAddr`] for offline
+    /// multi-domain loopback redirect tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_dns_override(mut self, host: impl Into<String>, ip: IpAddr) -> Self {
+        self.test_dns_overrides
+            .insert(host.into().to_ascii_lowercase(), ip);
         self
     }
 
@@ -708,6 +722,15 @@ impl PureRustHttpFetcher {
 
         // Fast path for IP literals: avoid unnecessary DNS queries.
         if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+            self.validate_ip_policy(ip, &redacted)?;
+            return Ok(vec![SocketAddr::new(ip, parsed.port)]);
+        }
+
+        #[cfg(test)]
+        if let Some(&ip) = self
+            .test_dns_overrides
+            .get(&parsed.host.to_ascii_lowercase())
+        {
             self.validate_ip_policy(ip, &redacted)?;
             return Ok(vec![SocketAddr::new(ip, parsed.port)]);
         }
@@ -1088,6 +1111,27 @@ impl PureRustHttpFetcher {
             reusable_transport,
         ))
     }
+    fn prepare_outbound_cookies(
+        &self,
+        parsed: &ParsedHttpUrl,
+        method: HttpMethod,
+        headers: &BTreeMap<String, String>,
+        is_cross_site: bool,
+        now_epoch_secs: i64,
+    ) -> (Option<String>, Option<u64>) {
+        if let Some((_, explicit_cookie)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        {
+            return (None, Some(fingerprint_cookie_header(explicit_cookie)));
+        }
+        let jar_cookie = self.cookie_jar.as_ref().and_then(|jar| {
+            jar.cookie_header_for_parsed_url(parsed, method, is_cross_site, now_epoch_secs)
+        });
+        let fingerprint = jar_cookie.as_deref().map(fingerprint_cookie_header);
+        (jar_cookie, fingerprint)
+    }
+
     fn fetch_with_cancellation(
         &self,
         request: &HttpRequest,
@@ -1109,23 +1153,21 @@ impl PureRustHttpFetcher {
         let mut method = request.method;
         let mut headers = request.headers.clone();
         let mut body: Option<&[u8]> = request.body.as_deref();
-        let mut visited = vec![current.canonical_url.clone()];
         let mut redirects = 0usize;
         let mut is_cross_site = false;
+        let (mut pending_jar_cookie, initial_cookie_fp) = self.prepare_outbound_cookies(
+            &current,
+            method,
+            &headers,
+            is_cross_site,
+            current_epoch_secs(),
+        );
+        let mut visited = vec![(current.canonical_url.clone(), method, initial_cookie_fp)];
 
         loop {
             check_cancelled(cancellation, &current.redacted())?;
             let mut hop_headers = headers.clone();
-            let has_explicit_cookie = hop_headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
-            if !has_explicit_cookie
-                && let Some(ref jar) = self.cookie_jar
-                && let Some(cookie_header) = jar.cookie_header_for_parsed_url(
-                    &current,
-                    method,
-                    is_cross_site,
-                    current_epoch_secs(),
-                )
-            {
+            if let Some(cookie_header) = pending_jar_cookie.take() {
                 hop_headers.insert("Cookie".to_owned(), cookie_header);
             }
 
@@ -1171,16 +1213,14 @@ impl PureRustHttpFetcher {
                 let next = current.resolve_redirect(location)?;
                 self.validate_redirect_hop(&current, &next, status_code, body.is_some())?;
 
-                if visited.iter().any(|u| u == &next.canonical_url) {
-                    return Err(HttpFetchError::RedirectLoop {
-                        redacted_url: next.redacted(),
-                    });
-                }
-
                 // Strip sensitive and non-allowlisted headers on cross-origin redirects,
                 // zeroizing removed header values in memory.
                 if !current.same_origin(&next) {
                     strip_sensitive_headers(&mut headers, &request.sensitive_headers);
+                }
+                // Classify cross-registrable-domain hops, IP-literal host changes, and HTTPS->HTTP
+                // downgrades as cross-site for the remainder of the redirect chain.
+                if !current.same_site(&next) {
                     is_cross_site = true;
                 }
 
@@ -1202,7 +1242,23 @@ impl PureRustHttpFetcher {
                     _ => {}
                 }
 
-                visited.push(next.canonical_url.clone());
+                let (next_jar_cookie, next_cookie_fp) = self.prepare_outbound_cookies(
+                    &next,
+                    method,
+                    &headers,
+                    is_cross_site,
+                    current_epoch_secs(),
+                );
+                if visited.iter().any(|(u, m, fp)| {
+                    u == &next.canonical_url && *m == method && *fp == next_cookie_fp
+                }) {
+                    return Err(HttpFetchError::RedirectLoop {
+                        redacted_url: next.redacted(),
+                    });
+                }
+
+                visited.push((next.canonical_url.clone(), method, next_cookie_fp));
+                pending_jar_cookie = next_jar_cookie;
                 current = next;
                 redirects += 1;
                 continue;
@@ -1237,6 +1293,14 @@ impl HttpFetcher for PureRustHttpFetcher {
 
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn fingerprint_cookie_header(cookie_header: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cookie_header.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Known credential, API key, and token header names (strictly sorted lowercase) that must

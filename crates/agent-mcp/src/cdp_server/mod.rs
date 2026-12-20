@@ -14,7 +14,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod events;
 pub mod sha1;
+pub mod targets;
 pub mod ws_frame;
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -42,6 +44,7 @@ use crate::protocol::{
 };
 use crate::wasi_runtime::decode_base64_bounded;
 
+pub use events::CdpDomainSubscriptions;
 pub use sha1::{WEBSOCKET_GUID, compute_websocket_accept, sha1_digest};
 pub use ws_frame::{
     DEFAULT_MAX_WS_FRAGMENTS, WsFrame, WsMessageReader, WsOpcode, WsReadError, read_client_frame,
@@ -456,6 +459,30 @@ fn handle_cdp_connection(
         }
     }
 
+    if req.path == "/json/new" {
+        if req.method != "PUT" {
+            let _ = write_http_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "PUT")],
+                "application/json",
+                br#"{"error":"only PUT is supported on /json/new"}"#,
+            );
+            close_http_gracefully(&mut stream);
+            return;
+        }
+        targets::handle_json_new(
+            &mut stream,
+            &req,
+            local_addr,
+            host.as_ref(),
+            config.effective_max_trust_level(),
+        );
+        close_http_gracefully(&mut stream);
+        return;
+    }
+
     if req.method != "GET" {
         let _ = write_http_response(
             &mut stream,
@@ -482,7 +509,23 @@ fn handle_cdp_connection(
             handle_ws_upgrade(&mut stream, &req, None, host.as_ref(), &shutdown, &config);
         }
         other => {
-            if let Some(raw_tab_id) = other.strip_prefix("/devtools/page/") {
+            if let Some(raw_tab_id) = other.strip_prefix("/json/activate/") {
+                targets::handle_json_activate(
+                    &mut stream,
+                    raw_tab_id,
+                    host.as_ref(),
+                    config.effective_max_trust_level(),
+                );
+                close_http_gracefully(&mut stream);
+            } else if let Some(raw_tab_id) = other.strip_prefix("/json/close/") {
+                targets::handle_json_close(
+                    &mut stream,
+                    raw_tab_id,
+                    host.as_ref(),
+                    config.effective_max_trust_level(),
+                );
+                close_http_gracefully(&mut stream);
+            } else if let Some(raw_tab_id) = other.strip_prefix("/devtools/page/") {
                 match raw_tab_id.parse::<u64>() {
                     Ok(id) => {
                         let tab_id = TabId(id);
@@ -677,6 +720,7 @@ fn handle_ws_upgrade(
     let idle_timeout = config.effective_ws_idle_timeout();
     let mut last_activity = Instant::now();
     let mut reader = WsMessageReader::new(max_frame_bytes);
+    let mut event_pusher = events::CdpEventPusher::new(target_tab, host);
 
     while !shutdown.load(Ordering::SeqCst) {
         let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
@@ -684,9 +728,12 @@ fn handle_ws_upgrade(
             close_ws_gracefully(stream, 1001);
             break;
         }
-        let poll_slice = remaining
-            .min(Duration::from_millis(200))
-            .max(Duration::from_millis(1));
+        let max_slice = if event_pusher.any_enabled() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(200)
+        };
+        let poll_slice = remaining.min(max_slice).max(Duration::from_millis(1));
         let _ = stream.set_read_timeout(Some(poll_slice));
 
         match reader.read_message(stream, shutdown) {
@@ -713,8 +760,17 @@ fn handle_ws_upgrade(
                             close_ws_gracefully(stream, 1007);
                             break;
                         };
-                        let reply = dispatch_cdp_text_frame(text, target_tab, max_trust, host);
+                        let reply = dispatch_cdp_text_frame(
+                            text,
+                            target_tab,
+                            max_trust,
+                            host,
+                            &mut event_pusher,
+                        );
                         if write_server_text(stream, &reply).is_err() {
+                            break;
+                        }
+                        if event_pusher.flush_events(stream, host, true).is_err() {
                             break;
                         }
                     }
@@ -725,6 +781,9 @@ fn handle_ws_upgrade(
             {
                 if last_activity.elapsed() >= idle_timeout {
                     close_ws_gracefully(stream, 1001);
+                    break;
+                }
+                if event_pusher.flush_events(stream, host, false).is_err() {
                     break;
                 }
                 continue;
@@ -782,6 +841,7 @@ fn dispatch_cdp_text_frame(
     target_tab: Option<TabId>,
     max_trust: TrustLevel,
     host: &dyn OrchestratorHost,
+    event_pusher: &mut events::CdpEventPusher,
 ) -> String {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
@@ -832,7 +892,7 @@ fn dispatch_cdp_text_frame(
     let command = CdpCommand {
         id: cmd_id,
         method: method.to_owned(),
-        params,
+        params: params.clone(),
         trust: effective_trust,
         tab_id: target_tab,
         actor: None,
@@ -845,6 +905,7 @@ fn dispatch_cdp_text_frame(
 
     match result {
         Ok(resp) => {
+            event_pusher.on_command_succeeded(method, &params, host);
             let mut res_val = resp.result;
             redact_json_value(&mut res_val);
             json!({

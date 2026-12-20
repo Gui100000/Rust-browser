@@ -480,51 +480,23 @@ pub fn read_client_frame<R: Read>(
     })
 }
 
-/// Reads a complete client-to-server WebSocket message, reassembling fragmented `Continuation`
-/// frames up to `max_frame_bytes`. Control frames (`Ping`, `Pong`, `Close`) are returned directly.
+/// Reads a complete client-to-server WebSocket message by delegating to [`WsMessageReader`],
+/// reassembling fragmented `Continuation` frames up to `max_frame_bytes` and
+/// [`DEFAULT_MAX_WS_FRAGMENTS`]. Control frames (`Ping`, `Pong`, `Close`) are returned directly.
+///
+/// Long-lived connections should instantiate [`WsMessageReader`] directly so partial frame
+/// buffers and in-flight fragments persist across interleaved control frames and socket timeouts.
 ///
 /// # Errors
-/// Returns [`WsReadError`] on EOF, I/O error, oversized message, or protocol error.
+/// Returns [`WsReadError`] on EOF, I/O error, oversized message, excessive fragments, or protocol
+/// error.
 pub fn read_client_message<R: Read>(
     stream: &mut R,
     max_frame_bytes: usize,
 ) -> Result<WsFrame, WsReadError> {
-    let first = read_client_frame(stream, max_frame_bytes)?;
-    if first.opcode.is_control() || first.fin {
-        if first.opcode == WsOpcode::Continuation {
-            return Err(WsReadError::ProtocolError(
-                "unexpected continuation frame without initial data frame",
-            ));
-        }
-        return Ok(first);
-    }
-
-    let initial_opcode = first.opcode;
-    let mut assembled = first.payload;
-    loop {
-        let next = read_client_frame(stream, max_frame_bytes)?;
-        if next.opcode.is_control() {
-            return Ok(next);
-        }
-        if next.opcode != WsOpcode::Continuation {
-            return Err(WsReadError::ProtocolError(
-                "expected continuation frame during fragmented message",
-            ));
-        }
-        if assembled.len().saturating_add(next.payload.len()) > max_frame_bytes {
-            return Err(WsReadError::FrameTooLarge {
-                max_bytes: max_frame_bytes,
-            });
-        }
-        assembled.extend_from_slice(&next.payload);
-        if next.fin {
-            return Ok(WsFrame {
-                fin: true,
-                opcode: initial_opcode,
-                payload: assembled,
-            });
-        }
-    }
+    let shutdown = AtomicBool::new(false);
+    let mut reader = WsMessageReader::new(max_frame_bytes);
+    reader.read_message(stream, &shutdown)
 }
 
 /// Writes an unmasked server-to-client RFC 6455 WebSocket frame (`FIN=1`) and flushes.

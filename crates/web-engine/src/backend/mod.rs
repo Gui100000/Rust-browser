@@ -26,7 +26,7 @@ use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeat
 use crate::dom::MAX_DOM_DEPTH;
 use crate::layout::LayoutViewport;
 use crate::recorder::{CaptureOutcome, RecordingError, ViewportRecorder};
-use crate::render::{CpuSoftwareRenderer, RenderedFrame, ScreenshotRenderer};
+use crate::render::{CpuSoftwareRenderer, RenderedFrame};
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
 
 pub use self::async_adapter::{
@@ -613,6 +613,13 @@ pub trait WebEngineBackend: Send + Sync {
         self.extract_semantic_graph().merkle_root_hash()
     }
 
+    /// Returns the active `(scroll_x, scroll_y, viewport_zoom)` viewport transform state.
+    ///
+    /// Backends that do not track scroll or zoom default to `(0.0, 0.0, 1.0)`.
+    fn viewport_scroll_and_zoom(&self) -> (f32, f32, f32) {
+        (0.0, 0.0, 1.0)
+    }
+
     /// Returns a deterministic hash of the visible viewport frame combining
     /// [`Self::semantic_root_hash`] with active scroll and zoom state.
     ///
@@ -627,7 +634,15 @@ pub trait WebEngineBackend: Send + Sync {
         let viewport = self.viewport_metrics();
         let graph = self.extract_semantic_graph();
         let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
-        CpuSoftwareRenderer::new().render_png(&graph, som.as_ref(), viewport)
+        let (scroll_x, scroll_y, viewport_zoom) = self.viewport_scroll_and_zoom();
+        CpuSoftwareRenderer::new().render_png_with_scroll(
+            &graph,
+            som.as_ref(),
+            viewport,
+            scroll_x,
+            scroll_y,
+            viewport_zoom,
+        )
     }
 
     /// Captures the current viewport as a video frame into an active [`ViewportRecorder`] at

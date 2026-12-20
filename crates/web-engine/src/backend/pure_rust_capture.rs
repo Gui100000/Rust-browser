@@ -9,8 +9,7 @@ use crate::render::CpuSoftwareRenderer;
 
 use super::{
     PureRustWebEngine, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
-    canonical_scroll_bits, canonical_zoom_bits, compute_max_scroll_offset_with_zoom,
-    fold_viewport_frame_hash,
+    canonical_scroll_bits, canonical_zoom_bits, fold_viewport_frame_hash,
 };
 
 /// Cached granular video capture key enabling zero-layout static-frame deduplication.
@@ -206,23 +205,8 @@ impl PureRustWebEngine {
             );
             Ok((result, frame_hash))
         } else {
-            let graph = self.extract_graph_for_viewport(geometry.viewport);
-            let (max_scroll_x, max_scroll_y) = compute_max_scroll_offset_with_zoom(
-                &graph,
-                geometry.viewport.width,
-                geometry.viewport.height,
-                self.viewport_zoom,
-            );
-            let scroll_x = if self.scroll_x.is_finite() {
-                self.scroll_x.clamp(0.0, max_scroll_x)
-            } else {
-                0.0
-            };
-            let scroll_y = if self.scroll_y.is_finite() {
-                self.scroll_y.clamp(0.0, max_scroll_y)
-            } else {
-                0.0
-            };
+            let (graph, scroll_x, scroll_y) =
+                self.extract_graph_and_clamped_scroll_for_viewport(geometry.viewport);
             let som = include_som.then(|| {
                 build_set_of_mark_overlay_with_scroll(
                     &graph,

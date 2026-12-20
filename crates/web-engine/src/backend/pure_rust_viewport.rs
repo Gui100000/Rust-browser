@@ -1,6 +1,8 @@
 //! Viewport zoom, scroll, and RGBA rasterization methods for [`PureRustWebEngine`].
 
+use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::render::CpuSoftwareRenderer;
+use crate::semantic::{SemanticGraph, extract_semantic_graph_with_dom_map_unhashed};
 
 use super::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, PureRustWebEngine, WebEngineBackend,
@@ -72,5 +74,54 @@ impl PureRustWebEngine {
             self.viewport_zoom,
         );
         (width, height, rgba)
+    }
+
+    /// Extracts a [`SemanticGraph`] for an alternate `viewport` without mutating engine state,
+    /// reconciling [`crate::semantic::NodeId`] values read-only against `self.node_id_registry`.
+    pub(super) fn extract_graph_for_viewport(&self, viewport: LayoutViewport) -> SemanticGraph {
+        let (extracted, dom_map) = if self.dom.stylesheets.is_empty() {
+            let bounds = compute_layout_with_scale(&self.dom, viewport);
+            extract_semantic_graph_with_dom_map_unhashed(&self.url, &self.dom, &bounds)
+        } else {
+            let target_media = Self::media_context_for_viewport(
+                viewport,
+                self.media_query_context.prefers_color_scheme,
+                self.media_query_context.prefers_contrast,
+                self.media_query_context.prefers_reduced_motion,
+            )
+            .with_print(self.media_query_context.is_print);
+            let mut temp_dom = self.dom.clone();
+            temp_dom.compute_styles_with_media(&target_media);
+            let bounds = compute_layout_with_scale(&temp_dom, viewport);
+            extract_semantic_graph_with_dom_map_unhashed(&self.url, &temp_dom, &bounds)
+        };
+        self.node_id_registry
+            .reconcile_graph_with_dom_map_readonly_owned(extracted, &dom_map)
+    }
+
+    /// Extracts a reconciled [`SemanticGraph`] for an alternate `viewport` and clamps the
+    /// engine's active `(scroll_x, scroll_y)` offsets to that viewport's scrollable extents.
+    pub(super) fn extract_graph_and_clamped_scroll_for_viewport(
+        &self,
+        viewport: LayoutViewport,
+    ) -> (SemanticGraph, f32, f32) {
+        let graph = self.extract_graph_for_viewport(viewport);
+        let (max_scroll_x, max_scroll_y) = compute_max_scroll_offset_with_zoom(
+            &graph,
+            viewport.width,
+            viewport.height,
+            self.viewport_zoom,
+        );
+        let scroll_x = if self.scroll_x.is_finite() {
+            self.scroll_x.clamp(0.0, max_scroll_x)
+        } else {
+            0.0
+        };
+        let scroll_y = if self.scroll_y.is_finite() {
+            self.scroll_y.clamp(0.0, max_scroll_y)
+        } else {
+            0.0
+        };
+        (graph, scroll_x, scroll_y)
     }
 }

@@ -2523,3 +2523,300 @@ fn pure_rust_engine_offline_navigation_renders_styled_plain_language_notice() {
         "offline fallback should display the escaped requested URL"
     );
 }
+
+#[test]
+fn sync_to_async_render_viewport_png_matches_sync_when_scrolled_and_zoomed() {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ParkWaker(std::thread::Thread);
+    impl Wake for ParkWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn block_on<T>(mut fut: BoxFuture<'_, T>) -> T {
+        let waker = Waker::from(Arc::new(ParkWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(400, 300);
+    engine.load_html(
+        "https://example.org/scroll-zoom",
+        r#"<html><body>
+            <main style="width: 600px; height: 900px;">
+                <button style="width: 180px; height: 48px;">Top Action</button>
+                <div style="width: 500px; height: 320px;">Spacer</div>
+                <button style="width: 220px; height: 48px;">Middle Action</button>
+                <div style="width: 500px; height: 320px;">Spacer Two</div>
+                <button style="width: 200px; height: 48px;">Bottom Action</button>
+            </main>
+        </body></html>"#,
+    );
+
+    let baseline_png = engine
+        .render_viewport_png(true)
+        .expect("baseline sync render")
+        .png_bytes;
+
+    assert!((engine.set_viewport_zoom(1.5) - 1.5).abs() < f32::EPSILON);
+    let (sx, sy) = engine.scroll_by(40.0, 220.0);
+    assert!(sx > 0.0 && sy > 0.0, "expected non-zero scroll offsets");
+    assert_eq!(engine.viewport_scroll_and_zoom(), (sx, sy, 1.5));
+
+    let sync_with_som = engine
+        .render_viewport_png(true)
+        .expect("scrolled sync render with SoM");
+    let sync_without_som = engine
+        .render_viewport_png(false)
+        .expect("scrolled sync render without SoM");
+    assert_ne!(
+        sync_with_som.png_bytes, baseline_png,
+        "scrolled and zoomed render must differ from origin 1.0x render"
+    );
+
+    let async_engine = SyncToAsyncEngine::new(engine);
+    for mode in [
+        RenderMode::Auto,
+        RenderMode::CpuSoftware,
+        RenderMode::GpuVello,
+    ] {
+        let async_with_som = block_on(async_engine.render_viewport_png(mode, true))
+            .expect("async scrolled render with SoM");
+        assert_eq!(async_with_som.width, sync_with_som.width);
+        assert_eq!(async_with_som.height, sync_with_som.height);
+        assert_eq!(
+            async_with_som.som_marker_count,
+            sync_with_som.som_marker_count
+        );
+        assert_eq!(
+            async_with_som.png_bytes, sync_with_som.png_bytes,
+            "async scrolled/zoomed PNG with SoM must be pixel-identical to sync render for {mode:?}"
+        );
+
+        let async_without_som = block_on(async_engine.render_viewport_png(mode, false))
+            .expect("async scrolled render without SoM");
+        assert_eq!(
+            async_without_som.png_bytes, sync_without_som.png_bytes,
+            "async scrolled/zoomed PNG without SoM must be pixel-identical to sync render for {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn cross_viewport_capture_set_of_mark_clamps_scroll_and_retains_visible_markers() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(320, 200);
+    engine.load_html(
+        "https://example.org/responsive-scroll",
+        r#"<html>
+            <head>
+                <style>
+                    @media (max-width: 500px) {
+                        .hero { height: 600px; }
+                    }
+                    @media (min-width: 600px) {
+                        .hero { height: 120px; }
+                    }
+                </style>
+            </head>
+            <body>
+                <main class="hero" style="width: 300px;">
+                    <button style="width: 140px; height: 40px;">Primary CTA</button>
+                    <a href="/docs" style="width: 120px; height: 32px;">Docs</a>
+                </main>
+            </body>
+        </html>"#,
+    );
+
+    // Scroll deep while in the tall narrow viewport.
+    let (_, sy) = engine.scroll_by(0.0, 350.0);
+    assert!(
+        sy >= 200.0,
+        "expected deep scroll in narrow tall viewport, got {sy}"
+    );
+
+    // Capture Set-of-Mark for a shorter/wider viewport where max_scroll_y clamps down to 0.
+    let wide_som = engine.capture_set_of_mark(800, 400);
+    assert!(
+        wide_som
+            .items
+            .iter()
+            .any(|item| item.label == "Primary CTA"),
+        "clamped cross-viewport SoM must retain top Primary CTA button; got {:?}",
+        wide_som.items
+    );
+    assert!(
+        wide_som.items.iter().any(|item| item.label == "Docs"),
+        "clamped cross-viewport SoM must retain Docs link; got {:?}",
+        wide_som.items
+    );
+
+    // Verify granular screenshot capture at the same alternate viewport agrees on marker count.
+    let granular = engine
+        .capture_granular_screenshot(
+            &crate::capture::GranularScreenshotRequest::new()
+                .with_dimensions(800, 400)
+                .with_set_of_mark(true),
+        )
+        .expect("granular capture should succeed");
+    assert_eq!(granular.som_marker_count, wide_som.items.len());
+}
+
+#[test]
+fn alternate_viewport_som_and_granular_capture_preserve_live_node_ids_after_dom_mutations() {
+    let mut engine = PureRustWebEngine::new();
+    engine.set_viewport(1280, 720);
+    engine.load_html(
+        "https://example.org/mutated-grounding",
+        r#"<html><body>
+            <main id="container" style="width: 600px; height: 400px;">
+                <button id="remove-me" style="width: 120px; height: 36px;">Remove Me</button>
+                <button id="keep-me" style="width: 140px; height: 36px;">Keep Target</button>
+                <a id="keep-link" href="/next" style="width: 120px; height: 32px;">Next Page</a>
+            </main>
+        </body></html>"#,
+    );
+
+    let initial_graph = engine.extract_semantic_graph();
+    let container_id = initial_graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("container"))
+        .expect("container node")
+        .id;
+    let remove_id = initial_graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("remove-me"))
+        .expect("remove-me node")
+        .id;
+    let keep_id = initial_graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("keep-me"))
+        .expect("keep-me node")
+        .id;
+    let link_id = initial_graph
+        .nodes
+        .values()
+        .find(|n| n.attributes.get("id").map(String::as_str) == Some("keep-link"))
+        .expect("keep-link node")
+        .id;
+
+    // Insert a new button at index 0 and remove the original first button so sequential
+    // re-extraction without NodeIdRegistry reconciliation would shift every NodeId.
+    let mut inserted = SemanticNode::new(NodeId(999), AriaRole::Button, "Inserted Banner");
+    inserted
+        .attributes
+        .insert("style".to_owned(), "width: 140px; height: 36px;".to_owned());
+    let diff = engine.apply_mutations(vec![
+        DomMutation::InsertNode {
+            parent_id: Some(container_id),
+            index: Some(0),
+            node: inserted,
+        },
+        DomMutation::RemoveNode { node_id: remove_id },
+    ]);
+    assert!(!diff.is_empty());
+
+    let live_graph = engine.extract_semantic_graph();
+    let live_keep = live_graph
+        .nodes
+        .values()
+        .find(|n| n.text == "Keep Target")
+        .expect("live Keep Target")
+        .id;
+    let live_link = live_graph
+        .nodes
+        .values()
+        .find(|n| n.text == "Next Page")
+        .expect("live Next Page")
+        .id;
+    let live_inserted = live_graph
+        .nodes
+        .values()
+        .find(|n| n.text == "Inserted Banner")
+        .expect("live Inserted Banner")
+        .id;
+    assert_eq!(live_keep, keep_id);
+    assert_eq!(live_link, link_id);
+
+    // Snapshot registry bindings before alternate-viewport extraction.
+    let dom_before_keep = engine.node_id_registry.lookup_semantic_node(live_keep);
+    let dom_before_inserted = engine.node_id_registry.lookup_semantic_node(live_inserted);
+
+    // Alternate-viewport Set-of-Mark and extract_graph_for_viewport (used by granular capture)
+    // must preserve the exact live NodeIds from self.graph without mutating node_id_registry.
+    let alt_som = engine.capture_set_of_mark(640, 480);
+    assert!(
+        !alt_som.items.is_empty(),
+        "expected interactive items in alternate viewport"
+    );
+    for item in &alt_som.items {
+        let live_node = live_graph
+            .nodes
+            .get(&item.node_id)
+            .expect("every alternate-viewport SoM node_id must exist in self.graph");
+        assert_eq!(live_node.text, item.label);
+    }
+    assert_eq!(
+        alt_som
+            .items
+            .iter()
+            .find(|i| i.label == "Keep Target")
+            .map(|i| i.node_id),
+        Some(live_keep)
+    );
+    assert_eq!(
+        alt_som
+            .items
+            .iter()
+            .find(|i| i.label == "Next Page")
+            .map(|i| i.node_id),
+        Some(live_link)
+    );
+    assert_eq!(
+        alt_som
+            .items
+            .iter()
+            .find(|i| i.label == "Inserted Banner")
+            .map(|i| i.node_id),
+        Some(live_inserted)
+    );
+
+    let alt_graph = engine.extract_graph_for_viewport(LayoutViewport::from_dimensions(640, 480));
+    assert_eq!(
+        alt_graph.nodes.get(&live_keep).map(|n| n.text.as_str()),
+        Some("Keep Target")
+    );
+    assert_eq!(
+        alt_graph.nodes.get(&live_link).map(|n| n.text.as_str()),
+        Some("Next Page")
+    );
+    assert_eq!(
+        alt_graph.nodes.get(&live_inserted).map(|n| n.text.as_str()),
+        Some("Inserted Banner")
+    );
+
+    // Registry state must remain untouched by read-only alternate-viewport reconciliation.
+    assert_eq!(
+        engine.node_id_registry.lookup_semantic_node(live_keep),
+        dom_before_keep
+    );
+    assert_eq!(
+        engine.node_id_registry.lookup_semantic_node(live_inserted),
+        dom_before_inserted
+    );
+}

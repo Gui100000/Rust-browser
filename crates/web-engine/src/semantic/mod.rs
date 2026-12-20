@@ -169,57 +169,7 @@ impl SemanticNode {
 
     /// Updates this node's canonical ARIA state attributes from `states`, omitting default values.
     pub fn set_aria_states(&mut self, states: &AriaStates) {
-        let attrs = &mut self.attributes;
-        let tri = |mixed: bool, val: Option<bool>| {
-            if mixed {
-                Some("mixed".to_owned())
-            } else {
-                val.map(|v| v.to_string())
-            }
-        };
-        set_opt_attr(
-            attrs,
-            "aria-checked",
-            tri(states.checked_mixed, states.checked),
-        );
-        attrs.remove("checked");
-        set_opt_attr(
-            attrs,
-            "aria-pressed",
-            tri(states.pressed_mixed, states.pressed),
-        );
-        set_opt_attr(
-            attrs,
-            "aria-expanded",
-            states.expanded.map(|v| v.to_string()),
-        );
-        set_bool_attr(attrs, "aria-disabled", "disabled", states.disabled);
-        set_bool_attr(attrs, "aria-focused", "focused", states.focused);
-        set_opt_attr(
-            attrs,
-            "aria-selected",
-            states.selected.map(|v| v.to_string()),
-        );
-        set_bool_attr(attrs, "aria-required", "required", states.required);
-        set_bool_attr(attrs, "aria-hidden", "hidden", states.hidden);
-        set_opt_attr(attrs, "aria-level", states.level.map(|lvl| lvl.to_string()));
-        set_opt_attr(attrs, "aria-valuenow", states.value.clone());
-        if states.value.is_none() {
-            attrs.remove("value");
-        }
-        set_opt_attr(
-            attrs,
-            "aria-live",
-            (!states.live.is_off()).then(|| states.live.as_str().to_owned()),
-        );
-        let trim_lower = |opt: &Option<String>| {
-            opt.as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase)
-        };
-        set_opt_attr(attrs, "aria-current", trim_lower(&states.current));
-        set_opt_attr(attrs, "aria-invalid", trim_lower(&states.invalid));
+        states.apply_to_attributes(&mut self.attributes);
     }
 
     /// Returns `true` if this node is marked hidden via ARIA or HTML `hidden` state.
@@ -935,23 +885,6 @@ impl SemanticGraph {
         view.focused_id = self.focused_id.filter(|id| retained.contains(id));
         view.rebuild_hash_cache();
         view
-    }
-}
-
-fn set_opt_attr(attrs: &mut BTreeMap<String, String>, key: &str, value: Option<String>) {
-    if let Some(v) = value {
-        attrs.insert(key.to_owned(), v);
-    } else {
-        attrs.remove(key);
-    }
-}
-
-fn set_bool_attr(attrs: &mut BTreeMap<String, String>, aria_key: &str, html_key: &str, set: bool) {
-    if set {
-        attrs.insert(aria_key.to_owned(), "true".to_owned());
-    } else {
-        attrs.remove(aria_key);
-        attrs.remove(html_key);
     }
 }
 

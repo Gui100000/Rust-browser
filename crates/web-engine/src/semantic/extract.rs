@@ -32,6 +32,13 @@ const ESSENTIAL_ATTRS: &[&str] = &[
     "title",
     "tabindex",
     "lang",
+    "open",
+    "selected",
+    "readonly",
+    "min",
+    "max",
+    "scope",
+    "headers",
 ];
 
 /// Precomputed per-document indices for W3C AccName IDREF and `<label for="...">` lookups.
@@ -336,9 +343,15 @@ fn extract_subtree(
                         let semantic = is_semantic(el, &role);
                         let composed_inline_block = is_mixed_inline_text_block(doc, dom_id);
 
+                        let is_closed_details =
+                            el.tag_name == "details" && el.attr("open").is_none();
+
                         // Collect direct text owned by this element (not descendant elements).
-                        let direct_text =
-                            direct_element_text(doc, dom_id, role == AriaRole::CodeBlock);
+                        let direct_text = if is_closed_details {
+                            String::new()
+                        } else {
+                            direct_element_text(doc, dom_id, role == AriaRole::CodeBlock)
+                        };
 
                         if !semantic && direct_text.is_empty() && !composed_inline_block {
                             // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
@@ -373,13 +386,26 @@ fn extract_subtree(
                         });
                         // For CodeBlock (`<pre>`/`<code>`), keep code intact in `text` without fragmenting into span children.
                         if should_descend {
-                            for &c in node.children.iter().rev() {
-                                stack.push(ExtractFrame::Enter {
-                                    dom_id: c,
-                                    depth: depth + 1,
-                                    inherited_translatable: effective_translatable,
-                                    emitted_parent_translatable: effective_translatable,
-                                });
+                            if is_closed_details {
+                                if let Some(summary_id) =
+                                    first_direct_child_element_id(doc, dom_id, "summary")
+                                {
+                                    stack.push(ExtractFrame::Enter {
+                                        dom_id: summary_id,
+                                        depth: depth + 1,
+                                        inherited_translatable: effective_translatable,
+                                        emitted_parent_translatable: effective_translatable,
+                                    });
+                                }
+                            } else {
+                                for &c in node.children.iter().rev() {
+                                    stack.push(ExtractFrame::Enter {
+                                        dom_id: c,
+                                        depth: depth + 1,
+                                        inherited_translatable: effective_translatable,
+                                        emitted_parent_translatable: effective_translatable,
+                                    });
+                                }
                             }
                         }
                     }
@@ -526,10 +552,15 @@ fn accessible_name(
     if *role == AriaRole::CodeBlock {
         return doc.collect_visible_text(dom_id);
     }
-    if *role == AriaRole::Image
-        && let Some(alt) = el.attr("alt")
-    {
-        return alt.trim().to_owned();
+    if *role == AriaRole::Image {
+        if let Some(alt) = el.attr("alt") {
+            return alt.trim().to_owned();
+        }
+        if el.tag_name == "svg"
+            && let Some(title) = first_svg_title_text(doc, dom_id)
+        {
+            return title;
+        }
     }
     if matches!(
         role,
@@ -541,6 +572,10 @@ fn accessible_name(
             | AriaRole::Status
             | AriaRole::Tab
             | AriaRole::Cell
+            | AriaRole::ColumnHeader
+            | AriaRole::RowHeader
+            | AriaRole::Option
+            | AriaRole::DisclosureTriangle
     ) || (is_text_block_tag(&el.tag_name) && has_only_phrasing_element_children(doc, dom_id))
     {
         let full = collect_accname_from_content(doc, dom_id, None);
@@ -686,7 +721,12 @@ fn is_labelable_control(el: &ElementData, role: &AriaRole) -> bool {
         "input" | "textarea" | "select" | "button" | "meter" | "output" | "progress"
     ) || matches!(
         role,
-        AriaRole::TextBox | AriaRole::CheckBox | AriaRole::Radio | AriaRole::ComboBox
+        AriaRole::TextBox
+            | AriaRole::CheckBox
+            | AriaRole::Radio
+            | AriaRole::ComboBox
+            | AriaRole::Slider
+            | AriaRole::SpinButton
     )
 }
 
@@ -726,6 +766,53 @@ fn wrapping_label_text(
             }
         }
         cursor = anc_node.parent;
+    }
+    None
+}
+
+fn first_direct_child_element_id(
+    doc: &DomDocument,
+    parent_dom_id: DomNodeId,
+    child_tag: &str,
+) -> Option<DomNodeId> {
+    let parent = doc.node(parent_dom_id)?;
+    for &child_id in &parent.children {
+        let Some(child_node) = doc.node(child_id) else {
+            continue;
+        };
+        if child_node.is_hidden_for_agent() {
+            continue;
+        }
+        if let DomNodeData::Element(child_el) = &child_node.data
+            && child_el.tag_name == child_tag
+        {
+            return Some(child_id);
+        }
+    }
+    None
+}
+
+fn first_svg_title_text(doc: &DomDocument, svg_dom_id: DomNodeId) -> Option<String> {
+    let parent = doc.node(svg_dom_id)?;
+    for &child_id in &parent.children {
+        let Some(child_node) = doc.node(child_id) else {
+            continue;
+        };
+        if let DomNodeData::Element(child_el) = &child_node.data
+            && child_el.tag_name == "title"
+        {
+            if child_el.attr("hidden").is_some()
+                || child_el
+                    .attr("aria-hidden")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            let text = collapse_whitespace(&doc.collect_text(child_id));
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
     }
     None
 }
@@ -808,8 +895,16 @@ fn collect_accname_from_content(
                     }
                 }
                 if depth < MAX_DOM_DEPTH {
-                    for &child in node.children.iter().rev() {
-                        stack.push((child, depth + 1));
+                    if el.tag_name == "details" && el.attr("open").is_none() {
+                        if let Some(summary_id) =
+                            first_direct_child_element_id(doc, curr_id, "summary")
+                        {
+                            stack.push((summary_id, depth + 1));
+                        }
+                    } else {
+                        for &child in node.children.iter().rev() {
+                            stack.push((child, depth + 1));
+                        }
                     }
                 }
             }
@@ -856,6 +951,22 @@ fn extract_essential_attributes(
     }
     if matches!(el.tag_name.as_str(), "canvas" | "kbd" | "samp" | "var") {
         attrs.insert("data-tag".to_owned(), el.tag_name.clone());
+    }
+    if el.tag_name == "textarea" && !attrs.contains_key("aria-multiline") {
+        attrs.insert("aria-multiline".to_owned(), "true".to_owned());
+    }
+    if el.tag_name == "summary"
+        && !attrs.contains_key("aria-expanded")
+        && let Some(parent_id) = doc.node(dom_id).and_then(|n| n.parent)
+        && let Some(DomNodeData::Element(parent_el)) = doc.node(parent_id).map(|n| &n.data)
+        && parent_el.tag_name == "details"
+    {
+        let expanded = if parent_el.attr("open").is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        attrs.insert("aria-expanded".to_owned(), expanded.to_owned());
     }
     if !attrs.contains_key("aria-level")
         && let Some(level) = match el.tag_name.as_str() {

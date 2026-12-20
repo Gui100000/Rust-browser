@@ -167,6 +167,24 @@ pub enum ViewportNodeRole {
     TabPanel,
     /// Grouping container for related UI controls (`<fieldset>`, `role="group"`).
     Group,
+    /// Range slider input (`<input type="range">`, `role="slider"`).
+    Slider,
+    /// Numeric spinbutton input (`<input type="number">`, `role="spinbutton"`).
+    SpinButton,
+    /// Task progress indicator (`<progress>`, `role="progressbar"`).
+    ProgressBar,
+    /// Scalar gauge within a known range (`<meter>`, `role="meter"`).
+    Meter,
+    /// Selectable option within a listbox or `<select>` (`<option>`, `role="option"`).
+    Option,
+    /// Column header cell within a table (`<th>`, `<th scope="col">`, `role="columnheader"`).
+    ColumnHeader,
+    /// Row header cell within a table (`<th scope="row">`, `role="rowheader"`).
+    RowHeader,
+    /// Disclosure toggle summary control (`<summary>`, `role="disclosuretriangle"`).
+    DisclosureTriangle,
+    /// Expandable disclosure container (`<details>`, `role="details"`).
+    Details,
 }
 
 impl ViewportNodeRole {
@@ -182,6 +200,10 @@ impl ViewportNodeRole {
                 | Self::Radio
                 | Self::ComboBox
                 | Self::Tab
+                | Self::Slider
+                | Self::SpinButton
+                | Self::Option
+                | Self::DisclosureTriangle
         )
     }
 
@@ -222,6 +244,15 @@ impl ViewportNodeRole {
             Self::TabList => accesskit::Role::TabList,
             Self::TabPanel => accesskit::Role::TabPanel,
             Self::Group => accesskit::Role::Group,
+            Self::Slider => accesskit::Role::Slider,
+            Self::SpinButton => accesskit::Role::SpinButton,
+            Self::ProgressBar => accesskit::Role::ProgressIndicator,
+            Self::Meter => accesskit::Role::Meter,
+            Self::Option => accesskit::Role::ListBoxOption,
+            Self::ColumnHeader => accesskit::Role::ColumnHeader,
+            Self::RowHeader => accesskit::Role::RowHeader,
+            Self::DisclosureTriangle => accesskit::Role::DisclosureTriangle,
+            Self::Details => accesskit::Role::Details,
         }
     }
 }
@@ -292,6 +323,45 @@ pub struct ViewportAccessibilityNode {
     /// Optional validation error token (`aria-invalid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid: Option<String>,
+    /// Whether a text input accepts multiple lines (`aria-multiline` / `<textarea>`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multiline: bool,
+    /// Whether the control is read-only (`aria-readonly` / HTML `readonly`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    /// Whether a dialog is modal (`aria-modal`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub modal: bool,
+    /// Popup type triggered by this control (`aria-haspopup`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_popup: Option<String>,
+    /// Minimum numeric value for range controls (`aria-valuemin` / HTML `min`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_min: Option<f64>,
+    /// Maximum numeric value for range controls (`aria-valuemax` / HTML `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_max: Option<f64>,
+    /// Human-readable text alternative for the current range value (`aria-valuetext`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_text: Option<String>,
+    /// 1-based position of an item within a set (`aria-posinset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos_in_set: Option<usize>,
+    /// Total number of items in a set (`aria-setsize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_size: Option<usize>,
+    /// Whether live region updates should be presented atomically (`aria-atomic`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub live_atomic: bool,
+    /// Resolved viewport node ID of the active descendant (`aria-activedescendant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_descendant: Option<u64>,
+    /// Resolved viewport node IDs controlled by this element (`aria-controls`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<u64>,
+    /// Resolved viewport node IDs owned by this element (`aria-owns`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<u64>,
     /// BCP 47 language tag for this node (WCAG 2.2 SC 3.1.1 / 3.1.2).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -328,6 +398,19 @@ impl ViewportAccessibilityNode {
             },
             current: None,
             invalid: None,
+            multiline: false,
+            read_only: false,
+            modal: false,
+            has_popup: None,
+            value_min: None,
+            value_max: None,
+            value_text: None,
+            pos_in_set: None,
+            set_size: None,
+            live_atomic: false,
+            active_descendant: None,
+            controls: Vec::new(),
+            owns: Vec::new(),
             lang: default_ui_language(),
         }
     }
@@ -399,6 +482,39 @@ impl ViewportAccessibilityNode {
             Some(accesskit::Invalid::Grammar)
         } else if token.eq_ignore_ascii_case("spelling") {
             Some(accesskit::Invalid::Spelling)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the [`accesskit::Role`] for this node, promoting multiline text boxes to
+    /// [`accesskit::Role::MultilineTextInput`].
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub const fn accesskit_role(&self) -> accesskit::Role {
+        if matches!(self.role, ViewportNodeRole::TextBox) && self.multiline {
+            accesskit::Role::MultilineTextInput
+        } else {
+            self.role.to_accesskit_role()
+        }
+    }
+
+    /// Validates and maps `self.has_popup` to an [`accesskit::HasPopup`] token, ignoring
+    /// `"false"` and unrecognized values safely.
+    #[cfg(feature = "accesskit")]
+    #[must_use]
+    pub fn accesskit_has_popup(&self) -> Option<accesskit::HasPopup> {
+        let token = self.has_popup.as_deref()?.trim();
+        if token.eq_ignore_ascii_case("true") || token.eq_ignore_ascii_case("menu") {
+            Some(accesskit::HasPopup::Menu)
+        } else if token.eq_ignore_ascii_case("listbox") {
+            Some(accesskit::HasPopup::Listbox)
+        } else if token.eq_ignore_ascii_case("tree") {
+            Some(accesskit::HasPopup::Tree)
+        } else if token.eq_ignore_ascii_case("grid") {
+            Some(accesskit::HasPopup::Grid)
+        } else if token.eq_ignore_ascii_case("dialog") {
+            Some(accesskit::HasPopup::Dialog)
         } else {
             None
         }

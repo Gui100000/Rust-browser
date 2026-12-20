@@ -1,7 +1,7 @@
 //! SemanticGraph-to-ViewportAccessibilitySubtree projection and mounting bridge for
 //! [`BrowserApp`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use browser_core::{ControlMode, HandoffReason, HandoffState, TabId, TabManager};
 use browser_ui::{
@@ -169,7 +169,26 @@ impl BrowserApp {
             }
         }
 
-        let mutation = if matches!(role, AriaRole::CheckBox | AriaRole::Radio) || has_checked {
+        let parent_details = if role == AriaRole::DisclosureTriangle {
+            graph
+                .nodes
+                .values()
+                .find(|candidate| {
+                    candidate.role == AriaRole::Details
+                        && candidate.children.contains(&NodeId(node_id))
+                })
+                .map(|parent| (parent.id, parent.attributes.contains_key("open")))
+        } else {
+            None
+        };
+
+        let mutation = if let Some((details_id, is_open)) = parent_details {
+            DomMutation::SetAttribute {
+                node_id: details_id,
+                name: "open".to_owned(),
+                value: (!is_open).then(String::new),
+            }
+        } else if matches!(role, AriaRole::CheckBox | AriaRole::Radio) || has_checked {
             let next = if states.checked == Some(true) {
                 "false"
             } else {
@@ -384,6 +403,15 @@ pub const fn map_aria_role_to_viewport_role(role: &AriaRole) -> ViewportNodeRole
         AriaRole::TabList => ViewportNodeRole::TabList,
         AriaRole::TabPanel => ViewportNodeRole::TabPanel,
         AriaRole::Group => ViewportNodeRole::Group,
+        AriaRole::Slider => ViewportNodeRole::Slider,
+        AriaRole::SpinButton => ViewportNodeRole::SpinButton,
+        AriaRole::ProgressBar => ViewportNodeRole::ProgressBar,
+        AriaRole::Meter => ViewportNodeRole::Meter,
+        AriaRole::Option => ViewportNodeRole::Option,
+        AriaRole::ColumnHeader => ViewportNodeRole::ColumnHeader,
+        AriaRole::RowHeader => ViewportNodeRole::RowHeader,
+        AriaRole::DisclosureTriangle => ViewportNodeRole::DisclosureTriangle,
+        AriaRole::Details => ViewportNodeRole::Details,
     }
 }
 
@@ -461,9 +489,32 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
     let scroll_x = sanitize_non_negative(scroll_offset.0).min(max_scroll_x);
     let scroll_y = sanitize_non_negative(scroll_offset.1).min(max_scroll_y);
 
-    let mut nodes = BTreeMap::new();
     let mut referenced_children = HashSet::new();
+    for (&node_id, semantic_node) in &graph.nodes {
+        for child_id in &semantic_node.children {
+            if *child_id != node_id && graph.nodes.contains_key(child_id) {
+                referenced_children.insert(child_id.0);
+            }
+        }
+    }
 
+    let mut root_ids = Vec::new();
+    let mut seen_roots = HashSet::new();
+    if let Some(root) = graph.root_id
+        && graph.nodes.contains_key(&root)
+        && seen_roots.insert(root.0)
+    {
+        root_ids.push(root.0);
+    }
+    for &node_id in graph.nodes.keys() {
+        if !referenced_children.contains(&node_id.0) && seen_roots.insert(node_id.0) {
+            root_ids.push(node_id.0);
+        }
+    }
+
+    let dom_id_to_node_id = build_dom_id_index(graph, &root_ids);
+
+    let mut nodes = BTreeMap::new();
     for (&node_id, semantic_node) in &graph.nodes {
         let states = semantic_node.aria_states();
         let role = map_aria_role_to_viewport_role(&semantic_node.role);
@@ -491,10 +542,7 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
             .children
             .iter()
             .filter(|child_id| **child_id != node_id && graph.nodes.contains_key(child_id))
-            .map(|child_id| {
-                referenced_children.insert(child_id.0);
-                child_id.0
-            })
+            .map(|child_id| child_id.0)
             .collect();
         let live = match states.live {
             AriaLive::Off => None,
@@ -503,6 +551,12 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
         };
         let description = non_empty_trimmed_attr(&semantic_node.attributes, "aria-description")
             .map(str::to_owned);
+        let active_descendant = states
+            .active_descendant
+            .as_deref()
+            .and_then(|id| dom_id_to_node_id.get(id).copied());
+        let controls = resolve_dom_idrefs(&states.controls, &dom_id_to_node_id);
+        let owns = resolve_dom_idrefs(&states.owns, &dom_id_to_node_id);
 
         nodes.insert(
             node_id.0,
@@ -529,23 +583,22 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
                 live,
                 current: states.current,
                 invalid: states.invalid,
+                multiline: states.multiline,
+                read_only: states.read_only,
+                modal: states.modal,
+                has_popup: states.has_popup,
+                value_min: states.value_min,
+                value_max: states.value_max,
+                value_text: states.value_text,
+                pos_in_set: states.pos_in_set,
+                set_size: states.set_size,
+                live_atomic: states.live_atomic,
+                active_descendant,
+                controls,
+                owns,
                 lang: subtree_lang.clone(),
             },
         );
-    }
-
-    let mut root_ids = Vec::new();
-    let mut seen_roots = HashSet::new();
-    if let Some(root) = graph.root_id
-        && nodes.contains_key(&root.0)
-        && seen_roots.insert(root.0)
-    {
-        root_ids.push(root.0);
-    }
-    for &id in nodes.keys() {
-        if !referenced_children.contains(&id) && seen_roots.insert(id) {
-            root_ids.push(id);
-        }
     }
 
     // Inherit ancestor BCP 47 `lang` top-down while preserving inline `lang` overrides.
@@ -672,6 +725,51 @@ fn non_empty_trimmed_attr<'a>(attrs: &'a BTreeMap<String, String>, key: &str) ->
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn build_dom_id_index<'a>(graph: &'a SemanticGraph, root_ids: &[u64]) -> HashMap<&'a str, u64> {
+    let mut index = HashMap::new();
+    let mut visited = HashSet::with_capacity(graph.nodes.len());
+    let mut stack = Vec::new();
+
+    for &root_id in root_ids.iter().rev() {
+        stack.push(root_id);
+    }
+    while let Some(node_id) = stack.pop() {
+        if !visited.insert(node_id) {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(&NodeId(node_id)) else {
+            continue;
+        };
+        if let Some(dom_id) = non_empty_trimmed_attr(&node.attributes, "id") {
+            index.entry(dom_id).or_insert(node_id);
+        }
+        for &child in node.children.iter().rev() {
+            if !visited.contains(&child.0) {
+                stack.push(child.0);
+            }
+        }
+    }
+
+    for (&node_id, node) in &graph.nodes {
+        if visited.insert(node_id.0)
+            && let Some(dom_id) = non_empty_trimmed_attr(&node.attributes, "id")
+        {
+            index.entry(dom_id).or_insert(node_id.0);
+        }
+    }
+
+    index
+}
+
+fn resolve_dom_idrefs(idrefs: &[String], index: &HashMap<&str, u64>) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    idrefs
+        .iter()
+        .filter_map(|raw| index.get(raw.trim()).copied())
+        .filter(|node_id| seen.insert(*node_id))
+        .collect()
 }
 
 fn propagate_inherited_lang(

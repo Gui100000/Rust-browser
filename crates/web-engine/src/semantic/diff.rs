@@ -22,6 +22,35 @@ fn mix_opt_str(hash: &mut u64, value: Option<&str>) {
     }
 }
 
+fn mix_opt_f64(hash: &mut u64, value: Option<f64>) {
+    match value.filter(|v| v.is_finite()) {
+        Some(v) => {
+            let normalized = if v == 0.0 { 0.0_f64 } else { v };
+            fnv_mix(hash, &[1]);
+            fnv_mix(hash, &normalized.to_bits().to_le_bytes());
+        }
+        None => fnv_mix(hash, &[0]),
+    }
+}
+
+fn mix_opt_usize(hash: &mut u64, value: Option<usize>) {
+    match value {
+        Some(v) => {
+            fnv_mix(hash, &[1]);
+            fnv_mix(hash, &(v as u64).to_le_bytes());
+        }
+        None => fnv_mix(hash, &[0]),
+    }
+}
+
+fn mix_str_slice(hash: &mut u64, values: &[String]) {
+    fnv_mix(hash, &(values.len() as u64).to_le_bytes());
+    for item in values {
+        fnv_mix(hash, item.as_bytes());
+        fnv_mix(hash, &[0xff]);
+    }
+}
+
 fn mix_aria_states(hash: &mut u64, states: &AriaStates) {
     mix_opt_bool(hash, states.checked);
     fnv_mix(hash, &[u8::from(states.checked_mixed)]);
@@ -41,6 +70,19 @@ fn mix_aria_states(hash: &mut u64, states: &AriaStates) {
     fnv_mix(hash, states.live.as_str().as_bytes());
     mix_opt_str(hash, states.current.as_deref());
     mix_opt_str(hash, states.invalid.as_deref());
+    fnv_mix(hash, &[u8::from(states.multiline)]);
+    fnv_mix(hash, &[u8::from(states.read_only)]);
+    fnv_mix(hash, &[u8::from(states.modal)]);
+    mix_opt_str(hash, states.has_popup.as_deref());
+    mix_opt_f64(hash, states.value_min);
+    mix_opt_f64(hash, states.value_max);
+    mix_opt_str(hash, states.value_text.as_deref());
+    mix_opt_usize(hash, states.pos_in_set);
+    mix_opt_usize(hash, states.set_size);
+    fnv_mix(hash, &[u8::from(states.live_atomic)]);
+    mix_opt_str(hash, states.active_descendant.as_deref());
+    mix_str_slice(hash, &states.controls);
+    mix_str_slice(hash, &states.owns);
 }
 
 fn default_volatility_filter() -> &'static VolatilityFilter {

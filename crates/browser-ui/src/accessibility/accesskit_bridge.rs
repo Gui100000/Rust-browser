@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use browser_core::{TabId, default_ui_language, sanitize_display_text, validate_bcp47_tag};
+use browser_core::TabId;
 
 use crate::browsing::BrowserDrawerKind;
 
 use super::accesskit_bounds::{
     apply_node_bounds, compute_fallback_chrome_bounds, effective_layout,
 };
+use super::accesskit_viewport::push_viewport_nodes;
 use super::node_ids;
 use super::{
     AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, LivePoliteness,
-    VIEWPORT_NODE_ID_BASE, ViewportBounds, ViewportNodeRole,
+    VIEWPORT_NODE_ID_BASE, ViewportBounds,
 };
 
 /// Thread-safe, cloneable [`AccessibilityBridge`] that converts every published
@@ -428,209 +429,13 @@ impl AccessKitBridge {
         nodes.push((Self::SETTINGS_PANEL_NODE_ID, settings_node));
 
         // 7. Primary web content viewport landmark and mounted viewport accessibility subtree.
-        let mut viewport_node = accesskit::Node::new(accesskit::Role::Document);
-        viewport_node.add_action(accesskit::Action::Focus);
-        if let Some(subtree) = &snapshot.viewport_subtree {
-            let clean_title = sanitize_display_text(&subtree.title, 512);
-            if clean_title.is_empty() {
-                viewport_node.set_label("Web content");
-            } else {
-                viewport_node.set_label(clean_title);
-            }
-            let snapshot_lang = if validate_bcp47_tag(&snapshot.lang) {
-                snapshot.lang.clone()
-            } else {
-                default_ui_language()
-            };
-            let subtree_lang = if validate_bcp47_tag(subtree.lang.trim()) {
-                subtree.lang.trim().to_owned()
-            } else {
-                snapshot_lang
-            };
-            viewport_node.set_language(subtree_lang.clone());
-            let physical_chrome_active = chrome_bounds.is_some_and(|map| !map.is_empty());
-            let physical_scale = if physical_chrome_active {
-                let raw = snapshot
-                    .layout
-                    .map_or(subtree.scale_factor, |l| l.scale_metrics.scale_factor);
-                super::sanitize_finite(raw).max(1.0)
-            } else {
-                1.0
-            };
-            let physical_viewport_origin =
-                chrome_bounds.and_then(|map| map.get(&Self::WEB_VIEWPORT_NODE_ID).copied());
-
-            if let Some(bounds) = physical_viewport_origin {
-                viewport_node.set_bounds(bounds.to_accesskit_rect());
-            } else if let Some(rect) = subtree.viewport_rect {
-                let raw = ViewportBounds::from_layout_rect(rect);
-                let resolved = if physical_chrome_active {
-                    ViewportBounds::new(
-                        raw.x * physical_scale,
-                        raw.y * physical_scale,
-                        raw.width * physical_scale,
-                        raw.height * physical_scale,
-                    )
-                } else {
-                    raw
-                };
-                viewport_node.set_bounds(resolved.to_accesskit_rect());
-            } else {
-                apply_node_bounds(
-                    &mut viewport_node,
-                    Self::WEB_VIEWPORT_NODE_ID,
-                    chrome_bounds,
-                    &fallback_bounds,
-                );
-            }
-
-            let mut attached_roots = Vec::new();
-            let mut seen_roots = HashSet::new();
-            for &root_id in &subtree.root_ids {
-                let ak_root_id = Self::viewport_node_id(root_id);
-                if subtree.nodes.contains_key(&root_id) && seen_roots.insert(ak_root_id) {
-                    attached_roots.push(ak_root_id);
-                }
-            }
-            if !attached_roots.is_empty() {
-                viewport_node.set_children(attached_roots);
-            }
-            nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
-
-            let mut seen_viewport_ak_ids = HashSet::new();
-            for (&node_id, vp_node) in &subtree.nodes {
-                let ak_node_id = Self::viewport_node_id(node_id);
-                if !seen_viewport_ak_ids.insert(ak_node_id) {
-                    continue;
-                }
-                let mut ak_node = accesskit::Node::new(vp_node.role.to_accesskit_role());
-                let clean_name = sanitize_display_text(&vp_node.name, 512);
-                if !clean_name.is_empty() {
-                    ak_node.set_label(clean_name);
-                }
-                if let Some(description) = vp_node
-                    .description
-                    .as_deref()
-                    .map(|raw| sanitize_display_text(raw, 1_024))
-                    .filter(|s| !s.is_empty())
-                {
-                    ak_node.set_description(description);
-                }
-                if let Some(value) = &vp_node.value {
-                    ak_node.set_value(value.clone());
-                }
-                let node_lang = if validate_bcp47_tag(vp_node.lang.trim()) {
-                    vp_node.lang.trim().to_owned()
-                } else {
-                    subtree_lang.clone()
-                };
-                ak_node.set_language(node_lang);
-                let resolved_bounds = if physical_chrome_active {
-                    match (
-                        physical_viewport_origin,
-                        vp_node.viewport_bounds,
-                        vp_node.window_bounds,
-                    ) {
-                        (Some(vp_origin), Some(vb), _) => Some(ViewportBounds::new(
-                            vp_origin.x + vb.x * physical_scale,
-                            vp_origin.y + vb.y * physical_scale,
-                            vb.width * physical_scale,
-                            vb.height * physical_scale,
-                        )),
-                        (None, Some(vb), _) => Some(vb.to_physical_window_bounds(&layout)),
-                        (_, None, Some(wb)) => Some(ViewportBounds::new(
-                            wb.x * physical_scale,
-                            wb.y * physical_scale,
-                            wb.width * physical_scale,
-                            wb.height * physical_scale,
-                        )),
-                        (_, None, None) => None,
-                    }
-                } else {
-                    vp_node.window_bounds.or(vp_node.viewport_bounds)
-                };
-                if let Some(bounds) = resolved_bounds {
-                    ak_node.set_bounds(bounds.to_accesskit_rect());
-                }
-                if vp_node.disabled {
-                    ak_node.set_disabled();
-                }
-                if vp_node.hidden {
-                    ak_node.set_hidden();
-                }
-                if vp_node.can_receive_focus() {
-                    ak_node.add_action(accesskit::Action::Focus);
-                }
-                if vp_node.role.is_interactive() && !vp_node.disabled && !vp_node.hidden {
-                    ak_node.add_action(accesskit::Action::Click);
-                }
-                if !vp_node.hidden {
-                    ak_node.add_action(accesskit::Action::ScrollIntoView);
-                }
-                if vp_node.role == ViewportNodeRole::TextBox && !vp_node.disabled && !vp_node.hidden
-                {
-                    ak_node.add_action(accesskit::Action::SetValue);
-                }
-                if let Some(toggled) = vp_node.accesskit_toggled() {
-                    ak_node.set_toggled(toggled);
-                }
-                if vp_node.required {
-                    ak_node.set_required();
-                }
-                if let Some(expanded) = vp_node.expanded {
-                    ak_node.set_expanded(expanded);
-                }
-                if let Some(selected) = vp_node.selected {
-                    ak_node.set_selected(selected);
-                }
-                if let Some(level) = vp_node.level {
-                    ak_node.set_level(level);
-                }
-                if let Some(live) = vp_node.live {
-                    ak_node.set_live(Self::map_live(live));
-                }
-                if let Some(current) = vp_node.accesskit_aria_current() {
-                    ak_node.set_aria_current(current);
-                }
-                if let Some(invalid) = vp_node.accesskit_invalid() {
-                    ak_node.set_invalid(invalid);
-                }
-
-                let mut seen_children = HashSet::new();
-                let child_ids: Vec<accesskit::NodeId> = vp_node
-                    .children
-                    .iter()
-                    .copied()
-                    .filter_map(|cid| {
-                        let child_ak_id = Self::viewport_node_id(cid);
-                        if cid != node_id
-                            && child_ak_id != ak_node_id
-                            && subtree.nodes.contains_key(&cid)
-                            && seen_children.insert(child_ak_id)
-                        {
-                            Some(child_ak_id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !child_ids.is_empty() {
-                    ak_node.set_children(child_ids);
-                }
-
-                nodes.push((ak_node_id, ak_node));
-            }
-        } else {
-            viewport_node.set_label("Web content");
-            viewport_node.set_language(snapshot.lang.clone());
-            apply_node_bounds(
-                &mut viewport_node,
-                Self::WEB_VIEWPORT_NODE_ID,
-                chrome_bounds,
-                &fallback_bounds,
-            );
-            nodes.push((Self::WEB_VIEWPORT_NODE_ID, viewport_node));
-        }
+        push_viewport_nodes(
+            snapshot,
+            &layout,
+            chrome_bounds,
+            &fallback_bounds,
+            &mut nodes,
+        );
 
         // 8. Live-region status/alert announcement node.
         let mut live_node = accesskit::Node::new(Self::map_role(snapshot.latest_announcement.role));

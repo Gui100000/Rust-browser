@@ -2,6 +2,7 @@
 //! bounding-box capture, and bidirectional `egui` <-> [`HeadlessUiShell`] focus synchronization.
 
 use crate::accessibility::{ChromeFocusTarget, ViewportBounds};
+use crate::browsing::BrowserDrawerKind;
 use crate::input::{
     ArrowDirection, InputEvent, InputOutcome, ShellActionCommand, ShortcutAction, UiCommand,
 };
@@ -57,12 +58,74 @@ pub(crate) fn record_chrome_bounds(
     );
 }
 
-/// Synchronizes `egui` keyboard focus on text-input widgets with `shell.focus_state()`.
-pub(crate) fn sync_egui_focus_from_shell(ctx: &egui::Context, shell: &HeadlessUiShell) {
+/// Returns the [`ChromeFocusTarget`] of the currently open right-hand drawer, if any,
+/// matching the exact panel priority order in `render_desktop_chrome`.
+#[must_use]
+pub(crate) fn active_open_drawer_target(
+    shell: &HeadlessUiShell,
+    drawer_state: &ChromeDrawerInputState,
+) -> Option<ChromeFocusTarget> {
+    if drawer_state.settings_open {
+        Some(ChromeFocusTarget::SettingsPanel)
+    } else if drawer_state.media_editor_open {
+        Some(ChromeFocusTarget::MediaEditorPanel)
+    } else if drawer_state.metadata_inspector_open {
+        Some(ChromeFocusTarget::MetadataInspectorPanel)
+    } else if shell.is_tab_context_panel_open() {
+        Some(ChromeFocusTarget::TabContextPanel)
+    } else {
+        shell.active_drawer().map(|d| match d {
+            BrowserDrawerKind::Bookmarks => ChromeFocusTarget::BookmarksDrawer,
+            BrowserDrawerKind::History => ChromeFocusTarget::HistoryDrawer,
+            BrowserDrawerKind::Downloads => ChromeFocusTarget::DownloadsDrawer,
+            BrowserDrawerKind::AiInspector => ChromeFocusTarget::AiInspectorPanel,
+            BrowserDrawerKind::ActionLog => ChromeFocusTarget::ActionLogPanel,
+        })
+    }
+}
+
+/// Returns `true` when keyboard focus is currently on an open right-hand drawer landmark
+/// (and no blocking safety prompt modal is active).
+#[must_use]
+pub(crate) fn is_focus_in_open_drawer(
+    shell: &HeadlessUiShell,
+    drawer_state: &ChromeDrawerInputState,
+) -> bool {
+    if shell.active_safety_prompt().is_some() {
+        return false;
+    }
+    let Some(open_target) = active_open_drawer_target(shell, drawer_state) else {
+        return false;
+    };
+    let active = shell.focus_state().active_target;
+    if active == open_target {
+        return true;
+    }
+    matches!(
+        (open_target, active),
+        (
+            ChromeFocusTarget::SettingsPanel | ChromeFocusTarget::AiInspectorPanel,
+            ChromeFocusTarget::TranslationOverrideSection
+                | ChromeFocusTarget::TranslationOverrideLanguageInput
+        )
+    )
+}
+
+/// Synchronizes `egui` keyboard focus on text-input and active-drawer widgets with
+/// `shell.focus_state()`.
+///
+/// When focus is inside an open right-hand drawer, existing `egui` widget focus within that
+/// drawer is preserved instead of being surrendered on non-text chrome targets.
+pub(crate) fn sync_egui_focus_from_shell(
+    ctx: &egui::Context,
+    shell: &HeadlessUiShell,
+    drawer_state: &ChromeDrawerInputState,
+) {
     let url_id = url_bar_egui_id();
     let msg_id = safety_prompt_message_egui_id();
     let lang_id = translation_language_egui_id();
 
+    let in_open_drawer = is_focus_in_open_drawer(shell, drawer_state);
     let desired_text_id = match shell.focus_state().active_target {
         ChromeFocusTarget::UrlBar => Some(url_id),
         ChromeFocusTarget::SafetyPromptMessageInput => Some(msg_id),
@@ -76,11 +139,26 @@ pub(crate) fn sync_egui_focus_from_shell(ctx: &egui::Context, shell: &HeadlessUi
             if !mem.has_focus(target_id) {
                 mem.request_focus(target_id);
             }
+        } else if in_open_drawer {
+            for id in [url_id, msg_id] {
+                if mem.has_focus(id) {
+                    mem.surrender_focus(id);
+                }
+            }
+            let focused_in_drawer = mem.focused().is_some_and(|id| id != url_id && id != msg_id);
+            if !focused_in_drawer && let Some(first_id) = drawer_state.first_focusable_id {
+                mem.request_focus(first_id);
+            }
         } else {
             for id in [url_id, msg_id, lang_id] {
                 if mem.has_focus(id) {
                     mem.surrender_focus(id);
                 }
+            }
+            if let Some(focused_id) = mem.focused()
+                && drawer_state.contains_focusable(focused_id)
+            {
+                mem.surrender_focus(focused_id);
             }
         }
     });
@@ -127,7 +205,56 @@ pub(crate) fn route_desktop_keyboard_events(
         }
 
         // 2. Tab / Shift+Tab (without Ctrl/Alt/Cmd) drives WCAG 2.2 focus order without focus traps.
+        //    When focus is inside an open right-hand drawer (and no safety prompt modal is active),
+        //    delegate inner widget traversal to `egui` and intercept only at the first/last widget
+        //    boundary to exit cleanly to the adjacent chrome landmark.
         if *key == egui::Key::Tab && !has_non_shift_modifier {
+            if is_focus_in_open_drawer(shell, drawer_state)
+                && !drawer_state.focusable_ids.is_empty()
+            {
+                let focused_id = ui.ctx().memory(|m| m.focused());
+                let at_exit_boundary = if modifiers.shift {
+                    focused_id.is_some() && focused_id == drawer_state.first_focusable_id
+                } else {
+                    focused_id.is_some() && focused_id == drawer_state.last_focusable_id
+                };
+                let inside_drawer_widgets = focused_id.is_some_and(|id| {
+                    id != url_bar_egui_id() && id != safety_prompt_message_egui_id()
+                });
+
+                if !inside_drawer_widgets {
+                    // Focus is on the drawer landmark itself (not yet on an inner widget):
+                    // enter cleanly at the first (Tab) or last (Shift+Tab) focusable widget.
+                    let entry_id = if modifiers.shift {
+                        drawer_state.last_focusable_id
+                    } else {
+                        drawer_state.first_focusable_id
+                    };
+                    if let Some(target_id) = entry_id {
+                        let active_target = shell.focus_state().active_target;
+                        shell.set_focus(active_target);
+                        ui.ctx().memory_mut(|mem| {
+                            mem.move_focus(egui::FocusDirection::None);
+                            mem.request_focus(target_id);
+                        });
+                        consumed_indices.push(idx);
+                        continue;
+                    }
+                } else if !at_exit_boundary {
+                    // Delegate inner drawer Tab / Shift+Tab directly to `egui`.
+                    let active_target = shell.focus_state().active_target;
+                    shell.set_focus(active_target);
+                    continue;
+                }
+                // Boundary reached: surrender inner drawer focus and advance `HeadlessUiShell`.
+                if let Some(id) = focused_id {
+                    ui.ctx().memory_mut(|mem| {
+                        mem.move_focus(egui::FocusDirection::None);
+                        mem.surrender_focus(id);
+                    });
+                }
+            }
+
             let input_ev = if modifiers.shift {
                 InputEvent::FocusPrevious
             } else {
@@ -135,6 +262,28 @@ pub(crate) fn route_desktop_keyboard_events(
             };
             let outcome = shell.handle_input_command(input_ev);
             if outcome != InputOutcome::Unhandled {
+                // If top-level landmark traversal landed on the right-drawer slot (`SettingsPanel`)
+                // while another right-hand drawer is open, align focus to that open drawer and
+                // seed `egui` focus on its first (Tab) or last (Shift+Tab) inner widget.
+                if shell.active_safety_prompt().is_none()
+                    && shell.focus_state().active_target == ChromeFocusTarget::SettingsPanel
+                    && let Some(open_target) = active_open_drawer_target(shell, drawer_state)
+                {
+                    if open_target != ChromeFocusTarget::SettingsPanel {
+                        shell.set_focus(open_target);
+                    }
+                    let entry_id = if modifiers.shift {
+                        drawer_state.last_focusable_id
+                    } else {
+                        drawer_state.first_focusable_id
+                    };
+                    if let Some(target_id) = entry_id {
+                        ui.ctx().memory_mut(|mem| {
+                            mem.move_focus(egui::FocusDirection::None);
+                            mem.request_focus(target_id);
+                        });
+                    }
+                }
                 route_input_outcome(ui.ctx(), shell, outcome, None, result);
                 consumed_indices.push(idx);
                 focus_changed = true;
@@ -163,8 +312,13 @@ pub(crate) fn route_desktop_keyboard_events(
             continue;
         }
 
-        // 4. Unmodified arrow keys and Enter/Space when no TextEdit wants keyboard input.
-        if !wants_kb && !has_non_shift_modifier && !modifiers.shift {
+        // 4. Unmodified arrow keys and Enter/Space when no TextEdit wants keyboard input
+        //    and focus is not delegated to an open right-hand drawer.
+        if !wants_kb
+            && !has_non_shift_modifier
+            && !modifiers.shift
+            && !is_focus_in_open_drawer(shell, drawer_state)
+        {
             let nav_event = match key {
                 egui::Key::ArrowUp => Some(InputEvent::ArrowMove {
                     direction: ArrowDirection::Up,
@@ -215,7 +369,7 @@ pub(crate) fn route_desktop_keyboard_events(
     }
 
     if focus_changed {
-        sync_egui_focus_from_shell(ui.ctx(), shell);
+        sync_egui_focus_from_shell(ui.ctx(), shell, drawer_state);
     }
     focus_changed
 }
@@ -265,6 +419,11 @@ fn route_input_outcome(
         match cmd {
             UiCommand::EmergencyStop => {
                 result.actions.push(ChromeRenderAction::EmergencyStop);
+            }
+            UiCommand::RequestControlMode { mode } => {
+                result
+                    .actions
+                    .push(ChromeRenderAction::RequestControlMode(mode));
             }
             UiCommand::FocusUrlBar => {
                 ctx.memory_mut(|m| m.request_focus(url_bar_egui_id()));

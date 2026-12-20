@@ -172,8 +172,14 @@ impl HeadlessUiShell {
                 _ => InputOutcome::Unhandled,
             },
             node_ids::HANDOFF_SWITCH => match action {
-                AccessibilityActionKind::Focus | AccessibilityActionKind::Click => {
+                AccessibilityActionKind::Focus => {
                     self.focus_chrome_target(ChromeFocusTarget::HandoffSwitch)
+                }
+                AccessibilityActionKind::Click => {
+                    self.focus_state
+                        .move_to(ChromeFocusTarget::HandoffSwitch, FocusVisibleMode::Keyboard);
+                    self.sync_focus_derived_state();
+                    self.toggle_handoff_control_mode_command()
                 }
                 _ => InputOutcome::Unhandled,
             },

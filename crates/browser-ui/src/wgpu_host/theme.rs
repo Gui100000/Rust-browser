@@ -204,6 +204,22 @@ impl ChromePalette {
         )
     }
 
+    /// High-contrast keyboard focus ring color (`>= 3.0:1` against all adjacent chrome surfaces).
+    #[must_use]
+    pub const fn focus_ring_color(&self) -> egui::Color32 {
+        self.primary_accent
+    }
+
+    /// Keyboard focus ring stroke (`2.5px` standard, `3.0px` high-contrast) for WCAG 2.2 SC 2.4.7.
+    #[must_use]
+    pub const fn focus_ring_stroke(&self) -> egui::Stroke {
+        let width = if self.is_high_contrast { 3.0 } else { 2.5 };
+        egui::Stroke {
+            width,
+            color: self.focus_ring_color(),
+        }
+    }
+
     /// Converts [`Self::viewport_bg`] into a linear-space `wgpu::Color` suitable for
     /// `wgpu::LoadOp::Clear` on an sRGB swapchain render target.
     #[must_use]
@@ -411,6 +427,33 @@ mod tests {
                     p.emergency_crimson,
                     p.surface_container_low,
                 ),
+                (
+                    "focus_ring / surface_container_low",
+                    p.focus_ring_color(),
+                    p.surface_container_low,
+                ),
+                (
+                    "focus_ring / surface_container",
+                    p.focus_ring_color(),
+                    p.surface_container,
+                ),
+                ("focus_ring / window_bg", p.focus_ring_color(), p.window_bg),
+                (
+                    "focus_ring / viewport_bg",
+                    p.focus_ring_color(),
+                    p.viewport_bg,
+                ),
+                (
+                    "focus_ring / agent_banner_bg",
+                    p.focus_ring_color(),
+                    p.agent_banner_bg,
+                ),
+                (
+                    "focus_ring / headless_banner_bg",
+                    p.focus_ring_color(),
+                    p.headless_banner_bg,
+                ),
+                ("focus_ring / notice_bg", p.focus_ring_color(), p.notice_bg),
             ];
             for (pair_name, fg, bg) in control_pairs {
                 let ratio = wcag_contrast_ratio(fg, bg);

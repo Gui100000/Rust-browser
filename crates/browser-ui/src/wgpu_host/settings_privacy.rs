@@ -8,6 +8,7 @@ use browser_core::ClearBrowsingDataScope;
 use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
+use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_SETTINGS_TARGET_PX: f32 = 24.0;
@@ -20,18 +21,21 @@ pub(crate) fn render_settings_privacy_and_background_sections(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
-    render_pre_auth_grants_section(ui, shell, result);
+    let palette = ChromePalette::for_shell(shell);
+    render_pre_auth_grants_section(ui, shell, &palette, drawer_state, result);
     ui.add_space(8.0);
     ui.separator();
-    render_clear_browsing_data_section(ui, drawer_state, result);
+    render_clear_browsing_data_section(ui, shell, &palette, drawer_state, result);
     ui.add_space(8.0);
     ui.separator();
-    render_detached_background_mode_section(ui, result);
+    render_detached_background_mode_section(ui, shell, &palette, drawer_state, result);
 }
 
 fn render_pre_auth_grants_section(
     ui: &mut egui::Ui,
     shell: &HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
     ui.strong("Active Pre-Authorization Grants");
@@ -51,14 +55,14 @@ fn render_pre_auth_grants_section(
                 ));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
+                let revoke_resp = ui
                     .add(
                         egui::Button::new("Revoke")
                             .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
                     )
-                    .on_hover_text("Revoke this pre-authorization grant and clear its cookies")
-                    .clicked()
-                {
+                    .on_hover_text("Revoke this pre-authorization grant and clear its cookies");
+                drawer_state.record_focusable_response(ui, shell, palette, &revoke_resp);
+                if revoke_resp.clicked() {
                     result
                         .actions
                         .push(ChromeRenderAction::RevokePreAuthorization(
@@ -73,49 +77,63 @@ fn render_pre_auth_grants_section(
 
 fn render_clear_browsing_data_section(
     ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    palette: &ChromePalette,
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
     ui.strong("Clear Browsing Data");
-    let scope: &mut ClearBrowsingDataScope = &mut drawer_state.clear_data_scope;
-    ui.checkbox(&mut scope.history, "Browsing history");
-    ui.checkbox(&mut scope.cookies, "Cookies & OAuth vault");
-    ui.checkbox(&mut scope.storage, "Site storage & partitions");
-    ui.checkbox(&mut scope.cache, "HTTP & rendering cache");
-    ui.checkbox(&mut scope.open_tabs, "Close all open tabs");
+    let mut scope: ClearBrowsingDataScope = drawer_state.clear_data_scope;
+    for (flag, label) in [
+        (&mut scope.history, "Browsing history"),
+        (&mut scope.cookies, "Cookies & OAuth vault"),
+        (&mut scope.storage, "Site storage & partitions"),
+        (&mut scope.cache, "HTTP & rendering cache"),
+        (&mut scope.open_tabs, "Close all open tabs"),
+    ] {
+        let cb_resp = ui.checkbox(flag, label);
+        drawer_state.record_focusable_response(ui, shell, palette, &cb_resp);
+    }
+    drawer_state.clear_data_scope = scope;
 
-    let selected_scope = *scope;
+    let selected_scope = scope;
     let can_clear = !selected_scope.is_empty();
-    if ui
+    let clear_resp = ui
         .add_enabled(
             can_clear,
             egui::Button::new("Clear Selected Data")
                 .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
         )
-        .on_hover_text("Erase the selected browsing data categories")
-        .clicked()
-    {
+        .on_hover_text("Erase the selected browsing data categories");
+    drawer_state.record_focusable_response(ui, shell, palette, &clear_resp);
+    if clear_resp.clicked() {
         result
             .actions
             .push(ChromeRenderAction::ClearBrowsingData(selected_scope));
     }
 }
 
-fn render_detached_background_mode_section(ui: &mut egui::Ui, result: &mut ChromeRenderResult) {
+fn render_detached_background_mode_section(
+    ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) {
     ui.strong("Detached Background Mode");
     ui.small(
         "Top-bar Headless mode keeps this window open. Detach closes the window while keeping tabs alive behind a local 127.0.0.1 recovery bridge.",
     );
-    if ui
+    let detach_resp = ui
         .add(
             egui::Button::new("Detach Window to Background")
                 .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
         )
         .on_hover_text(
             "Detach the desktop window into background mode (re-attach or shut down via local 127.0.0.1 bridge)",
-        )
-        .clicked()
-    {
+        );
+    drawer_state.record_focusable_response(ui, shell, palette, &detach_resp);
+    if detach_resp.clicked() {
         result.actions.push(ChromeRenderAction::DetachToBackground);
     }
 }

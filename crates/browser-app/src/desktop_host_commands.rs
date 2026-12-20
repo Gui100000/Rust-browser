@@ -292,6 +292,14 @@ fn dispatch_core_ui_command(
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
             false
         }
+        UiCommand::RequestControlMode { mode } => apply_chrome_action_collecting_errors(
+            app,
+            &ChromeRenderAction::RequestControlMode(mode),
+            host_proxy,
+            nav_coordinator,
+            None,
+            errors,
+        ),
         UiCommand::SelectTab { tab_id } => {
             dispatch_select_tab(app, tab_id, host_proxy, nav_coordinator, errors)
         }

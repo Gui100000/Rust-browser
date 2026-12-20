@@ -52,11 +52,22 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "capture_page",
-            "Capture a granular viewport, region, or Set-of-Mark visual/DOM snapshot of the target tab.",
+            "Capture a granular viewport, full_page, region, or Set-of-Mark visual/DOM snapshot of the target tab.",
             json!({
                 "mode": { "type": "string", "enum": ["viewport", "full_page", "region", "set_of_mark"] },
-                "viewport_width": { "type": "integer", "minimum": 1 },
-                "viewport_height": { "type": "integer", "minimum": 1 }
+                "viewport_width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                "viewport_height": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                "region": {
+                    "type": "object",
+                    "description": "Pixel crop rectangle (required when mode is `region`, disallowed for other modes).",
+                    "properties": {
+                        "x": { "type": "integer", "minimum": 0 },
+                        "y": { "type": "integer", "minimum": 0 },
+                        "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                        "height": { "type": "integer", "minimum": 1, "maximum": 4096 }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                }
             }),
             &[],
         ),

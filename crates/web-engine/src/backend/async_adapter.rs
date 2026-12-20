@@ -7,18 +7,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockE
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use crate::adblock::ContentBlocker;
+use crate::capture::{CaptureError, PixelCropRect};
 use crate::diagnostics::CompatibilityDiagnostic;
-use crate::dom::{PreferredColorScheme, PreferredContrast, PreferredReducedMotion};
 use crate::layout::LayoutViewport;
-use crate::net::{FetchCancellation, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse};
 use crate::render::{AutoFallbackRenderer, RenderMode, RenderedFrame, ScreenshotRenderer};
 use crate::semantic::SemanticGraph;
-use crate::wasm::WasmExecutionLimits;
 
+use super::capture_helpers::{compute_full_page_height, render_region_png_with_scroll};
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, MockWebEngine, PureRustWebEngine,
-    SetOfMarkOverlay, WebEngineBackend,
+    SetOfMarkOverlay, WebEngineBackend, build_set_of_mark_overlay,
 };
 
 /// Boxed `Send` future alias keeping [`AsyncWebEngineBackend`] object-safe with zero external
@@ -266,22 +264,6 @@ impl<T: Send + 'static> Future for OffloadFuture<T> {
     }
 }
 
-struct SharedHttpFetcher(Arc<dyn HttpFetcher>);
-
-impl HttpFetcher for SharedHttpFetcher {
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
-        self.0.fetch(request)
-    }
-
-    fn fetch_cancellable(
-        &self,
-        request: &HttpRequest,
-        cancellation: &FetchCancellation,
-    ) -> Result<HttpResponse, HttpFetchError> {
-        self.0.fetch_cancellable(request, cancellation)
-    }
-}
-
 /// Runtime-agnostic, object-safe asynchronous web engine backend trait.
 ///
 /// All operations take `&self` and return a [`BoxFuture`] so each tab can own an isolated engine
@@ -328,6 +310,19 @@ pub trait AsyncWebEngineBackend: Send + Sync {
     /// Generates a viewport-clipped [`SetOfMarkOverlay`] for interactive elements.
     fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay>;
 
+    /// Generates a viewport-clipped [`SetOfMarkOverlay`] for interactive elements at an explicit
+    /// `(viewport_width, viewport_height)` size.
+    fn capture_set_of_mark_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> BoxFuture<'_, SetOfMarkOverlay> {
+        Box::pin(async move {
+            let graph = self.extract_semantic_graph().await;
+            build_set_of_mark_overlay(&graph, viewport_width, viewport_height)
+        })
+    }
+
     /// Returns structured compatibility diagnostics collected for the current page.
     fn diagnostics(&self) -> BoxFuture<'_, Vec<CompatibilityDiagnostic>>;
 
@@ -363,6 +358,68 @@ pub trait AsyncWebEngineBackend: Send + Sync {
                     LayoutViewport::from_dimensions(overlay.viewport_width, overlay.viewport_height)
                 });
             AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
+        })
+    }
+
+    /// Renders the page at an explicit `(viewport_width, viewport_height)` size to a PNG
+    /// [`RenderedFrame`] using [`AutoFallbackRenderer`], optionally overlaying Set-of-Mark badges.
+    fn render_viewport_png_for_size(
+        &self,
+        mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
+        Box::pin(async move {
+            let viewport = LayoutViewport::from_dimensions(viewport_width, viewport_height);
+            let graph = self.extract_semantic_graph().await;
+            let som = if include_som {
+                Some(
+                    self.capture_set_of_mark_for_size(viewport.width, viewport.height)
+                        .await,
+                )
+            } else {
+                None
+            };
+            AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
+        })
+    }
+
+    /// Renders the page at `(viewport_width, viewport_height)` and crops the resulting RGBA8
+    /// framebuffer to `crop_rect` before encoding a PNG [`RenderedFrame`].
+    fn render_region_png_for_size(
+        &self,
+        _mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: PixelCropRect,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, CaptureError>> {
+        Box::pin(async move {
+            let viewport = LayoutViewport::from_dimensions(viewport_width, viewport_height);
+            let graph = self.extract_semantic_graph().await;
+            let som = if include_som {
+                Some(
+                    self.capture_set_of_mark_for_size(viewport.width, viewport.height)
+                        .await,
+                )
+            } else {
+                None
+            };
+            render_region_png_with_scroll(&graph, som.as_ref(), viewport, crop_rect, 0.0, 0.0, 1.0)
+        })
+    }
+
+    /// Computes a bounded full-page height in pixels for `viewport_width`, expanding to cover
+    /// semantic content bounds while clamping to `min_height.clamp(1, 4096)..=4096`.
+    fn full_page_height_for_width(
+        &self,
+        _viewport_width: u32,
+        min_height: u32,
+    ) -> BoxFuture<'_, u32> {
+        Box::pin(async move {
+            let graph = self.extract_semantic_graph().await;
+            compute_full_page_height(&graph, min_height, 1.0)
         })
     }
 }
@@ -501,9 +558,17 @@ impl AsyncWebEngineBackend for AsyncMockWebEngine {
 
     fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay> {
         let viewport = self.viewport;
+        self.capture_set_of_mark_for_size(viewport.width, viewport.height)
+    }
+
+    fn capture_set_of_mark_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> BoxFuture<'_, SetOfMarkOverlay> {
         Box::pin(async move {
             let guard = lock_unpoisoned(&self.inner);
-            guard.capture_set_of_mark(viewport.width, viewport.height)
+            guard.capture_set_of_mark_for_size(viewport_width, viewport_height)
         })
     }
 
@@ -537,15 +602,68 @@ impl AsyncWebEngineBackend for AsyncMockWebEngine {
         include_som: bool,
     ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
         let viewport = self.viewport;
+        self.render_viewport_png_for_size(mode, viewport.width, viewport.height, include_som)
+    }
+
+    fn render_viewport_png_for_size(
+        &self,
+        mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
+        let viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            self.viewport.scale_factor,
+            self.viewport.font_scale,
+        );
         Box::pin(async move {
             let (graph, som) = {
                 let guard = lock_unpoisoned(&self.inner);
                 let graph = guard.extract_semantic_graph();
-                let som =
-                    include_som.then(|| guard.capture_set_of_mark(viewport.width, viewport.height));
+                let som = include_som
+                    .then(|| guard.capture_set_of_mark_for_size(viewport.width, viewport.height));
                 (graph, som)
             };
             AutoFallbackRenderer::new(mode).render_png(&graph, som.as_ref(), viewport)
+        })
+    }
+
+    fn render_region_png_for_size(
+        &self,
+        _mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: PixelCropRect,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, CaptureError>> {
+        let viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            self.viewport.scale_factor,
+            self.viewport.font_scale,
+        );
+        Box::pin(async move {
+            let (graph, som) = {
+                let guard = lock_unpoisoned(&self.inner);
+                let graph = guard.extract_semantic_graph();
+                let som = include_som
+                    .then(|| guard.capture_set_of_mark_for_size(viewport.width, viewport.height));
+                (graph, som)
+            };
+            render_region_png_with_scroll(&graph, som.as_ref(), viewport, crop_rect, 0.0, 0.0, 1.0)
+        })
+    }
+
+    fn full_page_height_for_width(
+        &self,
+        viewport_width: u32,
+        min_height: u32,
+    ) -> BoxFuture<'_, u32> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.full_page_height_for_width(viewport_width, min_height)
         })
     }
 }
@@ -748,7 +866,17 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
     fn capture_set_of_mark(&self) -> BoxFuture<'_, SetOfMarkOverlay> {
         self.run_or_offload(|guard| {
             let viewport = guard.viewport_metrics();
-            guard.capture_set_of_mark(viewport.width, viewport.height)
+            guard.capture_set_of_mark_for_size(viewport.width, viewport.height)
+        })
+    }
+
+    fn capture_set_of_mark_for_size(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> BoxFuture<'_, SetOfMarkOverlay> {
+        self.run_or_offload(move |guard| {
+            guard.capture_set_of_mark_for_size(viewport_width, viewport_height)
         })
     }
 
@@ -783,8 +911,8 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
                 let guard = lock_unpoisoned(&inner);
                 let viewport = guard.viewport_metrics();
                 let graph = guard.extract_semantic_graph();
-                let som =
-                    include_som.then(|| guard.capture_set_of_mark(viewport.width, viewport.height));
+                let som = include_som
+                    .then(|| guard.capture_set_of_mark_for_size(viewport.width, viewport.height));
                 let (scroll_x, scroll_y, viewport_zoom) = guard.viewport_scroll_and_zoom();
                 (graph, viewport, som, scroll_x, scroll_y, viewport_zoom)
             };
@@ -798,201 +926,50 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
             )
         }))
     }
-}
 
-/// Asynchronous per-tab Pure-Rust web engine wrapping [`PureRustWebEngine`] via
-/// [`SyncToAsyncEngine`].
-///
-/// Each instance owns an independent DOM tree, layout cache, mutation journal, and (when the `js`
-/// feature is enabled) its own lazily spawned `BoaJsRuntime` worker thread with zero shared global
-/// lock.
-pub type AsyncPureRustWebEngine = SyncToAsyncEngine<PureRustWebEngine>;
-
-/// [`WebEngineFactory`] that produces isolated [`AsyncPureRustWebEngine`] instances for each tab.
-#[derive(Clone)]
-pub struct AsyncPureRustWebEngineFactory {
-    navigation_policy: EngineNavigationPolicy,
-    adblock_enabled: bool,
-    viewport: LayoutViewport,
-    http_fetcher: Option<Arc<dyn HttpFetcher>>,
-    content_blocker: Option<Arc<dyn ContentBlocker>>,
-    wasm_limits: WasmExecutionLimits,
-    preferred_color_scheme: PreferredColorScheme,
-    preferred_contrast: PreferredContrast,
-    preferred_reduced_motion: PreferredReducedMotion,
-    blocking_spawner: Option<Arc<dyn BlockingSpawner>>,
-}
-
-impl fmt::Debug for AsyncPureRustWebEngineFactory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AsyncPureRustWebEngineFactory")
-            .field("navigation_policy", &self.navigation_policy)
-            .field("adblock_enabled", &self.adblock_enabled)
-            .field("viewport", &self.viewport)
-            .field("has_http_fetcher", &self.http_fetcher.is_some())
-            .field("has_content_blocker", &self.content_blocker.is_some())
-            .field("wasm_limits", &self.wasm_limits)
-            .field("preferred_color_scheme", &self.preferred_color_scheme)
-            .field("preferred_contrast", &self.preferred_contrast)
-            .field("preferred_reduced_motion", &self.preferred_reduced_motion)
-            .field("has_custom_spawner", &self.blocking_spawner.is_some())
-            .finish()
-    }
-}
-
-impl Default for AsyncPureRustWebEngineFactory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AsyncPureRustWebEngineFactory {
-    /// Creates an [`AsyncPureRustWebEngineFactory`] with default policy, adblock enabled, and a
-    /// 1280x720 viewport.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            navigation_policy: EngineNavigationPolicy::default(),
-            adblock_enabled: true,
-            viewport: LayoutViewport::default(),
-            http_fetcher: None,
-            content_blocker: None,
-            wasm_limits: WasmExecutionLimits::default(),
-            preferred_color_scheme: PreferredColorScheme::default(),
-            preferred_contrast: PreferredContrast::default(),
-            preferred_reduced_motion: PreferredReducedMotion::default(),
-            blocking_spawner: None,
-        }
+    fn render_viewport_png_for_size(
+        &self,
+        _mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, EngineError>> {
+        let inner = Arc::clone(&self.inner);
+        let spawner = Arc::clone(&self.spawner);
+        Box::pin(OffloadFuture::new(spawner, move || {
+            let guard = lock_unpoisoned(&inner);
+            guard.render_viewport_png_for_size(viewport_width, viewport_height, include_som)
+        }))
     }
 
-    /// Configures the [`EngineNavigationPolicy`] applied to every created tab engine.
-    #[must_use]
-    pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
-        self.navigation_policy = policy;
-        self
+    fn render_region_png_for_size(
+        &self,
+        _mode: RenderMode,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: PixelCropRect,
+        include_som: bool,
+    ) -> BoxFuture<'_, Result<RenderedFrame, CaptureError>> {
+        let inner = Arc::clone(&self.inner);
+        let spawner = Arc::clone(&self.spawner);
+        Box::pin(OffloadFuture::new(spawner, move || {
+            let guard = lock_unpoisoned(&inner);
+            guard.render_region_png_for_size(
+                viewport_width,
+                viewport_height,
+                crop_rect,
+                include_som,
+            )
+        }))
     }
 
-    /// Configures whether adblock request filtering is enabled on created tab engines.
-    #[must_use]
-    pub fn with_adblock(mut self, enabled: bool) -> Self {
-        self.adblock_enabled = enabled;
-        self
-    }
-
-    /// Attaches a shared [`HttpFetcher`] forwarded to every created tab engine.
-    #[must_use]
-    pub fn with_http_fetcher(mut self, fetcher: Arc<dyn HttpFetcher>) -> Self {
-        self.http_fetcher = Some(fetcher);
-        self
-    }
-
-    /// Attaches a shared [`ContentBlocker`] forwarded to every created tab engine.
-    #[must_use]
-    pub fn with_content_blocker(mut self, blocker: Arc<dyn ContentBlocker>) -> Self {
-        self.content_blocker = Some(blocker);
-        self
-    }
-
-    /// Configures deterministic [`WasmExecutionLimits`] applied to every created tab engine.
-    #[must_use]
-    pub fn with_wasm_limits(mut self, limits: WasmExecutionLimits) -> Self {
-        self.wasm_limits = limits;
-        self
-    }
-
-    /// Configures the logical viewport dimensions applied to every created tab engine while
-    /// preserving any configured display `scale_factor` and `font_scale`.
-    #[must_use]
-    pub fn with_viewport(mut self, width: u32, height: u32) -> Self {
-        self.viewport = LayoutViewport::new(
-            width,
-            height,
-            self.viewport.scale_factor,
-            self.viewport.font_scale,
-        );
-        self
-    }
-
-    /// Configures full [`LayoutViewport`] metrics (logical dimensions, display `scale_factor`, and
-    /// accessibility `font_scale`) applied to every created tab engine.
-    #[must_use]
-    pub fn with_viewport_metrics(
-        mut self,
-        width: u32,
-        height: u32,
-        scale_factor: f32,
-        font_scale: f32,
-    ) -> Self {
-        self.viewport = LayoutViewport::new(width, height, scale_factor, font_scale);
-        self
-    }
-
-    /// Configures a sanitized [`LayoutViewport`] applied to every created tab engine.
-    #[must_use]
-    pub fn with_layout_viewport(mut self, viewport: LayoutViewport) -> Self {
-        self.viewport = viewport.sanitized();
-        self
-    }
-
-    /// Configures WCAG 2.2 user media preferences (`prefers-color-scheme`, `prefers-contrast`,
-    /// `prefers-reduced-motion`) applied to every created tab engine.
-    #[must_use]
-    pub fn with_media_preferences(
-        mut self,
-        color_scheme: PreferredColorScheme,
-        contrast: PreferredContrast,
-        reduced_motion: PreferredReducedMotion,
-    ) -> Self {
-        self.preferred_color_scheme = color_scheme;
-        self.preferred_contrast = contrast;
-        self.preferred_reduced_motion = reduced_motion;
-        self
-    }
-
-    /// Configures a custom [`BlockingSpawner`] used by every created tab engine for offloaded
-    /// blocking work.
-    #[must_use]
-    pub fn with_blocking_spawner(mut self, spawner: Arc<dyn BlockingSpawner>) -> Self {
-        self.blocking_spawner = Some(spawner);
-        self
-    }
-}
-
-impl WebEngineFactory for AsyncPureRustWebEngineFactory {
-    type Engine = AsyncPureRustWebEngine;
-
-    fn create_engine(&self, _tab_key: u64) -> Self::Engine {
-        let mut engine = PureRustWebEngine::new()
-            .with_navigation_policy(self.navigation_policy.clone())
-            .with_adblock(self.adblock_enabled)
-            .with_wasm_limits(self.wasm_limits);
-        if let Some(ref fetcher) = self.http_fetcher {
-            engine = engine.with_http_fetcher(Box::new(SharedHttpFetcher(Arc::clone(fetcher))));
-        }
-        if let Some(ref blocker) = self.content_blocker {
-            engine = engine.with_content_blocker(Box::new(Arc::clone(blocker)));
-        } else {
-            #[cfg(feature = "adblock")]
-            {
-                engine = engine.with_content_blocker(Box::new(
-                    crate::adblock::AdblockContentBlocker::shared_baseline(),
-                ));
-            }
-        }
-        engine.set_viewport_metrics(
-            self.viewport.width,
-            self.viewport.height,
-            self.viewport.scale_factor,
-            self.viewport.font_scale,
-        );
-        engine.set_media_preferences(
-            self.preferred_color_scheme,
-            self.preferred_contrast,
-            self.preferred_reduced_motion,
-        );
-        match &self.blocking_spawner {
-            Some(spawner) => SyncToAsyncEngine::with_blocking_spawner(engine, Arc::clone(spawner)),
-            None => SyncToAsyncEngine::new(engine),
-        }
+    fn full_page_height_for_width(
+        &self,
+        viewport_width: u32,
+        min_height: u32,
+    ) -> BoxFuture<'_, u32> {
+        self.run_or_offload(move |guard| {
+            guard.full_page_height_for_width(viewport_width, min_height)
+        })
     }
 }

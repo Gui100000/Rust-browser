@@ -2,13 +2,15 @@
 
 use crate::capture::{
     CaptureError, GranularScreenshotRequest, GranularScreenshotResult, GranularVideoRequest,
-    ResolvedCaptureGeometry, render_granular_screenshot_with_scroll,
+    PixelCropRect, ResolvedCaptureGeometry, render_granular_screenshot_with_scroll,
 };
+use crate::layout::LayoutViewport;
 use crate::recorder::{CaptureOutcome, RecordingError, VideoRecordingConfig, ViewportRecording};
-use crate::render::CpuSoftwareRenderer;
+use crate::render::{CpuSoftwareRenderer, RenderedFrame};
 
+use super::capture_helpers::{compute_full_page_height, render_region_png_with_scroll};
 use super::{
-    PureRustWebEngine, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
+    EngineError, PureRustWebEngine, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
     canonical_scroll_bits, canonical_zoom_bits, fold_viewport_frame_hash,
 };
 
@@ -234,5 +236,137 @@ impl PureRustWebEngine {
             );
             Ok((result, frame_hash))
         }
+    }
+
+    pub(super) fn render_viewport_png_for_size_inner(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        include_som: bool,
+    ) -> Result<RenderedFrame, EngineError> {
+        let metrics = self.viewport_metrics();
+        let target_viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            metrics.scale_factor,
+            metrics.font_scale,
+        );
+        if target_viewport == metrics {
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay_with_scroll(
+                    &self.graph,
+                    target_viewport.width,
+                    target_viewport.height,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.viewport_zoom,
+                )
+            });
+            return CpuSoftwareRenderer::new().render_png_with_scroll(
+                &self.graph,
+                som.as_ref(),
+                target_viewport,
+                self.scroll_x,
+                self.scroll_y,
+                self.viewport_zoom,
+            );
+        }
+        let (graph, scroll_x, scroll_y) =
+            self.extract_graph_and_clamped_scroll_for_viewport(target_viewport);
+        let som = include_som.then(|| {
+            build_set_of_mark_overlay_with_scroll(
+                &graph,
+                target_viewport.width,
+                target_viewport.height,
+                scroll_x,
+                scroll_y,
+                self.viewport_zoom,
+            )
+        });
+        CpuSoftwareRenderer::new().render_png_with_scroll(
+            &graph,
+            som.as_ref(),
+            target_viewport,
+            scroll_x,
+            scroll_y,
+            self.viewport_zoom,
+        )
+    }
+
+    pub(super) fn render_region_png_for_size_inner(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        crop_rect: PixelCropRect,
+        include_som: bool,
+    ) -> Result<RenderedFrame, CaptureError> {
+        let metrics = self.viewport_metrics();
+        let target_viewport = LayoutViewport::new(
+            viewport_width,
+            viewport_height,
+            metrics.scale_factor,
+            metrics.font_scale,
+        );
+        if target_viewport == metrics {
+            let som = include_som.then(|| {
+                build_set_of_mark_overlay_with_scroll(
+                    &self.graph,
+                    target_viewport.width,
+                    target_viewport.height,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.viewport_zoom,
+                )
+            });
+            return render_region_png_with_scroll(
+                &self.graph,
+                som.as_ref(),
+                target_viewport,
+                crop_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.viewport_zoom,
+            );
+        }
+        let (graph, scroll_x, scroll_y) =
+            self.extract_graph_and_clamped_scroll_for_viewport(target_viewport);
+        let som = include_som.then(|| {
+            build_set_of_mark_overlay_with_scroll(
+                &graph,
+                target_viewport.width,
+                target_viewport.height,
+                scroll_x,
+                scroll_y,
+                self.viewport_zoom,
+            )
+        });
+        render_region_png_with_scroll(
+            &graph,
+            som.as_ref(),
+            target_viewport,
+            crop_rect,
+            scroll_x,
+            scroll_y,
+            self.viewport_zoom,
+        )
+    }
+
+    pub(super) fn full_page_height_for_width_inner(
+        &self,
+        viewport_width: u32,
+        min_height: u32,
+    ) -> u32 {
+        let metrics = self.viewport_metrics();
+        let probe_viewport = LayoutViewport::new(
+            viewport_width,
+            min_height,
+            metrics.scale_factor,
+            metrics.font_scale,
+        );
+        if probe_viewport.width == metrics.width && probe_viewport.height == metrics.height {
+            return compute_full_page_height(&self.graph, min_height, self.viewport_zoom);
+        }
+        let graph = self.extract_graph_for_viewport(probe_viewport);
+        compute_full_page_height(&graph, min_height, self.viewport_zoom)
     }
 }

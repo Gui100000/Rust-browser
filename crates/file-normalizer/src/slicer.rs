@@ -506,7 +506,7 @@ impl Bm25Slicer {
     }
 }
 
-fn is_markdown_heading(trimmed_start: &str) -> bool {
+pub(crate) fn is_markdown_heading(trimmed_start: &str) -> bool {
     let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
     (1..=6).contains(&hashes)
         && trimmed_start

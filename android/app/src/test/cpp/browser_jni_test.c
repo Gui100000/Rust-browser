@@ -53,6 +53,8 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeAccessi
     JNIEnv *env, jobject thiz, jlong handle);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchAccessibilityAction(
     JNIEnv *env, jobject thiz, jlong handle, jlong target_node_id, jint action, jbyteArray value);
+JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeSetFontScale(
+    JNIEnv *env, jobject thiz, jlong handle, jfloat font_scale);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
     JNIEnv *env, jobject thiz, jlong handle);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnapshotJson(
@@ -110,6 +112,10 @@ static int32_t g_a11y_action_status = BROWSER_APP_FFI_OK;
 static int g_a11y_action_calls = 0;
 static int g_last_a11y_value_was_null = 0;
 static char g_last_a11y_value[256];
+
+static int32_t g_set_font_scale_status = BROWSER_APP_FFI_OK;
+static int g_set_font_scale_calls = 0;
+static float g_last_font_scale = 0.0f;
 
 static int g_string_free_calls = 0;
 static char *g_last_freed_string = NULL;
@@ -220,6 +226,10 @@ static void reset_mocks(void) {
     g_a11y_action_calls = 0;
     g_last_a11y_value_was_null = 0;
     memset(g_last_a11y_value, 0, sizeof(g_last_a11y_value));
+
+    g_set_font_scale_status = BROWSER_APP_FFI_OK;
+    g_set_font_scale_calls = 0;
+    g_last_font_scale = 0.0f;
 
     g_string_free_calls = 0;
     g_last_freed_string = NULL;
@@ -557,6 +567,12 @@ int32_t browser_app_set_media_preferences(
 ) {
     (void)handle; (void)color_scheme; (void)contrast; (void)reduced_motion;
     return BROWSER_APP_FFI_OK;
+}
+int32_t browser_app_set_font_scale(BrowserAppHandle *handle, float font_scale) {
+    (void)handle;
+    g_set_font_scale_calls++;
+    g_last_font_scale = font_scale;
+    return g_set_font_scale_status;
 }
 int32_t browser_app_status_summary_json(const BrowserAppHandle *handle, char **out_json) {
     (void)handle;
@@ -1180,6 +1196,28 @@ static void test_create_with_profile(JNIEnv *env) {
     assert(g_create_with_profile_calls == 1);
 }
 
+static void test_set_font_scale(JNIEnv *env, jlong handle) {
+    /* Null handle fails closed without invoking FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetFontScale(env, NULL, 0, 1.5f) ==
+        BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_set_font_scale_calls == 0);
+
+    /* Valid handle forwards float font_scale and returns FFI status. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetFontScale(env, NULL, handle, 2.0f) ==
+        BROWSER_APP_FFI_OK);
+    assert(g_set_font_scale_calls == 1);
+    assert(g_last_font_scale == 2.0f);
+
+    /* Non-OK FFI status is propagated unchanged. */
+    reset_mocks();
+    g_set_font_scale_status = BROWSER_APP_FFI_ERR_INVALID_ARGUMENT;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeSetFontScale(env, NULL, handle, -1.0f) ==
+        BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+    assert(g_set_font_scale_calls == 1);
+}
+
 #include "browser_jni_oversight_test.h"
 
 int main(void) {
@@ -1209,6 +1247,7 @@ int main(void) {
     test_enable_experimental_tls(env, handle);
     test_set_adblock_enabled(env, handle);
     test_create_with_profile(env);
+    test_set_font_scale(env, handle);
     test_oversight_action_log_and_browsing_jni(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");

@@ -295,3 +295,53 @@ pub unsafe extern "C" fn browser_app_set_media_preferences(
         FfiStatus::Ok
     })
 }
+
+/// Synchronizes the host OS accessibility font-scale factor (e.g. Android
+/// `Configuration.fontScale`) into [`browser_app::BrowserApp`] and recomputes web viewport
+/// layout metrics and accessibility bounds.
+///
+/// Validates arguments fail-closed:
+/// - Returns [`FfiStatus::NullPointer`] if `handle` is null.
+/// - Returns [`FfiStatus::InvalidArgument`] if `font_scale` is non-finite (`NaN`, `±inf`) or
+///   non-positive (`<= 0.0`) without mutating application state.
+///
+/// Positive finite values are clamped via [`browser_core::AccessibilityConfig::clamped_font_scale`]
+/// (`0.5..=3.0`), applied through [`browser_app::BrowserApp::set_accessibility_config`], and
+/// monotonically bump `accessibility_snapshot_revision`.
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid mutable pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_set_font_scale(
+    handle: *mut BrowserAppHandle,
+    font_scale: f32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        if !font_scale.is_finite() || font_scale <= 0.0 {
+            return FfiStatus::InvalidArgument;
+        }
+
+        // SAFETY: `handle` is non-null and exclusively owned by the caller for this call.
+        let handle_ref = unsafe { &mut *handle };
+        let previous_media = handle_ref.app.media_query_context();
+        let mut accessibility = handle_ref.app.config().accessibility.clone();
+        accessibility.font_scale = font_scale;
+        accessibility.font_scale = accessibility.clamped_font_scale();
+        handle_ref.app.set_accessibility_config(accessibility);
+        if handle_ref.app.media_query_context() != previous_media {
+            handle_ref.app.set_media_preferences(
+                previous_media.prefers_color_scheme,
+                previous_media.prefers_contrast,
+                previous_media.prefers_reduced_motion,
+            );
+        }
+        handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
+        FfiStatus::Ok
+    })
+}

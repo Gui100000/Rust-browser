@@ -593,6 +593,19 @@ int32_t browser_app_set_media_preferences(
 );
 
 /**
+ * Synchronizes the host OS accessibility font-scale factor (e.g. Android
+ * Configuration.fontScale) into the live web engine and accessibility model.
+ * Rejects null handles with BROWSER_APP_FFI_ERR_NULL_POINTER and non-finite or
+ * non-positive values fail-closed with BROWSER_APP_FFI_ERR_INVALID_ARGUMENT.
+ * Positive finite values are clamped to [0.5, 3.0] and bump the accessibility
+ * snapshot revision.
+ */
+int32_t browser_app_set_font_scale(
+    BrowserAppHandle *handle,
+    float font_scale
+);
+
+/**
  * Serializes the current AppStatusSummary snapshot as a NUL-terminated UTF-8
  * JSON string. On success, writes a heap-allocated string pointer into
  * *out_json. The caller must free the string with browser_app_string_free().

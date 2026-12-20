@@ -1,8 +1,13 @@
 package dev.rustbrowser
 
+import android.content.Context
+import android.os.Bundle
+import android.os.Looper
 import android.text.Spanned
 import android.text.style.LocaleSpan
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +18,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.concurrent.Executors
 
@@ -908,5 +914,239 @@ class AccessibleViewportViewTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun liveRegionUsesWindowContentChangedWithoutDeprecatedAnnouncement() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadowManager = shadowOf(manager)
+        shadowManager.setEnabled(true)
+
+        val (view, executor) = createViewportView()
+        try {
+            view.announceLiveRegion(
+                AccessibleViewportView.ParsedLiveAnnouncement(
+                    sequence = 1L,
+                    message = "Page loaded",
+                    politeness = "polite"
+                )
+            )
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, view.accessibilityLiveRegion)
+
+            view.announceLiveRegion(
+                AccessibleViewportView.ParsedLiveAnnouncement(
+                    sequence = 2L,
+                    message = "Connection blocked",
+                    politeness = "assertive"
+                )
+            )
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE, view.accessibilityLiveRegion)
+
+            val events = shadowManager.sentAccessibilityEvents
+            assertTrue("Expected live-region events to be emitted", events.size >= 2)
+            @Suppress("DEPRECATION")
+            assertTrue(
+                "Must not emit deprecated TYPE_ANNOUNCEMENT events",
+                events.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT }
+            )
+            val contentEvents = events.filter {
+                it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            }
+            assertEquals(2, contentEvents.size)
+            assertEquals(
+                AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT,
+                contentEvents[0].contentChangeTypes
+            )
+            assertEquals("Page loaded", contentEvents[0].text.firstOrNull()?.toString())
+            assertEquals(
+                AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT,
+                contentEvents[1].contentChangeTypes
+            )
+            assertEquals("Connection blocked", contentEvents[1].text.firstOrNull()?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun safetyPromptProjectsAgentMessageAndEditableHumanMessageDispatchesSetValue() {
+        val bridge = FakeBrowserBridge().apply { create(360, 800, 2.0f) }
+        val directExecutor = java.util.concurrent.AbstractExecutorService::class.java.let {
+            object : java.util.concurrent.AbstractExecutorService() {
+                private var shutdown = false
+                override fun shutdown() { shutdown = true }
+                override fun shutdownNow(): MutableList<Runnable> { shutdown = true; return mutableListOf() }
+                override fun isShutdown(): Boolean = shutdown
+                override fun isTerminated(): Boolean = shutdown
+                override fun awaitTermination(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean = true
+                override fun execute(command: Runnable) { command.run() }
+            }
+        }
+        val view = AccessibleViewportView(
+            context = RuntimeEnvironment.getApplication(),
+            bridge = bridge,
+            ffiExecutor = directExecutor,
+            onActionDispatched = {}
+        )
+        val snapshotJson = """
+            {
+              "safety_prompt": {
+                "title": "Pre-authorization required",
+                "description": "Allow agent to submit checkout form?",
+                "agent_message": "I need to submit the shipping form.",
+                "human_message_draft": "Use test address",
+                "pre_auth_details": {
+                  "origin": "https://shop.example"
+                },
+                "actions": [
+                  { "label": "Deny" },
+                  { "label": "Allow Once" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+        val agentNode = parsed.virtualNodes.values.firstOrNull {
+            it.ffiNodeId == AccessibleViewportView.SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID
+        }
+        assertNotNull("Expected SAFETY_PROMPT_AGENT_MESSAGE (node 20)", agentNode)
+        assertEquals("Message from AI Agent", agentNode!!.label)
+        assertEquals("I need to submit the shipping form.", agentNode.value)
+
+        val humanNode = parsed.virtualNodes.values.firstOrNull {
+            it.ffiNodeId == AccessibleViewportView.SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID
+        }
+        assertNotNull("Expected SAFETY_PROMPT_HUMAN_MESSAGE (node 21)", humanNode)
+        assertTrue(humanNode!!.editable)
+        assertEquals("Use test address", humanNode.value)
+
+        view.applyParsedSnapshot(parsed, "https://shop.example", "")
+        val provider = view.accessibilityNodeProvider
+        val humanInfo = requireNotNull(provider.createAccessibilityNodeInfo(humanNode.virtualId))
+        assertTrue(humanInfo.isEditable)
+        assertEquals("android.widget.EditText", humanInfo.className?.toString())
+        assertTrue(
+            humanInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
+        )
+
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                "Approve sandbox order only"
+            )
+        }
+        assertTrue(
+            provider.performAction(
+                humanNode.virtualId,
+                AccessibilityNodeInfo.ACTION_SET_TEXT,
+                args
+            )
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val setValCall = bridge.dispatchedAccessibilityActions.lastOrNull()
+        assertNotNull("Expected SetValue action to be dispatched to bridge", setValCall)
+        assertEquals(AccessibleViewportView.SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID, setValCall!!.targetNodeId)
+        assertEquals(BrowserFfiBridge.A11Y_ACTION_SET_VALUE, setValCall.action)
+        assertEquals("Approve sandbox order only", setValCall.value)
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun omitsTabTreeWhenViewportSubtreePresentAndPrioritizesExplicitBoundsInHitTest() {
+        val snapshotJson = """
+            {
+              "viewport_subtree": {
+                "title": "Web Page",
+                "root_ids": [1],
+                "nodes": {
+                  "1": {
+                    "role": "link",
+                    "name": "Read article",
+                    "viewport_bounds": [10.0, 10.0, 180.0, 40.0]
+                  }
+                }
+              },
+              "tab_tree": {
+                "accessible_name": "Open tabs",
+                "nodes": [
+                  {
+                    "tab_id": 1,
+                    "visible": true,
+                    "accessible_name": "Tab 1",
+                    "url": "https://example.com",
+                    "active": true
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+        assertTrue(
+            "Expected viewport_subtree link node to be projected",
+            parsed.virtualNodes.values.any { it.label == "Read article" }
+        )
+        assertFalse(
+            "tab_tree must be omitted when viewport_subtree is present",
+            parsed.virtualNodes.values.any { it.role == "tree" || it.role == "tree_item" }
+        )
+
+        // Even if a node map mixes an explicit-bounds web node before a null-bounds fallback node,
+        // hitTestVirtualNodes must prioritize the explicit logicalBounds node.
+        val mixedNodes = linkedMapOf(
+            1 to AccessibleViewportView.VirtualA11yNode(
+                virtualId = 1,
+                ffiNodeId = (1L shl 32) + 1L,
+                parentVirtualId = -1,
+                role = "link",
+                label = "Web Link",
+                value = null,
+                logicalBounds = AccessibleViewportView.LogicalBounds(0f, 0f, 200f, 48f),
+                focusable = true,
+                clickable = true,
+                editable = false,
+                disabled = false,
+                checked = null,
+                expanded = null,
+                selected = null,
+                heading = false
+            ),
+            2 to AccessibleViewportView.VirtualA11yNode(
+                virtualId = 2,
+                ffiNodeId = 1_000_001L,
+                parentVirtualId = -1,
+                role = "tree_item",
+                label = "Fallback Tab Row",
+                value = null,
+                logicalBounds = null,
+                focusable = true,
+                clickable = true,
+                editable = false,
+                disabled = false,
+                checked = null,
+                expanded = null,
+                selected = true,
+                heading = false
+            )
+        )
+
+        val hitId = AccessibleViewportView.hitTestVirtualNodes(
+            virtualNodes = mixedNodes,
+            screenX = 50,
+            screenY = 60,
+            viewScreenX = 0,
+            viewScreenY = 0,
+            viewWidth = 360,
+            paddingLeft = 0,
+            paddingTop = 0,
+            paddingRight = 0,
+            density = 2.0f
+        )
+        assertEquals(1, hitId)
     }
 }

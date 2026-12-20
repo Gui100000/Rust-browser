@@ -673,6 +673,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 tab.handoff_gate.notify_resumed();
             }
         }
+        self.services.subscription_notifier.notify_all();
 
         Ok((
             next_mode,

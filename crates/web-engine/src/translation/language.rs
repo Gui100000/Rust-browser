@@ -393,19 +393,23 @@ pub enum ResolvedTranslationTarget {
 }
 
 impl ResolvedTranslationTarget {
-    /// Returns an isolated, collision-free cache-key discriminator for this resolved target.
+    /// Returns an isolated, collision-free cache-key discriminator for this resolved target and
+    /// optional source language hint.
     ///
-    /// Uses `"__original__:<hint>"` (not a valid BCP-47 tag, since `_` and `:` are rejected by
-    /// [`TranslationTargetLanguage::parse`]) so original-language passthrough entries can never
-    /// collide with translated target-language entries such as `"en"`, `"fr"`, or `"pt-BR"`.
+    /// Uses `"<target>:<hint>"` for [`Self::TargetLanguage`] and `"__original__:<hint>"` (not a
+    /// valid BCP-47 tag, since `_` and `:` are rejected by [`TranslationTargetLanguage::parse`])
+    /// for [`Self::OriginalLanguage`], defaulting absent or empty hints to `"auto"`, so target
+    /// entries with different source hints and original-language passthrough entries can never
+    /// collide.
     #[must_use]
     pub fn cache_key_tag(&self, sanitized_source_hint: Option<&str>) -> String {
+        let hint = sanitized_source_hint
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("auto");
         match self {
-            Self::TargetLanguage(lang) => lang.as_str().to_owned(),
-            Self::OriginalLanguage => {
-                let hint = sanitized_source_hint.unwrap_or("auto");
-                format!("__original__:{hint}")
-            }
+            Self::TargetLanguage(lang) => format!("{}:{hint}", lang.as_str()),
+            Self::OriginalLanguage => format!("__original__:{hint}"),
         }
     }
 }

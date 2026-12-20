@@ -203,6 +203,51 @@ fn is_semantic(el: &ElementData, role: &AriaRole) -> bool {
         || el.attr("lang").is_some_and(|v| !v.trim().is_empty())
 }
 
+fn element_translate_directive(el: &ElementData) -> Option<bool> {
+    if el
+        .attr("translate")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    {
+        return Some(false);
+    }
+    if el.attr("class").is_some_and(|cls| {
+        cls.split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("notranslate"))
+    }) {
+        return Some(false);
+    }
+    if el.attr("translate").is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.is_empty() || trimmed.eq_ignore_ascii_case("yes")
+    }) {
+        return Some(true);
+    }
+    None
+}
+
+fn initial_dom_translatable(doc: &DomDocument, root_dom_id: DomNodeId) -> bool {
+    let mut ancestors = Vec::new();
+    let mut cursor = doc.node(root_dom_id).and_then(|n| n.parent);
+    let mut steps = 0usize;
+    while let Some(anc_id) = cursor {
+        if steps >= MAX_DOM_DEPTH {
+            break;
+        }
+        steps += 1;
+        ancestors.push(anc_id);
+        cursor = doc.node(anc_id).and_then(|n| n.parent);
+    }
+    let mut translatable = true;
+    for anc_id in ancestors.into_iter().rev() {
+        if let Some(DomNodeData::Element(el)) = doc.node(anc_id).map(|n| &n.data)
+            && let Some(dir) = element_translate_directive(el)
+        {
+            translatable = dir;
+        }
+    }
+    translatable
+}
+
 fn extract_subtree(
     doc: &DomDocument,
     acc_index: &AccNameIndex<'_>,
@@ -212,10 +257,13 @@ fn extract_subtree(
     graph: &mut SemanticGraph,
     dom_map: &mut BTreeMap<NodeId, DomNodeId>,
 ) -> Vec<NodeId> {
+    let initial_translatable = initial_dom_translatable(doc, root_dom_id);
     enum ExtractFrame {
         Enter {
             dom_id: DomNodeId,
             depth: usize,
+            inherited_translatable: bool,
+            emitted_parent_translatable: bool,
         },
         FinishDocument {
             dom_id: DomNodeId,
@@ -227,6 +275,9 @@ fn extract_subtree(
             role: AriaRole,
             direct_text: String,
             composed_inline_block: bool,
+            own_translate: Option<bool>,
+            effective_translatable: bool,
+            emitted_parent_translatable: bool,
         },
     }
 
@@ -234,11 +285,18 @@ fn extract_subtree(
     let mut stack = vec![ExtractFrame::Enter {
         dom_id: root_dom_id,
         depth: 0,
+        inherited_translatable: initial_translatable,
+        emitted_parent_translatable: true,
     }];
 
     while let Some(frame) = stack.pop() {
         match frame {
-            ExtractFrame::Enter { dom_id, depth } => {
+            ExtractFrame::Enter {
+                dom_id,
+                depth,
+                inherited_translatable,
+                emitted_parent_translatable,
+            } => {
                 if depth > MAX_DOM_DEPTH {
                     continue;
                 }
@@ -260,6 +318,8 @@ fn extract_subtree(
                                 stack.push(ExtractFrame::Enter {
                                     dom_id: c,
                                     depth: depth + 1,
+                                    inherited_translatable,
+                                    emitted_parent_translatable: true,
                                 });
                             }
                         }
@@ -269,6 +329,9 @@ fn extract_subtree(
                             continue;
                         }
 
+                        let own_translate = element_translate_directive(el);
+                        let effective_translatable =
+                            own_translate.unwrap_or(inherited_translatable);
                         let role = AriaRole::from_html_element(el);
                         let semantic = is_semantic(el, &role);
                         let composed_inline_block = is_mixed_inline_text_block(doc, dom_id);
@@ -279,12 +342,15 @@ fn extract_subtree(
 
                         if !semantic && direct_text.is_empty() && !composed_inline_block {
                             // Transparent structural wrapper (`<div>`/`<span>` with no semantics or direct text):
-                            // hoist semantic children to keep the graph compact.
+                            // hoist semantic children to keep the graph compact while propagating
+                            // effective HTML 3.2.6.4 translation state.
                             if depth < MAX_DOM_DEPTH {
                                 for &c in node.children.iter().rev() {
                                     stack.push(ExtractFrame::Enter {
                                         dom_id: c,
                                         depth: depth + 1,
+                                        inherited_translatable: effective_translatable,
+                                        emitted_parent_translatable,
                                     });
                                 }
                             }
@@ -301,6 +367,9 @@ fn extract_subtree(
                             role,
                             direct_text,
                             composed_inline_block,
+                            own_translate,
+                            effective_translatable,
+                            emitted_parent_translatable,
                         });
                         // For CodeBlock (`<pre>`/`<code>`), keep code intact in `text` without fragmenting into span children.
                         if should_descend {
@@ -308,6 +377,8 @@ fn extract_subtree(
                                 stack.push(ExtractFrame::Enter {
                                     dom_id: c,
                                     depth: depth + 1,
+                                    inherited_translatable: effective_translatable,
+                                    emitted_parent_translatable: effective_translatable,
                                 });
                             }
                         }
@@ -344,6 +415,9 @@ fn extract_subtree(
                 role,
                 direct_text,
                 composed_inline_block,
+                own_translate,
+                effective_translatable,
+                emitted_parent_translatable,
             } => {
                 let child_ids = accum.pop().unwrap_or_default();
                 if let Some(dom_node) = doc.node(dom_id)
@@ -351,7 +425,15 @@ fn extract_subtree(
                 {
                     let accessible_text =
                         accessible_name(doc, acc_index, dom_id, el, &role, &direct_text);
-                    let attributes = extract_essential_attributes(doc, acc_index, dom_id, el);
+                    let attributes = extract_essential_attributes(
+                        doc,
+                        acc_index,
+                        dom_id,
+                        el,
+                        own_translate,
+                        effective_translatable,
+                        emitted_parent_translatable,
+                    );
                     let mut visual = dom_node.computed_style.visual_style();
                     visual.font_size = Some(resolve_element_base_font_size(
                         &dom_node.computed_style,
@@ -749,6 +831,9 @@ fn extract_essential_attributes(
     acc_index: &AccNameIndex<'_>,
     dom_id: DomNodeId,
     el: &ElementData,
+    own_translate: Option<bool>,
+    effective_translatable: bool,
+    emitted_parent_translatable: bool,
 ) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
     for (k, v) in &el.attributes {
@@ -761,11 +846,16 @@ fn extract_essential_attributes(
             attrs.insert(k.clone(), v.clone());
         }
     }
+    if !effective_translatable {
+        attrs.insert("translate".to_owned(), "no".to_owned());
+    } else if own_translate == Some(true) || !emitted_parent_translatable {
+        attrs.insert("translate".to_owned(), "yes".to_owned());
+    }
     if let Some(description) = resolve_aria_describedby(doc, acc_index, dom_id, el) {
         attrs.insert("aria-description".to_owned(), description);
     }
-    if el.tag_name == "canvas" {
-        attrs.insert("data-tag".to_owned(), "canvas".to_owned());
+    if matches!(el.tag_name.as_str(), "canvas" | "kbd" | "samp" | "var") {
+        attrs.insert("data-tag".to_owned(), el.tag_name.clone());
     }
     if !attrs.contains_key("aria-level")
         && let Some(level) = match el.tag_name.as_str() {

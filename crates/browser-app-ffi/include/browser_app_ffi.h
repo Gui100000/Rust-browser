@@ -191,6 +191,24 @@ int32_t browser_app_hot_swap_mode(
 );
 
 /**
+ * Enables or disables the live Pure-Rust Ad & Tracker Blocker (enabled == 1
+ * or 0) and persists the updated privacy setting when a profile directory is
+ * attached.
+ *
+ * Fail-closed status codes:
+ * - BROWSER_APP_FFI_ERR_NULL_POINTER if handle is NULL.
+ * - BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if enabled is neither 0 nor 1, or if
+ *   enabled == 1 in a build compiled without the `adblock` Cargo feature
+ *   (records the existing audit denial and keeps adblock_enabled false).
+ * - BROWSER_APP_FFI_ERR_INTERNAL if persisting config.toml fails.
+ * - BROWSER_APP_FFI_OK on success.
+ */
+int32_t browser_app_set_adblock_enabled(
+    BrowserAppHandle *handle,
+    uint32_t enabled
+);
+
+/**
  * Updates logical viewport dimensions, display scale factor, and mobile
  * safe-area insets (top, bottom, left, right).
  */

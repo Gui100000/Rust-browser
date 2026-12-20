@@ -67,6 +67,7 @@ All 43 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_accessibility_snapshot_json` | Serializes the WCAG 2.2 accessibility tree and mounted semantic nodes as JSON for Android TalkBack and iOS VoiceOver hosts. |
 | `browser_app_dispatch_accessibility_action` | Dispatches an assistive-technology action (`BROWSER_APP_A11Y_ACTION_*`) against a target node ID and returns outcome JSON. |
 | `browser_app_set_media_preferences` | Synchronizes WCAG 2.2 user media preferences (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`). |
+| `browser_app_set_adblock_enabled` | Enables or disables the live Pure-Rust Ad & Tracker Blocker (`1`/`0`), persisting to `config.toml` when a profile is attached and failing closed when the `adblock` feature is absent. |
 | `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
 | `browser_app_ui_snapshot_json` | Serializes a coalesced UI chrome snapshot (tabs, navigation flags, handoff, and optional accessibility revision delta) as JSON. |
 | `browser_app_inspect_file_metadata_json` | Inspects file bytes via `FileMetadataInspector`, updates UI/audit state, and returns the `FileMetadataReport` JSON string. |

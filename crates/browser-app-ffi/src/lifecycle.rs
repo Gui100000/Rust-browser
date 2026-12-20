@@ -298,6 +298,61 @@ pub unsafe extern "C" fn browser_app_hot_swap_mode(
     })
 }
 
+/// Enables or disables the live Pure-Rust Ad & Tracker Blocker (`enabled == 1` or `0`) and
+/// persists the updated privacy setting when a profile directory is attached.
+///
+/// Fail-closed status codes:
+/// - [`FfiStatus::NullPointer`] if `handle` is null.
+/// - [`FfiStatus::InvalidArgument`] if `enabled` is not `0` or `1`, or if `enabled == 1` in a
+///   build compiled without `feature = "adblock"` (records the existing audit denial and leaves
+///   `adblock_enabled` set to `false`).
+/// - [`FfiStatus::InternalError`] if persisting the updated `config.toml` fails.
+/// - [`FfiStatus::Ok`] on success.
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`] or
+/// [`browser_app_create_with_profile`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_set_adblock_enabled(
+    handle: *mut BrowserAppHandle,
+    enabled: u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let requested_enabled = match enabled {
+            0 => false,
+            1 => true,
+            _ => return FfiStatus::InvalidArgument,
+        };
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let mut settings = handle_ref.app.settings().clone();
+        settings.adblock_enabled = requested_enabled;
+
+        #[cfg(not(feature = "adblock"))]
+        if requested_enabled {
+            let _ = handle_ref.app.update_settings(settings);
+            let mut reset_settings = handle_ref.app.settings().clone();
+            reset_settings.adblock_enabled = false;
+            let _ = handle_ref.app.update_settings(reset_settings);
+            return FfiStatus::InvalidArgument;
+        }
+
+        match handle_ref.app.update_settings(settings) {
+            Ok(()) => {
+                handle_ref.bump_accessibility_revision();
+                FfiStatus::Ok
+            }
+            Err(browser_core::CoreError::ConfigError(_)) => FfiStatus::InvalidArgument,
+            Err(_) => FfiStatus::InternalError,
+        }
+    })
+}
+
 /// Serializes the current [`browser_app::AppStatusSummary`] snapshot as a NUL-terminated UTF-8 JSON string.
 ///
 /// On success, writes a heap-allocated C string pointer into `out_json` and returns

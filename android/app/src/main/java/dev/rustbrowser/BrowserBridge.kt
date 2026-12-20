@@ -32,6 +32,8 @@ internal interface BrowserBridge : Closeable {
 
     fun hotSwapMode(executionMode: Int): Int
 
+    fun setAdblockEnabled(enabled: Boolean): Int
+
     fun updateViewportGeometryJson(
         width: Int,
         height: Int,

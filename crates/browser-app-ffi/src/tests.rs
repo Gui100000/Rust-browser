@@ -2272,3 +2272,194 @@ fn ui_snapshot_exposes_network_tls_state_and_ai_mode_renders_distinct_som_frame(
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }
+
+#[test]
+fn adblock_ffi_guards_status_summary_and_live_toggle() {
+    use browser_app::WebEngineBackend;
+
+    // Null handle rejected fail-closed.
+    assert_eq!(
+        unsafe { crate::browser_app_set_adblock_enabled(ptr::null_mut(), 0) },
+        FfiStatus::NullPointer as i32
+    );
+    assert_eq!(
+        unsafe { crate::browser_app_set_adblock_enabled(ptr::null_mut(), 1) },
+        FfiStatus::NullPointer as i32
+    );
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.625,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!handle.is_null());
+
+    // Invalid discriminants rejected fail-closed.
+    assert_eq!(
+        unsafe { crate::browser_app_set_adblock_enabled(handle, 2) },
+        FfiStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        unsafe { crate::browser_app_set_adblock_enabled(handle, u32::MAX) },
+        FfiStatus::InvalidArgument as i32
+    );
+
+    let read_summary = |h: *const BrowserAppHandle| -> AppStatusSummary {
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { browser_app_status_summary_json(h, &mut json_ptr) },
+            FfiStatus::Ok as i32
+        );
+        let parsed: AppStatusSummary = serde_json::from_str(
+            unsafe { CStr::from_ptr(json_ptr) }
+                .to_str()
+                .expect("status summary must be valid UTF-8"),
+        )
+        .expect("status summary must parse as AppStatusSummary");
+        assert_eq!(
+            unsafe { browser_app_string_free(json_ptr) },
+            FfiStatus::Ok as i32
+        );
+        parsed
+    };
+
+    let initial = read_summary(handle);
+    assert_eq!(initial.adblock_available, cfg!(feature = "adblock"));
+    assert!(!initial.adblock_enabled);
+    assert!(!unsafe { &*handle }.app.web_engine().adblock_enabled());
+
+    #[cfg(feature = "adblock")]
+    {
+        assert_eq!(
+            unsafe { crate::browser_app_set_adblock_enabled(handle, 1) },
+            FfiStatus::Ok as i32
+        );
+        let enabled_summary = read_summary(handle);
+        assert!(enabled_summary.adblock_available);
+        assert!(enabled_summary.adblock_enabled);
+        assert!(unsafe { &*handle }.app.web_engine().adblock_enabled());
+
+        // Live toggle off returns Ok and disables PureRustWebEngine blocking immediately.
+        assert_eq!(
+            unsafe { crate::browser_app_set_adblock_enabled(handle, 0) },
+            FfiStatus::Ok as i32
+        );
+        let disabled_summary = read_summary(handle);
+        assert!(disabled_summary.adblock_available);
+        assert!(!disabled_summary.adblock_enabled);
+        assert!(!unsafe { &*handle }.app.web_engine().adblock_enabled());
+    }
+
+    #[cfg(not(feature = "adblock"))]
+    {
+        let before_audit_len = unsafe { &*handle }.app.audit_sink().snapshot().len();
+        assert_eq!(
+            unsafe { crate::browser_app_set_adblock_enabled(handle, 1) },
+            FfiStatus::InvalidArgument as i32
+        );
+        let after_denied = read_summary(handle);
+        assert!(!after_denied.adblock_available);
+        assert!(!after_denied.adblock_enabled);
+        assert!(!unsafe { &*handle }.app.web_engine().adblock_enabled());
+        assert!(
+            unsafe { &*handle }.app.audit_sink().snapshot().len() > before_audit_len,
+            "denying adblock enable without adblock feature must record an audit entry"
+        );
+
+        // Disabling adblock when already off remains idempotent and succeeds.
+        assert_eq!(
+            unsafe { crate::browser_app_set_adblock_enabled(handle, 0) },
+            FfiStatus::Ok as i32
+        );
+        let still_disabled = read_summary(handle);
+        assert!(!still_disabled.adblock_available);
+        assert!(!still_disabled.adblock_enabled);
+    }
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}
+
+#[cfg(all(feature = "adblock", feature = "persistence"))]
+#[test]
+fn adblock_ffi_toggle_persists_across_profile_restart() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let profile_dir = std::env::temp_dir().join(format!(
+        "rust_browser_ffi_adblock_profile_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&profile_dir).expect("temp profile dir should be created");
+    let profile_cstr =
+        CString::new(profile_dir.to_string_lossy().as_ref()).expect("valid UTF-8 path");
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_create_with_profile(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.625,
+                profile_cstr.as_ptr(),
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { crate::browser_app_set_adblock_enabled(handle, 1) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+
+    // Reopen the same profile and verify adblock_enabled persisted in config.toml.
+    let mut reopened: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::browser_app_create_with_profile(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.625,
+                profile_cstr.as_ptr(),
+                &mut reopened,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let mut json_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { browser_app_status_summary_json(reopened, &mut json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    let parsed: AppStatusSummary = serde_json::from_str(
+        unsafe { CStr::from_ptr(json_ptr) }
+            .to_str()
+            .expect("valid UTF-8"),
+    )
+    .expect("valid AppStatusSummary JSON");
+    assert!(parsed.adblock_available);
+    assert!(parsed.adblock_enabled);
+    assert_eq!(
+        unsafe { browser_app_string_free(json_ptr) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_destroy(reopened) },
+        FfiStatus::Ok as i32
+    );
+    let _ = std::fs::remove_dir_all(&profile_dir);
+}

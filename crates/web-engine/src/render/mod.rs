@@ -11,6 +11,8 @@
 //! sans-serif TTF font (zero Fontconfig / zero C dependencies). When compiled with
 //! `--no-default-features`, the renderer falls back cleanly to a zero-dependency wireframe canvas.
 
+#[cfg(test)]
+mod scroll_zoom_tests;
 #[cfg(feature = "vector-render")]
 mod vector;
 #[cfg(feature = "vector-render")]

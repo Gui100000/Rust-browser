@@ -31,7 +31,7 @@ Both Android unit test suites run locally without an emulator or Android device,
 
 ### Kotlin JUnit 4 Unit Tests
 
-Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` (including `AccessibleViewportViewTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
+Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` using JDK 21 (required by Robolectric `4.18.1` for Android API 36 tests, including `AccessibleViewportViewTest.kt`, `MainActivityAccessibilityTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
 
 ```bash
 cd android && ./gradlew --no-daemon testDebugUnitTest

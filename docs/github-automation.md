@@ -21,7 +21,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, daily `schedule` 
 | `mobile-ios-advisory` | `Mobile & ARM64 Cross-Check (aarch64-apple-ios)` | Advisory (`continue-on-error: true`, `timeout-minutes: 30`, excluded from `CI Required Gate`) cross-compilation checks for deferred Apple targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `x86_64-apple-darwin`) |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
-| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`), and `audit-repo-state --self-test --require-git-history --max-commit-lag` |
+| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `check-module-size`, `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`), and `audit-repo-state --self-test --require-git-history --max-commit-lag` |
 | `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
 | `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds when all 10 required blocking CI jobs (Linux, Windows, Android, feature matrices, clippy, minimal deps, cargo-deny, cargo-audit, compliance) report `success`, excluding non-blocking macOS/iOS advisory jobs |
 
@@ -55,8 +55,8 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, daily `schedule` 
 
 - Verifies required root documentation, community health, compliance, ADR, and crate `README.md` files exist.
 - Verifies all internal Markdown links (including `llms.txt` relative links) resolve cleanly inside the repository.
-- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check`), and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`) passes.
-- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings"` (`--no-default-features`, `--all-features`, and default `cargo doc --workspace --no-deps`), then generates and validates an SEO-ready 9-crate `target/doc/index.html` landing page (with meta description, canonical URL, OpenGraph/Twitter Card tags from `.github/repo-metadata.json`, and `social-preview.png`), `target/doc/robots.txt`, and `target/doc/sitemap.xml` on all triggers (including `pull_request`).
+- Verifies `.gitignore` excludes `vendor_reference/` and runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-gate --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`) to validate required docs, ADR registration, issue templates, internal links/`#anchors`, docs sync, and `THIRD_PARTY_LICENSES.md` freshness.
+- Builds workspace and `repo-tool` rustdoc with `RUSTDOCFLAGS="-D warnings"` (`--no-default-features`, `--all-features`, and default `cargo doc --workspace --no-deps`), then runs `build-docs-pages` to generate and validate the 9-crate `target/doc/index.html` landing page, `robots.txt`, `sitemap.xml`, and `social-preview.png` on all triggers.
 - On `push`, `workflow_dispatch`, or `schedule` on `refs/heads/main`, uploads `target/doc` via `actions/upload-pages-artifact@v5` and runs the guarded `deploy-pages` job, which checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5` so CI never fails while Pages is disabled.
 
 ### 5. `release.yml` — Tag-Triggered Cross-Platform Releases
@@ -84,6 +84,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, manual `workflow_
 - On non-PR events (`github.event_name != 'pull_request'`), runs `audit-repo-state --require-git-history` to verify `repo-state.json` matches all 9 workspace crates, `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` / `AGENTS.md` match the live crate count, `io_cancel_lint` passes, and milestone commit lag stays within 3 commits.
 - Verifies workflow hygiene across all `.github/workflows/*.yml` via `audit-workflows`, rejecting hardcoded `toolchain:` inputs, direct `dtolnay/rust-toolchain@*` / `@stable` tags (requiring `./.github/actions/setup-rust`), deprecated Node 20 action majors, and non-read-only top-level `permissions:` (requiring explicit read-only root `permissions:` such as `contents: read`, rejecting missing `permissions:`, `write-all`, or any top-level `: write` grant so write scopes stay job-local).
 - Validates the hot-surface lease registry (`hot-surfaces.json`), `.github/labeler.yml` parity, and C-ABI symbol uniqueness via `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler`.
+- Enforces the `< 1,000` production lines per Rust module ratchet across `crates/*/src/` and `tools/*/src/` via `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size`.
 - Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
 
 ### 7. `repo-metadata-sync.yml` — Automated Repository Metadata & Social Preview Sync
@@ -234,10 +235,13 @@ All repository governance, license-notice, hot-surface, compliance-bundle, and W
 | --- | --- | --- |
 | `audit-repo-state` | Validates `repo-state.json`, `deny.toml` bans, crate counts, milestone freshness, spec scans, and built-in `io_cancel_lint` (`ErrorKind::Interrupted` guard). | `ci.yml`, `alignment-audit.yml`, `devcontainer-ci.yml` |
 | `audit-workflows` | Enforces `.github/workflows/*.yml` hygiene (`setup-rust`, SHA-pinned third-party actions, Node 24 majors, read-only top-level `permissions:`). | `ci.yml`, `alignment-audit.yml` |
-| `check-docs-sync` | Checks `README.md` crate tables, CLI flags, compliance docs, `PrivacyConfig` defaults, line length (`<= 500` chars), and `PR #NNN` citation caps. | `ci.yml`, `docs.yml`, `alignment-audit.yml` |
+| `build-docs-pages` | Generates and validates SEO rustdoc GitHub Pages artifacts (`index.html`, `robots.txt`, `sitemap.xml`, `social-preview.png`) in `target/doc`. | `docs.yml` |
+| `check-docs-gate` | Runs the unified Docs CI gate: required docs, ADR registration, issue templates, internal links/`#anchors`, and `check-docs-sync`. | `docs.yml` |
+| `check-docs-sync` | Checks `README.md` crate tables, CLI flags, compliance docs, `PrivacyConfig` defaults, line length (`<= 500` chars), and `PR #NNN` citation caps. | `ci.yml`, `alignment-audit.yml`, `docs.yml` (via `check-docs-gate`) |
 | `check-hotsurface` | Validates `hot-surfaces.json`, `.github/labeler.yml` parity (`--check-labeler`), lease conflicts, and C-ABI symbol uniqueness in `browser_app_ffi.h`. | `alignment-audit.yml` |
+| `check-module-size` | Enforces `< 1,000` production lines per Rust module across `crates/*/src/` and `tools/*/src/` (watchlist at `950..=999` lines). | `ci.yml`, `alignment-audit.yml` |
 | `generate-compliance-bundle` | Coordinates `cargo-about`, `cargo-cyclonedx`, and `cargo metadata` to emit `THIRD_PARTY_LICENSES.txt`, `NOTICE`, and CycloneDX 1.5 SBOMs. | `.github/actions/generate-compliance-bundle` (`release.yml`, `prerelease-windows-android.yml`, `build-artifacts.yml`) |
-| `generate-licenses` | Regenerates or verifies (`--check`) `THIRD_PARTY_LICENSES.md` from `Cargo.lock` and `deny.toml`. | `ci.yml`, `docs.yml` |
+| `generate-licenses` | Regenerates or verifies (`--check`) `THIRD_PARTY_LICENSES.md` from `Cargo.lock` and `deny.toml`. | `ci.yml`, `docs.yml` (via `check-docs-gate`) |
 | `stage-wiki` | Stages and validates GitHub Wiki pages and `_Sidebar.md` from `.github/wiki-manifest.json`, rewriting relative Markdown links. | `.github/actions/stage-wiki` (`wiki-sync.yml`) |
 
 See [`tools/repo-tool/README.md`](../tools/repo-tool/README.md) for full flag descriptions, defaults, and exit codes.

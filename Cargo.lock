@@ -886,6 +886,7 @@ dependencies = [
  "file-normalizer",
  "media-describer",
  "miniz_oxide 0.9.1",
+ "ocrs",
  "serde",
  "serde_json",
  "web-engine",

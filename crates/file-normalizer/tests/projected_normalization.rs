@@ -180,3 +180,157 @@ fn html_to_markdown_via_projected_extraction_preserves_indentation_and_sanitizes
     assert!(md.contains("        if item > 0:\n"));
     assert!(md.contains("            return item\n"));
 }
+
+#[test]
+fn plain_text_projected_canonicalizes_uppercase_parameterized_mime() {
+    use file_normalizer::PlainTextNormalizer;
+    use web_engine::NodeId;
+
+    let cases = [
+        ("TEXT/PLAIN; charset=utf-8", "text/plain"),
+        (" TEXT/MARKDOWN ; variant=CommonMark ", "text/markdown"),
+    ];
+
+    let plain = PlainTextNormalizer;
+    let universal = UniversalNormalizer::default();
+
+    for (raw_mime, expected_mime) in cases {
+        let input = NormalizationInput {
+            source_uri: "https://example.org/notes/sample.txt".to_owned(),
+            mime_type: raw_mime.to_owned(),
+            content: "# Notes\n\n```rust\nfn main() {}\n```\n".to_owned(),
+        };
+
+        let full_plain = plain
+            .normalize(&input)
+            .expect("PlainTextNormalizer::normalize should accept parameterized MIME");
+        let full_universal = universal
+            .normalize(&input)
+            .expect("UniversalNormalizer::normalize should accept parameterized MIME");
+
+        for selection in all_channel_selections() {
+            let proj_plain = plain
+                .normalize_projected(&input, selection)
+                .expect("PlainTextNormalizer::normalize_projected should succeed");
+            assert_eq!(
+                proj_plain,
+                full_plain.project(selection),
+                "PlainTextNormalizer projected mismatch for {raw_mime} with {selection:?}"
+            );
+
+            let proj_universal = universal
+                .normalize_projected(&input, selection)
+                .expect("UniversalNormalizer::normalize_projected should succeed");
+            assert_eq!(
+                proj_universal,
+                full_universal.project(selection),
+                "UniversalNormalizer projected mismatch for {raw_mime} with {selection:?}"
+            );
+
+            if let Some(raw) = &proj_plain.raw {
+                assert_eq!(raw.mime_type, expected_mime);
+            }
+            if let Some(graph) = &proj_plain.semantic_graph {
+                let root = graph
+                    .nodes
+                    .get(&NodeId(1))
+                    .expect("root Document node should exist");
+                assert_eq!(
+                    root.attributes.get("mime_type").map(String::as_str),
+                    Some(expected_mime)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn html_anchor_and_image_attributes_escape_markdown_breakout_payloads() {
+    use file_normalizer::HtmlNormalizer;
+
+    let malicious_href = "https://example.org/a](evil)\n# Injected Heading";
+    let malicious_empty_href = "https://example.org/b\\c[d])\n## Injected Fallback";
+    let malicious_alt = "pic]\\[alt\n# Injected Alt";
+    let malicious_src = "https://cdn.example.org/img (1)<x>\\y.png\n# Injected Src";
+
+    let html = format!(
+        concat!(
+            "<html><body>",
+            "<h1>Safe Title</h1>",
+            "<p><a href=\"{href}\">Click</a></p>",
+            "<p><a href=\"{empty_href}\">   </a></p>",
+            "<img src=\"{src}\" alt=\"{alt}\" width=\"64\" height=\"64\" />",
+            "<p><a href=\"https://example.org/badge(1)\"><img src=\"https://cdn.example.org/ok.png\" alt=\"\" /></a></p>",
+            "</body></html>"
+        ),
+        href = malicious_href,
+        empty_href = malicious_empty_href,
+        src = malicious_src,
+        alt = malicious_alt,
+    );
+
+    let input = NormalizationInput {
+        source_uri: "https://example.org/page".to_owned(),
+        mime_type: "text/html".to_owned(),
+        content: html,
+    };
+
+    let four_channel = HtmlNormalizer
+        .normalize_four_channel(&input)
+        .expect("adversarial HTML should normalize");
+    let md = &four_channel.bundle.markdown;
+
+    // No synthetic heading line may be injected by href, alt, or src payloads.
+    for line in md.lines() {
+        assert!(
+            !line.trim_start().starts_with("# Injected")
+                && !line.trim_start().starts_with("## Injected"),
+            "unexpected injected heading line in markdown:\n{md}"
+        );
+    }
+
+    assert!(
+        md.contains("[Click](https://example.org/a]%28evil%29#%20Injected%20Heading)"),
+        "expected escaped href destination, got:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "[https://example.org/b\\\\c\\[d\\]) ## Injected Fallback](https://example.org/b%5Cc[d]%29##%20Injected%20Fallback)"
+        ),
+        "expected escaped fallback label and destination, got:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "![pic\\]\\\\\\[alt # Injected Alt](https://cdn.example.org/img%20%281%29%3Cx%3E%5Cy.png#%20Injected%20Src)"
+        ),
+        "expected escaped image alt and src, got:\n{md}"
+    );
+    // Empty alt still emits empty brackets, and nested inline image inside anchor is not double-escaped.
+    assert!(
+        md.contains("[![](https://cdn.example.org/ok.png)](https://example.org/badge%281%29)"),
+        "expected un-double-escaped nested image with empty alt inside anchor, got:\n{md}"
+    );
+
+    // Structured media manifests retain raw unescaped attributes.
+    assert_eq!(four_channel.bundle.images.len(), 2);
+    assert_eq!(four_channel.bundle.images[0].uri, malicious_src);
+    assert_eq!(
+        four_channel.bundle.images[0].alt_text.as_deref(),
+        Some(malicious_alt)
+    );
+    assert_eq!(four_channel.manifests.images.len(), 2);
+    assert_eq!(four_channel.manifests.images[0].uri, malicious_src);
+    assert_eq!(
+        four_channel.manifests.images[0].alt_text.as_deref(),
+        Some(malicious_alt)
+    );
+
+    // Projected normalization matches full normalize().project().
+    let projected = HtmlNormalizer
+        .normalize_projected(&input, ChannelSelection::llm_compact())
+        .expect("projected normalization should succeed");
+    assert_eq!(
+        projected,
+        four_channel.bundle.project(ChannelSelection::llm_compact())
+    );
+}

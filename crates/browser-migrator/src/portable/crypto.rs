@@ -353,6 +353,13 @@ pub fn generate_vault_master_secret_hex() -> Result<ZeroizingVaultPayload, Migra
     Ok(ZeroizingVaultPayload(hex))
 }
 
+fn encoded_ciphertext_b64_len(plaintext_len: usize) -> usize {
+    plaintext_len
+        .saturating_add(AEAD_TAG_LEN)
+        .div_ceil(3)
+        .saturating_mul(4)
+}
+
 /// Seals a sensitive JSON payload for `profile.redb` using `Argon2id` + `XChaCha20Poly1305`
 /// with a fresh 24-byte CSPRNG nonce (`getrandom::SysRng`) and domain-separated AAD bound to
 /// `record_aad_context`.
@@ -371,9 +378,10 @@ pub fn seal_vault_payload(
             "vault record AAD context must not be empty".to_owned(),
         ));
     }
-    if plaintext_json.0.len() > MAX_PORTABLE_BUNDLE_BYTES {
+    let estimated_ciphertext_b64_len = encoded_ciphertext_b64_len(plaintext_json.0.len());
+    if estimated_ciphertext_b64_len > MAX_PORTABLE_BUNDLE_BYTES {
         return Err(MigrationError::PayloadTooLarge {
-            actual_bytes: plaintext_json.0.len(),
+            actual_bytes: estimated_ciphertext_b64_len,
             max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
         });
     }
@@ -423,7 +431,14 @@ pub fn seal_vault_payload(
         ciphertext_b64: BASE64_STANDARD.encode(ciphertext),
     };
 
-    serde_json::to_string(&envelope).map_err(MigrationError::from)
+    let encoded = serde_json::to_string(&envelope)?;
+    if encoded.len() > MAX_PORTABLE_BUNDLE_BYTES {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes: encoded.len(),
+            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+        });
+    }
+    Ok(encoded)
 }
 
 /// Unseals an `Argon2id` + `XChaCha20Poly1305` vault envelope produced by [`seal_vault_payload`],
@@ -523,7 +538,7 @@ pub fn unseal_vault_payload(
         record_aad_context,
     );
 
-    let plaintext = ZeroizingBytes(
+    let mut plaintext = ZeroizingBytes(
         cipher
             .decrypt(
                 &nonce,
@@ -539,7 +554,12 @@ pub fn unseal_vault_payload(
             })?,
     );
 
-    let text = String::from_utf8(plaintext.0.clone()).map_err(|_| {
+    std::str::from_utf8(&plaintext.0).map_err(|_| {
+        MigrationError::Decryption("decrypted vault payload is not valid UTF-8".to_owned())
+    })?;
+    let text = String::from_utf8(std::mem::take(&mut plaintext.0)).map_err(|err| {
+        let mut raw = err.into_bytes();
+        raw.zeroize();
         MigrationError::Decryption("decrypted vault payload is not valid UTF-8".to_owned())
     })?;
     Ok(ZeroizingVaultPayload(text))

@@ -73,6 +73,23 @@ fn read_confined_profile_file(
         ));
     }
 
+    let pre_open_meta = std::fs::symlink_metadata(&resolved_file).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            MigrationError::ProfileNotFound(format!(
+                "SQLite file '{file_name}' not found in profile directory"
+            ))
+        } else {
+            MigrationError::Validation(format!(
+                "failed to inspect SQLite snapshot '{file_name}': {err}"
+            ))
+        }
+    })?;
+    if !pre_open_meta.file_type().is_file() {
+        return Err(MigrationError::InvalidProfilePath(format!(
+            "SQLite snapshot '{file_name}' must be a regular file"
+        )));
+    }
+
     let file = std::fs::File::open(&resolved_file).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             MigrationError::ProfileNotFound(format!(
@@ -85,14 +102,22 @@ fn read_confined_profile_file(
         }
     })?;
 
-    if let Ok(meta) = file.metadata() {
-        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if len > MAX_SQLITE_DB_BYTES {
-            return Err(MigrationError::PayloadTooLarge {
-                actual_bytes: len,
-                max_bytes: MAX_SQLITE_DB_BYTES,
-            });
-        }
+    let post_open_meta = file.metadata().map_err(|err| {
+        MigrationError::Validation(format!(
+            "failed to inspect opened SQLite snapshot '{file_name}': {err}"
+        ))
+    })?;
+    if !post_open_meta.file_type().is_file() {
+        return Err(MigrationError::InvalidProfilePath(format!(
+            "SQLite snapshot '{file_name}' must be a regular file"
+        )));
+    }
+    let len = usize::try_from(post_open_meta.len()).unwrap_or(usize::MAX);
+    if len > MAX_SQLITE_DB_BYTES {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes: len,
+            max_bytes: MAX_SQLITE_DB_BYTES,
+        });
     }
 
     let limit = u64::try_from(MAX_SQLITE_DB_BYTES + 1).unwrap_or(u64::MAX);

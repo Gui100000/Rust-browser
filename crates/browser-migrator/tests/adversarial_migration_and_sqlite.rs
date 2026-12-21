@@ -33,13 +33,14 @@
 
 use browser_core::{BrowserConfig, ExecutionMode};
 use browser_migrator::{
-    DESKTOP_PROFILES_ENABLED, ExportSelection, JsonPortableMigrator, MAX_BTREE_DEPTH,
-    MAX_PORTABLE_BUNDLE_BYTES, MAX_RECORD_COLUMNS, MAX_RECORD_PAYLOAD_BYTES,
-    MAX_TABLE_DECODED_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
-    PortableMigrationBundle, PortableMigrator, PortableSettings, SQLITE_HEADER_LEN,
-    SQLITE_HEADER_MAGIC, SqliteReader, SqliteValue, TextEncoding, decode_varint,
-    export_bookmarks_csv, export_bookmarks_html, export_history_csv, import_bookmarks_csv,
-    import_bookmarks_html, import_history_csv,
+    DESKTOP_PROFILES_ENABLED, ENCRYPTED_BUNDLE_VERSION, EncryptedPortableBundle, ExportSelection,
+    JsonPortableMigrator, MAX_BTREE_DEPTH, MAX_PORTABLE_BUNDLE_BYTES, MAX_RECORD_COLUMNS,
+    MAX_RECORD_PAYLOAD_BYTES, MAX_TABLE_DECODED_BYTES, MigrationError, PortableBookmark,
+    PortableHistoryEntry, PortableMigrationBundle, PortableMigrator, PortableSettings,
+    SQLITE_HEADER_LEN, SQLITE_HEADER_MAGIC, SqliteReader, SqliteValue, TextEncoding,
+    ZeroizingVaultPayload, decode_varint, export_bookmarks_csv, export_bookmarks_html,
+    export_history_csv, import_bookmarks_csv, import_bookmarks_html, import_history_csv,
+    seal_vault_payload, unseal_vault_payload,
 };
 
 #[cfg(feature = "desktop-profiles")]
@@ -2269,4 +2270,93 @@ fn encrypted_bundle_rejects_kdf_dos_bounds_aad_tampering_and_bit_flips() {
             Err(MigrationError::Decryption(_))
         ));
     }
+}
+
+#[test]
+fn vault_seal_rejects_oversized_envelopes_fast_and_unseal_rejects_invalid_utf8_cleanly() {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use chacha20poly1305::{
+        XChaCha20Poly1305, XNonce,
+        aead::{Aead, KeyInit, Payload},
+    };
+
+    let vault_key = "adversarial-vault-test-key";
+    let aad_context = "vault:envelope-cap-and-utf8-test";
+
+    // 1. An 8 MiB plaintext expands to ~10.67 MiB in Base64 ciphertext alone and must fail fast
+    //    in seal_vault_payload instead of sealing an envelope unreadable by unseal_vault_payload.
+    let eight_mib = ZeroizingVaultPayload::new("a".repeat(8 * 1024 * 1024));
+    let err = seal_vault_payload(eight_mib, vault_key, aad_context)
+        .expect_err("8 MiB vault plaintext must fail fast with PayloadTooLarge");
+    assert!(matches!(
+        err,
+        MigrationError::PayloadTooLarge {
+            actual_bytes,
+            max_bytes,
+        } if actual_bytes > MAX_PORTABLE_BUNDLE_BYTES && max_bytes == MAX_PORTABLE_BUNDLE_BYTES
+    ));
+
+    // 2. A plaintext whose Base64 ciphertext alone fits within MAX_PORTABLE_BUNDLE_BYTES (10 MiB)
+    //    but whose serialized JSON envelope exceeds MAX_PORTABLE_BUNDLE_BYTES must also be rejected.
+    //    (7_864_304 + 16 AEAD tag = 7_864_320 -> exact 10_485_760 Base64 bytes + JSON framing > 10 MiB.)
+    let boundary_payload = ZeroizingVaultPayload::new("b".repeat(7_864_304));
+    let boundary_err = seal_vault_payload(boundary_payload, vault_key, aad_context)
+        .expect_err("envelope exceeding MAX_PORTABLE_BUNDLE_BYTES after JSON framing must fail");
+    assert!(matches!(
+        boundary_err,
+        MigrationError::PayloadTooLarge {
+            actual_bytes,
+            max_bytes,
+        } if actual_bytes > MAX_PORTABLE_BUNDLE_BYTES && max_bytes == MAX_PORTABLE_BUNDLE_BYTES
+    ));
+
+    // 3. A valid authenticated vault envelope containing non-UTF-8 plaintext bytes must fail
+    //    cleanly in unseal_vault_payload with MigrationError::Decryption.
+    let salt = [0x11u8; 16];
+    let nonce_bytes = [0x22u8; 24];
+    let mem_kib = 8u32;
+    let iterations = 1u32;
+    let parallelism = 1u32;
+    let params = Params::new(mem_kib, iterations, parallelism, Some(32)).expect("valid params");
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut derived = [0u8; 32];
+    argon2
+        .hash_password_into(vault_key.as_bytes(), &salt, &mut derived)
+        .expect("derive test key");
+
+    let cipher = XChaCha20Poly1305::new(&derived.into());
+    let nonce = XNonce::from(nonce_bytes);
+    let aad = format!(
+        "rust-browser-oauth-vault-v{ENCRYPTED_BUNDLE_VERSION}:argon2id:{mem_kib}:{iterations}:{parallelism}:xchacha20poly1305:{aad_context}"
+    );
+    let invalid_utf8 = [0xFFu8, 0xFE, 0xC0, 0xAF];
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &invalid_utf8,
+                aad: aad.as_bytes(),
+            },
+        )
+        .expect("encrypt invalid utf8 fixture");
+
+    let envelope = EncryptedPortableBundle {
+        version: ENCRYPTED_BUNDLE_VERSION,
+        kdf: "argon2id".to_owned(),
+        kdf_memory_kib: mem_kib,
+        kdf_iterations: iterations,
+        kdf_parallelism: parallelism,
+        cipher: "xchacha20poly1305".to_owned(),
+        salt_b64: BASE64_STANDARD.encode(salt),
+        nonce_b64: BASE64_STANDARD.encode(nonce_bytes),
+        ciphertext_b64: BASE64_STANDARD.encode(ciphertext),
+    };
+    let encoded = serde_json::to_string(&envelope).expect("serialize envelope");
+    let utf8_err = unseal_vault_payload(&encoded, vault_key, aad_context)
+        .expect_err("invalid UTF-8 vault payload must be rejected cleanly");
+    assert!(matches!(
+        utf8_err,
+        MigrationError::Decryption(ref msg) if msg.contains("UTF-8")
+    ));
 }

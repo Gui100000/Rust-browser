@@ -1218,8 +1218,8 @@ impl PureRustHttpFetcher {
                 if !current.same_origin(&next) {
                     strip_sensitive_headers(&mut headers, &request.sensitive_headers);
                 }
-                // Classify cross-registrable-domain hops, IP-literal host changes, and HTTPS->HTTP
-                // downgrades as cross-site for the remainder of the redirect chain.
+                // Classify cross-registrable-domain hops, IP-literal host changes, and any scheme
+                // transition (upgrade or downgrade) as cross-site for the remainder of the chain.
                 if !current.same_site(&next) {
                     is_cross_site = true;
                 }

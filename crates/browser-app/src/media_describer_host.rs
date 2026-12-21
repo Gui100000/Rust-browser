@@ -2,6 +2,10 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "candle")]
+use media_describer::CandleCaptioningSeam;
+#[cfg(feature = "ocr")]
+use media_describer::OcrsMediaDescriber;
 use media_describer::{
     BoxFuture, MediaDescriber, MediaDescription, MediaError, MediaMetadata, MediaPayload,
 };
@@ -12,23 +16,21 @@ impl BrowserApp {
     /// Configures a custom [`MediaDescriber`] implementation during [`BrowserApp`] construction,
     /// replacing the default [`media_describer::MetadataFallbackDescriber`].
     ///
-    /// Downstream hosts can enable `media-describer`'s optional Pure-Rust backends directly in
-    /// their own `Cargo.toml` (`media-describer = { ..., features = ["ocr"] }` or
-    /// `features = ["candle"]`) and inject `OcrsMediaDescriber`, `CandleCaptioningSeam`, or any
-    /// custom `Arc<dyn MediaDescriber>`:
+    /// Hosts can enable `browser-app`'s forwarded `ocr` or `candle` features and use the
+    /// feature-gated helpers (`with_default_ocrs_media_describer`, `with_ocrs_media_describer`,
+    /// `with_candle_captioning_seam`), or inject any custom `Arc<dyn MediaDescriber>`:
     ///
     /// ```rust,ignore
     /// use std::sync::Arc;
-    /// use browser_app::{AppHostTarget, BrowserApp};
+    /// use browser_app::{AppHostTarget, BrowserApp, CandleCaptioningSeam};
     /// use browser_core::{BrowserConfig, ViewportSize};
-    /// use media_describer::OcrsMediaDescriber; // requires `media-describer/ocr` in host Cargo.toml
     ///
     /// let app = BrowserApp::new(
     ///     AppHostTarget::Desktop,
     ///     BrowserConfig::default(),
     ///     ViewportSize::new(1440, 900, 1.0),
     /// )
-    /// .with_media_describer(Arc::new(OcrsMediaDescriber::default()));
+    /// .with_media_describer(Arc::new(CandleCaptioningSeam::new_cpu()));
     /// ```
     #[must_use]
     pub fn with_media_describer(mut self, describer: Arc<dyn MediaDescriber>) -> Self {
@@ -42,6 +44,69 @@ impl BrowserApp {
     /// [`Self::describe_media_with_payload`] immediately route to `describer`.
     pub fn set_media_describer(&mut self, describer: Arc<dyn MediaDescriber>) {
         self.media_describer = describer;
+    }
+
+    /// Configures a pre-built Pure-Rust [`OcrsMediaDescriber`] during [`BrowserApp`] construction.
+    #[cfg(feature = "ocr")]
+    #[must_use]
+    pub fn with_ocrs_media_describer(self, describer: OcrsMediaDescriber) -> Self {
+        self.with_media_describer(Arc::new(describer))
+    }
+
+    /// Replaces the active [`MediaDescriber`] with a pre-built Pure-Rust [`OcrsMediaDescriber`].
+    #[cfg(feature = "ocr")]
+    pub fn set_ocrs_media_describer(&mut self, describer: OcrsMediaDescriber) {
+        self.set_media_describer(Arc::new(describer));
+    }
+
+    /// Builds and installs an [`OcrsMediaDescriber`] from caller-supplied `ocrs::OcrEngineParams`.
+    ///
+    /// # Errors
+    /// Returns [`MediaError::OcrFailed`] if `ocrs::OcrEngine::new` fails to initialize.
+    #[cfg(feature = "ocr")]
+    pub fn with_ocrs_media_describer_from_params(
+        self,
+        params: ocrs::OcrEngineParams,
+    ) -> Result<Self, MediaError> {
+        let describer = OcrsMediaDescriber::from_params(params)?;
+        Ok(self.with_ocrs_media_describer(describer))
+    }
+
+    /// Builds and installs an [`OcrsMediaDescriber`] with default `ocrs::OcrEngineParams`
+    /// (requiring no model weights on disk).
+    ///
+    /// # Errors
+    /// Returns [`MediaError::OcrFailed`] if `ocrs::OcrEngine::new` fails to initialize.
+    #[cfg(feature = "ocr")]
+    pub fn with_default_ocrs_media_describer(self) -> Result<Self, MediaError> {
+        self.with_ocrs_media_describer_from_params(ocrs::OcrEngineParams::default())
+    }
+
+    /// Configures a CPU-backed Pure-Rust [`CandleCaptioningSeam`] during [`BrowserApp`]
+    /// construction.
+    #[cfg(feature = "candle")]
+    #[must_use]
+    pub fn with_candle_captioning_seam(self) -> Self {
+        self.with_candle_media_describer(CandleCaptioningSeam::new_cpu())
+    }
+
+    /// Replaces the active [`MediaDescriber`] with a CPU-backed Pure-Rust [`CandleCaptioningSeam`].
+    #[cfg(feature = "candle")]
+    pub fn set_candle_captioning_seam(&mut self) {
+        self.set_candle_media_describer(CandleCaptioningSeam::new_cpu());
+    }
+
+    /// Configures a caller-supplied [`CandleCaptioningSeam`] during [`BrowserApp`] construction.
+    #[cfg(feature = "candle")]
+    #[must_use]
+    pub fn with_candle_media_describer(self, describer: CandleCaptioningSeam) -> Self {
+        self.with_media_describer(Arc::new(describer))
+    }
+
+    /// Replaces the active [`MediaDescriber`] with a caller-supplied [`CandleCaptioningSeam`].
+    #[cfg(feature = "candle")]
+    pub fn set_candle_media_describer(&mut self, describer: CandleCaptioningSeam) {
+        self.set_media_describer(Arc::new(describer));
     }
 
     /// Exposes the async [`MediaDescriber`] boundary.

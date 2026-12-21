@@ -173,6 +173,8 @@ jobs:
               browser-app persistence
               browser-app desktop-keyring
               browser-app media
+              browser-app ocr
+              browser-app candle
               browser-app updater
               browser-app updater,net
           - group: browser-app-ffi

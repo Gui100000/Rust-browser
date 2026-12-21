@@ -21,7 +21,8 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `documents` | Yes | Forwards `file-normalizer/documents` (`yolowdoc` Office/ODF/EPUB/CSV conversion). |
 | `pdf` | Yes | Forwards `file-normalizer/pdf` (`yolowpdf` Pure-Rust PDF extraction). |
 | `search` | Yes | Forwards `file-normalizer/search` (`tantivy` local BM25 chunk indexing). |
-| `ocr` | Yes | Forwards `file-normalizer/ocr` (`ocrs` Pure-Rust OCR). |
+| `ocr` | Yes | Forwards `file-normalizer/ocr`, `media-describer/ocr`, and `dep:ocrs` (`ocrs` Pure-Rust OCR and `OcrsMediaDescriber` host helpers). |
+| `candle` | No | Forwards `media-describer/candle` (opt-in Pure-Rust `candle-core` captioning seam and `CandleCaptioningSeam` host helpers). |
 | `vector-render` | No | Forwards `web-engine/vector-render` (`vello_cpu` + `parley` vector viewport rasterization). |
 | `wasmi` | No | Forwards `web-engine/wasmi` and `agent-mcp/wasmi` (Pure-Rust Wasm/WASI sandbox). |
 | `rmcp-transport` | No | Forwards `agent-mcp/rmcp-transport` (opt-in Pure-Rust `rmcp` + `tokio` async MCP stdio and Streamable-HTTP transport shell). |

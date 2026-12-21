@@ -4,6 +4,7 @@
 //! `<script src>`, and `<img src>` references in deterministic document tree order while
 //! bounding traversal depth by [`super::MAX_DOM_DEPTH`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{DomDocument, DomNode, DomNodeData, DomNodeId, ElementData, MAX_DOM_DEPTH};
@@ -200,12 +201,151 @@ fn sanitize_media_query(raw: &str) -> String {
     }
 }
 
+/// Balances curly braces in a stylesheet body before wrapping it inside an `@media` block.
+///
+/// Iteratively scans `css` while tracking `/* ... */` comments, single/double-quoted strings,
+/// and backslash escapes without recursion or panics:
+/// - Drops any unmatched closing brace `}` encountered at brace depth `0` so untrusted CSS
+///   cannot close the synthetic outer `@media` wrapper early.
+/// - Preserves `{` and `}` inside quoted strings (e.g. `content: "}"`) and `/* ... */` comments.
+/// - Closes unterminated comments (`*/`) and unterminated strings at EOF so they cannot swallow
+///   the synthetic `@media` closing brace.
+/// - Appends any missing closing braces `}` when the body ends with open brace depth `> 0` so
+///   `has_unclosed_brace` does not misclassify valid wrapped rules as truncated.
+fn balance_stylesheet_braces(css: &str) -> Cow<'_, str> {
+    let bytes = css.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut out: Option<String> = None;
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            // CSS comment: `/* ... */`
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    i = bytes.len();
+                    let buf = out
+                        .get_or_insert_with(|| String::with_capacity(css.len().saturating_add(4)));
+                    buf.push_str(&css[chunk_start..]);
+                    buf.push_str("*/");
+                    chunk_start = bytes.len();
+                }
+            }
+            // CSS quoted string: `"..."` or `'...'`
+            b'"' | b'\'' => {
+                let quote = b;
+                i += 1;
+                let mut terminated = false;
+                let mut trailing_escape = false;
+                while i < bytes.len() {
+                    let sb = bytes[i];
+                    if sb == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                                i += 2;
+                            } else if bytes[i] < 0x80 {
+                                i += 1;
+                            }
+                        } else {
+                            trailing_escape = true;
+                        }
+                    } else if sb == quote || matches!(sb, b'\n' | b'\r' | 0x0C) {
+                        i += 1;
+                        terminated = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !terminated {
+                    let buf = out
+                        .get_or_insert_with(|| String::with_capacity(css.len().saturating_add(4)));
+                    buf.push_str(&css[chunk_start..]);
+                    if trailing_escape {
+                        buf.push('\\');
+                    }
+                    buf.push(char::from(quote));
+                    chunk_start = bytes.len();
+                }
+            }
+            // CSS backslash escape outside strings/comments (e.g. `\{` or `\}`).
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r' | 0x0C) && bytes[i] < 0x80 {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                brace_depth = brace_depth.saturating_add(1);
+                i += 1;
+            }
+            b'}' => {
+                if brace_depth == 0 {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(css.len()));
+                    buf.push_str(&css[chunk_start..i]);
+                    chunk_start = i + 1;
+                } else {
+                    brace_depth -= 1;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if brace_depth > 0 {
+        let mut buf = match out {
+            Some(mut existing) => {
+                existing.push_str(&css[chunk_start..]);
+                existing
+            }
+            None => {
+                let mut fresh =
+                    String::with_capacity(css.len().saturating_add(brace_depth).saturating_add(1));
+                fresh.push_str(css);
+                fresh
+            }
+        };
+        if !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+        for _ in 0..brace_depth {
+            buf.push('}');
+        }
+        return Cow::Owned(buf);
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&css[chunk_start..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(css),
+    }
+}
+
 /// Wraps `css` in an `@media <query> { ... }` block when `media` specifies a non-empty,
 /// non-`"all"` media query.
 ///
 /// Empty, whitespace-only, and case-insensitive `"all"` media attributes return `css`
-/// unwrapped. Untrusted `media` values are sanitized via [`sanitize_media_query`] so malformed
-/// attributes cannot break out of the generated `@media` block.
+/// unwrapped. Untrusted `media` values are sanitized via [`sanitize_media_query`] and the
+/// stylesheet body is brace-balanced via [`balance_stylesheet_braces`] so malformed attributes
+/// or unmatched closing braces cannot break out of the generated `@media` block.
 fn wrap_stylesheet_with_media(css: &str, media: Option<&str>) -> String {
     let Some(raw_media) = media.map(str::trim).filter(|m| !m.is_empty()) else {
         return css.to_owned();
@@ -214,7 +354,8 @@ fn wrap_stylesheet_with_media(css: &str, media: Option<&str>) -> String {
         return css.to_owned();
     }
     let sanitized = sanitize_media_query(raw_media);
-    format!("@media {sanitized} {{\n{css}\n}}")
+    let balanced = balance_stylesheet_braces(css);
+    format!("@media {sanitized} {{\n{balanced}\n}}")
 }
 
 /// Walks `doc` in iterative document pre-order (bounded by [`MAX_DOM_DEPTH`]) and returns
@@ -368,7 +509,10 @@ where
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{DomNodeData, DomNodeId, StylesheetResource, wrap_stylesheet_with_media};
+    use super::{
+        DomNodeData, DomNodeId, StylesheetResource, balance_stylesheet_braces,
+        wrap_stylesheet_with_media,
+    };
     use crate::dom::{
         CssDisplay, DomDocument, MediaQueryContext, PreferredColorScheme,
         parse_stylesheet_for_media,
@@ -628,5 +772,54 @@ mod tests {
             doc.computed_style(box_id).color,
             Some([0x22, 0x22, 0x22, 0xff])
         );
+    }
+
+    #[test]
+    fn balance_stylesheet_braces_blocks_media_breakout_and_preserves_strings_and_comments() {
+        let screen = MediaQueryContext::desktop();
+        let print = MediaQueryContext::desktop().with_print(true);
+
+        // Leading unmatched closing brace must be stripped so non-matching media stays closed.
+        let print_breakout =
+            wrap_stylesheet_with_media("} #banner { display: none; }", Some("print"));
+        assert!(parse_stylesheet_for_media(&print_breakout, &screen).is_empty());
+        assert_eq!(parse_stylesheet_for_media(&print_breakout, &print).len(), 1);
+
+        let not_all_breakout =
+            wrap_stylesheet_with_media("}}} body { display: none; } }", Some("not all"));
+        assert!(parse_stylesheet_for_media(&not_all_breakout, &screen).is_empty());
+        assert!(parse_stylesheet_for_media(&not_all_breakout, &print).is_empty());
+
+        // Quoted strings (including escaped quotes) and comments containing `}` remain intact.
+        let quoted_and_commented =
+            r#"/* } */ #tag::after { content: "} \" }"; } #single::after { content: '} \' }'; }"#;
+        let balanced = balance_stylesheet_braces(quoted_and_commented);
+        assert_eq!(balanced.as_ref(), quoted_and_commented);
+
+        let wrapped_quoted = wrap_stylesheet_with_media(quoted_and_commented, Some("print"));
+        assert!(parse_stylesheet_for_media(&wrapped_quoted, &screen).is_empty());
+        assert_eq!(parse_stylesheet_for_media(&wrapped_quoted, &print).len(), 2);
+
+        // Unclosed opening braces are closed so valid wrapped rules are not dropped as truncated.
+        let unclosed = "#ok { display: none; } #tail { color: #ff0000;";
+        let wrapped_unclosed = wrap_stylesheet_with_media(unclosed, Some("screen"));
+        assert!(!parse_stylesheet_for_media(&wrapped_unclosed, &screen).is_empty());
+
+        // Unterminated strings, trailing escapes, unterminated comments, and deep nesting never panic.
+        let edge_cases = [
+            r#"#a { content: "unterminated }"#,
+            r#"#a { content: "trailing escape \"#,
+            "#a { color: red; } /* unterminated comment }",
+            "#a { color: red; /* unterminated inside rule",
+            &format!("{}#deep {{ display: none; }}", "{".repeat(512)),
+            &format!("{}#extra {{ display: none; }}", "}".repeat(512)),
+        ];
+        for case in edge_cases {
+            let wrapped = wrap_stylesheet_with_media(case, Some("print"));
+            assert!(
+                parse_stylesheet_for_media(&wrapped, &screen).is_empty(),
+                "edge case must not escape print media: {case:?}"
+            );
+        }
     }
 }

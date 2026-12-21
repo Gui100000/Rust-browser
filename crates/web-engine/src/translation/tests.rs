@@ -748,3 +748,91 @@ fn agent_override_cache_keys_are_isolated_across_en_original_and_bcp47() {
     assert_eq!(calls_ref.load(Ordering::SeqCst), 2);
     assert_eq!(engine.cache_len(), 3);
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn deserialized_semantic_graph_preserves_translate_no_notranslate_and_code_ancestors() {
+    let mut graph = SemanticGraph::new("https://example.it/docs", "Guida");
+
+    let mut root = SemanticNode::new(NodeId(1), AriaRole::Document, "");
+    root.children = vec![NodeId(10), NodeId(20), NodeId(30), NodeId(40)];
+
+    // <div translate="no"><p>Benvenuto</p></div>
+    let mut translate_no_div = SemanticNode::new(NodeId(10), AriaRole::Generic, "");
+    translate_no_div
+        .attributes
+        .insert("tag".to_owned(), "div".to_owned());
+    translate_no_div
+        .attributes
+        .insert("translate".to_owned(), "no".to_owned());
+    translate_no_div.children = vec![NodeId(11)];
+    let translate_no_child = SemanticNode::new(NodeId(11), AriaRole::Paragraph, "Benvenuto");
+
+    // <span class="badge notranslate"><p>Accedi</p></span>
+    let mut notranslate_span = SemanticNode::new(NodeId(20), AriaRole::Generic, "");
+    notranslate_span
+        .attributes
+        .insert("tag".to_owned(), "span".to_owned());
+    notranslate_span
+        .attributes
+        .insert("class".to_owned(), "badge notranslate".to_owned());
+    notranslate_span.children = vec![NodeId(21)];
+    let notranslate_child = SemanticNode::new(NodeId(21), AriaRole::Paragraph, "Accedi");
+
+    // <code><span>Benvenuto</span></code>
+    let mut code_ancestor = SemanticNode::new(NodeId(30), AriaRole::Generic, "");
+    code_ancestor
+        .attributes
+        .insert("tag".to_owned(), "code".to_owned());
+    code_ancestor.children = vec![NodeId(31)];
+    let code_child = SemanticNode::new(NodeId(31), AriaRole::Generic, "Benvenuto");
+
+    // Translatable sibling control node.
+    let translatable_sibling = SemanticNode::new(NodeId(40), AriaRole::Paragraph, "Benvenuto");
+
+    graph.upsert_node(root);
+    graph.upsert_node(translate_no_div);
+    graph.upsert_node(translate_no_child);
+    graph.upsert_node(notranslate_span);
+    graph.upsert_node(notranslate_child);
+    graph.upsert_node(code_ancestor);
+    graph.upsert_node(code_child);
+    graph.upsert_node(translatable_sibling);
+    graph.root_id = Some(NodeId(1));
+
+    let json = serde_json::to_string(&graph).expect("serialize graph");
+    let deserialized: SemanticGraph = serde_json::from_str(&json).expect("deserialize graph");
+
+    assert_eq!(deserialized.parent_of(NodeId(11)), Some(NodeId(10)));
+    assert_eq!(deserialized.parent_of(NodeId(21)), Some(NodeId(20)));
+    assert_eq!(deserialized.parent_of(NodeId(31)), Some(NodeId(30)));
+    assert_eq!(deserialized.parent_of(NodeId(40)), Some(NodeId(1)));
+
+    let policy = TranslationPolicy::default();
+    assert!(
+        !text::is_node_translatable_in_graph(&deserialized, NodeId(11), "Benvenuto", &policy),
+        "descendant of translate=\"no\" must be excluded after deserialization"
+    );
+    assert!(
+        !text::is_node_translatable_in_graph(&deserialized, NodeId(21), "Accedi", &policy),
+        "descendant of .notranslate must be excluded after deserialization"
+    );
+    assert!(
+        !text::is_node_translatable_in_graph(&deserialized, NodeId(31), "Benvenuto", &policy),
+        "descendant of <code> must be excluded after deserialization"
+    );
+    assert!(
+        text::is_node_translatable_in_graph(&deserialized, NodeId(40), "Benvenuto", &policy),
+        "normal sibling text node must remain translatable after deserialization"
+    );
+
+    let engine = WebPageTranslationEngine::with_default_dictionary();
+    let en = TranslationTargetLanguage::english();
+    let res = engine
+        .translate_graph(&deserialized, TranslationAudience::AiAgent, &en, Some("it"))
+        .expect("translation of deserialized graph should succeed");
+    assert_eq!(res.translated_graph.nodes[&NodeId(11)].text, "Benvenuto");
+    assert_eq!(res.translated_graph.nodes[&NodeId(21)].text, "Accedi");
+    assert_eq!(res.translated_graph.nodes[&NodeId(31)].text, "Benvenuto");
+    assert_eq!(res.translated_graph.nodes[&NodeId(40)].text, "Welcome");
+}

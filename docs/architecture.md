@@ -180,4 +180,7 @@ All **9 of 9** workspace crates are modularized to `<1,000` production lines per
 - [ADR 0004 — GUI/GPU Stack Alignment](./adr/0004-gui-gpu-stack-alignment.md)
 - [ADR 0005 — TLS Crypto Provider Policy](./adr/0005-tls-crypto-provider-policy.md)
 - [ADR 0006 — Live Transport & Orchestrator Contract](./adr/0006-live-transport-and-orchestrator-contract.md)
+- [ADR 0007 — Ed25519 Self-Updater & `redb` Persistence](./adr/0007-ed25519-updater-and-redb-persistence.md)
+- [ADR 0008 — Standalone Pure-Rust `tools/repo-tool`](./adr/0008-standalone-pure-rust-repo-tool.md)
+- [ADR 0009 — Isolated JS Worker Subprocess](./adr/0009-isolated-js-worker-subprocess.md)
 - Machine-readable workspace manifest: [`repo-state.json`](../repo-state.json)

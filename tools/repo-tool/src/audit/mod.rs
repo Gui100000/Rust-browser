@@ -2,6 +2,7 @@
 //!
 //! Pure-Rust, zero-dependency replacement for `scripts/audit_repo_state.py`.
 
+pub mod adr_sync;
 mod ci_parity;
 mod codeql;
 mod repo_state;
@@ -29,6 +30,7 @@ pub use workflows::{WorkflowHygieneReport, audit_workflows, run_audit_workflows}
 pub const DEFAULT_MAX_COMMIT_LAG: usize = 3;
 pub const ADR_0001_REL_PATH: &str = "docs/adr/0001-pure-rust-workspace-boundaries.md";
 pub const ADR_0003_REL_PATH: &str = "docs/adr/0003-pure-rust-policy-and-exception-registry.md";
+pub const ADR_0004_REL_PATH: &str = "docs/adr/0004-gui-gpu-stack-alignment.md";
 pub const ADR_0006_REL_PATH: &str = "docs/adr/0006-live-transport-and-orchestrator-contract.md";
 pub const SECURITY_MD_REL_PATH: &str = "SECURITY.md";
 pub const CODEQL_WORKFLOW_REL_PATH: &str = ".github/workflows/codeql.yml";

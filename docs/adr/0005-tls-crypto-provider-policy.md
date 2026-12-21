@@ -21,7 +21,7 @@ As of **December 2026**, outbound HTTPS/TLS architecture faces a concrete ecosys
 3. **Current Workspace State:**
    - Default workspace and `--no-default-features` mobile builds operate with an offline/local Pure-Rust runtime baseline (`TlsProviderProfile::PureRustOfflineDefault`) and zero TLS `-sys` crates in `Cargo.lock`.
    - `crates/web-engine` provides an **opt-in** `net` feature (`rustls` with `default-features = false`, `rustls-rustcrypto`, and `webpki-roots` under ADR 0003 `EXC-0003`), kept strictly disabled in default features.
-   - Forwarding an opt-in `browser-app/net` feature (`net = ["web-engine/net"]`) and wiring the fail-closed runtime enforcement gate in `BrowserApp` is planned for the dedicated follow-up runtime PR.
+   - Opt-in `browser-app/net = ["web-engine/net"]` ([`crates/browser-app/Cargo.toml`](../../crates/browser-app/Cargo.toml)) and `browser-app-ffi/net = ["browser-app/net"]` ([`crates/browser-app-ffi/Cargo.toml`](../../crates/browser-app-ffi/Cargo.toml)) are wired off by default, and Wave 12 PR `#441` landed the fail-closed runtime TLS guard (`TlsBuildChannel`, `ExperimentalTlsOptIn`, `TlsGuardError`, `evaluate_live_tls_guard`) enforcing `is_production_release_allowed()`.
 
 Without an explicit architectural policy and fail-closed runtime governance surface in `crates/browser-app/`, future networking PRs risk either silently pulling in `aws-lc-sys`/`ring` via default Cargo features or prematurely shipping an unaudited experimental Pure-Rust crypto provider in production releases.
 
@@ -31,7 +31,7 @@ Without an explicit architectural policy and fail-closed runtime governance surf
 
 - [`deny.toml`](../../deny.toml) continues to ban `aws-lc-sys`, `ring`, `openssl-sys`, `native-tls`, `cc`, `cmake`, and `bindgen` across all default workspace builds and `--no-default-features` mobile builds.
 - No C/assembly TLS provider may be enabled by default. Any future opt-in exception for an audited external post-quantum provider must satisfy all four admission criteria in [ADR 0003](./0003-pure-rust-policy-and-exception-registry.md) (feature-gated off by default, Architecture ADR sign-off, documented Pure-Rust exit criterion, and automated `cargo-deny` verification).
-- Both `web-engine/net` (implemented) and the planned `browser-app/net = ["web-engine/net"]` feature **must** remain opt-in and excluded from `default` Cargo features so default desktop builds and `--no-default-features` mobile builds stay offline and zero-`-sys`.
+- `web-engine/net`, `browser-app/net = ["web-engine/net"]`, and `browser-app-ffi/net = ["browser-app/net"]` (all wired) **must** remain opt-in and excluded from `default` Cargo features so default desktop builds and `--no-default-features` mobile builds stay offline and zero-`-sys`.
 
 ### 2. Runtime Policy Governance & Fail-Closed Enforcement Contract in `browser-app`
 
@@ -46,10 +46,10 @@ Without an explicit architectural policy and fail-closed runtime governance surf
 - `BrowserApp` defaults to `TlsProviderProfile::PureRustOfflineDefault` and exposes:
   - `BrowserApp::tls_provider_profile(&self) -> TlsProviderProfile`
   - `BrowserApp::tls_policy_diagnostic(&self) -> String`
-- **Fail-Closed Runtime Enforcement Contract (Planned for `browser-app/net` Runtime Wiring):**
-  - Under `TlsProviderProfile::PureRustOfflineDefault`, `BrowserApp` **must** refuse to attach `PureRustHttpFetcher` and remain strictly offline even if compiled with `--features net`.
-  - When compiled with `browser-app/net`, `BrowserApp` may attach `PureRustHttpFetcher` with an explicitly injected `rustls::crypto::CryptoProvider` **only** when the caller selects `TlsProviderProfile::PureRustRustCryptoExperimental` with explicit non-production opt-in, and **must** emit a structured audit record to `AuditSink`.
-  - A fail-closed production release guard **must** reject any configuration attempting to attach live HTTPS transport while `TlsProviderProfile::is_production_release_allowed()` returns `false` (strictly disallowing `PureRustRustCryptoExperimental` and `AuditedPostQuantumExternal` in production releases).
+- **Fail-Closed Runtime Enforcement Contract (Implemented in Wave 12 PR `#441` across `browser-app` and `browser-app-ffi`):**
+  - Under `TlsProviderProfile::PureRustOfflineDefault`, `BrowserApp` refuses to attach `PureRustHttpFetcher` and remains strictly offline even if compiled with `--features net`.
+  - When compiled with `browser-app/net` (or `browser-app-ffi/net`), `BrowserApp` attaches `PureRustHttpFetcher` with an explicitly injected `rustls::crypto::CryptoProvider` **only** when the caller selects `TlsProviderProfile::PureRustRustCryptoExperimental` with explicit non-production opt-in (`ExperimentalTlsOptIn`) on `TlsBuildChannel::NonProduction`, and emits a structured audit record to `AuditSink`.
+  - The fail-closed guard (`evaluate_live_tls_guard` in [`crates/browser-app/src/tls_policy.rs`](../../crates/browser-app/src/tls_policy.rs), enforced in `bootstrap.rs`, `updater.rs`, `main.rs`, and `browser-app-ffi/src/lifecycle.rs`) rejects live HTTPS on `TlsBuildChannel::Production` whenever `is_production_release_allowed()` is `false`. `rustls-rustcrypto` remains experimental/non-production until an audited Pure-Rust `X25519MLKEM768` provider satisfies Section 4.
 
 ### 3. Decoupled `rustls-no-provider` / `custom-provider` Seam for Opt-In Outbound Networking
 

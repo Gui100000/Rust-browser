@@ -4,7 +4,7 @@
 [![Docs CI](https://img.shields.io/github/actions/workflow/status/Gui100000/Rust-browser/docs.yml?branch=main&label=Docs%20CI&logo=github)](https://github.com/Gui100000/Rust-browser/actions/workflows/docs.yml)
 [![Pre-release](https://img.shields.io/github/v/release/Gui100000/Rust-browser?include_prereleases&label=Pre-release)](https://github.com/Gui100000/Rust-browser/releases)
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Gui100000/Rust-browser)
-[![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust 2024 | 1.100.1](https://img.shields.io/badge/Rust-2024%20%7C%201.100.1-orange.svg?logo=rust)](./rust-toolchain.toml)
 [![100% Pure Rust | Zero -sys](https://img.shields.io/badge/100%25%20Pure%20Rust-Zero%20--sys-brightgreen.svg)](./deny.toml)
 
@@ -267,12 +267,6 @@ cargo run -p browser-app -- --terminal-workdir <PATH> --dry-run
 
 # - Isolated Pure-Rust boa_engine JS worker process over stdin/stdout (--js-worker, requires js):
 cargo run -p browser-app -- --js-worker
-
-# - Version banner (-V / --version), custom profile directory (--profile-dir <PATH>), and Pure-Rust Ed25519 updater (--features updater):
-cargo run -p browser-app -- --version
-cargo run -p browser-app -- --profile-dir <PATH> --headless --dry-run
-cargo run -p browser-app --features net,updater -- --check-update --update-channel stable
-cargo run -p browser-app --features net,updater -- --apply-update --update-channel prerelease
 
 # Verify README documentation, AGENTS.md/repo-state.json counts, compliance docs, and PrivacyConfig defaults stay synced
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

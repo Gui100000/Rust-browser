@@ -143,6 +143,23 @@ impl BrowserApp {
             })
     }
 
+    /// Returns the UI-facing [`AgentTranslationOverrideMode`] for the active tab, matching
+    /// [`Self::active_agent_translation_override`].
+    #[must_use]
+    pub fn active_agent_translation_override_mode(&self) -> AgentTranslationOverrideMode {
+        match self.active_agent_translation_override() {
+            AgentTranslationOverride::DefaultEnglish => {
+                AgentTranslationOverrideMode::DefaultEnglish
+            }
+            AgentTranslationOverride::OriginalLanguage => {
+                AgentTranslationOverrideMode::OriginalLanguage
+            }
+            AgentTranslationOverride::UserRequestedLanguage(lang) => {
+                AgentTranslationOverrideMode::UserRequestedLanguage(lang.as_str().to_owned())
+            }
+        }
+    }
+
     /// Translates the active tab's semantic graph for [`web_engine::translation::TranslationAudience::AiAgent`]
     /// using [`Self::active_agent_translation_override`].
     ///

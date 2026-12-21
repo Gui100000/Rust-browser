@@ -4,140 +4,18 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use browser_core::TabManager;
+use browser_app::AgentError;
+use browser_core::{TabManager, TrustLevel};
+use browser_ui::{AgentTranslationOverrideMode, TranslationOverrideCommand};
 use serde_json::json;
 
 use crate::string_ffi::{read_c_str_utf8, write_json_string};
 use crate::types::{
     BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH,
     BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
-    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiAgentTranslationOverride,
-    FfiStatus, run_ffi_boundary,
+    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus, map_agent_error,
+    run_ffi_boundary,
 };
-
-/// Maximum permitted byte length of a BCP-47 language tag (matches `web-engine`).
-const MAX_BCP47_TAG_LEN: usize = 64;
-
-const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{00AD}'
-            | '\u{200B}'..='\u{200D}'
-            | '\u{2060}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Validates and canonicalizes an RFC 5646 BCP-47 language tag (e.g. `"pt-br"` -> `"pt-BR"`,
-/// `"zh-hans"` -> `"zh-Hans"`), mirroring `web_engine::TranslationTargetLanguage::parse`.
-fn parse_canonical_bcp47(raw: &str) -> Result<String, FfiStatus> {
-    if raw.is_empty() || raw.len() > MAX_BCP47_TAG_LEN {
-        return Err(FfiStatus::InvalidArgument);
-    }
-    if raw
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
-    {
-        return Err(FfiStatus::InvalidArgument);
-    }
-    if !raw.is_ascii() || raw.starts_with('-') || raw.ends_with('-') {
-        return Err(FfiStatus::InvalidArgument);
-    }
-
-    let subtags: Vec<&str> = raw.split('-').collect();
-    if subtags.iter().any(|s| s.is_empty()) {
-        return Err(FfiStatus::InvalidArgument);
-    }
-
-    let Some(&primary) = subtags.first() else {
-        return Err(FfiStatus::InvalidArgument);
-    };
-    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(FfiStatus::InvalidArgument);
-    }
-
-    let mut canonical = Vec::with_capacity(subtags.len());
-    canonical.push(primary.to_ascii_lowercase());
-
-    let mut in_extension_or_private = false;
-    let mut expecting_ext_value = false;
-    let mut seen_script = false;
-    let mut seen_region = false;
-
-    for &subtag in subtags.get(1..).unwrap_or(&[]) {
-        if !(1..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(FfiStatus::InvalidArgument);
-        }
-
-        if expecting_ext_value {
-            if subtag.len() < 2 {
-                return Err(FfiStatus::InvalidArgument);
-            }
-            canonical.push(subtag.to_ascii_lowercase());
-            expecting_ext_value = false;
-            continue;
-        }
-
-        if subtag.len() == 1 {
-            in_extension_or_private = true;
-            expecting_ext_value = true;
-            canonical.push(subtag.to_ascii_lowercase());
-            continue;
-        }
-
-        if in_extension_or_private {
-            canonical.push(subtag.to_ascii_lowercase());
-            continue;
-        }
-
-        if !seen_script
-            && !seen_region
-            && subtag.len() == 4
-            && subtag.bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            seen_script = true;
-            let mut chars = subtag.chars();
-            let mut formatted = String::with_capacity(4);
-            if let Some(first) = chars.next() {
-                formatted.push(first.to_ascii_uppercase());
-            }
-            for ch in chars {
-                formatted.push(ch.to_ascii_lowercase());
-            }
-            canonical.push(formatted);
-            continue;
-        }
-
-        if !seen_region
-            && ((subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit())))
-        {
-            seen_region = true;
-            canonical.push(subtag.to_ascii_uppercase());
-            continue;
-        }
-
-        let is_variant = (5..=8).contains(&subtag.len())
-            || (subtag.len() == 4 && subtag.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        if is_variant {
-            canonical.push(subtag.to_ascii_lowercase());
-            continue;
-        }
-
-        return Err(FfiStatus::InvalidArgument);
-    }
-
-    if expecting_ext_value {
-        return Err(FfiStatus::InvalidArgument);
-    }
-
-    Ok(canonical.join("-"))
-}
 
 /// Sets the active tab's `AgentTranslationOverride` mode under explicit user request provenance:
 /// - [`BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH`](crate::BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH)
@@ -169,12 +47,15 @@ pub unsafe extern "C" fn browser_app_set_agent_translation_override(
             return FfiStatus::NullPointer;
         }
 
-        let next_override = match mode {
+        let command = match mode {
             BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH => {
-                FfiAgentTranslationOverride::DefaultEnglish
+                TranslationOverrideCommand::ResetToDefaultEnglish
             }
             BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE => {
-                FfiAgentTranslationOverride::OriginalLanguage
+                TranslationOverrideCommand::SetAgentTranslationOverride {
+                    override_mode: AgentTranslationOverrideMode::OriginalLanguage,
+                    intended_trust: TrustLevel::UserDirect,
+                }
             }
             BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED => {
                 if bcp47_lang_utf8.is_null() {
@@ -185,32 +66,30 @@ pub unsafe extern "C" fn browser_app_set_agent_translation_override(
                     Ok(tag) => tag,
                     Err(status) => return status,
                 };
-                let canonical = match parse_canonical_bcp47(raw_tag) {
-                    Ok(tag) => tag,
-                    Err(status) => return status,
-                };
-                FfiAgentTranslationOverride::UserRequestedLanguage(canonical)
+                TranslationOverrideCommand::SetAgentTranslationOverride {
+                    override_mode: AgentTranslationOverrideMode::UserRequestedLanguage(
+                        raw_tag.to_owned(),
+                    ),
+                    intended_trust: TrustLevel::UserDirect,
+                }
             }
             _ => return FfiStatus::InvalidArgument,
         };
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let Some(active_tab_id) = handle_ref.app.tabs().active_tab().map(|tab| tab.id) else {
+        if handle_ref.app.tabs().active_tab().is_none() {
             return FfiStatus::TabNotFound;
-        };
-
-        match next_override {
-            FfiAgentTranslationOverride::DefaultEnglish => {
-                handle_ref.tab_translation_overrides.remove(&active_tab_id);
-            }
-            other => {
-                handle_ref
-                    .tab_translation_overrides
-                    .insert(active_tab_id, other);
-            }
         }
-        FfiStatus::Ok
+
+        match handle_ref
+            .app
+            .handle_translation_override_command(command, TrustLevel::UserDirect)
+        {
+            Ok(_) => FfiStatus::Ok,
+            Err(AgentError::Protocol(_)) => FfiStatus::InvalidArgument,
+            Err(ref err) => map_agent_error(err),
+        }
     })
 }
 
@@ -256,26 +135,22 @@ pub unsafe extern "C" fn browser_app_get_agent_translation_override_json(
             return FfiStatus::TabNotFound;
         };
 
-        let active_override = handle_ref
-            .tab_translation_overrides
-            .get(&active_tab_id)
-            .cloned()
-            .unwrap_or_default();
+        let active_override = handle_ref.app.active_agent_translation_override_mode();
 
         let (mode_code, mode_name, language, provenance) = match &active_override {
-            FfiAgentTranslationOverride::DefaultEnglish => (
+            AgentTranslationOverrideMode::DefaultEnglish => (
                 BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH,
                 "default_english",
                 Some("en"),
                 "policy_default",
             ),
-            FfiAgentTranslationOverride::OriginalLanguage => (
+            AgentTranslationOverrideMode::OriginalLanguage => (
                 BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
                 "original_language",
                 None,
                 "explicit_user_request",
             ),
-            FfiAgentTranslationOverride::UserRequestedLanguage(tag) => (
+            AgentTranslationOverrideMode::UserRequestedLanguage(tag) => (
                 BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED,
                 "user_requested_language",
                 Some(tag.as_str()),

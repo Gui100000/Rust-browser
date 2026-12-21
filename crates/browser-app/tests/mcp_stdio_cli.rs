@@ -179,7 +179,8 @@ fn mcp_stdio_content_length_framing_round_trip() {
         output.status.success(),
         "expected exit code 0, stderr: {stderr}"
     );
-    assert!(stderr.contains("framing=ContentLength"));
+    assert!(stderr.contains("framing=content-length"));
+    assert!(!stderr.contains("framing=ContentLength"));
 
     let frames = parse_content_length_frames(&output.stdout);
     assert_eq!(frames.len(), 2);

@@ -131,6 +131,7 @@ impl BrowserApp {
                 &media_preferences,
                 self.http_fetcher.as_ref(),
                 self.js_worker_executable.as_deref(),
+                &self.privacy_signals,
             );
             let _ = self.orchestrator.replace_engine(replacement);
             self.ui.sync_compatibility_notices(Vec::new());

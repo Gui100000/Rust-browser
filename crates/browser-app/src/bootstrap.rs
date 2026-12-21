@@ -31,7 +31,7 @@ use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
 use std::collections::BTreeMap;
 use web_engine::{
     CookieJar, EngineNavigationPolicy, HttpFetcher, MediaQueryContext, PreferredColorScheme,
-    PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
+    PreferredContrast, PreferredReducedMotion, PureRustWebEngine, SharedPrivacySignals,
 };
 
 /// Default startup homepage URL for fresh online desktop launches without `--offline`.
@@ -115,10 +115,12 @@ pub(crate) fn build_web_engine(
     media_preferences: &MediaQueryContext,
     http_fetcher: Option<&Arc<dyn HttpFetcher>>,
     js_worker_executable: Option<&Path>,
+    privacy_signals: &SharedPrivacySignals,
 ) -> PureRustWebEngine {
     let mut engine = PureRustWebEngine::new()
         .with_adblock(config.privacy.adblock_enabled)
-        .with_navigation_policy(to_engine_navigation_policy(&config.navigation));
+        .with_navigation_policy(to_engine_navigation_policy(&config.navigation))
+        .with_privacy_signals(privacy_signals.clone());
 
     #[cfg(feature = "adblock")]
     {
@@ -168,7 +170,7 @@ use crate::tls_policy::{
     evaluate_live_tls_guard,
 };
 use crate::vault::ByokVaultBackend;
-use crate::{AppHostTarget, AppStatusSummary, BrowserApp};
+use crate::{AppHostTarget, BrowserApp};
 
 /// Deterministic zero-I/O desktop reference [`TerminalBackend`] used by default on
 /// [`AppHostTarget::Desktop`] when the `desktop-profiles` feature is enabled.
@@ -272,6 +274,10 @@ impl BrowserApp {
             prefers_reduced_motion: initial_reduced_motion,
             ..MediaQueryContext::default()
         };
+        let privacy_signals = SharedPrivacySignals::new(
+            config.privacy.global_privacy_control,
+            config.privacy.send_do_not_track,
+        );
         let engine = build_web_engine(
             host_target,
             &config,
@@ -279,6 +285,7 @@ impl BrowserApp {
             &initial_media_preferences,
             None,
             None,
+            &privacy_signals,
         );
         let mut orchestrator = SharedStateOrchestrator::with_policies_and_config(
             engine,
@@ -391,6 +398,7 @@ impl BrowserApp {
             media_describer: MetadataFallbackDescriber,
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
             cookie_jar: Arc::new(CookieJar::new()),
+            privacy_signals,
             byok_vault,
             os_keyring_vault_active: false,
             http_fetcher: None,
@@ -441,6 +449,7 @@ impl BrowserApp {
                 &media_preferences,
                 self.http_fetcher.as_ref(),
                 self.js_worker_executable.as_deref(),
+                &self.privacy_signals,
             );
             let _ = self.orchestrator.replace_engine(replacement);
         }
@@ -491,6 +500,7 @@ impl BrowserApp {
         web_engine::PureRustHttpFetcher::new()
             .with_navigation_policy(to_engine_navigation_policy(&self.config.navigation))
             .with_cookie_jar(Arc::clone(&self.cookie_jar))
+            .with_privacy_signals(self.privacy_signals.clone())
     }
 
     /// Activates experimental Pure-Rust TLS (`rustls-rustcrypto`) and attaches
@@ -970,23 +980,5 @@ impl BrowserApp {
         Result<media_describer::MediaDescription, media_describer::MediaError>,
     > {
         self.media_describer.describe(metadata)
-    }
-
-    /// Returns a structured status summary of the active browser instance.
-    #[must_use]
-    pub fn status_summary(&self) -> AppStatusSummary {
-        let adblock_available = cfg!(feature = "adblock");
-        AppStatusSummary {
-            host_target: self.host_target,
-            execution_mode: self.config.execution_mode,
-            layout_mode: self.ui.layout().mode,
-            active_tab_count: self.tabs.list_tabs().len(),
-            desktop_profiles_enabled: browser_migrator::DESKTOP_PROFILES_ENABLED,
-            handoff_badge: self.ui.handoff_switch().status_badge.clone(),
-            unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
-            tls_provider_profile: self.tls_provider_profile,
-            adblock_available,
-            adblock_enabled: adblock_available && self.config.privacy.adblock_enabled,
-        }
     }
 }

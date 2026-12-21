@@ -156,7 +156,7 @@ pub fn detach_to_background_in_dir(
 pub fn detach_to_background_in_dir_with_sender<F>(
     app: &mut BrowserApp,
     host_proxy: Option<&WgpuHostProxy>,
-    mut loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     secret_dir: &Path,
     errors: &mut Vec<String>,
     send_command: F,
@@ -219,7 +219,7 @@ where
                 "Rust-browser detached to background mode. Authenticated local recovery bridge listening on {addr}; token file written to '{}' (send 'ATTACH <token>' to re-open window or 'SHUTDOWN <token>' to exit).",
                 token_path.display()
             );
-            if let Some(bridge_slot) = loopback_bridge.as_deref_mut() {
+            if let Some(bridge_slot) = loopback_bridge {
                 *bridge_slot = Some(active);
             }
         }

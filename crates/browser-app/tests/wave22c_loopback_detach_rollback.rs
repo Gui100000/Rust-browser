@@ -16,7 +16,7 @@ use browser_app::desktop_hotswap::{
 };
 use browser_app::{AppHostTarget, BrowserApp};
 use browser_core::{BrowserConfig, ControlMode, ExecutionMode, HandoffState, ViewportSize};
-use browser_ui::{UiHostCommand, UiHostError, WgpuHostProxy};
+use browser_ui::{UiHostCommand, UiHostError, UiShell, WgpuHostProxy};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -154,16 +154,16 @@ fn failed_detach_surface_send_stops_bridge_removes_token_and_preserves_prior_mod
 }
 
 #[test]
-fn failed_detach_surface_send_preserves_agent_autonomous_prior_mode() {
+fn failed_detach_surface_send_preserves_autonomous_agent_prior_mode() {
     let mut app = new_gui_app();
     app.orchestrator_mut()
-        .switch_control_mode(ControlMode::AgentAutonomous);
+        .switch_control_mode(ControlMode::AutonomousAgent);
     let prior_state = app.orchestrator().handoff().state();
     app.ui_mut().sync_handoff(prior_state);
     assert_eq!(
         prior_state,
         HandoffState::Active {
-            mode: ControlMode::AgentAutonomous,
+            mode: ControlMode::AutonomousAgent,
         }
     );
 
@@ -186,13 +186,13 @@ fn failed_detach_surface_send_preserves_agent_autonomous_prior_mode() {
     assert_eq!(
         app.orchestrator().handoff().state(),
         HandoffState::Active {
-            mode: ControlMode::AgentAutonomous,
+            mode: ControlMode::AutonomousAgent,
         },
         "rollback must preserve arbitrary prior ControlMode rather than hardcoding HumanGui"
     );
     assert_eq!(
         app.ui().handoff_switch().active_mode,
-        ControlMode::AgentAutonomous,
+        ControlMode::AutonomousAgent,
     );
 
     let _ = fs::remove_dir_all(&secret_dir);

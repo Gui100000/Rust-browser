@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #555 (`2582e4d4`, covering PRs #284–#555); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #553 (`dbfdc861`, covering PRs #284–#555); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -219,3 +219,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Enforced fail-closed behavior on missing OAuth vault keys while keeping non-keyring secrets ephemeral in `browser-app` (`profile_init.rs`, `profile_vault.rs`, `vault.rs`, `main.rs`; PR #479).
 - Authenticated the loopback bridge, synced `SurfaceAttached`, and wired headless GUI attach across `browser-ui` and `browser-app` (PR #495).
 - Isolated the profile master key in a dedicated internal keyring namespace and rejected reserved `profile/` BYOK handles in `browser-app` (PR #511, #512).
+- Hardened WASI resource limits, timeout interruption, WASI Preview 1 bindings, and terminal process-tree cleanup across `web-engine`, `agent-mcp`, and `browser-app` (PR #553).

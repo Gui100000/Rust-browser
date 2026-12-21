@@ -223,6 +223,26 @@ int32_t browser_app_set_adblock_enabled(
 );
 
 /**
+ * Updates the live Global Privacy Control (Sec-GPC: 1 /
+ * navigator.globalPrivacyControl) and Do Not Track (DNT: 1 /
+ * navigator.doNotTrack) privacy signals in place without rebuilding the HTTP
+ * fetcher or losing cookie/TLS state, and persists config.toml when a profile
+ * directory is attached.
+ *
+ * Fail-closed status codes:
+ * - BROWSER_APP_FFI_ERR_NULL_POINTER if handle is NULL.
+ * - BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if global_privacy_control or
+ *   send_do_not_track is neither 0 nor 1.
+ * - BROWSER_APP_FFI_ERR_INTERNAL if persisting config.toml fails.
+ * - BROWSER_APP_FFI_OK on success.
+ */
+int32_t browser_app_set_privacy_signals(
+    BrowserAppHandle *handle,
+    uint32_t global_privacy_control,
+    uint32_t send_do_not_track
+);
+
+/**
  * Updates logical viewport dimensions, display scale factor, and mobile
  * safe-area insets (top, bottom, left, right).
  */

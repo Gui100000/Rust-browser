@@ -177,7 +177,7 @@ pub use web_engine::translation::{AgentTranslationOverride, TranslationTargetLan
 pub use web_engine::{
     HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
-    WebEngineBackend,
+    SharedPrivacySignals, WebEngineBackend,
 };
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
@@ -247,6 +247,7 @@ pub struct BrowserApp {
     media_describer: MetadataFallbackDescriber,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
     cookie_jar: Arc<CookieJar>,
+    privacy_signals: SharedPrivacySignals,
     byok_vault: Arc<TaintGuardedVault<ByokVaultBackend, DefaultTaintFirewall>>,
     os_keyring_vault_active: bool,
     http_fetcher: Option<Arc<dyn HttpFetcher>>,

@@ -111,6 +111,7 @@ fn boa_evaluates_ecmascript_and_exposes_page_context() {
     let ctx = JsPageContext {
         url: "https://example.org/app".to_owned(),
         title: "Example App".to_owned(),
+        ..JsPageContext::default()
     };
 
     let sum = rt.eval("2 + 40", &ctx).expect("arithmetic should succeed");
@@ -267,6 +268,7 @@ fn boa_native_globals_preserve_special_characters_without_injection() {
     let ctx = JsPageContext {
         url: tricky_url.to_owned(),
         title: tricky_title.to_owned(),
+        ..JsPageContext::default()
     };
 
     assert_eq!(
@@ -306,6 +308,7 @@ fn boa_persists_globals_and_closures_and_clears_on_reset() {
     let ctx = JsPageContext {
         url: "https://example.org/state".to_owned(),
         title: "State".to_owned(),
+        ..JsPageContext::default()
     };
 
     assert_eq!(rt.eval("globalThis.x = 41", &ctx).unwrap(), "41");
@@ -407,6 +410,7 @@ fn boa_eval_with_journal_records_mutations_on_persistent_realm_and_discards_fail
     let ctx = JsPageContext {
         url: "https://example.org/journal".to_owned(),
         title: "Journal".to_owned(),
+        ..JsPageContext::default()
     };
     let mut journal = InMemoryMutationJournal::new();
 
@@ -566,6 +570,7 @@ fn ipc_protocol_round_trips_and_rejects_oversized_frames() {
         page: JsPageContext {
             url: "https://example.org".to_owned(),
             title: "Example".to_owned(),
+            ..JsPageContext::default()
         },
     };
     write_frame(&mut buf, &req, MAX_IPC_FRAME_BYTES).expect("write_frame should succeed");
@@ -602,6 +607,7 @@ fn worker_loop_executes_eval_journal_and_reset_over_in_memory_streams() {
     let ctx = JsPageContext {
         url: "https://example.org/worker".to_owned(),
         title: "Worker".to_owned(),
+        ..JsPageContext::default()
     };
     write_frame(
         &mut input,
@@ -1014,6 +1020,7 @@ fn worker_loop_eval_batch_with_journal_preserves_order_isolates_errors_and_enfor
             page: JsPageContext {
                 url: "https://batch.example/".to_owned(),
                 title: "Batch".to_owned(),
+                ..JsPageContext::default()
             },
         },
         MAX_IPC_FRAME_BYTES,
@@ -1176,4 +1183,68 @@ fn boa_supports_modern_float16_xsum_and_temporal_features() {
         )
         .expect("Temporal.PlainDate should be enabled via boa_engine temporal feature");
     assert_eq!(temporal_date, "2026-12-25");
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn boa_exposes_readonly_navigator_gpc_and_dnt_across_sync_and_reset() {
+    let mut rt = BoaJsRuntime::new();
+
+    // Default context: GPC = true, DNT = false (null).
+    let default_ctx = JsPageContext {
+        url: "https://example.org/".to_owned(),
+        title: "Default Privacy".to_owned(),
+        ..JsPageContext::default()
+    };
+    assert_eq!(
+        rt.eval(
+            "typeof navigator.globalPrivacyControl + ':' + (navigator.globalPrivacyControl === true) + ':' + (navigator.doNotTrack === null)",
+            &default_ctx,
+        )
+        .expect("default navigator privacy signals should evaluate"),
+        "boolean:true:true"
+    );
+
+    // Read-only protection: scripts cannot overwrite navigator properties.
+    assert_eq!(
+        rt.eval(
+            "navigator.globalPrivacyControl = false; navigator.doNotTrack = '0'; String(navigator.globalPrivacyControl) + ':' + String(navigator.doNotTrack)",
+            &default_ctx,
+        )
+        .expect("readonly assignment in sloppy mode should not mutate navigator"),
+        "true:null"
+    );
+
+    // Toggle both flags live via sync_page_globals: GPC = false, DNT = true ("1").
+    let toggled_ctx = JsPageContext {
+        url: "https://example.org/".to_owned(),
+        title: "Default Privacy".to_owned(),
+        global_privacy_control: false,
+        send_do_not_track: true,
+    };
+    assert_eq!(
+        rt.eval(
+            "typeof navigator.globalPrivacyControl + ':' + (navigator.globalPrivacyControl === false) + ':' + (navigator.doNotTrack === '1')",
+            &toggled_ctx,
+        )
+        .expect("toggled navigator privacy signals should evaluate"),
+        "boolean:true:true"
+    );
+
+    // Resetting the realm preserves accurate navigator projection on the next evaluation.
+    rt.reset();
+    let both_on_ctx = JsPageContext {
+        url: "https://example.org/after-reset".to_owned(),
+        title: "After Reset".to_owned(),
+        global_privacy_control: true,
+        send_do_not_track: true,
+    };
+    assert_eq!(
+        rt.eval(
+            "String(navigator.globalPrivacyControl === true) + ':' + String(navigator.doNotTrack === '1')",
+            &both_on_ctx,
+        )
+        .expect("navigator signals after reset should evaluate"),
+        "true:true"
+    );
 }

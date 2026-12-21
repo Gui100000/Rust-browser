@@ -180,6 +180,13 @@ pub(super) fn check_ci_manifest_parity(repo_root: &Path) -> Vec<String> {
     };
 
     let mut errors = Vec::new();
+    let docs_wf_path = repo_root.join(".github/workflows/docs.yml");
+    if !docs_wf_path.is_file() {
+        errors.push(format!(
+            "Docs CI workflow not found alongside ci.yml: {}",
+            docs_wf_path.display()
+        ));
+    }
     let (opt_in_features, crates_with_optional_third_party, optional_third_party_crates) =
         collect_workspace_feature_and_optional_dep_metadata(repo_root);
 

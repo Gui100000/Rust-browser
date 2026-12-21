@@ -350,6 +350,59 @@ pub unsafe extern "C" fn browser_app_set_adblock_enabled(
     })
 }
 
+/// Updates the live Global Privacy Control (`Sec-GPC: 1` / `navigator.globalPrivacyControl`) and
+/// Do Not Track (`DNT: 1` / `navigator.doNotTrack`) privacy signals in place without rebuilding
+/// the HTTP fetcher or losing cookie/TLS state, and persists `config.toml` when a profile
+/// directory is attached.
+///
+/// Fail-closed status codes:
+/// - [`FfiStatus::NullPointer`] if `handle` is null.
+/// - [`FfiStatus::InvalidArgument`] if `global_privacy_control` or `send_do_not_track` is not
+///   `0` or `1`.
+/// - [`FfiStatus::InternalError`] if persisting the updated `config.toml` fails.
+/// - [`FfiStatus::Ok`] on success.
+///
+/// # Safety
+///
+/// `handle` must be either null (rejected with [`FfiStatus::NullPointer`]) or a valid,
+/// exclusively borrowed pointer returned by [`browser_app_create`] or
+/// [`browser_app_create_with_profile`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_set_privacy_signals(
+    handle: *mut BrowserAppHandle,
+    global_privacy_control: u32,
+    send_do_not_track: u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let gpc = match global_privacy_control {
+            0 => false,
+            1 => true,
+            _ => return FfiStatus::InvalidArgument,
+        };
+        let dnt = match send_do_not_track {
+            0 => false,
+            1 => true,
+            _ => return FfiStatus::InvalidArgument,
+        };
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let mut settings = handle_ref.app.settings().clone();
+        settings.global_privacy_control = gpc;
+        settings.send_do_not_track = dnt;
+        match handle_ref.app.update_settings(settings) {
+            Ok(()) => {
+                handle_ref.bump_accessibility_revision();
+                FfiStatus::Ok
+            }
+            Err(browser_core::CoreError::ConfigError(_)) => FfiStatus::InvalidArgument,
+            Err(_) => FfiStatus::InternalError,
+        }
+    })
+}
+
 /// Serializes the current [`browser_app::AppStatusSummary`] snapshot as a NUL-terminated UTF-8 JSON string.
 ///
 /// On success, writes a heap-allocated C string pointer into `out_json` and returns

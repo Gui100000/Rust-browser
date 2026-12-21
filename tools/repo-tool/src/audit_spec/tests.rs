@@ -294,7 +294,10 @@ fn adr_0003_integrity_detects_duplicate_ids_stale_rows_and_prose_mismatch() {
 
     let mut deny_lic = BTreeSet::new();
     deny_lic.insert(("MPL-2.0".to_string(), "adblock".to_string()));
-    deny_lic.insert(("CDLA-Permissive-2.0".to_string(), "webpki-roots".to_string()));
+    deny_lic.insert((
+        "CDLA-Permissive-2.0".to_string(),
+        "webpki-roots".to_string(),
+    ));
     let deny_wrap = BTreeSet::new();
 
     let errors = crate::audit::adr_sync::check_adr_0003_integrity(&root, &deny_lic, &deny_wrap);

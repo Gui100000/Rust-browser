@@ -587,7 +587,7 @@ impl HeadlessUiShell {
         let lang = self.settings.sanitized_ui_language();
         self.latest_announcement = StatusAnnouncement::polite(
             format!(
-                "Multi-agent chat moderation ({:?}) for participant {}",
+                "Multi-agent chat moderation ({}) for participant {}",
                 command.action, command.participant_id
             ),
             self.announcement_sequence,

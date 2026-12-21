@@ -2,6 +2,8 @@
 //!
 //! Extracted from [`super::chrome`] to keep every desktop UI module well under 1,000 production lines.
 
+use browser_core::TrustLevel;
+
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
 use crate::host::SurfaceAttachmentState;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
@@ -16,6 +18,11 @@ use crate::wgpu_host::viewport::ViewportSurfaceBinding;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
+
+/// Formats a pre-authorization trust score and [`TrustLevel`] into a plain-language label.
+fn format_safety_prompt_trust_label(trust_score: u8, source_trust: TrustLevel) -> String {
+    format!("Trust: {trust_score}/100 ({source_trust})")
+}
 
 pub(crate) fn render_safety_prompt_modal(
     ctx: &egui::Context,
@@ -81,9 +88,9 @@ pub(crate) fn render_safety_prompt_modal(
                                     details.risk_level, details.risk_score
                                 ));
                                 ui.separator();
-                                ui.label(format!(
-                                    "Trust: {}/100 ({:?})",
-                                    details.trust_score, details.source_trust
+                                ui.label(format_safety_prompt_trust_label(
+                                    details.trust_score,
+                                    details.source_trust,
                                 ));
                             });
                             ui.label(format!("Origin: {}", details.origin));
@@ -277,4 +284,50 @@ pub(crate) fn render_status_bar(
             ui.weak(a11y_label);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::TrustLevel;
+
+    use super::format_safety_prompt_trust_label;
+
+    #[test]
+    fn safety_prompt_trust_label_uses_plain_language_display_for_all_variants() {
+        let cases = [
+            (
+                18,
+                TrustLevel::UntrustedWebContent,
+                "Trust: 18/100 (untrusted web content)",
+                "UntrustedWebContent",
+            ),
+            (
+                55,
+                TrustLevel::ExternalToolOutput,
+                "Trust: 55/100 (external tool output)",
+                "ExternalToolOutput",
+            ),
+            (
+                92,
+                TrustLevel::UserDirect,
+                "Trust: 92/100 (user direct)",
+                "UserDirect",
+            ),
+            (
+                100,
+                TrustLevel::TrustedSystem,
+                "Trust: 100/100 (trusted system)",
+                "TrustedSystem",
+            ),
+        ];
+
+        for (score, level, expected, debug_name) in cases {
+            let rendered = format_safety_prompt_trust_label(score, level);
+            assert_eq!(rendered, expected);
+            assert!(
+                !rendered.contains(debug_name),
+                "safety prompt trust label leaked raw Debug variant: {rendered}"
+            );
+        }
+    }
 }

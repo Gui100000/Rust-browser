@@ -1371,3 +1371,63 @@ fn shell_routes_media_editor_and_metadata_inspector_commands_and_publishes_snaps
     assert!(latest.media_editor.is_some());
     assert!(latest.metadata_inspector.is_some());
 }
+
+#[test]
+fn chat_moderation_action_display_and_shell_announcement_use_plain_language() {
+    use browser_core::TrustLevel;
+
+    use crate::{ChatModerationAction, ChatModerationCommand};
+
+    let cases = [
+        (
+            ChatModerationAction::InspectParticipant,
+            "inspect participant",
+            "InspectParticipant",
+        ),
+        (
+            ChatModerationAction::BanParticipant,
+            "ban participant",
+            "BanParticipant",
+        ),
+        (
+            ChatModerationAction::UnbanParticipant,
+            "unban participant",
+            "UnbanParticipant",
+        ),
+        (
+            ChatModerationAction::SilenceParticipant,
+            "silence participant",
+            "SilenceParticipant",
+        ),
+    ];
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1440, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    for (action, expected_label, debug_name) in cases {
+        assert_eq!(action.label(), expected_label);
+        assert_eq!(action.to_string(), expected_label);
+
+        let command = ChatModerationCommand {
+            participant_id: "agent-42".to_owned(),
+            action,
+            reason: None,
+            intended_trust: TrustLevel::UserDirect,
+        };
+        shell.push_chat_moderation_command(command);
+
+        let message = &shell.latest_announcement().message;
+        assert_eq!(
+            message,
+            &format!("Multi-agent chat moderation ({expected_label}) for participant agent-42")
+        );
+        assert!(
+            !message.contains(debug_name),
+            "chat moderation announcement leaked raw Debug variant: {message}"
+        );
+    }
+}

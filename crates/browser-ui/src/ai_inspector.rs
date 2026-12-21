@@ -1,6 +1,8 @@
 //! Live AI Inspector, multi-agent bridge stream, multi-agent text chat controls, and
 //! step-by-step rollback UI models.
 
+use std::fmt;
+
 use browser_core::{CoreError, TrustLevel, default_ui_language};
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +112,25 @@ pub enum ChatModerationAction {
     UnbanParticipant,
     /// Silences the participant's outbound chat messages without terminating the agent session.
     SilenceParticipant,
+}
+
+impl ChatModerationAction {
+    /// Returns a concise plain-language label for user-facing status announcements and controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InspectParticipant => "inspect participant",
+            Self::BanParticipant => "ban participant",
+            Self::UnbanParticipant => "unban participant",
+            Self::SilenceParticipant => "silence participant",
+        }
+    }
+}
+
+impl fmt::Display for ChatModerationAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 /// Typed `UserDirect`-intended UI command emitted when the human operator moderates a

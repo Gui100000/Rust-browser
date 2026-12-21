@@ -20,10 +20,11 @@ use agent_mcp::{
     TabTargetSnapshot, serve_stdio_with_handler,
 };
 use browser_core::{
-    ControlMode, DefaultTaintFirewall, HandoffState, HumanAuthorizationDecision,
+    ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ControlMode, DefaultTaintFirewall,
+    HandoffReason, HandoffResolution, HandoffState, HumanAuthorizationDecision,
     HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry, SandboxExecutionPolicy,
     StoragePartitionId, TabId, TabManager, TabState, TrustLevel, ViewportSize,
-    register_builtin_modern_web_guidance,
+    redact_sensitive_text, register_builtin_modern_web_guidance,
 };
 use browser_ui::{
     HeadlessUiShell, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, UiShell,
@@ -41,6 +42,35 @@ use crate::{AppHostTarget, BrowserApp};
 pub struct SessionWakeupReason {
     /// `true` when the orchestrator is currently paused in [`HandoffState::WaitingForHuman`].
     pub waiting_for_human: bool,
+}
+
+/// Pending async orchestrator handoff resolution captured while handling a desktop GUI safety
+/// prompt and executed strictly after releasing the [`BrowserApp`] mutex.
+#[cfg_attr(
+    not(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AsyncHandoffResolutionRequest {
+    /// Resolve the active async tab's `WaitingForHuman` pause using a granular pre-authorization
+    /// decision (`Approve`/`AllowOnce`, `AllowTimes`, `AllowForSession`, `AllowPermanently`, or
+    /// `Deny`).
+    PreAuth {
+        decision: PreAuthDecisionCommand,
+        human_message: Option<String>,
+        override_mode: Option<ControlMode>,
+        rationale: String,
+        session_id: String,
+    },
+    /// Resume the active async tab from `WaitingForHuman` (`TakeManualControl` with
+    /// `Some(ControlMode::HumanGui)` or `ResumeAgent` with `None`).
+    Resume {
+        override_mode: Option<ControlMode>,
+        rationale: String,
+    },
 }
 
 /// Callback invoked after background transport mutations release the [`BrowserApp`] mutex.
@@ -233,18 +263,154 @@ impl BrowserAppSession {
             })
     }
 
-    fn reconcile_after_async_dispatch(&self) {
+    /// Snapshots tab targets and the active tab's [`HandoffState`] from
+    /// [`Self::async_orchestrator`] and reconciles them into [`BrowserApp`] (including mirroring
+    /// `WaitingForHuman` / `Active` transitions into `app.orchestrator`) without holding the
+    /// [`BrowserApp`] mutex across async orchestrator locks or emitting a GUI wakeup callback.
+    ///
+    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
+    pub fn reconcile_from_async_orchestrator(&self) -> bool {
         let snapshots = self.async_orchestrator.tab_targets_snapshot();
         let handoff_state = self.active_async_handoff_state();
-        let waiting_for_human = matches!(handoff_state, HandoffState::WaitingForHuman { .. });
-        let state_changed = self
-            .app
+        self.app
             .lock()
             .map(|mut app| app.reconcile_from_snapshots(&snapshots, handoff_state))
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
+
+    fn reconcile_after_async_dispatch(&self) {
+        let state_changed = self.reconcile_from_async_orchestrator();
+        let waiting_for_human = matches!(
+            self.active_async_handoff_state(),
+            HandoffState::WaitingForHuman { .. }
+        );
         if state_changed || waiting_for_human {
             self.notify_wakeup(waiting_for_human);
         }
+    }
+
+    /// Forwards a desktop GUI safety-prompt resolution to the active tab in
+    /// [`Self::async_orchestrator`], waking its parked [`agent_mcp::HandoffWaitGate`] and
+    /// recording a redacted [`AuditRecord`] on the shared audit sink.
+    ///
+    /// Callers MUST invoke this method strictly after releasing the [`BrowserApp`] mutex so
+    /// lock-order deadlocks between `BrowserApp` and `AsyncSharedStateOrchestrator` cannot occur.
+    #[cfg_attr(
+        not(all(
+            feature = "gui-wgpu",
+            not(any(target_os = "android", target_os = "ios"))
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn resolve_async_handoff_from_gui(
+        &self,
+        request: &AsyncHandoffResolutionRequest,
+    ) -> Result<bool, String> {
+        let Some(tab_id) = self.async_orchestrator.active_tab_id() else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.async_orchestrator.tab_handoff_state(tab_id),
+            Ok(HandoffState::WaitingForHuman { .. })
+        ) {
+            return Ok(false);
+        }
+
+        let (action_label, audit_outcome, redacted_rationale) = match request {
+            AsyncHandoffResolutionRequest::PreAuth {
+                decision,
+                human_message,
+                override_mode,
+                rationale,
+                session_id,
+            } => {
+                let payload = PreAuthDecisionWithMessage {
+                    decision: *decision,
+                    human_message: human_message.clone(),
+                };
+                let response = payload
+                    .to_human_authorization_response(session_id.clone())
+                    .map_err(|err| err.to_string())?;
+                self.async_orchestrator
+                    .resolve_handoff_with_response(tab_id, response, *override_mode)
+                    .map_err(|err| err.to_string())?;
+                let redacted = redact_sensitive_text(rationale.trim());
+                let (label, outcome) = match decision {
+                    PreAuthDecisionCommand::Deny => (
+                        "deny",
+                        AuditOutcome::Denied {
+                            reason: if redacted.is_empty() {
+                                "denied via desktop GUI".to_owned()
+                            } else {
+                                redacted.clone()
+                            },
+                        },
+                    ),
+                    PreAuthDecisionCommand::AllowOnce => ("approve_once", AuditOutcome::Approved),
+                    PreAuthDecisionCommand::AllowTimes(_) => {
+                        ("approve_times", AuditOutcome::Approved)
+                    }
+                    PreAuthDecisionCommand::AllowForSession => {
+                        ("approve_session", AuditOutcome::Approved)
+                    }
+                    PreAuthDecisionCommand::AllowPermanently => {
+                        ("approve_permanent", AuditOutcome::Approved)
+                    }
+                };
+                (label, outcome, redacted)
+            }
+            AsyncHandoffResolutionRequest::Resume {
+                override_mode,
+                rationale,
+            } => {
+                let redacted = redact_sensitive_text(rationale.trim());
+                if let Some(mode) = *override_mode {
+                    self.async_orchestrator
+                        .resolve_handoff_with_response(
+                            tab_id,
+                            HumanAuthorizationResponse {
+                                decision: HumanAuthorizationDecision::AllowOnce,
+                                human_message: None,
+                            },
+                            Some(mode),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    ("take_manual_control", AuditOutcome::Approved, redacted)
+                } else {
+                    self.async_orchestrator
+                        .resolve_handoff(
+                            tab_id,
+                            HandoffResolution::Approved,
+                            (!redacted.is_empty()).then(|| redacted.clone()),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    ("resume_agent", AuditOutcome::Approved, redacted)
+                }
+            }
+        };
+
+        let summary = if redacted_rationale.is_empty() {
+            format!(
+                "desktop GUI safety prompt resolved async handoff ({action_label}) on tab {}",
+                tab_id.0
+            )
+        } else {
+            format!(
+                "desktop GUI safety prompt resolved async handoff ({action_label}) on tab {}: {redacted_rationale}",
+                tab_id.0
+            )
+        };
+        let audit_record = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::HandoffResolved,
+            audit_outcome,
+            summary,
+        )
+        .with_tab_id(tab_id);
+        self.async_orchestrator.audit_sink().record(audit_record);
+
+        Ok(true)
     }
 
     /// Registers or clears the event-driven GUI wake-up callback invoked after background
@@ -620,10 +786,69 @@ impl BrowserApp {
             && self.tabs.get_tab(active_id).is_some()
             && self.tabs.activate_tab(active_id).is_ok()
         {
+            let _ = self.orchestrator.set_active_tab(active_id);
             tabs_changed = true;
         }
 
         let mut handoff_changed = false;
+        let current_orch_state = self.orchestrator.handoff().state();
+        if current_orch_state != handoff_state {
+            match handoff_state {
+                HandoffState::WaitingForHuman {
+                    reason,
+                    previous_mode,
+                    ..
+                } => {
+                    let active_tab_id = self.tabs.active_tab().map_or(TabId(1), |tab| tab.id);
+                    match current_orch_state {
+                        HandoffState::Active { mode } => {
+                            if mode != previous_mode {
+                                self.orchestrator.switch_control_mode(previous_mode);
+                            }
+                            if reason == HandoffReason::ManualEmergencyStop {
+                                self.orchestrator.emergency_stop();
+                            } else {
+                                self.orchestrator.trigger_human_handoff(
+                                    active_tab_id,
+                                    reason,
+                                    "Human intervention required for async MCP session",
+                                );
+                            }
+                            handoff_changed = true;
+                        }
+                        HandoffState::WaitingForHuman {
+                            reason: cur_reason, ..
+                        } => {
+                            if cur_reason != reason {
+                                if reason == HandoffReason::ManualEmergencyStop {
+                                    self.orchestrator.emergency_stop();
+                                } else {
+                                    self.orchestrator.trigger_human_handoff(
+                                        active_tab_id,
+                                        reason,
+                                        "Human intervention required for async MCP session",
+                                    );
+                                }
+                                handoff_changed = true;
+                            }
+                        }
+                    }
+                }
+                HandoffState::Active { mode } => {
+                    if matches!(current_orch_state, HandoffState::WaitingForHuman { .. }) {
+                        let _ = self.orchestrator.resume_from_human(Some(mode));
+                        if self.pending_pre_auth.is_none()
+                            && self.ui.active_safety_prompt().is_some()
+                        {
+                            self.ui.dismiss_safety_prompt();
+                        }
+                    } else {
+                        self.orchestrator.switch_control_mode(mode);
+                    }
+                    handoff_changed = true;
+                }
+            }
+        }
         if !handoff_switch_matches_state(&self.ui, handoff_state) {
             self.ui.sync_handoff(handoff_state);
             handoff_changed = true;

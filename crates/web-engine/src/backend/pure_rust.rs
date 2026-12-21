@@ -12,7 +12,7 @@ use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::net::{
     FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetchLimits, HttpFetcher,
-    HttpRequest, origin_robots_txt_url, redact_url_for_error,
+    HttpRequest, SharedPrivacySignals, origin_robots_txt_url, redact_url_for_error,
 };
 use crate::recorder::ViewportRecorder;
 use crate::render::{MAX_RENDER_DIMENSION, RenderedFrame};
@@ -73,6 +73,7 @@ pub struct PureRustWebEngine {
     pub(super) subresource_budget: SubresourceBudget,
     pub(super) fetched_images: BTreeMap<DomNodeId, FetchedImageAsset>,
     pub(super) http_fetcher: Option<Box<dyn HttpFetcher>>,
+    pub(super) privacy_signals: SharedPrivacySignals,
     pub(super) robots_txt_cache: RobotsTxtCache,
     pub(super) last_page_metadata: Option<FetchedPageMetadata>,
     pub(super) last_loaded_document: Option<LoadedDocumentSnapshot>,
@@ -143,6 +144,7 @@ impl PureRustWebEngine {
             subresource_budget: SubresourceBudget::default(),
             fetched_images: BTreeMap::new(),
             http_fetcher: None,
+            privacy_signals: SharedPrivacySignals::default(),
             robots_txt_cache: RobotsTxtCache::new(),
             last_page_metadata: None,
             last_loaded_document: None,
@@ -215,6 +217,34 @@ impl PureRustWebEngine {
     #[must_use]
     pub fn has_http_fetcher(&self) -> bool {
         self.http_fetcher.is_some()
+    }
+
+    /// Attaches a lock-free [`SharedPrivacySignals`] handle so script evaluations read live
+    /// `navigator.globalPrivacyControl` and `navigator.doNotTrack` preferences.
+    #[must_use]
+    pub fn with_privacy_signals(mut self, privacy_signals: SharedPrivacySignals) -> Self {
+        self.privacy_signals = privacy_signals;
+        self
+    }
+
+    /// Replaces the attached [`SharedPrivacySignals`] handle.
+    pub fn set_privacy_signals(&mut self, privacy_signals: SharedPrivacySignals) {
+        self.privacy_signals = privacy_signals;
+    }
+
+    /// Returns a reference to the active [`SharedPrivacySignals`] handle.
+    #[must_use]
+    pub const fn privacy_signals(&self) -> &SharedPrivacySignals {
+        &self.privacy_signals
+    }
+
+    pub(super) fn js_page_context(&self, title: String) -> JsPageContext {
+        JsPageContext {
+            url: self.url.clone(),
+            title,
+            global_privacy_control: self.privacy_signals.global_privacy_control(),
+            send_do_not_track: self.privacy_signals.send_do_not_track(),
+        }
     }
 
     /// Returns the [`FetchedPageMetadata`] captured by the most recent fetch.
@@ -620,10 +650,7 @@ impl PureRustWebEngine {
         if scripts.is_empty() {
             return Vec::new();
         }
-        let ctx = JsPageContext {
-            url: self.url.clone(),
-            title: self.graph.title.clone(),
-        };
+        let ctx = self.js_page_context(self.graph.title.clone());
         let script_refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
         let results =
             self.js_runtime
@@ -780,10 +807,7 @@ impl WebEngineBackend for PureRustWebEngine {
     }
 
     fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
-        let ctx = JsPageContext {
-            url: self.url.clone(),
-            title: self.graph.title.clone(),
-        };
+        let ctx = self.js_page_context(self.graph.title.clone());
         for diag in CompatibilityAnalyzer::analyze_script(script) {
             push_diagnostic_dedup(&mut self.diagnostics, diag);
         }

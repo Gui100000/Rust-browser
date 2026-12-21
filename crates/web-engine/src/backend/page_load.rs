@@ -12,7 +12,6 @@ use crate::diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
 use crate::dom::{DomDocument, DomNodeId, ScriptResource, apply_dom_mutations};
-use crate::js::JsPageContext;
 use crate::layout::{LayoutBoundsMap, compute_layout_with_scale};
 use crate::net::{FetchCancellation, FetchedPageMetadata, HttpFetcher, redact_url_for_error};
 use crate::semantic::{NodeIdRegistry, extract_semantic_graph_with_dom_map_unhashed};
@@ -301,10 +300,7 @@ impl PureRustWebEngine {
         let mut pre_seeded_registry = false;
 
         if !ordered_scripts.is_empty() {
-            let ctx = JsPageContext {
-                url: self.url.clone(),
-                title: dom.title().unwrap_or_default(),
-            };
+            let ctx = self.js_page_context(dom.title().unwrap_or_default());
             let script_refs: Vec<&str> = ordered_scripts.iter().map(|(_, s)| s.as_str()).collect();
             let results = self.js_runtime.eval_batch_with_journal(
                 &script_refs,

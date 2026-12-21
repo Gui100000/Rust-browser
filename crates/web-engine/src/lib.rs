@@ -85,8 +85,8 @@ pub use net::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
     DEFAULT_USER_AGENT, DEFAULT_WRITE_TIMEOUT, DisabledHttpFetcher, FetchedPageMetadata,
     HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, HttpResponse,
-    HttpResponseMetadata, InMemoryHttpFetcher, PureRustHttpFetcher, SameSite, StoredCookie,
-    origin_robots_txt_url, redact_url_for_error,
+    HttpResponseMetadata, InMemoryHttpFetcher, PureRustHttpFetcher, SameSite, SharedPrivacySignals,
+    StoredCookie, origin_robots_txt_url, redact_url_for_error,
 };
 #[cfg(feature = "net")]
 pub use net::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};

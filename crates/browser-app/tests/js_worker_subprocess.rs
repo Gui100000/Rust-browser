@@ -154,6 +154,7 @@ fn subprocess_and_boa_runtimes_match_on_persistent_realm_reset_and_engine_wiring
     let ctx = JsPageContext {
         url: "https://example.org/parity".to_owned(),
         title: "Parity".to_owned(),
+        ..JsPageContext::default()
     };
 
     let run_suite = |rt: &mut dyn JsRuntime| {

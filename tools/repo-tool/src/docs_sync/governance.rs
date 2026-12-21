@@ -176,6 +176,13 @@ pub(super) fn check_repo_state_and_doc_counts(
                             .into(),
                     ),
                     Some((pr_num, commit_sha)) => {
+                        if let Some(latest_pr) = repo_state_pr
+                            && latest_pr.to_string() != pr_num
+                        {
+                            errors.push(format!(
+                                "`repo-state.json` `latest_merged_pr` is `{latest_pr}`, but `milestone_phase` references PR #{pr_num} (`{commit_sha}`)."
+                            ));
+                        }
                         if repo_state_pr.is_none() {
                             repo_state_pr = pr_num.parse::<u64>().ok();
                         }
@@ -394,6 +401,8 @@ pub(super) fn validate_changelog_freshness(
     opts: DocsSyncOptions,
     errors: &mut Vec<String>,
 ) {
+    validate_changelog_headings(changelog_text, errors);
+
     let header = extract_changelog_header(changelog_text);
     let Some((pr_num, commit_sha)) = extract_milestone_pr_commit(header) else {
         errors.push(
@@ -422,6 +431,67 @@ pub(super) fn validate_changelog_freshness(
         opts,
         errors,
     );
+}
+
+const VALID_CHANGELOG_SUBSECTIONS: &[&str] = &[
+    "Added",
+    "Changed",
+    "Deprecated",
+    "Removed",
+    "Fixed",
+    "Security",
+];
+
+pub(super) fn validate_changelog_headings(changelog_text: &str, errors: &mut Vec<String>) {
+    let mut in_fence = false;
+    let mut has_title = false;
+    let mut has_unreleased = false;
+    let mut seen_subsections_in_section: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, raw_line) in changelog_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            if h1.trim().eq_ignore_ascii_case("changelog") {
+                has_title = true;
+            }
+        } else if let Some(h2) = trimmed.strip_prefix("## ") {
+            let h2_trimmed = h2.trim();
+            seen_subsections_in_section.clear();
+            if h2_trimmed == "[Unreleased]" {
+                has_unreleased = true;
+            } else if !h2_trimmed.starts_with('[') || !h2_trimmed.contains(']') {
+                errors.push(format!(
+                    "`CHANGELOG.md:{line_no}` has non-Keep-a-Changelog release heading `## {h2_trimmed}` (expected `## [Unreleased]` or `## [X.Y.Z] - YYYY-MM-DD`)."
+                ));
+            }
+        } else if let Some(h3) = trimmed.strip_prefix("### ") {
+            let sub = h3.trim();
+            if !VALID_CHANGELOG_SUBSECTIONS.contains(&sub) {
+                errors.push(format!(
+                    "`CHANGELOG.md:{line_no}` uses non-standard Keep-a-Changelog subsection `### {sub}` (allowed: {VALID_CHANGELOG_SUBSECTIONS:?})."
+                ));
+            } else if !seen_subsections_in_section.insert(sub.to_string()) {
+                errors.push(format!(
+                    "`CHANGELOG.md:{line_no}` duplicates subsection heading `### {sub}` within the same release section."
+                ));
+            }
+        }
+    }
+
+    if !has_title {
+        errors.push("`CHANGELOG.md` is missing top-level `# Changelog` heading.".into());
+    }
+    if !has_unreleased {
+        errors.push("`CHANGELOG.md` is missing required `## [Unreleased]` heading.".into());
+    }
 }
 
 pub(super) fn check_registry_metadata(

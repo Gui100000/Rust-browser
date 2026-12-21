@@ -270,6 +270,30 @@ pub(crate) fn render_settings_drawer(
     ui.add_space(8.0);
     ui.separator();
     ui.label("Privacy & Safety");
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(target_px);
+        let gpc_resp = ui
+            .checkbox(
+                &mut settings.global_privacy_control,
+                "Global Privacy Control (Sec-GPC)",
+            )
+            .on_hover_text(
+                "Send Sec-GPC: 1 and expose navigator.globalPrivacyControl to request sites not sell or share your data.",
+            );
+        drawer_state.record_focusable_response(ui, shell, &palette, &gpc_resp);
+        if gpc_resp.changed() {
+            changed = true;
+        }
+        let dnt_resp = ui
+            .checkbox(&mut settings.send_do_not_track, "Send Do Not Track (DNT)")
+            .on_hover_text(
+                "Send DNT: 1 and expose navigator.doNotTrack = \"1\" on outbound requests.",
+            );
+        drawer_state.record_focusable_response(ui, shell, &palette, &dnt_resp);
+        if dnt_resp.changed() {
+            changed = true;
+        }
+    });
     if shell.adblock_available() {
         let adblock_resp = ui.checkbox(&mut settings.adblock_enabled, "Ad & Tracker Blocker");
         drawer_state.record_focusable_response(ui, shell, &palette, &adblock_resp);

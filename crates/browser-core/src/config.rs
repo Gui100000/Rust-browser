@@ -60,9 +60,16 @@ pub struct PrivacyConfig {
     pub adblock_enabled: bool,
     /// Keeps the taint firewall in strict mode; cannot be disabled via configuration.
     pub strict_taint_firewall: bool,
-    /// Sends the `DNT: 1` (Do Not Track) preference header on outbound requests.
+    /// Sends the `Sec-GPC: 1` (Global Privacy Control) header and exposes
+    /// `navigator.globalPrivacyControl = true` on outbound requests and scripts.
     ///
-    /// Defaults to `false` until Phase 3 wires live outbound HTTP request transport.
+    /// Defaults to `true` so universal privacy opt-out signaling is active out of the box.
+    #[serde(default = "default_true")]
+    pub global_privacy_control: bool,
+    /// Sends the `DNT: 1` (Do Not Track) preference header and exposes
+    /// `navigator.doNotTrack = "1"` on outbound requests and scripts.
+    ///
+    /// Defaults to `false`.
     pub send_do_not_track: bool,
 }
 
@@ -71,6 +78,7 @@ impl Default for PrivacyConfig {
         Self {
             adblock_enabled: false,
             strict_taint_firewall: true,
+            global_privacy_control: true,
             send_do_not_track: false,
         }
     }
@@ -574,9 +582,38 @@ mod tests {
             "strict_taint_firewall must default to true and remain enforced"
         );
         assert!(
-            !privacy.send_do_not_track,
-            "send_do_not_track must default to false until live outbound HTTP transport is wired"
+            privacy.global_privacy_control,
+            "global_privacy_control must default to true for universal privacy opt-out signaling"
         );
+        assert!(
+            !privacy.send_do_not_track,
+            "send_do_not_track must default to false"
+        );
+    }
+
+    #[test]
+    fn legacy_privacy_toml_without_gpc_defaults_global_privacy_control_to_true() {
+        let legacy_toml = r#"
+            execution_mode = "gui"
+            default_homepage = "https://example.org"
+
+            [privacy]
+            adblock_enabled = false
+            strict_taint_firewall = true
+            send_do_not_track = false
+        "#;
+        let parsed = BrowserConfig::from_toml(legacy_toml)
+            .expect("legacy TOML without global_privacy_control should parse");
+        assert!(parsed.privacy.global_privacy_control);
+        assert!(!parsed.privacy.send_do_not_track);
+
+        let mut explicit_off = BrowserConfig::default();
+        explicit_off.privacy.global_privacy_control = false;
+        explicit_off.privacy.send_do_not_track = true;
+        let serialized = explicit_off.to_toml().expect("serialize");
+        let roundtripped = BrowserConfig::from_toml(&serialized).expect("deserialize");
+        assert!(!roundtripped.privacy.global_privacy_control);
+        assert!(roundtripped.privacy.send_do_not_track);
     }
 
     #[test]

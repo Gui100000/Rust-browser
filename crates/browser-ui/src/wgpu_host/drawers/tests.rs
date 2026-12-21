@@ -86,6 +86,12 @@ fn settings_drawer_locks_strict_taint_firewall_and_zero_token_sleep_with_policy_
 
     let mut texts = Vec::new();
     collect_texts(&output.shapes, &mut texts);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Global Privacy Control (Sec-GPC)"))
+    );
+    assert!(texts.iter().any(|t| t.contains("Send Do Not Track (DNT)")));
     assert!(texts.iter().any(|t| t.contains("Ad & Tracker Blocker")));
     assert!(texts.iter().any(|t| t.contains("Strict Taint Firewall")));
     assert!(texts.iter().any(|t| t.contains("Zero-Token Sleep")));
@@ -93,6 +99,8 @@ fn settings_drawer_locks_strict_taint_firewall_and_zero_token_sleep_with_policy_
         t.contains("Security policy enforces Strict Taint Firewall and Zero-Token Sleep.")
     }));
     assert!(render_result.actions.is_empty());
+    assert!(shell.settings().global_privacy_control);
+    assert!(!shell.settings().send_do_not_track);
     assert!(shell.settings().strict_taint_firewall);
     assert!(shell.settings().zero_token_sleep_enabled);
 }

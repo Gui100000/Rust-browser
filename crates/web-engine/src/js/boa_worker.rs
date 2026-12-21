@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use boa_engine::object::ObjectInitializer;
-use boa_engine::property::Attribute;
+use boa_engine::property::{Attribute, PropertyDescriptor};
 use boa_engine::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source, js_string,
 };
@@ -178,11 +178,44 @@ fn register_document_global(
     Ok(())
 }
 
+fn register_navigator_global(
+    context: &mut Context,
+    global_privacy_control: bool,
+    send_do_not_track: bool,
+) -> Result<(), EngineError> {
+    let readonly_prop = Attribute::READONLY | Attribute::ENUMERABLE;
+    let dnt_value = if send_do_not_track {
+        JsValue::from(js_string!("1"))
+    } else {
+        JsValue::null()
+    };
+    let navigator = ObjectInitializer::new(context)
+        .property(
+            js_string!("globalPrivacyControl"),
+            JsValue::from(global_privacy_control),
+            readonly_prop,
+        )
+        .property(js_string!("doNotTrack"), dnt_value, readonly_prop)
+        .build();
+    let desc = PropertyDescriptor::builder()
+        .value(navigator)
+        .writable(false)
+        .enumerable(true)
+        .configurable(true)
+        .build();
+    context
+        .global_object()
+        .define_property_or_throw(js_string!("navigator"), desc, context)
+        .map_err(|e| EngineError::ScriptError(format!("bootstrap failed: {e}")))?;
+    Ok(())
+}
+
 fn init_context(limits: JsExecutionLimits) -> Result<Context, EngineError> {
     let mut context = Context::default();
     apply_runtime_limits(&mut context, limits);
     register_location_global(&mut context, "")?;
     register_document_global(&mut context, "", "")?;
+    register_navigator_global(&mut context, true, false)?;
     Ok(context)
 }
 
@@ -235,6 +268,8 @@ fn sync_page_globals(
     } else {
         register_document_global(context, &page.url, &page.title)?;
     }
+
+    register_navigator_global(context, page.global_privacy_control, page.send_do_not_track)?;
 
     *last_page = Some(page.clone());
     Ok(())

@@ -10,6 +10,7 @@ mod audit;
 mod audit_spec;
 mod compliance_bundle;
 mod compliance_sync;
+mod docs_gate;
 mod docs_sync;
 mod hot_surfaces;
 mod io_cancel_lint;
@@ -25,6 +26,8 @@ use std::process::ExitCode;
 
 use audit::{AuditOptions, DEFAULT_MAX_COMMIT_LAG, run_audit_repo_state, run_audit_workflows};
 use compliance_bundle::{ComplianceBundleOptions, ManifestSpec, run_generate_compliance_bundle};
+use docs_gate::pages::{DocsPagesOptions, run_build_docs_pages};
+use docs_gate::{DocsGateOptions, run_check_docs_gate};
 use docs_sync::{DocsSyncOptions, run_check_docs_sync};
 use hot_surfaces::{CheckHotSurfaceOptions, run_check_hotsurface};
 use licenses::run_generate_licenses;
@@ -48,6 +51,9 @@ fn print_usage() {
            audit-repo-state [--repo-root PATH] [--manifest PATH] [--check-spec PATH]...\n\
                             [--max-commit-lag N] [--require-git-history] [--self-test]\n\
            audit-workflows [--repo-root PATH]\n\
+           build-docs-pages [--repo-root PATH] [--doc-root PATH]\n\
+           check-docs-gate [--repo-root PATH] [--max-commit-lag N] [--require-git-history]\n\
+                           [--skip-docs-sync]\n\
            check-docs-sync [--max-commit-lag N] [--require-git-history] [README_PATH] [MAIN_RS_PATH]\n\
            check-hotsurface [--repo-root PATH] [--registry PATH] [--header PATH]\n\
                             [--changed-file PATH]... [--changed-files-from PATH]\n\
@@ -81,6 +87,8 @@ fn main() -> ExitCode {
     let code = match subcommand {
         "audit-repo-state" => parse_and_run_audit(rest),
         "audit-workflows" => parse_and_run_audit_workflows(rest),
+        "build-docs-pages" => parse_and_run_build_docs_pages(rest),
+        "check-docs-gate" => parse_and_run_docs_gate(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
         "check-hotsurface" => parse_and_run_check_hotsurface(rest),
         "check-module-size" => parse_and_run_check_module_size(rest),
@@ -191,6 +199,96 @@ fn parse_and_run_audit_workflows(args: &[String]) -> i32 {
     }
 
     run_audit_workflows(repo_root)
+}
+
+fn parse_and_run_docs_gate(args: &[String]) -> i32 {
+    let mut opts = DocsGateOptions {
+        repo_root: default_repo_root(),
+        max_commit_lag: DEFAULT_MAX_COMMIT_LAG,
+        require_git_history: false,
+        skip_docs_sync: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            "--max-commit-lag" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --max-commit-lag requires an integer argument");
+                    return 2;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) => opts.max_commit_lag = n,
+                    Err(_) => {
+                        eprintln!("ERROR: invalid integer for --max-commit-lag: `{val}`");
+                        return 2;
+                    }
+                }
+            }
+            "--require-git-history" => opts.require_git_history = true,
+            "--skip-docs-sync" => opts.skip_docs_sync = true,
+            other => {
+                eprintln!("ERROR: unknown argument for check-docs-gate: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_check_docs_gate(opts)
+}
+
+fn parse_and_run_build_docs_pages(args: &[String]) -> i32 {
+    let mut opts = DocsPagesOptions {
+        repo_root: default_repo_root(),
+        doc_root: PathBuf::from("target/doc"),
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            "--doc-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --doc-root requires a path argument");
+                    return 2;
+                };
+                opts.doc_root = PathBuf::from(val);
+            }
+            other => {
+                eprintln!("ERROR: unknown argument for build-docs-pages: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_build_docs_pages(opts)
 }
 
 fn parse_and_run_docs_sync(args: &[String]) -> i32 {

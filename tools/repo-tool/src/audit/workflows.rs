@@ -749,6 +749,20 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
         }
     }
 
+    // Docs CI workflow parity checks (Pure-Rust repo-tool gate, zero inline Python, full rustdoc matrix)
+    if let Some(docs_text) = workflow_texts.get("docs.yml") {
+        let docs_uses = workflow_uses
+            .get("docs.yml")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        check_docs_workflow_parity(
+            ".github/workflows/docs.yml",
+            docs_text,
+            docs_uses,
+            &mut errors,
+        );
+    }
+
     // Prerelease explicit-ref cache poisoning guardrail
     if let Some(prerelease_text) = workflow_texts.get("prerelease-windows-android.yml")
         && prerelease_text.matches("cache: \"false\"").count() < 2
@@ -785,5 +799,74 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
         workflow_files_checked: workflow_files.len(),
         action_files_checked: action_files.len(),
         errors,
+    }
+}
+
+pub(super) fn check_docs_workflow_parity(
+    rel_path: &str,
+    docs_text: &str,
+    docs_uses: &[String],
+    errors: &mut Vec<String>,
+) {
+    if !docs_uses
+        .iter()
+        .any(|u| u == "./.github/actions/setup-rust")
+    {
+        errors.push(format!(
+            "{rel_path}: must use `./.github/actions/setup-rust` for toolchain setup."
+        ));
+    }
+
+    for (idx, raw_line) in docs_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains("python3")
+            || trimmed.contains("python -")
+            || trimmed.contains("<<'PY'")
+            || trimmed.contains("<<\"PY\"")
+            || trimmed.contains("<<PY")
+        {
+            errors.push(format!(
+                "{rel_path}:{line_no}: inline Python is disallowed in Docs CI; delegate documentation checks and Pages generation to Pure-Rust `tools/repo-tool`."
+            ));
+        }
+    }
+
+    for (snippet, desc) in [
+        ("check-docs-gate", "`repo-tool check-docs-gate` invocation"),
+        (
+            "build-docs-pages",
+            "`repo-tool build-docs-pages` invocation",
+        ),
+        ("RUSTDOCFLAGS: -D warnings", "`RUSTDOCFLAGS: -D warnings`"),
+        (
+            "cargo doc --workspace --no-default-features --no-deps",
+            "minimal `--no-default-features` rustdoc check",
+        ),
+        (
+            "cargo doc --workspace --all-features --no-deps",
+            "optional `--all-features` rustdoc check",
+        ),
+        (
+            "cargo doc --manifest-path tools/repo-tool/Cargo.toml --no-deps",
+            "standalone `tools/repo-tool` rustdoc check",
+        ),
+        (
+            "cargo doc --workspace --no-deps",
+            "default-feature workspace rustdoc check",
+        ),
+        (
+            "cancel-in-progress:",
+            "PR concurrency cancellation guardrail",
+        ),
+    ] {
+        if !docs_text.contains(snippet) {
+            errors.push(format!(
+                "{rel_path}: missing required Docs CI gate element ({desc}: `{snippet}`)."
+            ));
+        }
     }
 }

@@ -59,6 +59,9 @@ internal class FakeBrowserBridge : BrowserBridge {
     var adblockEnabled: Boolean = false
     var setAdblockEnabledResult: Int? = null
     val setAdblockEnabledCalls = CopyOnWriteArrayList<Boolean>()
+    var switchTabStatusOverride: Int? = null
+    var renderViewportRgbaNullCount: Int = 0
+    var onDispatchTouchTap: (() -> Unit)? = null
     private var a11yRevision: Long = 1L
 
     /** Interactive link hit-regions registered for webpage touch hit-testing. */
@@ -311,20 +314,28 @@ internal class FakeBrowserBridge : BrowserBridge {
 
     override fun switchTab(tabId: Long): Int = synchronized(lock) {
         if (tabs.none { it.id == tabId }) return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
-        activeTabId = tabId
         switchedTabIds.add(tabId)
+        val forced = switchTabStatusOverride
+        if (forced != null) {
+            if (forced == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED) {
+                activeTabId = tabId
+            }
+            return forced
+        }
+        activeTabId = tabId
         BrowserFfiBridge.FFI_OK
     }
 
     override fun closeTab(tabId: Long): Int = synchronized(lock) {
         val idx = tabs.indexOfFirst { it.id == tabId }
         if (idx < 0) return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
+        val wasActive = (tabId == activeTabId)
         tabs.removeAt(idx)
         closedTabIds.add(tabId)
-        activeTabId = when {
-            tabs.isEmpty() -> -1L
-            idx < tabs.size -> tabs[idx].id
-            else -> tabs.last().id
+        if (tabs.isEmpty()) {
+            activeTabId = -1L
+        } else if (wasActive) {
+            activeTabId = if (idx < tabs.size) tabs[idx].id else tabs.last().id
         }
         BrowserFfiBridge.FFI_OK
     }
@@ -419,27 +430,30 @@ internal class FakeBrowserBridge : BrowserBridge {
         BrowserFfiBridge.FFI_OK
     }
 
-    override fun dispatchTouchTap(x: Float, y: Float, fingerId: Int): String = synchronized(lock) {
-        recordedTaps.add(TapEvent(x, y, fingerId))
-        val matchedLink = webpageLinks.firstOrNull { it.contains(x, y) }
-        val outcome = JSONObject()
-        if (matchedLink != null) {
-            val active = activeTabLocked()
-            if (active != null) {
-                while (active.history.size > active.historyIndex + 1) {
-                    active.history.removeAt(active.history.lastIndex)
+    override fun dispatchTouchTap(x: Float, y: Float, fingerId: Int): String {
+        onDispatchTouchTap?.invoke()
+        return synchronized(lock) {
+            recordedTaps.add(TapEvent(x, y, fingerId))
+            val matchedLink = webpageLinks.firstOrNull { it.contains(x, y) }
+            val outcome = JSONObject()
+            if (matchedLink != null) {
+                val active = activeTabLocked()
+                if (active != null) {
+                    while (active.history.size > active.historyIndex + 1) {
+                        active.history.removeAt(active.history.lastIndex)
+                    }
+                    active.history.add(matchedLink.targetUrl)
+                    active.historyIndex = active.history.lastIndex
+                    active.title = titleForUrl(matchedLink.targetUrl)
                 }
-                active.history.add(matchedLink.targetUrl)
-                active.historyIndex = active.history.lastIndex
-                active.title = titleForUrl(matchedLink.targetUrl)
+                outcome.put("hit", true)
+                outcome.put("target_url", matchedLink.targetUrl)
+                outcome.put("label", matchedLink.label)
+            } else {
+                outcome.put("hit", false)
             }
-            outcome.put("hit", true)
-            outcome.put("target_url", matchedLink.targetUrl)
-            outcome.put("label", matchedLink.label)
-        } else {
-            outcome.put("hit", false)
+            outcome.toString()
         }
-        outcome.toString()
     }
 
     override fun dispatchTouchSwipe(direction: Int, distancePx: Float): String = "{}"
@@ -596,6 +610,10 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun renderViewportRgba(width: Int, height: Int): BrowserFfiBridge.ViewportRgbaFrame? =
         synchronized(lock) {
             if (!initialized || width <= 0 || height <= 0) return null
+            if (renderViewportRgbaNullCount > 0) {
+                renderViewportRgbaNullCount--
+                return null
+            }
             val outW = width.coerceIn(32, 320)
             val outH = height.coerceIn(32, 320)
             val active = activeTabLocked()

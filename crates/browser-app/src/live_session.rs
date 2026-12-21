@@ -23,7 +23,7 @@ use browser_core::{
     ControlMode, DefaultTaintFirewall, HandoffState, HumanAuthorizationDecision,
     HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry, SandboxExecutionPolicy,
     StoragePartitionId, TabId, TabManager, TabState, TrustLevel, ViewportSize,
-    register_builtin_modern_web_guidance,
+    redact_sensitive_text, register_builtin_modern_web_guidance,
 };
 use browser_ui::{
     HeadlessUiShell, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, UiShell,
@@ -51,6 +51,21 @@ pub type AttachCallback = Arc<dyn Fn(ViewportSize) -> Result<(), String> + Send 
 
 /// Callback invoked when loopback `POST /control/shutdown` requests clean desktop host shutdown.
 pub type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Pending desktop GUI safety-prompt resolution to forward to
+/// [`BrowserAppSession::async_orchestrator`] strictly after releasing the [`BrowserApp`] mutex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiAsyncHandoffResolution {
+    /// Active desktop tab ID if known; falls back to `async_orchestrator.active_tab_id()`.
+    pub tab_id: Option<TabId>,
+    /// Structured human authorization decision to apply.
+    pub decision: HumanAuthorizationDecision,
+    /// Optional explicit control mode override (e.g., `Some(ControlMode::HumanGui)` when the
+    /// user takes manual control; `None` to restore the prior mode on approval/resume).
+    pub override_mode: Option<ControlMode>,
+    /// Optional operator rationale or message (redacted before audit logging).
+    pub human_message: Option<String>,
+}
 
 /// Thread-safe session wrapper hosting an isolated per-tab
 /// [`AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>`] alongside a full
@@ -245,6 +260,76 @@ impl BrowserAppSession {
         if state_changed || waiting_for_human {
             self.notify_wakeup(waiting_for_human);
         }
+    }
+
+    /// Reconciles the current tab targets and active [`HandoffState`] from
+    /// [`Self::async_orchestrator`] into the shared [`BrowserApp`] (mirroring
+    /// `WaitingForHuman` and `Active` transitions into `BrowserApp::orchestrator`) without
+    /// holding the [`BrowserApp`] mutex while inspecting the async orchestrator.
+    ///
+    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
+    #[must_use]
+    pub fn reconcile_from_async_orchestrator(&self) -> bool {
+        let snapshots = self.async_orchestrator.tab_targets_snapshot();
+        let handoff_state = self.active_async_handoff_state();
+        self.app
+            .lock()
+            .map(|mut app| app.reconcile_from_snapshots(&snapshots, handoff_state))
+            .unwrap_or(false)
+    }
+
+    /// Applies a desktop GUI safety-prompt resolution to [`Self::async_orchestrator`],
+    /// waking any parked [`agent_mcp::HandoffWaitGate`] waiters and recording a redacted
+    /// [`browser_core::AuditRecord`] on the shared orchestrator audit sink.
+    ///
+    /// Callers must invoke this strictly outside the [`BrowserApp`] mutex to prevent
+    /// lock-order deadlocks.
+    ///
+    /// Returns `Ok(true)` if an active `WaitingForHuman` pause on the async orchestrator was
+    /// resolved, or `Ok(false)` if the target async tab was not currently waiting.
+    ///
+    /// # Errors
+    /// Returns [`AgentError`] if validating or resolving the async handoff fails.
+    pub fn resolve_async_handoff_from_gui(
+        &self,
+        request: &GuiAsyncHandoffResolution,
+    ) -> Result<bool, AgentError> {
+        let target_tab_id = request
+            .tab_id
+            .filter(|id| {
+                matches!(
+                    self.async_orchestrator.tab_handoff_state(*id),
+                    Ok(HandoffState::WaitingForHuman { .. })
+                )
+            })
+            .or_else(|| {
+                self.async_orchestrator.active_tab_id().filter(|id| {
+                    matches!(
+                        self.async_orchestrator.tab_handoff_state(*id),
+                        Ok(HandoffState::WaitingForHuman { .. })
+                    )
+                })
+            });
+        let Some(tab_id) = target_tab_id else {
+            return Ok(false);
+        };
+
+        let human_message = request
+            .human_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+            .map(redact_sensitive_text);
+
+        let _receipt = self.async_orchestrator.resolve_handoff_with_response(
+            tab_id,
+            HumanAuthorizationResponse {
+                decision: request.decision.clone(),
+                human_message,
+            },
+            request.override_mode,
+        )?;
+        Ok(true)
     }
 
     /// Registers or clears the event-driven GUI wake-up callback invoked after background
@@ -624,11 +709,62 @@ impl BrowserApp {
         }
 
         let mut handoff_changed = false;
-        if !handoff_switch_matches_state(&self.ui, handoff_state) {
-            self.ui.sync_handoff(handoff_state);
+        let current_orch_state = self.orchestrator.handoff().state();
+        match handoff_state {
+            HandoffState::WaitingForHuman {
+                reason,
+                previous_mode,
+                ..
+            } => {
+                let already_waiting_with_reason = matches!(
+                    current_orch_state,
+                    HandoffState::WaitingForHuman {
+                        reason: current_reason,
+                        ..
+                    } if current_reason == reason
+                );
+                if !already_waiting_with_reason {
+                    if let HandoffState::Active { mode } = current_orch_state
+                        && mode != previous_mode
+                    {
+                        self.orchestrator.switch_control_mode(previous_mode);
+                    }
+                    let target_tab = self
+                        .tabs
+                        .active_tab()
+                        .map(|tab| tab.id)
+                        .or(active_orch_tab)
+                        .unwrap_or(TabId(1));
+                    self.orchestrator.trigger_human_handoff(
+                        target_tab,
+                        reason,
+                        "Human approval required for async agent session",
+                    );
+                    handoff_changed = true;
+                }
+            }
+            HandoffState::Active { mode } => match current_orch_state {
+                HandoffState::WaitingForHuman { .. } => {
+                    let _ = self.orchestrator.resume_from_human(Some(mode));
+                    if !self.has_pending_pre_auth() {
+                        self.ui.dismiss_safety_prompt();
+                    }
+                    handoff_changed = true;
+                }
+                HandoffState::Active { mode: current_mode } if current_mode != mode => {
+                    self.orchestrator.switch_control_mode(mode);
+                    handoff_changed = true;
+                }
+                HandoffState::Active { .. } => {}
+            },
+        }
+
+        let effective_handoff_state = self.orchestrator.handoff().state();
+        if !handoff_switch_matches_state(&self.ui, effective_handoff_state) {
+            self.ui.sync_handoff(effective_handoff_state);
             handoff_changed = true;
         }
-        match handoff_state {
+        match effective_handoff_state {
             HandoffState::WaitingForHuman { reason, .. } => {
                 if let Some(active_tab) = self.tabs.active_tab()
                     && active_tab.state != TabState::WaitingForHuman

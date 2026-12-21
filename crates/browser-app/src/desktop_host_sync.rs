@@ -2,10 +2,18 @@
 //! preflight helpers extracted from [`crate::desktop_host`] to keep every source module strictly
 //! under 1,000 production lines.
 
-use browser_core::{GrantDuration, HandoffState, PreAuthorizationGrant, TabManager};
-use browser_ui::{BrowserDrawerKind, HeadlessUiShell, PreAuthGrantSummary, UiShell, WgpuHostError};
+use browser_core::{
+    ControlMode, GrantDuration, HandoffResolution, HandoffState, HumanAuthorizationDecision,
+    PreAuthorizationGrant, TabManager,
+};
+use browser_ui::{
+    BrowserDrawerKind, HeadlessUiShell, PreAuthDecisionCommand, PreAuthDecisionWithMessage,
+    PreAuthGrantSummary, SafetyPromptActionKind, SafetyPromptModel, UiShell, WgpuHostError,
+};
 
-use crate::BrowserApp;
+use crate::desktop_host::record_redacted_desktop_error;
+use crate::live_session::GuiAsyncHandoffResolution;
+use crate::{BrowserApp, BrowserAppSession};
 
 fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
     let sw = shell.handoff_switch();
@@ -70,7 +78,11 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
             }
         }
         None => {
-            if shell.active_safety_prompt().is_some() {
+            if let HandoffState::WaitingForHuman { reason, .. } = handoff_state {
+                if shell.active_safety_prompt().is_none() {
+                    shell.open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                }
+            } else if shell.active_safety_prompt().is_some() {
                 shell.dismiss_safety_prompt();
             }
         }
@@ -295,5 +307,126 @@ pub(crate) fn format_desktop_host_startup_error(err: &WgpuHostError) -> String {
             "Rust-browser desktop GUI host exited without window: {other}\n\
              Pass --headless for Headless Grounding mode or --dry-run to validate startup."
         ),
+    }
+}
+
+/// Builds a [`GuiAsyncHandoffResolution`] payload for a desktop safety-prompt action while
+/// holding [`BrowserApp`] so the caller can dispatch it to `async_orchestrator` after releasing
+/// the [`BrowserApp`] mutex.
+pub(crate) fn build_async_resolution_for_safety_prompt(
+    app: &BrowserApp,
+    action: SafetyPromptActionKind,
+    pre_auth: Option<PreAuthDecisionCommand>,
+) -> Option<GuiAsyncHandoffResolution> {
+    let tab_id = app.tabs().active_tab().map(|tab| tab.id);
+    if let Some(decision) = pre_auth {
+        let rationale = if matches!(decision, PreAuthDecisionCommand::Deny) {
+            "denied via desktop GUI"
+        } else {
+            "approved via desktop GUI"
+        };
+        let payload = PreAuthDecisionWithMessage {
+            decision,
+            human_message: Some(rationale.to_owned()),
+        };
+        let session_id = app.tabs().session_id().0.clone();
+        let response = payload.to_human_authorization_response(session_id).ok()?;
+        return Some(GuiAsyncHandoffResolution {
+            tab_id,
+            decision: response.decision,
+            override_mode: None,
+            human_message: response.human_message,
+        });
+    }
+    match action {
+        SafetyPromptActionKind::TakeManualControl => Some(GuiAsyncHandoffResolution {
+            tab_id,
+            decision: HumanAuthorizationDecision::AllowOnce,
+            override_mode: Some(ControlMode::HumanGui),
+            human_message: Some("human operator took manual control via desktop GUI".to_owned()),
+        }),
+        SafetyPromptActionKind::ResumeAgent => Some(GuiAsyncHandoffResolution {
+            tab_id,
+            decision: HumanAuthorizationDecision::AllowOnce,
+            override_mode: None,
+            human_message: Some("human operator resumed agent via desktop GUI".to_owned()),
+        }),
+        SafetyPromptActionKind::Approve => Some(GuiAsyncHandoffResolution {
+            tab_id,
+            decision: HumanAuthorizationDecision::AllowOnce,
+            override_mode: None,
+            human_message: Some("approved via desktop GUI".to_owned()),
+        }),
+        SafetyPromptActionKind::Deny => Some(GuiAsyncHandoffResolution {
+            tab_id,
+            decision: HumanAuthorizationDecision::Deny,
+            override_mode: None,
+            human_message: Some("denied via desktop GUI".to_owned()),
+        }),
+        SafetyPromptActionKind::Dismiss => None,
+    }
+}
+
+/// Builds a fallback [`GuiAsyncHandoffResolution`] when a `PreAuthDecision*` shell command
+/// resolved the handoff without a same-frame `ChromeRenderAction::ResolveSafetyPrompt`.
+pub(crate) fn build_fallback_async_resolution_from_command(
+    app: &BrowserApp,
+) -> GuiAsyncHandoffResolution {
+    let (decision, rationale) = match app.orchestrator().handoff().last_resolution() {
+        Some(HandoffResolution::Denied { .. } | HandoffResolution::Cancelled) => (
+            HumanAuthorizationDecision::Deny,
+            "denied via desktop GUI command",
+        ),
+        _ => (
+            HumanAuthorizationDecision::AllowOnce,
+            "approved via desktop GUI command",
+        ),
+    };
+    GuiAsyncHandoffResolution {
+        tab_id: app.tabs().active_tab().map(|tab| tab.id),
+        decision,
+        override_mode: None,
+        human_message: Some(rationale.to_owned()),
+    }
+}
+
+/// Applies queued [`GuiAsyncHandoffResolution`] entries to `session.async_orchestrator()`
+/// strictly outside the [`BrowserApp`] mutex, then reconciles and syncs `shell` if state changed
+/// or an error occurred.
+pub(crate) fn flush_pending_async_handoff_resolutions(
+    session: &BrowserAppSession,
+    shell: &mut HeadlessUiShell,
+    pending_async_resolutions: &[GuiAsyncHandoffResolution],
+) {
+    if pending_async_resolutions.is_empty() {
+        return;
+    }
+    let mut resolved_any = false;
+    let mut async_errors = Vec::new();
+    for request in pending_async_resolutions {
+        match session.resolve_async_handoff_from_gui(request) {
+            Ok(true) => resolved_any = true,
+            Ok(false) => {}
+            Err(err) => async_errors.push(err.to_string()),
+        }
+    }
+    if resolved_any {
+        let _ = session.reconcile_from_async_orchestrator();
+    }
+    if (resolved_any || !async_errors.is_empty())
+        && let Ok(mut app) = session.app().lock()
+    {
+        let mut last_error = None;
+        for raw_err in async_errors {
+            last_error = Some(record_redacted_desktop_error(
+                &mut app,
+                "desktop.resolve_async_handoff",
+                &raw_err,
+            ));
+        }
+        sync_shell_from_app(&app, shell);
+        if let Some(err_msg) = last_error {
+            shell.announce_polite_status(err_msg);
+        }
     }
 }

@@ -1,6 +1,5 @@
 //! Shared C-ABI constants, status codes, opaque handle state, and panic-boundary helpers.
 
-use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 
 use browser_app::{
@@ -9,7 +8,7 @@ use browser_app::{
 };
 use browser_core::{
     ActionActorSegment, ActionLogFileFormat, ActionRiskLevel, ControlMode, CoreError,
-    ExecutionMode, HandoffState, ImportMode, TabContextMode, TabId,
+    ExecutionMode, HandoffState, ImportMode, TabContextMode,
 };
 use browser_ui::safety_prompt::PreAuthDecisionCommand;
 use browser_ui::{PointerButton, SwipeDirection};
@@ -200,18 +199,6 @@ pub enum FfiStatus {
     Panic = 255,
 }
 
-/// Per-tab agent translation override state stored on [`BrowserAppHandle`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum FfiAgentTranslationOverride {
-    /// Default fail-closed policy: AI agents receive exact English (`"en"`).
-    #[default]
-    DefaultEnglish,
-    /// Explicit user request: allow the AI agent to view the page's original source language.
-    OriginalLanguage,
-    /// Explicit user request: translate for the AI agent into a validated canonical BCP-47 tag.
-    UserRequestedLanguage(String),
-}
-
 /// Opaque handle owning a heap-allocated [`BrowserApp`] instance across the C-ABI boundary.
 ///
 /// Native host shells must treat this type as opaque and manage its lifetime exclusively
@@ -219,7 +206,6 @@ pub(crate) enum FfiAgentTranslationOverride {
 /// [`browser_app_destroy`](crate::browser_app_destroy).
 pub struct BrowserAppHandle {
     pub(crate) app: BrowserApp,
-    pub(crate) tab_translation_overrides: BTreeMap<TabId, FfiAgentTranslationOverride>,
     pub(crate) orientation: u32,
     pub(crate) accessibility_snapshot_revision: u64,
 }
@@ -258,6 +244,14 @@ impl BrowserAppHandle {
     #[doc(hidden)]
     pub fn set_tls_build_channel_for_testing(&mut self, channel: browser_app::TlsBuildChannel) {
         self.app.set_tls_build_channel(channel);
+    }
+
+    /// Returns a shared reference to the underlying [`BrowserApp`] for Rust-only integration tests
+    /// (not exported over the C ABI).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn app_for_testing(&self) -> &BrowserApp {
+        &self.app
     }
 }
 

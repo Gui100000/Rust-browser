@@ -1,6 +1,5 @@
 //! Lifecycle, execution-mode hot-swap, and status summary C-ABI entrypoints.
 
-use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
 use std::ptr;
@@ -72,7 +71,6 @@ pub unsafe extern "C" fn browser_app_create(
         app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,
-            tab_translation_overrides: BTreeMap::new(),
             orientation,
             accessibility_snapshot_revision: 0,
         });
@@ -185,7 +183,6 @@ pub unsafe extern "C" fn browser_app_create_with_profile(
         app.sync_viewport_accessibility();
         let boxed = Box::new(BrowserAppHandle {
             app,
-            tab_translation_overrides: BTreeMap::new(),
             orientation,
             accessibility_snapshot_revision: 0,
         });

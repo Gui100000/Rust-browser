@@ -4,14 +4,17 @@
 use crate::browsing::DownloadStatus;
 use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::wgpu_host::theme::ChromePalette;
 
-use super::{MIN_DRAWER_TARGET_PX, two_line_drawer_row_height};
+use super::{ChromeDrawerInputState, MIN_DRAWER_TARGET_PX, two_line_drawer_row_height};
 
 pub(super) fn render_bookmarks_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     let is_bookmarked = shell
         .bookmarks()
         .entries
@@ -22,13 +25,12 @@ pub(super) fn render_bookmarks_drawer(
     } else {
         "Bookmark Current Page"
     };
-    if ui
-        .add(
-            egui::Button::new(toggle_label)
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-        )
-        .clicked()
-    {
+    let toggle_resp = ui.add(
+        egui::Button::new(toggle_label)
+            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+    );
+    drawer_state.record_focusable_response(ui, shell, &palette, &toggle_resp);
+    if toggle_resp.clicked() {
         result
             .actions
             .push(ChromeRenderAction::ToggleActiveTabBookmark);
@@ -36,10 +38,10 @@ pub(super) fn render_bookmarks_drawer(
     ui.add_space(6.0);
 
     let mut filter = shell.bookmarks().filter_query.clone();
-    if ui
-        .add(egui::TextEdit::singleline(&mut filter).hint_text("Filter bookmarks..."))
-        .changed()
-    {
+    let filter_resp =
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter bookmarks..."));
+    drawer_state.record_focusable_response(ui, shell, &palette, &filter_resp);
+    if filter_resp.changed() {
         shell.bookmarks_mut().set_filter_query(filter);
     }
     ui.add_space(6.0);
@@ -67,14 +69,16 @@ pub(super) fn render_bookmarks_drawer(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
+                                        let rm_resp = ui
                                             .add(egui::Button::new("×").min_size(egui::vec2(
                                                 MIN_DRAWER_TARGET_PX,
                                                 MIN_DRAWER_TARGET_PX,
                                             )))
-                                            .on_hover_text("Remove bookmark")
-                                            .clicked()
-                                        {
+                                            .on_hover_text("Remove bookmark");
+                                        drawer_state.record_focusable_response(
+                                            ui, shell, &palette, &rm_resp,
+                                        );
+                                        if rm_resp.clicked() {
                                             remove_id = Some(entry.id);
                                         }
                                         if let Some(folder_name) = entry.folder.as_deref() {
@@ -90,11 +94,13 @@ pub(super) fn render_bookmarks_drawer(
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                if ui
+                                                let nav_resp = ui
                                                     .selectable_label(false, &entry.title)
-                                                    .on_hover_text(&entry.title)
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(&entry.title);
+                                                drawer_state.record_focusable_response(
+                                                    ui, shell, &palette, &nav_resp,
+                                                );
+                                                if nav_resp.clicked() {
                                                     navigate_url = Some(entry.url.clone());
                                                 }
                                             },
@@ -125,23 +131,24 @@ pub(super) fn render_bookmarks_drawer(
 pub(super) fn render_history_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     ui.horizontal(|ui| {
         let mut filter = shell.history().filter_query.clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut filter).hint_text("Filter history..."))
-            .changed()
-        {
+        let filter_resp =
+            ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter history..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &filter_resp);
+        if filter_resp.changed() {
             shell.history_mut().set_filter_query(filter);
         }
-        if ui
-            .add(
-                egui::Button::new("Clear")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
+        let clear_resp = ui.add(
+            egui::Button::new("Clear")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &clear_resp);
+        if clear_resp.clicked() {
             shell.history_mut().clear();
             result.actions.push(ChromeRenderAction::ClearHistory);
         }
@@ -171,25 +178,29 @@ pub(super) fn render_history_drawer(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
+                                        let rm_resp = ui
                                             .add(egui::Button::new("×").min_size(egui::vec2(
                                                 MIN_DRAWER_TARGET_PX,
                                                 MIN_DRAWER_TARGET_PX,
                                             )))
-                                            .on_hover_text("Remove entry")
-                                            .clicked()
-                                        {
+                                            .on_hover_text("Remove entry");
+                                        drawer_state.record_focusable_response(
+                                            ui, shell, &palette, &rm_resp,
+                                        );
+                                        if rm_resp.clicked() {
                                             remove_id = Some(entry.id);
                                         }
                                         ui.weak(format!("({}x)", entry.visit_count));
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                if ui
+                                                let nav_resp = ui
                                                     .selectable_label(false, &entry.title)
-                                                    .on_hover_text(&entry.title)
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text(&entry.title);
+                                                drawer_state.record_focusable_response(
+                                                    ui, shell, &palette, &nav_resp,
+                                                );
+                                                if nav_resp.clicked() {
                                                     navigate_url = Some(entry.url.clone());
                                                 }
                                             },
@@ -222,8 +233,10 @@ pub(super) fn render_history_drawer(
 pub(super) fn render_downloads_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     let active = shell.downloads().active_count();
     ui.label(format!("Active downloads: {active}"));
     ui.add_space(6.0);
@@ -255,28 +268,36 @@ pub(super) fn render_downloads_drawer(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
+                                        let rm_resp = ui
                                             .add(egui::Button::new("×").min_size(egui::vec2(
                                                 MIN_DRAWER_TARGET_PX,
                                                 MIN_DRAWER_TARGET_PX,
                                             )))
-                                            .on_hover_text("Remove download")
-                                            .clicked()
-                                        {
+                                            .on_hover_text("Remove download");
+                                        drawer_state.record_focusable_response(
+                                            ui, shell, &palette, &rm_resp,
+                                        );
+                                        if rm_resp.clicked() {
                                             remove_id = Some(item.id);
                                         }
-                                        if can_cancel
-                                            && ui
+                                        if can_cancel {
+                                            let cancel_resp = ui
                                                 .add(egui::Button::new("Cancel").min_size(
                                                     egui::vec2(
                                                         MIN_DRAWER_TARGET_PX,
                                                         MIN_DRAWER_TARGET_PX,
                                                     ),
                                                 ))
-                                                .on_hover_text("Cancel download")
-                                                .clicked()
-                                        {
-                                            cancel_id = Some(item.id);
+                                                .on_hover_text("Cancel download");
+                                            drawer_state.record_focusable_response(
+                                                ui,
+                                                shell,
+                                                &palette,
+                                                &cancel_resp,
+                                            );
+                                            if cancel_resp.clicked() {
+                                                cancel_id = Some(item.id);
+                                            }
                                         }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),

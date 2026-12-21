@@ -253,9 +253,8 @@ impl BrowserApp {
     /// `trust` before wiring credentials and records a redacted [`AuditRecord`].
     ///
     /// # Errors
-    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace
-    /// (such as `profile/`), or [`CoreError::TaintBlocked`] if `trust` is not permitted for
-    /// credential access.
+    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace,
+    /// or [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
     pub fn configure_byok_llm_translator(
         &mut self,
         trust: TrustLevel,
@@ -328,9 +327,8 @@ impl BrowserApp {
     /// verification on `trust` before wiring credentials.
     ///
     /// # Errors
-    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace
-    /// (such as `profile/`), or [`CoreError::TaintBlocked`] if `trust` is not permitted for
-    /// credential access.
+    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace,
+    /// or [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
     pub fn configure_http_translation_api_provider(
         &mut self,
         trust: TrustLevel,

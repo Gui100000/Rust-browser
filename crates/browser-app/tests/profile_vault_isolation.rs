@@ -535,7 +535,7 @@ mod persistence_isolation_tests {
             let audits = migrated_app.audit_sink().snapshot();
             assert!(audits.iter().any(|r| {
                 r.summary
-                    .contains("migrated legacy profile OAuth master key")
+                    .contains("migrated profile OAuth vault master key")
             }));
             for record in audits {
                 assert!(!record.summary.contains(legacy_master.as_str()));

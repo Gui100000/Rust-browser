@@ -2190,6 +2190,7 @@ version = "0.1.0"
 dependencies = [
  "ammonia",
  "browser-core",
+ "crc32fast",
  "csv",
  "fast_image_resize",
  "hound",
@@ -2199,6 +2200,7 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia",
  "tantivy",
  "thiserror 2.0.21",

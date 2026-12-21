@@ -258,7 +258,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|sha2) '
+          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

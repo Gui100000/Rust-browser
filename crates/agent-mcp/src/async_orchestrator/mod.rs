@@ -24,6 +24,7 @@ mod cdp_grounding;
 mod handoff;
 mod human_control;
 mod media_and_metadata;
+pub(crate) mod shared_wrappers;
 mod subsystems;
 mod tab_context;
 #[cfg(test)]

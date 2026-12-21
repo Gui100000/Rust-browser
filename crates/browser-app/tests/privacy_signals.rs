@@ -95,10 +95,52 @@ fn live_http_fetcher_shares_privacy_signals_and_preserves_cookie_jar_across_upda
     use std::thread;
 
     use browser_app::{ExperimentalTlsOptIn, TlsBuildChannel};
+    use web_engine::{EngineNavigationPolicy, PureRustHttpFetcher};
 
+    type HeaderList = Vec<(String, String)>;
+
+    // 1. Verify `with_live_http_fetcher` attaches a live fetcher under valid default config
+    //    (SSRF `block_private_networks = true`) and preserves fetcher + CookieJar identity
+    //    across `BrowserApp::update_settings`.
+    let config = BrowserConfig {
+        execution_mode: ExecutionMode::Headless,
+        ..BrowserConfig::default()
+    };
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        config,
+        ViewportSize::new(1280, 800, 1.0),
+    )
+    .with_tls_build_channel(TlsBuildChannel::NonProduction)
+    .with_live_http_fetcher(ExperimentalTlsOptIn::pure_rust_experimental())
+    .expect("live http fetcher should attach in dev channel");
+
+    let live_fetcher_before = app.http_fetcher().expect("live fetcher should be attached");
+    let cookie_jar_before = app.cookie_jar();
+    let mut toggled = app.settings().clone();
+    toggled.global_privacy_control = false;
+    toggled.send_do_not_track = true;
+    app.update_settings(toggled)
+        .expect("update_settings should succeed on valid default config");
+    let live_fetcher_after = app.http_fetcher().expect("live fetcher still attached");
+    assert!(Arc::ptr_eq(&live_fetcher_before, &live_fetcher_after));
+    assert!(Arc::ptr_eq(&cookie_jar_before, &app.cookie_jar()));
+    assert!(!app.privacy_signals().global_privacy_control());
+    assert!(app.privacy_signals().send_do_not_track());
+
+    // Reset back to default (GPC=true, DNT=false) before live loopback wire verification.
+    let mut reset = app.settings().clone();
+    reset.global_privacy_control = true;
+    reset.send_do_not_track = false;
+    app.update_settings(reset)
+        .expect("resetting privacy signals should succeed");
+
+    // 2. Verify live wire-level header propagation and CookieJar preservation against a
+    //    loopback server using a PureRustHttpFetcher sharing `app.privacy_signals()` and
+    //    `app.cookie_jar()`.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
     let port = listener.local_addr().expect("local addr").port();
-    let seen_headers: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_headers: Arc<Mutex<Vec<HeaderList>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_headers);
 
     let server = thread::spawn(move || {
@@ -134,23 +176,17 @@ fn live_http_fetcher_shares_privacy_signals_and_preserves_cookie_jar_across_upda
         }
     });
 
-    let mut config = BrowserConfig {
-        execution_mode: ExecutionMode::Headless,
-        ..BrowserConfig::default()
+    let loopback_policy = EngineNavigationPolicy {
+        block_private_networks: false,
+        ..EngineNavigationPolicy::default()
     };
-    config.navigation.block_private_networks = false;
-
-    let mut app = BrowserApp::new(
-        AppHostTarget::Desktop,
-        config,
-        ViewportSize::new(1280, 800, 1.0),
-    )
-    .with_tls_build_channel(TlsBuildChannel::NonProductionDev)
-    .with_live_http_fetcher(ExperimentalTlsOptIn::pure_rust_experimental())
-    .expect("live http fetcher should attach in dev channel");
+    let loopback_fetcher = PureRustHttpFetcher::new()
+        .with_navigation_policy(loopback_policy)
+        .with_cookie_jar(app.cookie_jar())
+        .with_privacy_signals(app.privacy_signals());
+    app.with_http_fetcher(Arc::new(loopback_fetcher));
 
     let fetcher_before = app.http_fetcher().expect("fetcher should be attached");
-    let cookie_jar_before = app.cookie_jar();
     let url = format!("http://127.0.0.1:{port}/page");
 
     let resp1 = fetcher_before

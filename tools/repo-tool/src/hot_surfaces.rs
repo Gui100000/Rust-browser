@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 use crate::json::{JsonValue, parse_json};
 
+#[path = "hot_surfaces_parity.rs"]
+mod parity;
+pub use parity::{check_glob_existence, check_labeler_parity};
+
 const EXPECTED_SCHEMA_VERSION: i64 = 1;
 const DEFAULT_REGISTRY_REL: &str = "hot-surfaces.json";
 const DEFAULT_HEADER_REL: &str = "crates/browser-app-ffi/include/browser_app_ffi.h";
@@ -110,6 +114,8 @@ pub fn run_check_hotsurface(opts: CheckHotSurfaceOptions) -> i32 {
             return report_failure(&errors, None, opts.json_output);
         }
     };
+
+    errors.extend(check_glob_existence(&registry, &repo_root));
 
     if opts.check_labeler {
         let labeler_path = repo_root.join(DEFAULT_LABELER_REL);
@@ -634,38 +640,6 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
         }
     }
     dp[p.len()][t.len()]
-}
-
-pub fn check_labeler_parity(registry: &HotSurfaceRegistry, labeler_text: &str) -> Vec<String> {
-    let mut declared_labels = BTreeSet::new();
-    for raw_line in labeler_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with(' ')
-            || line.starts_with('\t')
-        {
-            continue;
-        }
-        let without_comment = line.split(" #").next().unwrap_or(line).trim_end();
-        if let Some(key_raw) = without_comment.strip_suffix(':') {
-            let key = key_raw.trim().trim_matches('"').trim_matches('\'');
-            if !key.is_empty() {
-                declared_labels.insert(key.to_string());
-            }
-        }
-    }
-
-    let mut errors = Vec::new();
-    for surface in &registry.surfaces {
-        if !declared_labels.contains(&surface.label) {
-            errors.push(format!(
-                "Hot surface `{}` label `{}` is missing from `.github/labeler.yml`.",
-                surface.id, surface.label
-            ));
-        }
-    }
-    errors
 }
 
 pub fn check_c_abi_header_uniqueness(header_text: &str) -> Result<usize, Vec<String>> {

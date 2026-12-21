@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Pure-Rust web engine abstraction (`WebEngineBackend`), runtime-agnostic async engine boundary
 //! (`AsyncWebEngineBackend`, `BoxFuture`, `WebEngineFactory`), `html5ever` DOM + CSS computed-style
 //! cascade, `taffy` layout engine, `boa_engine` JavaScript runtime, pluggable `WasmRuntime`
@@ -27,6 +26,9 @@
 //!     .iter()
 //!     .any(|item| item.role == AriaRole::Button && item.label == "Continue"));
 //! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod adblock;
 pub mod backend;

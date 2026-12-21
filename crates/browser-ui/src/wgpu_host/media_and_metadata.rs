@@ -3,6 +3,7 @@
 //!
 //! All interactive controls enforce WCAG 2.2 SC 2.5.8 minimum `>= 24px` logical touch targets.
 
+use crate::accessibility::ChromeFocusTarget;
 use crate::media_editor_ui::{
     MAX_MEDIA_DIMENSION, MAX_MEDIA_FPS, MAX_MEDIA_ZOOM_FACTOR, MIN_MEDIA_DIMENSION, MIN_MEDIA_FPS,
     MIN_MEDIA_ZOOM_FACTOR, MediaCaptureKind, MediaExportFormatOption, MediaFocalAnchorPreset,
@@ -10,7 +11,9 @@ use crate::media_editor_ui::{
 };
 use crate::metadata_inspector_ui::EXTENSION_MISMATCH_WARNING_BADGE;
 use crate::shell::HeadlessUiShell;
-use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
+use crate::wgpu_host::chrome::{
+    ChromeRenderAction, ChromeRenderResult, paint_focus_ring_if_focused, selectable_button_text,
+};
 use crate::wgpu_host::drawers::ChromeDrawerInputState;
 use crate::wgpu_host::theme::ChromePalette;
 
@@ -24,18 +27,26 @@ pub(crate) fn render_media_editor_drawer(
     drawer_state: &mut ChromeDrawerInputState,
     _result: &mut ChromeRenderResult,
 ) {
-    ui.horizontal(|ui| {
+    let palette = ChromePalette::for_shell(shell);
+    let header_resp = ui.horizontal(|ui| {
         ui.heading("Post-Capture Media Editor");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let close_resp = ui
                 .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
-                .on_hover_text("Close Post-Capture Media Editor")
-                .clicked()
-            {
+                .on_hover_text("Close Post-Capture Media Editor");
+            drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
+            if close_resp.clicked() {
                 drawer_state.media_editor_open = false;
             }
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        ChromeFocusTarget::MediaEditorPanel,
+        header_resp.response.rect,
+    );
     ui.separator();
 
     let loaded = shell.media_editor().loaded_capture.clone();
@@ -45,7 +56,6 @@ pub(crate) fn render_media_editor_drawer(
         return;
     };
 
-    let palette = ChromePalette::for_shell(shell);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong(format!("{}: {}", capture.kind.label(), capture.capture_id));
         ui.weak(format!(
@@ -68,14 +78,13 @@ pub(crate) fn render_media_editor_drawer(
         // 1. Zoom factor slider + quick presets (0.25x..=8.0x)
         ui.strong("Zoom Factor (0.25x - 8.0x)");
         let mut zoom = shell.media_editor().zoom_factor;
-        if ui
-            .add(
-                egui::Slider::new(&mut zoom, MIN_MEDIA_ZOOM_FACTOR..=MAX_MEDIA_ZOOM_FACTOR)
-                    .step_by(0.25)
-                    .suffix("x"),
-            )
-            .changed()
-        {
+        let zoom_resp = ui.add(
+            egui::Slider::new(&mut zoom, MIN_MEDIA_ZOOM_FACTOR..=MAX_MEDIA_ZOOM_FACTOR)
+                .step_by(0.25)
+                .suffix("x"),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &zoom_resp);
+        if zoom_resp.changed() {
             shell.media_editor_mut().set_zoom_factor(zoom);
         }
 
@@ -83,18 +92,17 @@ pub(crate) fn render_media_editor_drawer(
             let current_zoom = shell.media_editor().zoom_factor;
             for preset in MediaZoomPreset::STANDARD_PRESETS {
                 let is_selected = (current_zoom - preset.factor).abs() < 0.01;
-                if ui
-                    .add(
-                        egui::Button::new(selectable_button_text(
-                            preset.label(),
-                            is_selected,
-                            &palette,
-                        ))
-                        .selected(is_selected)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .clicked()
-                {
+                let preset_resp = ui.add(
+                    egui::Button::new(selectable_button_text(
+                        preset.label(),
+                        is_selected,
+                        &palette,
+                    ))
+                    .selected(is_selected)
+                    .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &preset_resp);
+                if preset_resp.clicked() {
                     let anchor = shell.media_editor().focal_anchor;
                     shell
                         .media_editor_mut()
@@ -110,18 +118,17 @@ pub(crate) fn render_media_editor_drawer(
             let active_anchor = shell.media_editor().focal_anchor;
             for anchor in MediaFocalAnchorPreset::NAMED_PRESETS {
                 let is_selected = active_anchor == anchor;
-                if ui
-                    .add(
-                        egui::Button::new(selectable_button_text(
-                            anchor.label(),
-                            is_selected,
-                            &palette,
-                        ))
-                        .selected(is_selected)
-                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .clicked()
-                {
+                let anchor_resp = ui.add(
+                    egui::Button::new(selectable_button_text(
+                        anchor.label(),
+                        is_selected,
+                        &palette,
+                    ))
+                    .selected(is_selected)
+                    .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &anchor_resp);
+                if anchor_resp.clicked() {
                     shell.media_editor_mut().set_focal_anchor(anchor);
                 }
             }
@@ -134,22 +141,18 @@ pub(crate) fn render_media_editor_drawer(
         let mut height = shell.media_editor().target_height;
         ui.horizontal(|ui| {
             ui.label("W:");
-            let w_changed = ui
-                .add_sized(
-                    [72.0, MIN_TARGET_PX],
-                    egui::DragValue::new(&mut width)
-                        .range(MIN_MEDIA_DIMENSION..=MAX_MEDIA_DIMENSION),
-                )
-                .changed();
+            let w_resp = ui.add_sized(
+                [72.0, MIN_TARGET_PX],
+                egui::DragValue::new(&mut width).range(MIN_MEDIA_DIMENSION..=MAX_MEDIA_DIMENSION),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &w_resp);
             ui.label("H:");
-            let h_changed = ui
-                .add_sized(
-                    [72.0, MIN_TARGET_PX],
-                    egui::DragValue::new(&mut height)
-                        .range(MIN_MEDIA_DIMENSION..=MAX_MEDIA_DIMENSION),
-                )
-                .changed();
-            if w_changed || h_changed {
+            let h_resp = ui.add_sized(
+                [72.0, MIN_TARGET_PX],
+                egui::DragValue::new(&mut height).range(MIN_MEDIA_DIMENSION..=MAX_MEDIA_DIMENSION),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &h_resp);
+            if w_resp.changed() || h_resp.changed() {
                 shell
                     .media_editor_mut()
                     .set_target_dimensions(width, height);
@@ -160,18 +163,13 @@ pub(crate) fn render_media_editor_drawer(
             let active_mode = shell.media_editor().resize_mode;
             for mode in MediaResizeModeOption::ALL {
                 let is_selected = active_mode == mode;
-                if ui
-                    .add(
-                        egui::Button::new(selectable_button_text(
-                            mode.label(),
-                            is_selected,
-                            &palette,
-                        ))
+                let mode_resp = ui.add(
+                    egui::Button::new(selectable_button_text(mode.label(), is_selected, &palette))
                         .selected(is_selected)
                         .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .clicked()
-                {
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &mode_resp);
+                if mode_resp.clicked() {
                     shell.media_editor_mut().set_resize_mode(mode);
                 }
             }
@@ -185,10 +183,10 @@ pub(crate) fn render_media_editor_drawer(
                 .media_editor()
                 .target_fps
                 .unwrap_or_else(|| capture.source_fps.unwrap_or(15));
-            if ui
-                .add(egui::Slider::new(&mut fps, MIN_MEDIA_FPS..=MAX_MEDIA_FPS).suffix(" fps"))
-                .changed()
-            {
+            let fps_resp =
+                ui.add(egui::Slider::new(&mut fps, MIN_MEDIA_FPS..=MAX_MEDIA_FPS).suffix(" fps"));
+            drawer_state.record_focusable_response(ui, shell, &palette, &fps_resp);
+            if fps_resp.changed() {
                 shell.media_editor_mut().set_target_fps(Some(fps));
             }
         }
@@ -198,7 +196,7 @@ pub(crate) fn render_media_editor_drawer(
         ui.strong("Export Format");
         let mut selected_format = shell.media_editor().export_format;
         let formats = MediaExportFormatOption::options_for_kind(capture.kind);
-        egui::ComboBox::from_id_salt("media_editor_export_format")
+        let fmt_combo = egui::ComboBox::from_id_salt("media_editor_export_format")
             .selected_text(selected_format.label())
             .width(ui.available_width())
             .show_ui(ui, |ui| {
@@ -211,20 +209,21 @@ pub(crate) fn render_media_editor_drawer(
                     }
                 }
             });
+        drawer_state.record_focusable_response(ui, shell, &palette, &fmt_combo.response);
 
         // 6. Primary action buttons (>= 24px targets)
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(egui::Button::new("Apply & Export").min_size(egui::vec2(MIN_TARGET_PX, 28.0)))
-                .clicked()
-            {
+            let export_resp = ui
+                .add(egui::Button::new("Apply & Export").min_size(egui::vec2(MIN_TARGET_PX, 28.0)));
+            drawer_state.record_focusable_response(ui, shell, &palette, &export_resp);
+            if export_resp.clicked() {
                 let _ = shell.apply_and_export_media_edit();
             }
-            if ui
-                .add(egui::Button::new("Reset Edits").min_size(egui::vec2(MIN_TARGET_PX, 28.0)))
-                .clicked()
-            {
+            let reset_resp =
+                ui.add(egui::Button::new("Reset Edits").min_size(egui::vec2(MIN_TARGET_PX, 28.0)));
+            drawer_state.record_focusable_response(ui, shell, &palette, &reset_resp);
+            if reset_resp.clicked() {
                 let _ = shell.reset_media_edits();
             }
         });
@@ -247,49 +246,55 @@ pub(crate) fn render_metadata_inspector_drawer(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
-    ui.horizontal(|ui| {
+    let palette = ChromePalette::for_shell(shell);
+    let header_resp = ui.horizontal(|ui| {
         ui.heading("File Metadata Inspector");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let close_resp = ui
                 .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
-                .on_hover_text("Close File Metadata Inspector")
-                .clicked()
-            {
+                .on_hover_text("Close File Metadata Inspector");
+            drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
+            if close_resp.clicked() {
                 drawer_state.metadata_inspector_open = false;
             }
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        ChromeFocusTarget::MetadataInspectorPanel,
+        header_resp.response.rect,
+    );
     ui.separator();
 
     // 1. File reference input + Inspect / Clear actions (>= 24px targets)
     let mut draft = shell.metadata_inspector().file_ref_draft.clone();
-    if ui
-        .add_sized(
-            [ui.available_width(), MIN_TARGET_PX],
-            egui::TextEdit::singleline(&mut draft).hint_text("File path or download ID..."),
-        )
-        .changed()
-    {
+    let draft_resp = ui.add_sized(
+        [ui.available_width(), MIN_TARGET_PX],
+        egui::TextEdit::singleline(&mut draft).hint_text("File path or download ID..."),
+    );
+    drawer_state.record_focusable_response(ui, shell, &palette, &draft_resp);
+    if draft_resp.changed() {
         shell.metadata_inspector_mut().set_file_ref_draft(draft);
     }
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(egui::Button::new("Inspect File").min_size(egui::vec2(MIN_TARGET_PX, 28.0)))
-            .clicked()
-        {
+        let inspect_resp =
+            ui.add(egui::Button::new("Inspect File").min_size(egui::vec2(MIN_TARGET_PX, 28.0)));
+        drawer_state.record_focusable_response(ui, shell, &palette, &inspect_resp);
+        if inspect_resp.clicked() {
             let file_ref = shell.metadata_inspector().file_ref_draft.clone();
             let _ = shell.request_file_metadata_inspection(&file_ref);
         }
-        if ui
-            .add(egui::Button::new("Clear").min_size(egui::vec2(MIN_TARGET_PX, 28.0)))
-            .clicked()
-        {
+        let clear_resp =
+            ui.add(egui::Button::new("Clear").min_size(egui::vec2(MIN_TARGET_PX, 28.0)));
+        drawer_state.record_focusable_response(ui, shell, &palette, &clear_resp);
+        if clear_resp.clicked() {
             let _ = shell.clear_file_metadata_inspection();
         }
     });
 
-    let palette = ChromePalette::for_shell(shell);
     if let Some(err) = shell.metadata_inspector().last_error.clone() {
         ui.add_space(4.0);
         ui.colored_label(palette.error_text, err);
@@ -370,12 +375,11 @@ pub(crate) fn render_metadata_inspector_drawer(
                 } else {
                     format!("{name} ({fmt})")
                 };
-                if ui
-                    .add(
-                        egui::Button::new(label).min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
-                    )
-                    .clicked()
-                {
+                let recent_resp = ui.add(
+                    egui::Button::new(label).min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &recent_resp);
+                if recent_resp.clicked() {
                     select_idx = Some(idx);
                 }
             }

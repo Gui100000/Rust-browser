@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use browser_core::TabId;
+use browser_core::{ControlMode, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::ChromeFocusTarget;
@@ -451,6 +451,11 @@ impl ShortcutMap {
 pub enum UiCommand {
     /// Halts autonomous agent execution and enters Zero-Token Sleep.
     EmergencyStop,
+    /// Requests switching the active human <-> AI control mode (e.g., from the Handoff Switch).
+    RequestControlMode {
+        /// Target control mode requested by the user.
+        mode: ControlMode,
+    },
     /// Focuses the URL / address bar for keyboard entry.
     FocusUrlBar,
     /// Activates the specified tab.

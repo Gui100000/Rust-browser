@@ -10,10 +10,12 @@ use muskitty_css_parser::{
 use super::media::{
     MAX_MEDIA_CSS_BYTES, MediaQueryContext, parse_stylesheet_rules_with_media, truncate_utf8,
 };
+use super::selectors::{Combinator, ComplexSelector, parse_complex_selector};
 use super::values::{
-    MAX_BORDER_RADIUS_PX, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, parse_background_shorthand_color,
-    parse_border_shorthand, parse_border_width_px, parse_css_color, parse_css_length_px,
-    parse_font_weight, parse_opacity, split_css_value_tokens,
+    CssColorValue, MAX_BORDER_RADIUS_PX, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, is_current_color,
+    parse_background_shorthand_color, parse_border_shorthand, parse_border_width_px,
+    parse_css_color, parse_css_color_or_current, parse_css_length_px, parse_font_weight,
+    parse_opacity, split_css_value_tokens,
 };
 use super::{ComputedStyle, CssDisplay, CssRule, CssTextAlign, CssWhiteSpace, ElementData};
 
@@ -35,170 +37,10 @@ pub const MAX_INLINE_STYLE_BYTES: usize = 512 * 1024;
 /// stack usage bounded across all platforms while preserving normal CSS stylesheets.
 pub(super) const MAX_CSS_PARSER_NESTING_DEPTH: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Combinator {
-    Descendant,
-    Child,
-    AdjacentSibling,
-    GeneralSibling,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ParsedCompoundSelector {
-    tag: Option<String>,
-    classes: Vec<String>,
-    ids: Vec<String>,
-    attrs: Vec<(String, Option<String>)>,
-    specificity: u32,
-}
-
-impl ParsedCompoundSelector {
-    fn parse(compound: &str) -> Option<Self> {
-        // Strip pseudo-classes like :hover, :first-child for static matching,
-        // ignoring colons inside `[...]` attribute selectors or quoted strings.
-        let base = strip_pseudo_classes(compound);
-        if base.is_empty() || base == "*" {
-            return Some(Self {
-                tag: None,
-                classes: Vec::new(),
-                ids: Vec::new(),
-                attrs: Vec::new(),
-                specificity: 0,
-            });
-        }
-
-        let mut tag = None;
-        let mut classes = Vec::new();
-        let mut ids = Vec::new();
-        let mut attrs = Vec::new();
-        let mut specificity: u32 = 0;
-
-        let bytes = base.as_bytes();
-        let mut i = 0;
-
-        // Optional leading tag name.
-        if !matches!(bytes[0], b'.' | b'#' | b'[') {
-            let start = i;
-            while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
-                i += 1;
-            }
-            let raw_tag = &base[start..i];
-            if raw_tag != "*" {
-                tag = Some(raw_tag.to_ascii_lowercase());
-                specificity += 1;
-            }
-        }
-
-        while i < bytes.len() {
-            match bytes[i] {
-                b'.' => {
-                    i += 1;
-                    let start = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
-                        i += 1;
-                    }
-                    classes.push(base[start..i].to_owned());
-                    specificity += 10;
-                }
-                b'#' => {
-                    i += 1;
-                    let start = i;
-                    while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[') {
-                        i += 1;
-                    }
-                    ids.push(base[start..i].to_owned());
-                    specificity += 100;
-                }
-                b'[' => {
-                    i += 1;
-                    let start = i;
-                    let mut quote: Option<u8> = None;
-                    let mut escaped = false;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        if let Some(q) = quote {
-                            if escaped {
-                                escaped = false;
-                            } else if b == b'\\' {
-                                escaped = true;
-                            } else if b == q {
-                                quote = None;
-                            }
-                        } else if b == b'"' || b == b'\'' {
-                            quote = Some(b);
-                        } else if b == b']' {
-                            break;
-                        }
-                        i += 1;
-                    }
-                    let expr = &base[start..i];
-                    if i < bytes.len() && bytes[i] == b']' {
-                        i += 1;
-                    }
-                    if let Some((attr_name, expected)) = expr.split_once('=') {
-                        let attr_name = attr_name.trim().to_ascii_lowercase();
-                        let expected = unquote_attr_value(expected.trim());
-                        attrs.push((attr_name, Some(expected)));
-                    } else {
-                        attrs.push((expr.trim().to_ascii_lowercase(), None));
-                    }
-                    specificity += 10;
-                }
-                _ => return None,
-            }
-        }
-
-        Some(Self {
-            tag,
-            classes,
-            ids,
-            attrs,
-            specificity,
-        })
-    }
-
-    pub(super) fn matches_element(&self, el: &ElementData) -> bool {
-        if let Some(tag) = &self.tag
-            && !el.tag_name.eq_ignore_ascii_case(tag)
-        {
-            return false;
-        }
-        for id in &self.ids {
-            if el.attr("id") != Some(id.as_str()) {
-                return false;
-            }
-        }
-        for cls in &self.classes {
-            if !el.has_class(cls) {
-                return false;
-            }
-        }
-        for (attr_name, expected) in &self.attrs {
-            match expected {
-                Some(exp) => {
-                    if el.attr(attr_name) != Some(exp.as_str()) {
-                        return false;
-                    }
-                }
-                None => {
-                    if el.attr(attr_name).is_none() {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ParsedSelector {
     pub(super) rule_idx: usize,
-    pub(super) specificity: u32,
-    pub(super) rightmost: ParsedCompoundSelector,
-    /// Ordered left-to-right `(combinator, compound)` chain where `combinator` connects
-    /// `compound` to the compound selector immediately to its right.
-    pub(super) combinators: Vec<(Combinator, ParsedCompoundSelector)>,
+    pub(super) complex: ComplexSelector,
 }
 
 #[derive(Debug, Default)]
@@ -218,58 +60,20 @@ impl SelectorIndex {
                 if sel.is_empty() {
                     continue;
                 }
-                let Some(parts) = split_combinator_parts(sel) else {
-                    continue;
-                };
-                if parts.is_empty() {
-                    continue;
+                if let Some(complex) = parse_complex_selector(sel, 0) {
+                    index.insert(ParsedSelector { rule_idx, complex });
                 }
-                let mut parsed_compounds = Vec::with_capacity(parts.len());
-                let mut total_spec = 0u32;
-                let mut valid = true;
-                for (comb, part) in parts {
-                    if let Some(parsed) = ParsedCompoundSelector::parse(part) {
-                        total_spec += parsed.specificity;
-                        parsed_compounds.push((comb, parsed));
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    continue;
-                }
-                let Some((last_comb, rightmost)) = parsed_compounds.pop() else {
-                    continue;
-                };
-                let mut combinators = Vec::with_capacity(parsed_compounds.len());
-                let mut iter = parsed_compounds.into_iter().peekable();
-                while let Some((_, compound)) = iter.next() {
-                    let next_comb = match iter.peek() {
-                        Some((Some(c), _)) => *c,
-                        Some((None, _)) => Combinator::Descendant,
-                        None => last_comb.unwrap_or(Combinator::Descendant),
-                    };
-                    combinators.push((next_comb, compound));
-                }
-                let parsed_selector = ParsedSelector {
-                    rule_idx,
-                    specificity: total_spec,
-                    rightmost,
-                    combinators,
-                };
-                index.insert(parsed_selector);
             }
         }
         index
     }
 
     fn insert(&mut self, selector: ParsedSelector) {
-        if let Some(id) = selector.rightmost.ids.first() {
+        if let Some(id) = selector.complex.rightmost.ids.first() {
             self.by_id.entry(id.clone()).or_default().push(selector);
-        } else if let Some(cls) = selector.rightmost.classes.first() {
+        } else if let Some(cls) = selector.complex.rightmost.classes.first() {
             self.by_class.entry(cls.clone()).or_default().push(selector);
-        } else if let Some(tag) = selector.rightmost.tag.as_ref() {
+        } else if let Some(tag) = selector.complex.rightmost.tag.as_ref() {
             self.by_tag.entry(tag.clone()).or_default().push(selector);
         } else {
             self.fallback.push(selector);
@@ -277,11 +81,12 @@ impl SelectorIndex {
     }
 }
 
-fn split_selector_list(selector_list: &str) -> Vec<&str> {
+pub(super) fn split_selector_list(selector_list: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = selector_list.as_bytes();
     let mut start = 0usize;
     let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
 
@@ -300,7 +105,11 @@ fn split_selector_list(selector_list: &str) -> Vec<&str> {
             bracket_depth += 1;
         } else if b == b']' {
             bracket_depth = bracket_depth.saturating_sub(1);
-        } else if b == b',' && bracket_depth == 0 {
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if b == b',' && bracket_depth == 0 && paren_depth == 0 {
             out.push(&selector_list[start..i]);
             start = i + 1;
         }
@@ -311,14 +120,16 @@ fn split_selector_list(selector_list: &str) -> Vec<&str> {
 
 /// Splits a complex selector into `(leading_combinator, compound_selector)` pairs, supporting
 /// descendant whitespace, child (`>`), adjacent sibling (`+`), and general sibling (`~`)
-/// combinators while respecting quoted strings and `[...]` attribute brackets.
-fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &str)>> {
+/// combinators while respecting quoted strings, `[...]` attribute brackets, and `(...)`
+/// functional pseudo-class arguments.
+pub(super) fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &str)>> {
     let mut out: Vec<(Option<Combinator>, &str)> = Vec::new();
     let bytes = selector.as_bytes();
     let mut start: Option<usize> = None;
     let mut pending_comb: Option<Combinator> = None;
     let mut explicit_comb = false;
     let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
 
@@ -349,13 +160,22 @@ fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &st
             if start.is_none() {
                 start = Some(i);
             }
-        } else if bracket_depth == 0 && matches!(b, b'>' | b'+' | b'~') {
+        } else if b == b'(' {
+            paren_depth += 1;
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if bracket_depth == 0 && paren_depth == 0 && matches!(b, b'>' | b'+' | b'~') {
             if let Some(s) = start.take() {
                 out.push((pending_comb.take(), &selector[s..i]));
                 explicit_comb = false;
             }
             if out.is_empty() || explicit_comb {
-                // Leading or consecutive explicit combinators are invalid.
                 return None;
             }
             pending_comb = Some(match b {
@@ -364,7 +184,7 @@ fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &st
                 _ => Combinator::GeneralSibling,
             });
             explicit_comb = true;
-        } else if bracket_depth == 0 && b.is_ascii_whitespace() {
+        } else if bracket_depth == 0 && paren_depth == 0 && b.is_ascii_whitespace() {
             if let Some(s) = start.take() {
                 out.push((pending_comb.take(), &selector[s..i]));
                 explicit_comb = false;
@@ -380,12 +200,110 @@ fn split_combinator_parts(selector: &str) -> Option<Vec<(Option<Combinator>, &st
         explicit_comb = false;
     }
 
-    if explicit_comb {
-        // Trailing combinator with no right-hand compound selector.
+    if explicit_comb || quote.is_some() || bracket_depth != 0 || paren_depth != 0 {
         return None;
     }
 
     Some(out)
+}
+
+pub(super) fn find_matching_bracket(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let mut i = open_idx + 1;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn find_matching_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn unquote_attr_value(value: &str) -> String {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Tracks whether `background-color` or `border-color` on an element resolved to `currentColor`
+/// so they can be finalized against the element's final computed foreground `color`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CurrentColorFlags {
+    pub(super) background: bool,
+    pub(super) border: bool,
+}
+
+impl CurrentColorFlags {
+    /// Finalizes any `currentColor` paint properties against the element's computed foreground
+    /// color (falling back to CSS initial black `[0, 0, 0, 255]` if unset).
+    pub(super) fn resolve(self, style: &mut ComputedStyle) {
+        let effective = style.color.unwrap_or([0, 0, 0, 255]);
+        if self.background {
+            style.background_color = Some(effective);
+        }
+        if self.border {
+            style.border_color = Some(effective);
+        }
+    }
 }
 
 pub(super) fn apply_ua_defaults(el: &ElementData, style: &mut ComputedStyle) {
@@ -473,6 +391,7 @@ pub(super) fn split_important_value(value: &str) -> (&str, bool) {
 
 /// Applies an already-trimmed CSS declaration value (with any trailing `!important` already
 /// stripped by [`split_important_value`]) onto `style`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_css_declaration(
     prop: &str,
     val: &str,
@@ -480,6 +399,8 @@ pub(super) fn apply_css_declaration(
     parent_font_size_px: f32,
     root_font_size_px: f32,
     parent_font_weight: u16,
+    parent_color: Option<[u8; 4]>,
+    current_color_flags: &mut CurrentColorFlags,
 ) {
     match prop {
         "display" => {
@@ -661,25 +582,44 @@ pub(super) fn apply_css_declaration(
             }
         }
         "color" => {
-            if let Some(rgba) = parse_css_color(val) {
+            if is_current_color(val) {
+                style.color = parent_color;
+            } else if let Some(rgba) = parse_css_color(val) {
                 style.color = Some(rgba);
             }
         }
-        "background-color" => {
-            if let Some(rgba) = parse_css_color(val) {
+        "background-color" => match parse_css_color_or_current(val) {
+            Some(CssColorValue::Rgba(rgba)) => {
                 style.background_color = Some(rgba);
+                current_color_flags.background = false;
             }
-        }
-        "background" => {
-            if let Some(rgba) = parse_background_shorthand_color(val) {
+            Some(CssColorValue::CurrentColor) => {
+                current_color_flags.background = true;
+            }
+            None => {}
+        },
+        "background" => match parse_background_shorthand_color(val) {
+            Some(CssColorValue::Rgba(rgba)) => {
                 style.background_color = Some(rgba);
+                current_color_flags.background = false;
             }
-        }
+            Some(CssColorValue::CurrentColor) => {
+                current_color_flags.background = true;
+            }
+            None => {}
+        },
         "border-color" => {
-            if let Some(first) = split_css_value_tokens(val).into_iter().next()
-                && let Some(rgba) = parse_css_color(first)
-            {
-                style.border_color = Some(rgba);
+            if let Some(first) = split_css_value_tokens(val).into_iter().next() {
+                match parse_css_color_or_current(first) {
+                    Some(CssColorValue::Rgba(rgba)) => {
+                        style.border_color = Some(rgba);
+                        current_color_flags.border = false;
+                    }
+                    Some(CssColorValue::CurrentColor) => {
+                        current_color_flags.border = true;
+                    }
+                    None => {}
+                }
             }
         }
         "border-width" => {
@@ -693,12 +633,20 @@ pub(super) fn apply_css_declaration(
             if saw_none {
                 style.border_width = 0.0;
                 style.border_color = None;
+                current_color_flags.border = false;
             } else {
                 if let Some(w) = width {
                     style.border_width = w;
                 }
-                if let Some(c) = color {
-                    style.border_color = Some(c);
+                match color {
+                    Some(CssColorValue::Rgba(c)) => {
+                        style.border_color = Some(c);
+                        current_color_flags.border = false;
+                    }
+                    Some(CssColorValue::CurrentColor) => {
+                        current_color_flags.border = true;
+                    }
+                    None => {}
                 }
             }
         }
@@ -1156,58 +1104,6 @@ pub fn parse_css_declarations(decls: &str) -> Vec<(String, String)> {
         }
     }
     out
-}
-
-fn strip_pseudo_classes(compound: &str) -> &str {
-    let bytes = compound.as_bytes();
-    let mut bracket_depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'[' {
-            bracket_depth += 1;
-        } else if b == b']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
-        } else if b == b':' && bracket_depth == 0 {
-            return compound[..i].trim();
-        }
-    }
-
-    compound.trim()
-}
-
-fn unquote_attr_value(value: &str) -> String {
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        let inner = &value[1..value.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    } else {
-        value.to_owned()
-    }
 }
 
 /// Strips CSS `/* ... */` comments using `muskitty-css-parser`'s CSS Syntax Level 3 tokenizer

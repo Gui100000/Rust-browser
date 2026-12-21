@@ -13,217 +13,72 @@ pub(super) const MAX_BORDER_WIDTH_PX: f32 = 128.0;
 /// Maximum allowed computed CSS `border-radius` in logical pixels.
 pub(super) const MAX_BORDER_RADIUS_PX: f32 = 512.0;
 
-/// Parses a CSS color value (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, or
-/// common CSS named colors) into an `[r, g, b, a]` RGBA8 tuple without panicking.
+/// Parsed CSS color value distinguishing concrete sRGB RGBA8 colors from `currentColor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CssColorValue {
+    Rgba([u8; 4]),
+    CurrentColor,
+}
+
+/// Returns `true` if `value` is the CSS `currentColor` keyword (ASCII case-insensitive).
+#[must_use]
+pub(super) fn is_current_color(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("currentcolor")
+}
+
+/// Parses a CSS Color 4/5 value (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`,
+/// `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `transparent`,
+/// or any of the 148 CSS named colors) into an `[r, g, b, a]` sRGB RGBA8 tuple without panicking.
 #[must_use]
 pub fn parse_css_color(value: &str) -> Option<[u8; 4]> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        return parse_hex_color(hex);
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(inner) = lower
-        .strip_prefix("rgba(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_rgb_functional(inner);
-    }
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        return parse_rgb_functional(inner);
-    }
-    parse_named_color(&lower)
-}
-
-fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
-    let bytes = hex.as_bytes();
-    match bytes.len() {
-        3 => {
-            let r = parse_hex_nibble(bytes[0])?;
-            let g = parse_hex_nibble(bytes[1])?;
-            let b = parse_hex_nibble(bytes[2])?;
-            Some([r * 17, g * 17, b * 17, 255])
+    let parsed = match color::parse_color(trimmed) {
+        Ok(c) => c,
+        Err(_) => {
+            let canonical = canonicalize_grey_alias(trimmed)?;
+            color::parse_color(canonical).ok()?
         }
-        4 => {
-            let r = parse_hex_nibble(bytes[0])?;
-            let g = parse_hex_nibble(bytes[1])?;
-            let b = parse_hex_nibble(bytes[2])?;
-            let a = parse_hex_nibble(bytes[3])?;
-            Some([r * 17, g * 17, b * 17, a * 17])
-        }
-        6 => {
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
-            Some([r, g, b, 255])
-        }
-        8 => {
-            let r = parse_hex_byte(bytes[0], bytes[1])?;
-            let g = parse_hex_byte(bytes[2], bytes[3])?;
-            let b = parse_hex_byte(bytes[4], bytes[5])?;
-            let a = parse_hex_byte(bytes[6], bytes[7])?;
-            Some([r, g, b, a])
-        }
-        _ => None,
-    }
-}
-
-const fn parse_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-const fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
-    match (parse_hex_nibble(hi), parse_hex_nibble(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
-    }
-}
-
-fn parse_rgb_functional(inner: &str) -> Option<[u8; 4]> {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.contains(',') {
-        // Legacy comma-separated syntax: `rgb(255, 0, 128)` or `rgba(255, 0, 128, 0.5)`.
-        if trimmed.contains('/') {
-            return None;
-        }
-        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
-        }
-        let r = parse_rgb_channel(parts[0])?;
-        let g = parse_rgb_channel(parts[1])?;
-        let b = parse_rgb_channel(parts[2])?;
-        let a = if let Some(alpha_str) = parts.get(3) {
-            parse_alpha_channel(alpha_str)?
-        } else {
-            255
-        };
-        return Some([r, g, b, a]);
-    }
-
-    // CSS Color 4 space-separated syntax: `rgb(255 0 128)` or `rgb(255 0 128 / 0.5)`.
-    let (rgb_part, alpha_part) = match trimmed.split_once('/') {
-        Some((lhs, rhs)) => {
-            if rhs.contains('/') {
-                return None;
-            }
-            (lhs.trim(), Some(rhs.trim()))
-        }
-        None => (trimmed, None),
     };
-    let channels: Vec<&str> = rgb_part.split_ascii_whitespace().collect();
-    if channels.len() != 3 {
+    let srgb = parsed.to_alpha_color::<color::Srgb>();
+    if !srgb.components.iter().all(|c| c.is_finite()) {
         return None;
     }
-    let r = parse_rgb_channel(channels[0])?;
-    let g = parse_rgb_channel(channels[1])?;
-    let b = parse_rgb_channel(channels[2])?;
-    let a = match alpha_part {
-        Some(alpha_str) => parse_alpha_channel(alpha_str)?,
-        None => 255,
-    };
-    Some([r, g, b, a])
+    let rgba8 = srgb.to_rgba8();
+    Some([rgba8.r, rgba8.g, rgba8.b, rgba8.a])
 }
 
-fn parse_rgb_channel(token: &str) -> Option<u8> {
-    let t = token.trim();
-    if t.is_empty() {
-        return None;
+/// Maps the 7 CSS Color 4 `*grey` spelling aliases omitted from `color 0.3.3`'s X11 table to
+/// their canonical `*gray` names.
+fn canonicalize_grey_alias(trimmed: &str) -> Option<&'static str> {
+    if trimmed.eq_ignore_ascii_case("grey") {
+        Some("gray")
+    } else if trimmed.eq_ignore_ascii_case("darkgrey") {
+        Some("darkgray")
+    } else if trimmed.eq_ignore_ascii_case("darkslategrey") {
+        Some("darkslategray")
+    } else if trimmed.eq_ignore_ascii_case("dimgrey") {
+        Some("dimgray")
+    } else if trimmed.eq_ignore_ascii_case("lightgrey") {
+        Some("lightgray")
+    } else if trimmed.eq_ignore_ascii_case("lightslategrey") {
+        Some("lightslategray")
+    } else if trimmed.eq_ignore_ascii_case("slategrey") {
+        Some("slategray")
+    } else {
+        None
     }
-    if let Some(pct) = t.strip_suffix('%') {
-        let v = pct.trim().parse::<f32>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
-        let scaled = (v.clamp(0.0, 100.0) * 2.55).round().clamp(0.0, 255.0);
-        return Some(scaled as u8);
-    }
-    let v = t.parse::<f32>().ok()?;
-    if !v.is_finite() {
-        return None;
-    }
-    Some(v.round().clamp(0.0, 255.0) as u8)
 }
 
-fn parse_alpha_channel(token: &str) -> Option<u8> {
-    let alpha = parse_opacity(token)?;
-    Some((alpha * 255.0).round().clamp(0.0, 255.0) as u8)
-}
-
-fn parse_named_color(lower: &str) -> Option<[u8; 4]> {
-    let rgba = match lower {
-        "transparent" => [0, 0, 0, 0],
-        "black" => [0, 0, 0, 255],
-        "white" => [255, 255, 255, 255],
-        "red" => [255, 0, 0, 255],
-        "green" => [0, 128, 0, 255],
-        "blue" => [0, 0, 255, 255],
-        "gray" | "grey" => [128, 128, 128, 255],
-        "silver" => [192, 192, 192, 255],
-        "maroon" => [128, 0, 0, 255],
-        "olive" => [128, 128, 0, 255],
-        "lime" => [0, 255, 0, 255],
-        "aqua" | "cyan" => [0, 255, 255, 255],
-        "teal" => [0, 128, 128, 255],
-        "navy" => [0, 0, 128, 255],
-        "fuchsia" | "magenta" => [255, 0, 255, 255],
-        "purple" => [128, 0, 128, 255],
-        "yellow" => [255, 255, 0, 255],
-        "orange" => [255, 165, 0, 255],
-        "pink" => [255, 192, 203, 255],
-        "brown" => [165, 42, 42, 255],
-        "gold" => [255, 215, 0, 255],
-        "indigo" => [75, 0, 130, 255],
-        "violet" => [238, 130, 238, 255],
-        "coral" => [255, 127, 80, 255],
-        "crimson" => [220, 20, 60, 255],
-        "darkblue" => [0, 0, 139, 255],
-        "darkgreen" => [0, 100, 0, 255],
-        "darkred" => [139, 0, 0, 255],
-        "darkgray" | "darkgrey" => [169, 169, 169, 255],
-        "lightblue" => [173, 216, 230, 255],
-        "lightgreen" => [144, 238, 144, 255],
-        "lightgray" | "lightgrey" => [211, 211, 211, 255],
-        "skyblue" => [135, 206, 235, 255],
-        "slategray" | "slategrey" => [112, 128, 144, 255],
-        "steelblue" => [70, 130, 180, 255],
-        "tomato" => [255, 99, 71, 255],
-        "turquoise" => [64, 224, 208, 255],
-        "wheat" => [245, 222, 179, 255],
-        "whitesmoke" => [245, 245, 245, 255],
-        "rebeccapurple" => [102, 51, 153, 255],
-        "beige" => [245, 245, 220, 255],
-        "ivory" => [255, 255, 240, 255],
-        "khaki" => [240, 230, 140, 255],
-        "lavender" => [230, 230, 250, 255],
-        "linen" => [250, 240, 230, 255],
-        "mintcream" => [245, 255, 250, 255],
-        "mistyrose" => [255, 228, 225, 255],
-        "moccasin" => [255, 228, 181, 255],
-        "oldlace" => [253, 245, 230, 255],
-        "orangered" => [255, 69, 0, 255],
-        "orchid" => [218, 112, 214, 255],
-        "plum" => [221, 160, 221, 255],
-        "salmon" => [250, 128, 114, 255],
-        "sienna" => [160, 82, 45, 255],
-        "snow" => [255, 250, 250, 255],
-        "tan" => [210, 180, 140, 255],
-        "thistle" => [216, 191, 216, 255],
-        "yellowgreen" => [154, 205, 50, 255],
-        _ => return None,
-    };
-    Some(rgba)
+/// Parses a CSS color value or the `currentColor` keyword without panicking.
+#[must_use]
+pub(super) fn parse_css_color_or_current(value: &str) -> Option<CssColorValue> {
+    if is_current_color(value) {
+        return Some(CssColorValue::CurrentColor);
+    }
+    parse_css_color(value).map(CssColorValue::Rgba)
 }
 
 /// Parses a non-negative CSS length (`0`, `px`, `em`, or `rem`) into logical CSS pixels.
@@ -334,13 +189,13 @@ pub(super) fn parse_border_width_px(
     Some(raw.clamp(0.0, MAX_BORDER_WIDTH_PX))
 }
 
-/// Parses a CSS `border` shorthand (e.g. `2px solid #ff0000`, `1px solid rgb(0, 0, 0)`, `none`)
+/// Parses a CSS `border` shorthand (e.g. `2px solid #ff0000`, `1px solid currentColor`, `none`)
 /// returning `(border_width, border_color, is_none)`.
 pub(super) fn parse_border_shorthand(
     value: &str,
     parent_font_size_px: f32,
     root_font_size_px: f32,
-) -> (Option<f32>, Option<[u8; 4]>, bool) {
+) -> (Option<f32>, Option<CssColorValue>, bool) {
     let mut width = None;
     let mut color = None;
     let mut saw_none = false;
@@ -365,7 +220,7 @@ pub(super) fn parse_border_shorthand(
             continue;
         }
         if color.is_none()
-            && let Some(c) = parse_css_color(token)
+            && let Some(c) = parse_css_color_or_current(token)
         {
             color = Some(c);
         }
@@ -374,8 +229,9 @@ pub(super) fn parse_border_shorthand(
     (width, color, saw_none)
 }
 
-/// Extracts a solid CSS color from a `background` shorthand declaration (ignoring gradients/urls).
-pub(super) fn parse_background_shorthand_color(value: &str) -> Option<[u8; 4]> {
+/// Extracts a solid CSS color or `currentColor` from a `background` shorthand declaration
+/// (ignoring gradients/urls).
+pub(super) fn parse_background_shorthand_color(value: &str) -> Option<CssColorValue> {
     for token in split_css_value_tokens(value) {
         let lower = token.to_ascii_lowercase();
         if lower.starts_with("linear-gradient(")
@@ -385,7 +241,7 @@ pub(super) fn parse_background_shorthand_color(value: &str) -> Option<[u8; 4]> {
         {
             continue;
         }
-        if let Some(color) = parse_css_color(token) {
+        if let Some(color) = parse_css_color_or_current(token) {
             return Some(color);
         }
     }

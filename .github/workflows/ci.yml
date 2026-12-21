@@ -456,7 +456,7 @@ jobs:
         with:
           validate-wrappers: true
 
-      - name: Ensure Android SDK 35 is installed
+      - name: Ensure Android SDK 36 is installed
         shell: bash
         run: |
           set -euo pipefail
@@ -470,8 +470,8 @@ jobs:
           if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
             yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
             missing_pkgs=()
-            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
-            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            [ -d "${sdk_root}/platforms/android-36" ] || missing_pkgs+=("platforms;android-36")
+            [ -d "${sdk_root}/build-tools/36.0.0" ] || missing_pkgs+=("build-tools;36.0.0")
             if [ "${#missing_pkgs[@]}" -gt 0 ]; then
               echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
               "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"

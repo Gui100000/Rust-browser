@@ -4,7 +4,7 @@ Minimal, installable Android host shell (`dev.rustbrowser`) packaged over the Pu
 
 ## Architecture & Privacy Guarantees
 
-- **Zero telemetry & zero proprietary Google Play Services** — uses only the Android SDK stdlib (`minSdk = 26`, `targetSdk = 35`, `compileSdk = 35`), Kotlin stdlib, and a C99 JNI shim (`app/src/main/cpp/browser_jni.c`) bridging [`crates/browser-app-ffi/include/browser_app_ffi.h`](../crates/browser-app-ffi/include/browser_app_ffi.h).
+- **Zero telemetry & zero proprietary Google Play Services** — uses only the Android SDK stdlib (`minSdk = 26`, `targetSdk = 36`, `compileSdk = 36`), Kotlin stdlib, and a C99 JNI shim (`app/src/main/cpp/browser_jni.c`) bridging [`crates/browser-app-ffi/include/browser_app_ffi.h`](../crates/browser-app-ffi/include/browser_app_ffi.h).
 - **Browser parity controls** (`MainActivity.kt`):
   - Omnibox URL bar + Go/Navigate with live Pure-Rust HTTP/HTTPS fetching (`net` feature)
   - Live RGBA Bitmap viewport rendering (`vector-render` + `layout`) with vertical touch scrolling

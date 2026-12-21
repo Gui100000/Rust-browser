@@ -2561,3 +2561,279 @@ fn adblock_ffi_toggle_persists_across_profile_restart() {
     );
     let _ = std::fs::remove_dir_all(&profile_dir);
 }
+
+#[test]
+fn update_viewport_geometry_json_is_idempotent_and_preserves_steady_state_a11y_revision() {
+    use crate::{
+        BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT,
+        browser_app_bytes_free, browser_app_render_viewport_rgba,
+        browser_app_update_viewport_geometry_json,
+    };
+
+    let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_create(
+                BROWSER_APP_HOST_ANDROID,
+                BROWSER_APP_MODE_GUI,
+                412,
+                915,
+                2.5,
+                &mut handle,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert!(!handle.is_null());
+
+    let call_geometry = |handle: *mut BrowserAppHandle,
+                         width: u32,
+                         height: u32,
+                         dpr: f32,
+                         safe_top: u32,
+                         safe_right: u32,
+                         safe_bottom: u32,
+                         safe_left: u32,
+                         orientation: u32|
+     -> serde_json::Value {
+        let mut geom_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_update_viewport_geometry_json(
+                    handle,
+                    width,
+                    height,
+                    dpr,
+                    safe_top,
+                    safe_right,
+                    safe_bottom,
+                    safe_left,
+                    orientation,
+                    &mut geom_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!geom_ptr.is_null());
+        let text = unsafe { CStr::from_ptr(geom_ptr) }
+            .to_str()
+            .expect("valid UTF-8 geometry JSON")
+            .to_owned();
+        assert_eq!(
+            unsafe { browser_app_string_free(geom_ptr) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid geometry JSON")
+    };
+
+    let call_render = |handle: *mut BrowserAppHandle, width: u32, height: u32| -> (u32, u32) {
+        let mut rgba_ptr: *mut u8 = ptr::null_mut();
+        let mut rgba_len: usize = 0;
+        let mut out_w: u32 = 0;
+        let mut out_h: u32 = 0;
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba(
+                    handle,
+                    width,
+                    height,
+                    &mut rgba_ptr,
+                    &mut rgba_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!rgba_ptr.is_null());
+        assert_eq!(rgba_len, (out_w as usize) * (out_h as usize) * 4);
+        assert_eq!(
+            unsafe { browser_app_bytes_free(rgba_ptr, rgba_len) },
+            FfiStatus::Ok as i32
+        );
+        (out_w, out_h)
+    };
+
+    // 1. Initial identical geometry call right after create is a no-op (a11y_revision stays 0).
+    let initial_geom = call_geometry(
+        handle,
+        412,
+        915,
+        2.5,
+        0,
+        0,
+        0,
+        0,
+        BROWSER_APP_ORIENTATION_PORTRAIT,
+    );
+    assert_eq!(initial_geom["orientation"], "portrait");
+    assert_eq!(initial_geom["layout"]["viewport"]["width"], 412);
+    assert_eq!(initial_geom["layout"]["viewport"]["height"], 915);
+    let rev_after_initial = unsafe { handle.as_ref() }
+        .expect("non-null handle")
+        .accessibility_snapshot_revision;
+    assert_eq!(rev_after_initial, 0);
+
+    // 2. First real safe-area update + content-height render establishes steady state.
+    let safe_geom = call_geometry(
+        handle,
+        412,
+        915,
+        2.5,
+        24,
+        0,
+        16,
+        0,
+        BROWSER_APP_ORIENTATION_PORTRAIT,
+    );
+    assert_eq!(safe_geom["layout"]["safe_area"]["top"], 24);
+    assert_eq!(safe_geom["layout"]["safe_area"]["bottom"], 16);
+    let (rendered_w, rendered_h) = call_render(handle, 412, 740);
+    assert_eq!((rendered_w, rendered_h), (412, 740));
+
+    let steady_snap = read_ui_snapshot_json(handle, 0, 1, 0);
+    let steady_rev = steady_snap["a11y_revision"]
+        .as_u64()
+        .expect("steady a11y_revision");
+    assert!(steady_rev >= 2);
+    assert_eq!(steady_snap["a11y_unchanged"].as_bool(), Some(false));
+
+    // 3. Repeated Android refresh cycles (full-screen geometry 412x915 + content render 412x740)
+    // must NOT oscillate engine height, must NOT bump a11y_revision, and must keep a11y_unchanged=true.
+    for _ in 0..3 {
+        let repeated_geom = call_geometry(
+            handle,
+            412,
+            915,
+            2.5,
+            24,
+            0,
+            16,
+            0,
+            BROWSER_APP_ORIENTATION_PORTRAIT,
+        );
+        assert_eq!(repeated_geom["orientation"], "portrait");
+        assert_eq!(repeated_geom["layout"]["viewport"]["height"], 915);
+        let engine_after_geom = unsafe { handle.as_ref() }
+            .expect("non-null handle")
+            .app
+            .web_engine()
+            .viewport_metrics();
+        assert_eq!(
+            (engine_after_geom.width, engine_after_geom.height),
+            (412, 740),
+            "steady-state geometry update must not oscillate engine height back to full-screen height"
+        );
+
+        let (w, h) = call_render(handle, 412, 740);
+        assert_eq!((w, h), (412, 740));
+
+        let cached_snap = read_ui_snapshot_json(handle, 0, 1, steady_rev);
+        assert_eq!(cached_snap["a11y_revision"].as_u64(), Some(steady_rev));
+        assert_eq!(cached_snap["a11y_unchanged"].as_bool(), Some(true));
+        assert!(cached_snap.get("accessibility").is_none());
+    }
+
+    // 4. Genuine content-height resize (e.g. soft keyboard) must bump a11y_revision.
+    let (ime_w, ime_h) = call_render(handle, 412, 420);
+    assert_eq!((ime_w, ime_h), (412, 420));
+    let after_ime_snap = read_ui_snapshot_json(handle, 0, 1, steady_rev);
+    let rev_after_ime = after_ime_snap["a11y_revision"]
+        .as_u64()
+        .expect("a11y_revision after content resize");
+    assert!(rev_after_ime > steady_rev);
+    assert_eq!(after_ime_snap["a11y_unchanged"].as_bool(), Some(false));
+
+    // Steady state resumes at the new content height 412x420.
+    let _ = call_geometry(
+        handle,
+        412,
+        915,
+        2.5,
+        24,
+        0,
+        16,
+        0,
+        BROWSER_APP_ORIENTATION_PORTRAIT,
+    );
+    let _ = call_render(handle, 412, 420);
+    let cached_after_ime = read_ui_snapshot_json(handle, 0, 1, rev_after_ime);
+    assert_eq!(cached_after_ime["a11y_unchanged"].as_bool(), Some(true));
+
+    // 5. Genuine safe-area inset change must bump a11y_revision.
+    let _ = call_geometry(
+        handle,
+        412,
+        915,
+        2.5,
+        24,
+        0,
+        32,
+        0,
+        BROWSER_APP_ORIENTATION_PORTRAIT,
+    );
+    let after_inset_snap = read_ui_snapshot_json(handle, 0, 1, rev_after_ime);
+    let rev_after_inset = after_inset_snap["a11y_revision"]
+        .as_u64()
+        .expect("a11y_revision after safe-area change");
+    assert!(rev_after_inset > rev_after_ime);
+    assert_eq!(after_inset_snap["a11y_unchanged"].as_bool(), Some(false));
+
+    // 6. Genuine DPR change must bump a11y_revision.
+    let _ = call_geometry(
+        handle,
+        412,
+        915,
+        3.0,
+        24,
+        0,
+        32,
+        0,
+        BROWSER_APP_ORIENTATION_PORTRAIT,
+    );
+    let after_dpr_snap = read_ui_snapshot_json(handle, 0, 1, rev_after_inset);
+    let rev_after_dpr = after_dpr_snap["a11y_revision"]
+        .as_u64()
+        .expect("a11y_revision after DPR change");
+    assert!(rev_after_dpr > rev_after_inset);
+    assert_eq!(after_dpr_snap["a11y_unchanged"].as_bool(), Some(false));
+
+    // 7. Genuine orientation change must bump a11y_revision, then stabilize on repeat.
+    let landscape_geom = call_geometry(
+        handle,
+        412,
+        915,
+        3.0,
+        0,
+        24,
+        16,
+        24,
+        BROWSER_APP_ORIENTATION_LANDSCAPE,
+    );
+    assert_eq!(landscape_geom["orientation"], "landscape");
+    assert_eq!(landscape_geom["layout"]["viewport"]["width"], 915);
+    assert_eq!(landscape_geom["layout"]["viewport"]["height"], 412);
+    let after_orient_snap = read_ui_snapshot_json(handle, 0, 1, rev_after_dpr);
+    let rev_after_orient = after_orient_snap["a11y_revision"]
+        .as_u64()
+        .expect("a11y_revision after orientation change");
+    assert!(rev_after_orient > rev_after_dpr);
+    assert_eq!(after_orient_snap["a11y_unchanged"].as_bool(), Some(false));
+
+    // Repeat identical landscape geometry -> idempotent no-op.
+    let _ = call_geometry(
+        handle,
+        412,
+        915,
+        3.0,
+        0,
+        24,
+        16,
+        24,
+        BROWSER_APP_ORIENTATION_LANDSCAPE,
+    );
+    let cached_landscape = read_ui_snapshot_json(handle, 0, 1, rev_after_orient);
+    assert_eq!(cached_landscape["a11y_unchanged"].as_bool(), Some(true));
+
+    assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+}

@@ -1,7 +1,8 @@
 //! Structured web platform compatibility diagnostics for parsed HTML, CSS, and scripts.
 //!
-//! Ensures unsupported legacy APIs, non-standard CSS, proprietary DRM/EME calls, and
-//! WebAssembly references are surfaced explicitly rather than failing silently.
+//! Ensures unsupported legacy APIs, non-standard CSS, proprietary DRM/EME calls,
+//! WebAssembly references, and WebAuthn/Passkeys calls are surfaced explicitly rather
+//! than failing silently.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +32,8 @@ pub enum WebFeatureCategory {
     ProprietaryDrm,
     /// WebAssembly module references or instantiation calls.
     WebAssembly,
+    /// WebAuthn / Passkeys credential APIs (`navigator.credentials`, `PublicKeyCredential`).
+    WebAuthn,
 }
 
 /// Structured diagnostic emitted when a page relies on unsupported or degraded features.
@@ -130,7 +133,8 @@ impl CompatibilityAnalyzer {
         out
     }
 
-    /// Inspects a JavaScript snippet for legacy Web APIs, proprietary DRM/EME, or Wasm usage.
+    /// Inspects a JavaScript snippet for legacy Web APIs, proprietary DRM/EME, Wasm, or
+    /// WebAuthn/Passkeys usage.
     #[must_use]
     pub fn analyze_script(script: &str) -> Vec<CompatibilityDiagnostic> {
         let mut out = Vec::new();
@@ -306,6 +310,27 @@ impl CompatibilityAnalyzer {
                 message: "Page references WebAssembly; ensure Pure-Rust Wasm runtime is enabled if execution is required.".to_owned(),
             });
         }
+
+        const WEBAUTHN_PATTERNS: &[(&str, &str)] = &[
+            (
+                "navigator.credentials",
+                "Passkeys and WebAuthn sign-in (navigator.credentials) are not yet enabled in this browser. Use an alternative sign-in method (such as a password or email code) or hand off sign-in to a human.",
+            ),
+            (
+                "PublicKeyCredential",
+                "Passkeys and WebAuthn sign-in (PublicKeyCredential) are not yet enabled in this browser. Use an alternative sign-in method (such as a password or email code) or hand off sign-in to a human.",
+            ),
+        ];
+        for &(pattern, msg) in WEBAUTHN_PATTERNS {
+            if script.contains(pattern) {
+                out.push(CompatibilityDiagnostic {
+                    category: WebFeatureCategory::WebAuthn,
+                    severity: CompatibilitySeverity::Unsupported,
+                    feature: pattern.to_owned(),
+                    message: msg.to_owned(),
+                });
+            }
+        }
     }
 }
 
@@ -416,5 +441,45 @@ mod tests {
             CompatibilityAnalyzer::analyze_css(".glass { backdrop-filter: blur(4px); }");
         assert!(backdrop_only.iter().any(|d| d.feature == "backdrop-filter"));
         assert!(!backdrop_only.iter().any(|d| d.feature == "filter"));
+    }
+
+    #[test]
+    fn analyzer_reports_webauthn_passkey_scripts_without_false_positives() {
+        let passkey_html = r#"<html><head><script>
+            async function signIn() {
+                if (window.PublicKeyCredential) {
+                    await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } });
+                }
+            }
+        </script></head><body><button>Sign in with Passkey</button></body></html>"#;
+
+        let doc = DomDocument::parse_html(passkey_html);
+        let diags = CompatibilityAnalyzer::analyze_document(&doc);
+
+        for expected_feature in ["navigator.credentials", "PublicKeyCredential"] {
+            assert!(
+                diags.iter().any(|d| {
+                    d.category == WebFeatureCategory::WebAuthn
+                        && d.severity == CompatibilitySeverity::Unsupported
+                        && d.feature == expected_feature
+                        && d.message.contains("hand off")
+                }),
+                "expected WebAuthn Unsupported diagnostic for {expected_feature}, got {diags:?}"
+            );
+        }
+
+        let ordinary_html = r#"<html><head><script>
+            const user = { credentials: "none" };
+            console.log(navigator.userAgent, user.credentials);
+        </script></head><body><p>Hello</p></body></html>"#;
+
+        let ordinary_doc = DomDocument::parse_html(ordinary_html);
+        let ordinary_diags = CompatibilityAnalyzer::analyze_document(&ordinary_doc);
+        assert!(
+            !ordinary_diags
+                .iter()
+                .any(|d| d.category == WebFeatureCategory::WebAuthn),
+            "ordinary script must not trigger WebAuthn diagnostics, got {ordinary_diags:?}"
+        );
     }
 }

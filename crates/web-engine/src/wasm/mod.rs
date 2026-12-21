@@ -39,9 +39,13 @@
 
 mod binary;
 mod runtime;
+#[cfg(feature = "wasmi")]
+mod wasi_p1;
 
 #[cfg(test)]
 mod tests;
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +101,10 @@ pub struct WasmExecutionLimits {
     /// Maximum number of WebAssembly linear memories per store (default: `8`).
     #[serde(default = "default_max_memories")]
     pub max_memories: usize,
+    /// Maximum wall-clock execution timeout in milliseconds enforced via `wasmi` epoch
+    /// interruption (default: `5_000` ms).
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 impl WasmExecutionLimits {
@@ -112,6 +120,8 @@ impl WasmExecutionLimits {
     pub const DEFAULT_MAX_TABLES: usize = 8;
     /// Default maximum number of WebAssembly linear memories per store (`8`).
     pub const DEFAULT_MAX_MEMORIES: usize = 8;
+    /// Default wall-clock execution timeout (`5_000` ms).
+    pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 
     /// Minimum allowed module byte cap (`8` bytes — the size of the WebAssembly preamble).
     pub const MIN_MODULE_BYTES: usize = 8;
@@ -143,6 +153,11 @@ impl WasmExecutionLimits {
     /// Hard upper ceiling on WebAssembly linear memories per store (`64`).
     pub const MAX_MEMORIES_CAP: usize = 64;
 
+    /// Minimum allowed wall-clock timeout (`1` ms).
+    pub const MIN_TIMEOUT_MS: u64 = 1;
+    /// Hard upper ceiling on wall-clock timeout (`60_000` ms).
+    pub const MAX_TIMEOUT_MS_CAP: u64 = 60_000;
+
     /// Creates a new [`WasmExecutionLimits`] clamping each limit into its safe bounded range
     /// and initializing table/memory entity limits to their safe defaults.
     #[must_use]
@@ -162,6 +177,7 @@ impl WasmExecutionLimits {
             max_table_elements: Self::DEFAULT_MAX_TABLE_ELEMENTS,
             max_tables: Self::DEFAULT_MAX_TABLES,
             max_memories: Self::DEFAULT_MAX_MEMORIES,
+            timeout_ms: Self::DEFAULT_TIMEOUT_MS,
         }
     }
 
@@ -219,6 +235,13 @@ impl WasmExecutionLimits {
         self.max_memories = clamp_usize(max_memories, Self::MIN_MEMORIES, Self::MAX_MEMORIES_CAP);
         self
     }
+
+    /// Returns a copy with `timeout_ms` clamped to `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS_CAP]`.
+    #[must_use]
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = clamp_u64(timeout_ms, Self::MIN_TIMEOUT_MS, Self::MAX_TIMEOUT_MS_CAP);
+        self
+    }
 }
 
 impl Default for WasmExecutionLimits {
@@ -230,6 +253,7 @@ impl Default for WasmExecutionLimits {
             max_table_elements: Self::DEFAULT_MAX_TABLE_ELEMENTS,
             max_tables: Self::DEFAULT_MAX_TABLES,
             max_memories: Self::DEFAULT_MAX_MEMORIES,
+            timeout_ms: Self::DEFAULT_TIMEOUT_MS,
         }
     }
 }
@@ -244,6 +268,10 @@ const fn default_max_tables() -> usize {
 
 const fn default_max_memories() -> usize {
     WasmExecutionLimits::DEFAULT_MAX_MEMORIES
+}
+
+const fn default_timeout_ms() -> u64 {
+    WasmExecutionLimits::DEFAULT_TIMEOUT_MS
 }
 
 const fn clamp_usize(value: usize, min: usize, max: usize) -> usize {
@@ -281,6 +309,64 @@ pub struct WasmExecutionReport {
     /// Optional stringified execution output produced by an interpreter runtime.
     pub output: Option<String>,
     /// Structured compatibility diagnostics emitted during validation or execution.
+    pub diagnostics: Vec<CompatibilityDiagnostic>,
+}
+
+/// Capability-scoped host configuration forwarded into Pure-Rust WASI Preview 1
+/// (`wasi_snapshot_preview1`) host bindings during `WasmiRuntime::execute_wasi_module`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasiHostConfig {
+    /// Command-line arguments exposed via `args_sizes_get` / `args_get`.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment variables exposed via `environ_sizes_get` / `environ_get`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Allowlisted virtual directory names exposed as preopen descriptors (`fd >= 3`).
+    #[serde(default)]
+    pub allowed_virtual_dirs: Vec<String>,
+    /// Combined maximum byte cap for captured `stdout` and `stderr` (default: 64 KiB).
+    #[serde(default = "default_wasi_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+impl Default for WasiHostConfig {
+    fn default() -> Self {
+        Self {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            allowed_virtual_dirs: Vec::new(),
+            max_output_bytes: 64 * 1024,
+        }
+    }
+}
+
+const fn default_wasi_max_output_bytes() -> usize {
+    64 * 1024
+}
+
+/// Structured report returned by `WasmiRuntime::execute_wasi_module`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasiModuleReport {
+    /// Detected WebAssembly binary format (`CoreModule` vs `ComponentModel`).
+    pub kind: WasmBinaryKind,
+    /// Classification of the [`WasmRuntime`] that processed the module.
+    pub runtime_kind: WasmRuntimeKind,
+    /// Size of the input WebAssembly binary in bytes.
+    pub module_bytes: usize,
+    /// Deterministic instruction fuel consumed during module execution.
+    pub fuel_consumed: u64,
+    /// Bounded standard output captured from WASI `fd_write(1, ...)` or core return value.
+    pub stdout: String,
+    /// Bounded standard error captured from WASI `fd_write(2, ...)`.
+    pub stderr: String,
+    /// Process exit code (`0` on normal return, or guest `proc_exit` status).
+    pub exit_code: i32,
+    /// Whether `stdout` or `stderr` exceeded `max_output_bytes` and was truncated.
+    pub truncated: bool,
+    /// Optional stringified core entrypoint return value when no WASI `stdout` was written.
+    pub output: Option<String>,
+    /// Structured compatibility diagnostics emitted during validation or graceful degradation.
     pub diagnostics: Vec<CompatibilityDiagnostic>,
 }
 

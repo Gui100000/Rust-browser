@@ -12,7 +12,8 @@ use browser_core::{
     HandoffReason, HumanAuthorizationDecision, InMemoryAuditSink, InMemoryHookBus,
     InMemorySkillRegistry, MerkleCircuitBreaker, NavigationPolicy, PreAuthorizationStore,
     RightsPolicyEvaluator, SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall,
-    TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+    TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel, ValidatedUrl,
+    VaultConfig, WasiResourceLimits, WasiSandbox,
 };
 use file_normalizer::{
     ChannelSelection, DocumentNormalizer, NormalizedBundle, ProjectedNormalizedBundle,
@@ -719,11 +720,19 @@ impl TabGovernanceState {
     }
 }
 
+/// Pending desktop terminal execution request bound to an active human-handoff ticket.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTerminalHandoff {
+    pub request: TerminalCommandRequest,
+    pub actor: ActorIdentity,
+}
+
 /// Internal active handoff ticket paired with the pre-handoff semantic baseline.
 pub(crate) struct ActiveHandoffEntry {
     pub ticket: HandoffTicket,
     pub pre_handoff_origin: String,
     pub pre_handoff_graph: SemanticGraph,
+    pub pending_terminal: Option<PendingTerminalHandoff>,
 }
 
 /// Completed handoff record awaiting one-time `resume_handoff` correlation.
@@ -733,6 +742,8 @@ pub(crate) struct CompletedHandoffRecord {
     pub semantic_diff: Option<SemanticDiff>,
     pub human_decision: Option<HumanAuthorizationDecision>,
     pub human_message: Option<String>,
+    pub terminal_result: Option<TerminalCommandResult>,
+    pub terminal_error: Option<String>,
 }
 
 /// Instruction emitted by [`GovernanceCore`] when a policy gate, lifecycle hook, sandbox rule,
@@ -744,6 +755,7 @@ pub(crate) struct HandoffTriggerRequest {
     pub actor: Option<ActorIdentity>,
     pub correlation_id: Option<String>,
     pub agent_message: Option<String>,
+    pub pending_terminal: Option<Box<PendingTerminalHandoff>>,
 }
 
 /// Result of a sans-I/O governance check that may either succeed, fail directly, or require a
@@ -829,6 +841,7 @@ pub(crate) struct GovernanceCore {
     pub vault_config: VaultConfig,
     pub device_form_factor: DeviceFormFactor,
     pub sandbox_policy: SandboxExecutionPolicy,
+    pub wasi_limits: WasiResourceLimits,
     pub wasi_sandbox: Arc<dyn WasiSandbox>,
     pub custom_wasi_sandbox: bool,
     pub terminal_backend: Arc<dyn TerminalBackend>,

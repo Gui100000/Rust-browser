@@ -449,6 +449,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     resolution,
                     HandoffResolution::Denied { .. } | HandoffResolution::Cancelled
                 ) {
+                    let _ = self.write_core().take_pending_terminal_for_tab(tab_id);
                     let _ = self.resolve_handoff(tab_id, resolution, None);
                 }
                 let agent_err = match err {
@@ -474,6 +475,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             session.handoff_state(),
             HandoffState::WaitingForHuman { .. }
         ) {
+            let _ = self.write_core().take_pending_terminal_for_tab(tab_id);
             let _ = self.resolve_handoff(tab_id, HandoffResolution::Approved, None);
         }
 

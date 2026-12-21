@@ -777,6 +777,7 @@ impl BrowserApp {
     /// Configures the [`WasiResourceLimits`] enforced for [`Self::run_wasi_tool`].
     #[must_use]
     pub fn with_wasi_limits(mut self, limits: WasiResourceLimits) -> Self {
+        self.orchestrator.set_wasi_limits(limits.clone());
         self.wasi_limits = limits;
         self
     }
@@ -808,8 +809,13 @@ impl BrowserApp {
             ));
         }
         let runner = DesktopOsTerminalRunner::new(runner_config)?;
+        let guarded = PolicyCheckingTerminalBackend::new(
+            DeviceFormFactor::Desktop,
+            self.sandbox_execution_policy(),
+            runner,
+        );
         self.orchestrator
-            .set_terminal_backend_boxed(Box::new(runner));
+            .set_terminal_backend_boxed(Box::new(guarded));
         Ok(self)
     }
 

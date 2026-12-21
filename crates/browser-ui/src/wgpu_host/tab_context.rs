@@ -4,12 +4,14 @@
 
 use browser_core::{SelectiveCopyItem, TabContextMode};
 
+use crate::accessibility::ChromeFocusTarget;
 use crate::shell::HeadlessUiShell;
 use crate::tab_context_ui::{
     HITL_TERMINAL_GATE_INVARIANT_LABEL, SANDBOX_AND_HITL_INVARIANT_BADGE,
     TERMINAL_SANDBOX_INVARIANT_LABEL,
 };
-use crate::wgpu_host::chrome::ChromeRenderResult;
+use crate::wgpu_host::chrome::{ChromeRenderResult, paint_focus_ring_if_focused};
+use crate::wgpu_host::drawers::ChromeDrawerInputState;
 use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
@@ -19,23 +21,31 @@ const MIN_TARGET_PX: f32 = 24.0;
 pub(crate) fn render_tab_context_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
     _result: &mut ChromeRenderResult,
 ) {
-    ui.horizontal(|ui| {
+    let palette = ChromePalette::for_shell(shell);
+    let header_resp = ui.horizontal(|ui| {
         ui.heading("Dual Tab Context");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let close_resp = ui
                 .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
-                .on_hover_text("Close Dual Tab Context panel")
-                .clicked()
-            {
+                .on_hover_text("Close Dual Tab Context panel");
+            drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
+            if close_resp.clicked() {
                 shell.close_tab_context_panel();
             }
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        ChromeFocusTarget::TabContextPanel,
+        header_resp.response.rect,
+    );
     ui.separator();
 
-    let palette = ChromePalette::for_shell(shell);
     let mode = shell.tab_context_panel().active_mode();
     let mode_badge = shell.tab_context_panel().active_mode_badge();
     let mode_color = match mode {
@@ -77,23 +87,22 @@ pub(crate) fn render_tab_context_drawer(
             TabContextMode::DualIsolated => {
                 ui.weak("Opting into Unified Shared shares this tab's browsing context with the agent at your own risk.");
                 let mut risk_ack = shell.tab_context_panel().risk_ack_draft.clone();
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut risk_ack)
-                            .hint_text("Type risk acknowledgment confirmation..."),
-                    )
-                    .changed()
-                {
+                let risk_resp = ui.add(
+                    egui::TextEdit::singleline(&mut risk_ack)
+                        .hint_text("Type risk acknowledgment confirmation..."),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &risk_resp);
+                if risk_resp.changed() {
                     shell.tab_context_panel_mut().risk_ack_draft = risk_ack.clone();
                 }
                 let can_opt_in = !risk_ack.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        can_opt_in,
-                        egui::Button::new("Opt in to Unified Shared")
-                            .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-                    )
-                    .clicked()
+                let opt_in_resp = ui.add_enabled(
+                    can_opt_in,
+                    egui::Button::new("Opt in to Unified Shared")
+                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &opt_in_resp);
+                if opt_in_resp.clicked()
                     && let Ok((_, cmd)) = shell
                         .tab_context_panel_mut()
                         .apply_opt_in_unified_shared(risk_ack)
@@ -109,12 +118,12 @@ pub(crate) fn render_tab_context_drawer(
                 {
                     ui.weak(format!("Acknowledged risk: {}", ack.acknowledgment_note));
                 }
-                if ui
-                    .add(
-                        egui::Button::new("Restore Dual Isolated (Default)")
-                            .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-                    )
-                    .clicked()
+                let restore_resp = ui.add(
+                    egui::Button::new("Restore Dual Isolated (Default)")
+                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &restore_resp);
+                if restore_resp.clicked()
                     && let Ok(cmd) = shell.tab_context_panel_mut().apply_restore_dual_isolated()
                 {
                     shell.push_tab_context_command(cmd);
@@ -147,11 +156,11 @@ pub(crate) fn render_tab_context_drawer(
                     ui.strong(&k);
                     ui.label(format!("= {v}"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
+                        let remove_resp = ui
                             .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
-                            .on_hover_text("Remove agent setting")
-                            .clicked()
-                        {
+                            .on_hover_text("Remove agent setting");
+                        drawer_state.record_focusable_response(ui, shell, &palette, &remove_resp);
+                        if remove_resp.clicked() {
                             remove_key = Some(k.clone());
                         }
                     });
@@ -166,26 +175,25 @@ pub(crate) fn render_tab_context_drawer(
 
         let mut key_draft = shell.tab_context_panel().setting_key_draft.clone();
         let mut val_draft = shell.tab_context_panel().setting_value_draft.clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut key_draft).hint_text("Setting key..."))
-            .changed()
-        {
+        let key_resp = ui.add(egui::TextEdit::singleline(&mut key_draft).hint_text("Setting key..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &key_resp);
+        if key_resp.changed() {
             shell.tab_context_panel_mut().setting_key_draft = key_draft.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut val_draft).hint_text("Setting value..."))
-            .changed()
-        {
+        let val_resp =
+            ui.add(egui::TextEdit::singleline(&mut val_draft).hint_text("Setting value..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &val_resp);
+        if val_resp.changed() {
             shell.tab_context_panel_mut().setting_value_draft = val_draft.clone();
         }
         ui.horizontal_wrapped(|ui| {
             let can_save = !key_draft.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can_save,
-                    egui::Button::new("Save Setting").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-                )
-                .clicked()
+            let save_resp = ui.add_enabled(
+                can_save,
+                egui::Button::new("Save Setting").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &save_resp);
+            if save_resp.clicked()
                 && let Ok(cmd) = shell
                     .tab_context_panel_mut()
                     .apply_set_agent_setting(key_draft.clone(), val_draft.clone())
@@ -194,13 +202,13 @@ pub(crate) fn render_tab_context_drawer(
                 shell.tab_context_panel_mut().setting_value_draft.clear();
                 shell.push_tab_context_command(cmd);
             }
-            if ui
-                .add_enabled(
-                    can_save,
-                    egui::Button::new("Copy Setting -> Agent")
-                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-                )
-                .clicked()
+            let copy_setting_resp = ui.add_enabled(
+                can_save,
+                egui::Button::new("Copy Setting -> Agent")
+                    .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &copy_setting_resp);
+            if copy_setting_resp.clicked()
                 && let Ok((_, cmd)) = shell.tab_context_panel_mut().apply_selective_copy(
                     SelectiveCopyItem::Setting {
                         key: key_draft,
@@ -227,32 +235,32 @@ pub(crate) fn render_tab_context_drawer(
             .tab_context_panel()
             .copy_cookie_partition_draft
             .clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut c_domain).hint_text("Cookie domain..."))
-            .changed()
-        {
+        let c_domain_resp =
+            ui.add(egui::TextEdit::singleline(&mut c_domain).hint_text("Cookie domain..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &c_domain_resp);
+        if c_domain_resp.changed() {
             shell.tab_context_panel_mut().copy_cookie_domain_draft = c_domain.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut c_name).hint_text("Cookie name..."))
-            .changed()
-        {
+        let c_name_resp =
+            ui.add(egui::TextEdit::singleline(&mut c_name).hint_text("Cookie name..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &c_name_resp);
+        if c_name_resp.changed() {
             shell.tab_context_panel_mut().copy_cookie_name_draft = c_name.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut c_part).hint_text("Partition ID..."))
-            .changed()
-        {
+        let c_part_resp =
+            ui.add(egui::TextEdit::singleline(&mut c_part).hint_text("Partition ID..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &c_part_resp);
+        if c_part_resp.changed() {
             shell.tab_context_panel_mut().copy_cookie_partition_draft = c_part.clone();
         }
-        if ui
-            .add_enabled(
-                !c_domain.trim().is_empty()
-                    && !c_name.trim().is_empty()
-                    && !c_part.trim().is_empty(),
-                egui::Button::new("Copy Cookie -> Agent").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-            )
-            .clicked()
+        let copy_cookie_resp = ui.add_enabled(
+            !c_domain.trim().is_empty()
+                && !c_name.trim().is_empty()
+                && !c_part.trim().is_empty(),
+            egui::Button::new("Copy Cookie -> Agent").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &copy_cookie_resp);
+        if copy_cookie_resp.clicked()
             && let Ok((_, cmd)) = shell.tab_context_panel_mut().apply_selective_copy(
                 SelectiveCopyItem::CookiePartitionEntry {
                     domain: c_domain,
@@ -276,32 +284,32 @@ pub(crate) fn render_tab_context_drawer(
         let mut o_prov = shell.tab_context_panel().copy_oauth_provider_draft.clone();
         let mut o_handle = shell.tab_context_panel().copy_oauth_handle_draft.clone();
         let mut o_scopes = shell.tab_context_panel().copy_oauth_scopes_draft.clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut o_prov).hint_text("OAuth provider..."))
-            .changed()
-        {
+        let o_prov_resp =
+            ui.add(egui::TextEdit::singleline(&mut o_prov).hint_text("OAuth provider..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &o_prov_resp);
+        if o_prov_resp.changed() {
             shell.tab_context_panel_mut().copy_oauth_provider_draft = o_prov.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut o_handle).hint_text("OAuth handle ID..."))
-            .changed()
-        {
+        let o_handle_resp =
+            ui.add(egui::TextEdit::singleline(&mut o_handle).hint_text("OAuth handle ID..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &o_handle_resp);
+        if o_handle_resp.changed() {
             shell.tab_context_panel_mut().copy_oauth_handle_draft = o_handle.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut o_scopes).hint_text("Scopes (comma-separated)..."))
-            .changed()
-        {
+        let o_scopes_resp = ui.add(
+            egui::TextEdit::singleline(&mut o_scopes).hint_text("Scopes (comma-separated)..."),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &o_scopes_resp);
+        if o_scopes_resp.changed() {
             shell.tab_context_panel_mut().copy_oauth_scopes_draft = o_scopes.clone();
         }
-        if ui
-            .add_enabled(
-                !o_prov.trim().is_empty() && !o_handle.trim().is_empty(),
-                egui::Button::new("Copy OAuth Handle -> Agent")
-                    .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-            )
-            .clicked()
-        {
+        let copy_oauth_resp = ui.add_enabled(
+            !o_prov.trim().is_empty() && !o_handle.trim().is_empty(),
+            egui::Button::new("Copy OAuth Handle -> Agent")
+                .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &copy_oauth_resp);
+        if copy_oauth_resp.clicked() {
             let scopes: Vec<String> = o_scopes
                 .split(',')
                 .map(str::trim)
@@ -328,31 +336,31 @@ pub(crate) fn render_tab_context_drawer(
         let mut s_origin = shell.tab_context_panel().copy_storage_origin_draft.clone();
         let mut s_key = shell.tab_context_panel().copy_storage_key_draft.clone();
         let mut s_val = shell.tab_context_panel().copy_storage_value_draft.clone();
-        if ui
-            .add(egui::TextEdit::singleline(&mut s_origin).hint_text("Origin URL..."))
-            .changed()
-        {
+        let s_origin_resp =
+            ui.add(egui::TextEdit::singleline(&mut s_origin).hint_text("Origin URL..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &s_origin_resp);
+        if s_origin_resp.changed() {
             shell.tab_context_panel_mut().copy_storage_origin_draft = s_origin.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut s_key).hint_text("Storage key..."))
-            .changed()
-        {
+        let s_key_resp =
+            ui.add(egui::TextEdit::singleline(&mut s_key).hint_text("Storage key..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &s_key_resp);
+        if s_key_resp.changed() {
             shell.tab_context_panel_mut().copy_storage_key_draft = s_key.clone();
         }
-        if ui
-            .add(egui::TextEdit::singleline(&mut s_val).hint_text("Storage value..."))
-            .changed()
-        {
+        let s_val_resp =
+            ui.add(egui::TextEdit::singleline(&mut s_val).hint_text("Storage value..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &s_val_resp);
+        if s_val_resp.changed() {
             shell.tab_context_panel_mut().copy_storage_value_draft = s_val.clone();
         }
-        if ui
-            .add_enabled(
-                !s_origin.trim().is_empty() && !s_key.trim().is_empty(),
-                egui::Button::new("Copy Storage -> Agent")
-                    .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
-            )
-            .clicked()
+        let copy_storage_resp = ui.add_enabled(
+            !s_origin.trim().is_empty() && !s_key.trim().is_empty(),
+            egui::Button::new("Copy Storage -> Agent")
+                .min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &copy_storage_resp);
+        if copy_storage_resp.clicked()
             && let Ok((_, cmd)) = shell.tab_context_panel_mut().apply_selective_copy(
                 SelectiveCopyItem::StorageEntry {
                     origin: s_origin,

@@ -8,11 +8,14 @@ mod tests;
 
 use browser_core::{AgentAutonomyLevel, ClearBrowsingDataScope, ThemePreference};
 
-use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
+use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, FocusVisibleMode};
 use crate::browsing::BrowserDrawerKind;
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
-use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
+use crate::wgpu_host::chrome::{
+    ChromeRenderAction, ChromeRenderResult, paint_focus_ring, paint_focus_ring_if_focused,
+    selectable_button_text,
+};
 use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
 use crate::wgpu_host::settings_privacy::render_settings_privacy_and_background_sections;
 use crate::wgpu_host::theme::ChromePalette;
@@ -72,6 +75,12 @@ pub struct ChromeDrawerInputState {
     /// Focus target captured before opening a host-owned right-hand drawer (Settings, Media
     /// Editor, or Metadata Inspector) so Escape dismissal restores prior focus.
     pub previous_focus: Option<ChromeFocusTarget>,
+    /// First focusable `egui::Id` rendered inside the active right-hand drawer.
+    pub first_focusable_id: Option<egui::Id>,
+    /// Last focusable `egui::Id` rendered inside the active right-hand drawer.
+    pub last_focusable_id: Option<egui::Id>,
+    /// Ordered list of enabled focusable `egui::Id`s rendered inside the active right-hand drawer.
+    pub focusable_ids: Vec<egui::Id>,
 }
 
 impl Default for ChromeDrawerInputState {
@@ -85,6 +94,54 @@ impl Default for ChromeDrawerInputState {
             action_log_import_draft: String::new(),
             clear_data_scope: ClearBrowsingDataScope::session_only(),
             previous_focus: None,
+            first_focusable_id: None,
+            last_focusable_id: None,
+            focusable_ids: Vec::new(),
+        }
+    }
+}
+
+impl ChromeDrawerInputState {
+    /// Resets per-frame inner drawer focus tracking before rendering an open right-hand drawer.
+    pub(crate) fn begin_drawer_focus_frame(&mut self) {
+        self.first_focusable_id = None;
+        self.last_focusable_id = None;
+        self.focusable_ids.clear();
+    }
+
+    /// Clears inner drawer focus tracking when no right-hand drawer is visible.
+    pub(crate) fn clear_drawer_focus_frame(&mut self) {
+        self.first_focusable_id = None;
+        self.last_focusable_id = None;
+        self.focusable_ids.clear();
+    }
+
+    /// Returns `true` if `id` is one of the focusable widgets rendered inside the active drawer.
+    #[must_use]
+    pub(crate) fn contains_focusable(&self, id: egui::Id) -> bool {
+        self.focusable_ids.contains(&id)
+    }
+
+    /// Records an interactive drawer widget's `egui::Id` for boundary-aware `Tab` / `Shift+Tab`
+    /// delegation and paints the high-contrast [`ChromePalette`] focus ring when it holds
+    /// keyboard focus.
+    pub(crate) fn record_focusable_response(
+        &mut self,
+        ui: &egui::Ui,
+        shell: &HeadlessUiShell,
+        palette: &ChromePalette,
+        resp: &egui::Response,
+    ) {
+        if !resp.enabled() {
+            return;
+        }
+        if self.first_focusable_id.is_none() {
+            self.first_focusable_id = Some(resp.id);
+        }
+        self.last_focusable_id = Some(resp.id);
+        self.focusable_ids.push(resp.id);
+        if resp.has_focus() && shell.focus_state().focus_visible == FocusVisibleMode::Keyboard {
+            paint_focus_ring(ui, palette, resp.rect);
         }
     }
 }
@@ -97,22 +154,29 @@ pub(crate) fn render_settings_drawer(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
-    ui.horizontal(|ui| {
+    let palette = ChromePalette::for_shell(shell);
+    let header_resp = ui.horizontal(|ui| {
         ui.heading("Settings");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let close_resp = ui
                 .add_sized([24.0, 24.0], egui::Button::new("×"))
-                .on_hover_text("Close Settings")
-                .clicked()
-            {
+                .on_hover_text("Close Settings");
+            drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
+            if close_resp.clicked() {
                 drawer_state.settings_open = false;
             }
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        ChromeFocusTarget::SettingsPanel,
+        header_resp.response.rect,
+    );
     ui.separator();
 
     let mut settings = shell.settings().clone();
-    let palette = ChromePalette::for_shell(shell);
     let mut changed = false;
 
     // Theme selector (System, Light, Dark)
@@ -124,15 +188,13 @@ pub(crate) fn render_settings_drawer(
             (ThemePreference::Dark, "Dark"),
         ] {
             let is_selected = settings.theme_preference == pref;
-            if ui
-                .add(
-                    egui::Button::new(selectable_button_text(label, is_selected, &palette))
-                        .selected(is_selected)
-                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-                )
-                .clicked()
-                && !is_selected
-            {
+            let btn_resp = ui.add(
+                egui::Button::new(selectable_button_text(label, is_selected, &palette))
+                    .selected(is_selected)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &btn_resp);
+            if btn_resp.clicked() && !is_selected {
                 settings.theme_preference = pref;
                 changed = true;
             }
@@ -149,25 +211,22 @@ pub(crate) fn render_settings_drawer(
         });
     });
     let mut font_scale_pct = (settings.sanitized_font_scale() * 100.0).clamp(80.0, 200.0);
-    if ui
-        .add(egui::Slider::new(&mut font_scale_pct, 80.0..=200.0).step_by(10.0))
-        .changed()
-    {
+    let slider_resp = ui.add(egui::Slider::new(&mut font_scale_pct, 80.0..=200.0).step_by(10.0));
+    drawer_state.record_focusable_response(ui, shell, &palette, &slider_resp);
+    if slider_resp.changed() {
         settings.font_scale = font_scale_pct / 100.0;
         changed = true;
     }
 
     ui.add_space(8.0);
-    if ui
-        .checkbox(&mut settings.prefers_reduced_motion, "Reduced Motion")
-        .changed()
-    {
+    let motion_resp = ui.checkbox(&mut settings.prefers_reduced_motion, "Reduced Motion");
+    drawer_state.record_focusable_response(ui, shell, &palette, &motion_resp);
+    if motion_resp.changed() {
         changed = true;
     }
-    if ui
-        .checkbox(&mut settings.high_contrast_mode, "High Contrast Mode")
-        .changed()
-    {
+    let hc_resp = ui.checkbox(&mut settings.high_contrast_mode, "High Contrast Mode");
+    drawer_state.record_focusable_response(ui, shell, &palette, &hc_resp);
+    if hc_resp.changed() {
         changed = true;
     }
 
@@ -178,7 +237,7 @@ pub(crate) fn render_settings_drawer(
         AgentAutonomyLevel::Supervised => "Supervised (Confirm Actions)",
         AgentAutonomyLevel::Autonomous => "Autonomous",
     };
-    egui::ComboBox::from_id_salt("settings_agent_autonomy")
+    let combo_resp = egui::ComboBox::from_id_salt("settings_agent_autonomy")
         .selected_text(autonomy_label)
         .width(ui.available_width())
         .show_ui(ui, |ui| {
@@ -198,15 +257,15 @@ pub(crate) fn render_settings_drawer(
                 }
             }
         });
+    drawer_state.record_focusable_response(ui, shell, &palette, &combo_resp.response);
 
     ui.add_space(8.0);
     ui.separator();
     ui.label("Privacy & Safety");
     if shell.adblock_available() {
-        if ui
-            .checkbox(&mut settings.adblock_enabled, "Ad & Tracker Blocker")
-            .changed()
-        {
+        let adblock_resp = ui.checkbox(&mut settings.adblock_enabled, "Ad & Tracker Blocker");
+        drawer_state.record_focusable_response(ui, shell, &palette, &adblock_resp);
+        if adblock_resp.changed() {
             changed = true;
         }
     } else {
@@ -245,7 +304,7 @@ pub(crate) fn render_settings_drawer(
 
     ui.add_space(8.0);
     ui.separator();
-    render_translation_override_section(ui, shell, result);
+    render_translation_override_section(ui, shell, drawer_state, result);
 
     ui.add_space(8.0);
     ui.separator();
@@ -257,8 +316,10 @@ pub(crate) fn render_settings_drawer(
 pub(crate) fn render_translation_override_section(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     let section_resp = ui.vertical(|ui| {
         ui.strong("Agent Translation Override");
         let active_mode = shell.translation_override().active_mode.clone();
@@ -267,37 +328,34 @@ pub(crate) fn render_translation_override_section(
             shell.translation_override().active_mode_badge()
         ));
 
-        let palette = ChromePalette::for_shell(shell);
         ui.horizontal_wrapped(|ui| {
             let is_default = matches!(active_mode, AgentTranslationOverrideMode::DefaultEnglish);
-            if ui
-                .add(
-                    egui::Button::new(selectable_button_text(
-                        "Default English (en)",
-                        is_default,
-                        &palette,
-                    ))
-                    .selected(is_default)
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-                )
-                .clicked()
-            {
+            let default_resp = ui.add(
+                egui::Button::new(selectable_button_text(
+                    "Default English (en)",
+                    is_default,
+                    &palette,
+                ))
+                .selected(is_default)
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &default_resp);
+            if default_resp.clicked() {
                 let _ = shell.set_agent_translation_override_default_english();
             }
 
             let is_original = matches!(active_mode, AgentTranslationOverrideMode::OriginalLanguage);
-            if ui
-                .add(
-                    egui::Button::new(selectable_button_text(
-                        "Original Language",
-                        is_original,
-                        &palette,
-                    ))
-                    .selected(is_original)
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-                )
-                .clicked()
-            {
+            let original_resp = ui.add(
+                egui::Button::new(selectable_button_text(
+                    "Original Language",
+                    is_original,
+                    &palette,
+                ))
+                .selected(is_original)
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &original_resp);
+            if original_resp.clicked() {
                 let _ = shell.set_agent_translation_override_original_language();
             }
         });
@@ -320,6 +378,14 @@ pub(crate) fn render_translation_override_section(
                 AccessKitBridge::TRANSLATION_OVERRIDE_LANGUAGE_INPUT_NODE_ID,
                 edit_resp.rect,
             );
+            paint_focus_ring_if_focused(
+                ui,
+                shell,
+                &palette,
+                ChromeFocusTarget::TranslationOverrideLanguageInput,
+                edit_resp.rect,
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &edit_resp);
             if edit_resp.gained_focus() {
                 shell.set_focus(ChromeFocusTarget::TranslationOverrideLanguageInput);
             }
@@ -328,10 +394,10 @@ pub(crate) fn render_translation_override_section(
                     .translation_override_mut()
                     .set_custom_language_draft(draft);
             }
-            if ui
-                .add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)))
-                .clicked()
-            {
+            let apply_resp =
+                ui.add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)));
+            drawer_state.record_focusable_response(ui, shell, &palette, &apply_resp);
+            if apply_resp.clicked() {
                 let tag = shell.translation_override().custom_language_draft.clone();
                 let _ = shell.set_agent_translation_override_language(&tag);
             }
@@ -348,6 +414,13 @@ pub(crate) fn render_translation_override_section(
         AccessKitBridge::TRANSLATION_OVERRIDE_SECTION_NODE_ID,
         section_resp.response.rect,
     );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        ChromeFocusTarget::TranslationOverrideSection,
+        section_resp.response.rect,
+    );
 }
 
 /// Renders the active utility drawer or inspector panel from [`HeadlessUiShell::active_drawer`].
@@ -358,24 +431,45 @@ pub(crate) fn render_utility_drawer(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
-    ui.horizontal(|ui| {
+    let palette = ChromePalette::for_shell(shell);
+    let drawer_focus_target = match drawer {
+        BrowserDrawerKind::Bookmarks => ChromeFocusTarget::BookmarksDrawer,
+        BrowserDrawerKind::History => ChromeFocusTarget::HistoryDrawer,
+        BrowserDrawerKind::Downloads => ChromeFocusTarget::DownloadsDrawer,
+        BrowserDrawerKind::AiInspector => ChromeFocusTarget::AiInspectorPanel,
+        BrowserDrawerKind::ActionLog => ChromeFocusTarget::ActionLogPanel,
+    };
+    let header_resp = ui.horizontal(|ui| {
         ui.heading(drawer.accessible_name());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
+            let close_resp = ui
                 .add_sized([24.0, 24.0], egui::Button::new("×"))
-                .on_hover_text("Close panel")
-                .clicked()
-            {
+                .on_hover_text("Close panel");
+            drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
+            if close_resp.clicked() {
                 shell.close_drawer();
             }
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        &palette,
+        drawer_focus_target,
+        header_resp.response.rect,
+    );
     ui.separator();
 
     match drawer {
-        BrowserDrawerKind::Bookmarks => browsing::render_bookmarks_drawer(ui, shell, result),
-        BrowserDrawerKind::History => browsing::render_history_drawer(ui, shell, result),
-        BrowserDrawerKind::Downloads => browsing::render_downloads_drawer(ui, shell, result),
+        BrowserDrawerKind::Bookmarks => {
+            browsing::render_bookmarks_drawer(ui, shell, drawer_state, result);
+        }
+        BrowserDrawerKind::History => {
+            browsing::render_history_drawer(ui, shell, drawer_state, result);
+        }
+        BrowserDrawerKind::Downloads => {
+            browsing::render_downloads_drawer(ui, shell, drawer_state, result);
+        }
         BrowserDrawerKind::AiInspector => {
             inspector::render_ai_inspector_drawer(ui, shell, drawer_state, result);
         }

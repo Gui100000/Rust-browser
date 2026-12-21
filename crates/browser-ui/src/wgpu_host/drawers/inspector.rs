@@ -19,6 +19,7 @@ pub(super) fn render_ai_inspector_drawer(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     let is_paused = shell.ai_inspector().is_paused;
     let active_agent = shell
         .ai_inspector()
@@ -30,15 +31,27 @@ pub(super) fn render_ai_inspector_drawer(
         ui.label(format!("Agent: {active_agent}"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if is_paused {
-                if ui.button("Resume").clicked() {
+                let resume_resp = ui.add(
+                    egui::Button::new("Resume")
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &resume_resp);
+                if resume_resp.clicked() {
                     let cmd = shell.ai_inspector_mut().resume_agent();
                     shell.push_ai_inspector_command(cmd);
                 }
-            } else if ui.button("Pause").clicked() {
-                let cmd = shell
-                    .ai_inspector_mut()
-                    .pause_agent("Paused from desktop AI Inspector");
-                shell.push_ai_inspector_command(cmd);
+            } else {
+                let pause_resp = ui.add(
+                    egui::Button::new("Pause")
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &pause_resp);
+                if pause_resp.clicked() {
+                    let cmd = shell
+                        .ai_inspector_mut()
+                        .pause_agent("Paused from desktop AI Inspector");
+                    shell.push_ai_inspector_command(cmd);
+                }
             }
         });
     });
@@ -52,7 +65,7 @@ pub(super) fn render_ai_inspector_drawer(
             .to_owned();
         ui.horizontal(|ui| {
             ui.label("Bridge Channel:");
-            egui::ComboBox::from_id_salt("ai_inspector_bridge_channel")
+            let combo_resp = egui::ComboBox::from_id_salt("ai_inspector_bridge_channel")
                 .selected_text(if selected.is_empty() {
                     "None"
                 } else {
@@ -70,6 +83,7 @@ pub(super) fn render_ai_inspector_drawer(
                         }
                     }
                 });
+            drawer_state.record_focusable_response(ui, shell, &palette, &combo_resp.response);
         });
     }
 
@@ -78,10 +92,16 @@ pub(super) fn render_ai_inspector_drawer(
     let mut directive = shell.ai_inspector().directive_draft.clone();
     let directive_resp =
         ui.add(egui::TextEdit::singleline(&mut directive).hint_text("Type directive..."));
+    drawer_state.record_focusable_response(ui, shell, &palette, &directive_resp);
     if directive_resp.changed() {
         shell.ai_inspector_mut().set_directive_draft(directive);
     }
-    if ui.button("Send Directive").clicked()
+    let send_resp = ui.add(
+        egui::Button::new("Send Directive")
+            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+    );
+    drawer_state.record_focusable_response(ui, shell, &palette, &send_resp);
+    if send_resp.clicked()
         && let Some(cmd) = shell.ai_inspector_mut().submit_directive()
     {
         shell.push_ai_inspector_command(cmd);
@@ -90,19 +110,21 @@ pub(super) fn render_ai_inspector_drawer(
     ui.add_space(8.0);
     ui.separator();
     ui.label("Step-by-Step Rollback");
-    ui.add(
+    let reason_resp = ui.add(
         egui::TextEdit::singleline(&mut drawer_state.rollback_reason_draft)
             .hint_text("Human rationale for rollback (required)..."),
     );
+    drawer_state.record_focusable_response(ui, shell, &palette, &reason_resp);
     let reason_non_empty = !drawer_state.rollback_reason_draft.trim().is_empty();
     let has_steps = !shell.ai_inspector().activity_stream.is_empty();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                reason_non_empty && has_steps,
-                egui::Button::new("Rollback 1 Step"),
-            )
-            .clicked()
+        let rb1_resp = ui.add_enabled(
+            reason_non_empty && has_steps,
+            egui::Button::new("Rollback 1 Step")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &rb1_resp);
+        if rb1_resp.clicked()
             && let Some(cmd) = shell
                 .ai_inspector()
                 .rollback_one_step(drawer_state.rollback_reason_draft.clone())
@@ -110,14 +132,16 @@ pub(super) fn render_ai_inspector_drawer(
             shell.push_ai_inspector_command(cmd);
         }
         let mut steps_u32 = u32::try_from(drawer_state.rollback_steps.max(1)).unwrap_or(1);
-        ui.add(egui::DragValue::new(&mut steps_u32).range(1..=20));
+        let drag_resp = ui.add(egui::DragValue::new(&mut steps_u32).range(1..=20));
+        drawer_state.record_focusable_response(ui, shell, &palette, &drag_resp);
         drawer_state.rollback_steps = usize::try_from(steps_u32).unwrap_or(1).max(1);
-        if ui
-            .add_enabled(
-                reason_non_empty && has_steps,
-                egui::Button::new(format!("Rollback {} Steps", drawer_state.rollback_steps)),
-            )
-            .clicked()
+        let rbn_resp = ui.add_enabled(
+            reason_non_empty && has_steps,
+            egui::Button::new(format!("Rollback {} Steps", drawer_state.rollback_steps))
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &rbn_resp);
+        if rbn_resp.clicked()
             && let Some(cmd) = shell.ai_inspector().rollback_steps(
                 drawer_state.rollback_steps,
                 drawer_state.rollback_reason_draft.clone(),
@@ -136,10 +160,13 @@ pub(super) fn render_ai_inspector_drawer(
             for cp in checkpoints {
                 ui.horizontal(|ui| {
                     ui.label(format!("#{} {}", cp.step_index, cp.label));
-                    if ui
-                        .add_enabled(reason_non_empty, egui::Button::new("Restore"))
-                        .clicked()
-                    {
+                    let restore_resp = ui.add_enabled(
+                        reason_non_empty,
+                        egui::Button::new("Restore")
+                            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    );
+                    drawer_state.record_focusable_response(ui, shell, &palette, &restore_resp);
+                    if restore_resp.clicked() {
                         restore_checkpoint_id = Some(cp.checkpoint_id);
                     }
                 });
@@ -156,11 +183,11 @@ pub(super) fn render_ai_inspector_drawer(
 
     ui.add_space(8.0);
     ui.separator();
-    render_translation_override_section(ui, shell, result);
+    render_translation_override_section(ui, shell, drawer_state, result);
 
     ui.add_space(8.0);
     ui.separator();
-    render_multi_agent_chat_controls_section(ui, shell);
+    render_multi_agent_chat_controls_section(ui, shell, drawer_state);
 
     ui.add_space(8.0);
     ui.separator();
@@ -189,17 +216,22 @@ pub(super) fn render_ai_inspector_drawer(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if !entry.redacted
-                                            && ui
-                                                .add(egui::Button::new("Redact").min_size(
-                                                    egui::vec2(
-                                                        MIN_DRAWER_TARGET_PX,
-                                                        MIN_DRAWER_TARGET_PX,
-                                                    ),
-                                                ))
-                                                .clicked()
-                                        {
-                                            redact_id = Some(entry.entry_id);
+                                        if !entry.redacted {
+                                            let redact_resp = ui.add(
+                                                egui::Button::new("Redact").min_size(egui::vec2(
+                                                    MIN_DRAWER_TARGET_PX,
+                                                    MIN_DRAWER_TARGET_PX,
+                                                )),
+                                            );
+                                            drawer_state.record_focusable_response(
+                                                ui,
+                                                shell,
+                                                &palette,
+                                                &redact_resp,
+                                            );
+                                            if redact_resp.clicked() {
+                                                redact_id = Some(entry.entry_id);
+                                            }
                                         }
                                         if let Some(channel) = entry.bridge_channel.as_deref() {
                                             ui.add(
@@ -245,7 +277,12 @@ pub(super) fn render_ai_inspector_drawer(
     }
 }
 
-fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut HeadlessUiShell) {
+fn render_multi_agent_chat_controls_section(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+) {
+    let palette = ChromePalette::for_shell(shell);
     ui.strong("Multi-Agent Text Chat Controls");
     ui.weak(shell.ai_inspector().chat_policy_summary_label());
 
@@ -264,13 +301,12 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&record.participant_id);
                     ui.weak(format!("- {}", record.reason));
-                    if ui
-                        .add(
-                            egui::Button::new("Unban")
-                                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-                        )
-                        .clicked()
-                    {
+                    let unban_resp = ui.add(
+                        egui::Button::new("Unban")
+                            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    );
+                    drawer_state.record_focusable_response(ui, shell, &palette, &unban_resp);
+                    if unban_resp.clicked() {
                         unban_id = Some(record.participant_id.clone());
                     }
                 });
@@ -294,49 +330,44 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
 
     ui.add_space(4.0);
     let mut participant_draft = shell.ai_inspector().moderation_participant_draft.clone();
-    if ui
-        .add_sized(
-            [ui.available_width(), MIN_DRAWER_TARGET_PX],
-            egui::TextEdit::singleline(&mut participant_draft)
-                .hint_text("Participant ID to moderate..."),
-        )
-        .changed()
-    {
+    let part_resp = ui.add_sized(
+        [ui.available_width(), MIN_DRAWER_TARGET_PX],
+        egui::TextEdit::singleline(&mut participant_draft)
+            .hint_text("Participant ID to moderate..."),
+    );
+    drawer_state.record_focusable_response(ui, shell, &palette, &part_resp);
+    if part_resp.changed() {
         shell.ai_inspector_mut().moderation_participant_draft = participant_draft;
     }
 
     let mut reason_draft = shell.ai_inspector().moderation_reason_draft.clone();
-    if ui
-        .add_sized(
-            [ui.available_width(), MIN_DRAWER_TARGET_PX],
-            egui::TextEdit::singleline(&mut reason_draft)
-                .hint_text("Optional moderation rationale..."),
-        )
-        .changed()
-    {
+    let reason_resp = ui.add_sized(
+        [ui.available_width(), MIN_DRAWER_TARGET_PX],
+        egui::TextEdit::singleline(&mut reason_draft).hint_text("Optional moderation rationale..."),
+    );
+    drawer_state.record_focusable_response(ui, shell, &palette, &reason_resp);
+    if reason_resp.changed() {
         shell.ai_inspector_mut().moderation_reason_draft = reason_draft;
     }
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(
-                egui::Button::new("Inspect")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
+        let inspect_resp = ui.add(
+            egui::Button::new("Inspect")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &inspect_resp);
+        if inspect_resp.clicked() {
             let target = shell.ai_inspector().moderation_participant_draft.clone();
             if let Ok(cmd) = shell.ai_inspector_mut().inspect_chat_participant(&target) {
                 shell.push_chat_moderation_command(cmd);
             }
         }
-        if ui
-            .add(
-                egui::Button::new("Ban")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
+        let ban_resp = ui.add(
+            egui::Button::new("Ban")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &ban_resp);
+        if ban_resp.clicked() {
             let target = shell.ai_inspector().moderation_participant_draft.clone();
             let reason = shell.ai_inspector().moderation_reason_draft.clone();
             if let Ok(cmd) = shell
@@ -346,13 +377,12 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
                 shell.push_chat_moderation_command(cmd);
             }
         }
-        if ui
-            .add(
-                egui::Button::new("Unban")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
+        let unban_btn_resp = ui.add(
+            egui::Button::new("Unban")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &unban_btn_resp);
+        if unban_btn_resp.clicked() {
             let target = shell.ai_inspector().moderation_participant_draft.clone();
             let reason = shell.ai_inspector().moderation_reason_draft.clone();
             if let Ok(cmd) = shell
@@ -362,13 +392,12 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
                 shell.push_chat_moderation_command(cmd);
             }
         }
-        if ui
-            .add(
-                egui::Button::new("Silence")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            )
-            .clicked()
-        {
+        let silence_resp = ui.add(
+            egui::Button::new("Silence")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &silence_resp);
+        if silence_resp.clicked() {
             let target = shell.ai_inspector().moderation_participant_draft.clone();
             let reason = shell.ai_inspector().moderation_reason_draft.clone();
             if let Ok(cmd) = shell
@@ -381,7 +410,6 @@ fn render_multi_agent_chat_controls_section(ui: &mut egui::Ui, shell: &mut Headl
     });
 
     if let Some(err) = shell.ai_inspector().last_moderation_error.as_deref() {
-        let palette = ChromePalette::for_shell(shell);
         ui.colored_label(palette.error_text, err);
     }
 }
@@ -391,6 +419,7 @@ pub(super) fn render_action_log_drawer(
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
 ) {
+    let palette = ChromePalette::for_shell(shell);
     let badge = shell.action_log_viewer().error_analysis_badge();
     ui.strong(badge);
 
@@ -405,17 +434,23 @@ pub(super) fn render_action_log_drawer(
             .action_log_viewer()
             .is_segment_enabled(ActionActorSegment::NonAgenticLlm);
 
-        if ui.checkbox(&mut show_human, "Human").changed() {
+        let human_resp = ui.checkbox(&mut show_human, "Human");
+        drawer_state.record_focusable_response(ui, shell, &palette, &human_resp);
+        if human_resp.changed() {
             shell
                 .action_log_viewer_mut()
                 .set_segment_enabled(ActionActorSegment::Human, show_human);
         }
-        if ui.checkbox(&mut show_ai, "AI Agent").changed() {
+        let ai_resp = ui.checkbox(&mut show_ai, "AI Agent");
+        drawer_state.record_focusable_response(ui, shell, &palette, &ai_resp);
+        if ai_resp.changed() {
             shell
                 .action_log_viewer_mut()
                 .set_segment_enabled(ActionActorSegment::AiAgent, show_ai);
         }
-        if ui.checkbox(&mut show_llm, "Non-Agentic LLM").changed() {
+        let llm_resp = ui.checkbox(&mut show_llm, "Non-Agentic LLM");
+        drawer_state.record_focusable_response(ui, shell, &palette, &llm_resp);
+        if llm_resp.changed() {
             shell
                 .action_log_viewer_mut()
                 .set_segment_enabled(ActionActorSegment::NonAgenticLlm, show_llm);
@@ -423,45 +458,71 @@ pub(super) fn render_action_log_drawer(
     });
 
     let mut query = shell.action_log_viewer().search_query.clone();
-    if ui
-        .add(egui::TextEdit::singleline(&mut query).hint_text("Search action log..."))
-        .changed()
-    {
+    let query_resp =
+        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search action log..."));
+    drawer_state.record_focusable_response(ui, shell, &palette, &query_resp);
+    if query_resp.changed() {
         shell.action_log_viewer_mut().set_search_query(query);
     }
 
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Export JSON").clicked() {
+        let json_resp = ui.add(
+            egui::Button::new("Export JSON")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &json_resp);
+        if json_resp.clicked() {
             let cmd = shell
                 .action_log_viewer()
                 .export_command(ActionLogFileFormat::Json);
             shell.push_action_log_command(cmd);
         }
-        if ui.button("Export NDJSON").clicked() {
+        let ndjson_resp = ui.add(
+            egui::Button::new("Export NDJSON")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &ndjson_resp);
+        if ndjson_resp.clicked() {
             let cmd = shell
                 .action_log_viewer()
                 .export_command(ActionLogFileFormat::Ndjson);
             shell.push_action_log_command(cmd);
         }
-        if !shell.action_log_viewer().selected_entry_ids.is_empty()
-            && ui.button("Delete Selected").clicked()
-            && let Some(del_cmd) = shell.action_log_viewer().delete_selected_command()
-        {
-            shell.push_action_log_command(del_cmd);
+        if !shell.action_log_viewer().selected_entry_ids.is_empty() {
+            let del_resp = ui.add(
+                egui::Button::new("Delete Selected")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &del_resp);
+            if del_resp.clicked()
+                && let Some(del_cmd) = shell.action_log_viewer().delete_selected_command()
+            {
+                shell.push_action_log_command(del_cmd);
+            }
         }
-        if ui.button("Clear All").clicked() {
+        let clear_resp = ui.add(
+            egui::Button::new("Clear All")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &clear_resp);
+        if clear_resp.clicked() {
             let cmd = shell.action_log_viewer().clear_all_command();
             shell.push_action_log_command(cmd);
         }
     });
 
     ui.horizontal(|ui| {
-        ui.add(
+        let import_edit_resp = ui.add(
             egui::TextEdit::singleline(&mut drawer_state.action_log_import_draft)
                 .hint_text("Paste NDJSON to import..."),
         );
-        if ui.button("Import").clicked() && !drawer_state.action_log_import_draft.trim().is_empty()
-        {
+        drawer_state.record_focusable_response(ui, shell, &palette, &import_edit_resp);
+        let import_btn_resp = ui.add(
+            egui::Button::new("Import")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &import_btn_resp);
+        if import_btn_resp.clicked() && !drawer_state.action_log_import_draft.trim().is_empty() {
             let payload = std::mem::take(&mut drawer_state.action_log_import_draft);
             let cmd = shell.action_log_viewer().import_command(
                 ActionLogFileFormat::Ndjson,
@@ -487,13 +548,12 @@ pub(super) fn render_action_log_drawer(
                 "Last Export ({format_label}, {} bytes)",
                 payload.len()
             ));
-            if ui
-                .add(
-                    egui::Button::new("Clear")
-                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-                )
-                .clicked()
-            {
+            let clear_export_resp = ui.add(
+                egui::Button::new("Clear")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &clear_export_resp);
+            if clear_export_resp.clicked() {
                 clear_export = true;
             }
         });
@@ -539,15 +599,19 @@ pub(super) fn render_action_log_drawer(
                         |ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut selected, "").changed() {
+                                let header = format!(
+                                    "Select entry {} - [{}] {}",
+                                    entry.entry_id,
+                                    entry.segment.label(),
+                                    entry.action_kind
+                                );
+                                let cb_resp =
+                                    ui.checkbox(&mut selected, &header).on_hover_text(&header);
+                                drawer_state
+                                    .record_focusable_response(ui, shell, &palette, &cb_resp);
+                                if cb_resp.changed() {
                                     toggle_select = Some(entry.entry_id);
                                 }
-                                let header = format!("[{:?}] {}", entry.segment, entry.action_kind);
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&header).strong())
-                                        .truncate(),
-                                )
-                                .on_hover_text(header);
                             });
                             ui.add(egui::Label::new(&entry.summary).truncate())
                                 .on_hover_text(&entry.summary);

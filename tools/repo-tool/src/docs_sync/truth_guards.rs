@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
 
 pub(super) const CROSS_DEVICE_FEATURE_CRATES: &[&str] = &[
@@ -52,6 +53,148 @@ pub(super) fn check_readme_license_and_cli_hygiene(
     }
 
     validate_readme_no_duplicate_cli_examples(readme, errors);
+}
+
+pub(super) fn check_readme_prerelease_tag_parity(
+    repo_root: &Path,
+    readme: &str,
+    errors: &mut Vec<String>,
+) {
+    let manifest_path = repo_root.join(".github/prerelease-manifest.json");
+    match fs::read_to_string(&manifest_path) {
+        Ok(manifest_json) => validate_readme_prerelease_tags(readme, &manifest_json, errors),
+        Err(e) => errors.push(format!(
+            "Failed to read `.github/prerelease-manifest.json` for README prerelease download link check: {e}"
+        )),
+    }
+}
+
+pub(super) fn validate_readme_prerelease_tags(
+    readme: &str,
+    manifest_json: &str,
+    errors: &mut Vec<String>,
+) {
+    let manifest = match parse_json(manifest_json) {
+        Ok(val) => val,
+        Err(e) => {
+            errors.push(format!(
+                "Failed to parse `.github/prerelease-manifest.json` for README prerelease download link check: {e}"
+            ));
+            return;
+        }
+    };
+
+    if manifest.as_object().is_none() {
+        errors.push(
+            "`.github/prerelease-manifest.json` must contain a top-level JSON object for README prerelease link validation."
+                .into(),
+        );
+        return;
+    }
+
+    let mut enabled_tags: Vec<(&str, String)> = Vec::new();
+    let mut active_tags: BTreeSet<String> = BTreeSet::new();
+
+    for platform in ["windows", "android"] {
+        let Some(entry) = manifest.get(platform).filter(|v| v.as_object().is_some()) else {
+            errors.push(format!(
+                "`.github/prerelease-manifest.json` is missing the `{platform}` object required for README prerelease link validation."
+            ));
+            continue;
+        };
+
+        let Some(enabled) = entry.get("enabled").and_then(JsonValue::as_bool) else {
+            errors.push(format!(
+                "`.github/prerelease-manifest.json` `{platform}.enabled` must be a boolean."
+            ));
+            continue;
+        };
+
+        if !enabled {
+            continue;
+        }
+
+        let Some(tag) = entry
+            .get("tag")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            errors.push(format!(
+                "`.github/prerelease-manifest.json` enables `{platform}` but is missing a non-empty `{platform}.tag` string."
+            ));
+            continue;
+        };
+
+        enabled_tags.push((platform, tag.to_string()));
+        active_tags.insert(tag.to_string());
+    }
+
+    let active_display = if active_tags.is_empty() {
+        "none".to_string()
+    } else {
+        active_tags.iter().cloned().collect::<Vec<_>>().join(", ")
+    };
+
+    let mut found_tags: BTreeSet<String> = BTreeSet::new();
+    let mut in_fence = false;
+
+    for (idx, line) in readme.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        for tag in extract_release_tags_from_line(line) {
+            found_tags.insert(tag.to_string());
+            if is_prerelease_tag(tag) && !active_tags.contains(tag) {
+                errors.push(format!(
+                    "`README.md:{line_no}` links to stale prerelease tag `releases/tag/{tag}`, which does not match any enabled tag in `.github/prerelease-manifest.json` (active: {active_display})."
+                ));
+            }
+        }
+    }
+
+    for (platform, expected_tag) in &enabled_tags {
+        if !found_tags.contains(expected_tag) {
+            errors.push(format!(
+                "`README.md` is missing a prerelease download link to `releases/tag/{expected_tag}` for enabled `{platform}` platform in `.github/prerelease-manifest.json`."
+            ));
+        }
+    }
+}
+
+fn extract_release_tags_from_line(line: &str) -> Vec<&str> {
+    const MARKER: &str = "releases/tag/";
+    let mut tags = Vec::new();
+    let mut rest = line;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ')' | ']' | '>' | '"' | '\'' | '`' | ',' | ';' | '#' | '?' | '/'
+                    )
+            })
+            .unwrap_or(after.len());
+        let tag = after[..end].trim_end_matches('.');
+        if !tag.is_empty() {
+            tags.push(tag);
+        }
+        rest = &after[end..];
+    }
+    tags
+}
+
+fn is_prerelease_tag(tag: &str) -> bool {
+    tag.starts_with('v') && tag.contains("-pre.")
 }
 
 pub(super) fn validate_readme_license_badge(

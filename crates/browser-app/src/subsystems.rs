@@ -253,7 +253,8 @@ impl BrowserApp {
     /// `trust` before wiring credentials and records a redacted [`AuditRecord`].
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
+    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace,
+    /// or [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
     pub fn configure_byok_llm_translator(
         &mut self,
         trust: TrustLevel,
@@ -262,6 +263,7 @@ impl BrowserApp {
         fetcher: Arc<dyn HttpFetcher>,
         fallback_to_dictionary: bool,
     ) -> Result<(), CoreError> {
+        self.ensure_user_byok_handle(trust, "configure_byok_llm_translator", &key_handle)?;
         match self
             .byok_vault
             .evaluate_taint(trust, ActionSensitivity::CredentialAccess)
@@ -295,7 +297,7 @@ impl BrowserApp {
             key_handle.clone(),
             header_name,
             value_prefix,
-        );
+        )?;
         let protocol = config.protocol;
         let provider = ByokLlmPageTranslator::new(fetcher, config).with_credentials(credentials);
         let wrapped = FallbackPageTranslator::new(Box::new(provider), fallback_to_dictionary);
@@ -325,7 +327,8 @@ impl BrowserApp {
     /// verification on `trust` before wiring credentials.
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
+    /// Returns [`CoreError::ConfigError`] if `key_handle` targets a reserved internal namespace,
+    /// or [`CoreError::TaintBlocked`] if `trust` is not permitted for credential access.
     pub fn configure_http_translation_api_provider(
         &mut self,
         trust: TrustLevel,
@@ -337,6 +340,11 @@ impl BrowserApp {
         let format = config.format;
         let mut provider = HttpTranslationApiProvider::new(fetcher, config);
         let handle_label = if let Some(handle) = key_handle {
+            self.ensure_user_byok_handle(
+                trust,
+                "configure_http_translation_api_provider",
+                &handle,
+            )?;
             match self
                 .byok_vault
                 .evaluate_taint(trust, ActionSensitivity::CredentialAccess)
@@ -368,7 +376,7 @@ impl BrowserApp {
                 handle,
                 "Authorization".to_owned(),
                 prefix,
-            );
+            )?;
             provider = provider.with_credentials(credentials);
             label
         } else {

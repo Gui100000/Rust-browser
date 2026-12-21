@@ -80,6 +80,42 @@ impl ApiKeyVault for ByokVaultBackend {
     }
 }
 
+/// Suffix appended to the user-facing BYOK OS keyring service name to form the
+/// isolated internal keyring namespace for the profile AEAD master key.
+#[cfg(any(feature = "desktop-keyring", test))]
+pub(crate) const PROFILE_MASTER_KEYRING_SUFFIX: &str = ".profile-master";
+
+/// Reserved internal vault handle prefixes blocked across all user-facing BYOK APIs.
+const RESERVED_INTERNAL_VAULT_PREFIXES: &[&str] =
+    &["profile/", "profile:", "internal/", "internal:"];
+
+/// Plain-language error returned when a caller attempts to access a reserved internal vault handle
+/// through a user-facing BYOK or translator credential API.
+const RESERVED_HANDLE_ERROR_MESSAGE: &str = "That vault key handle uses a reserved internal namespace (profile/ or internal/) and cannot be accessed through user BYOK APIs. Choose a user handle such as byok:<provider>:<slot>.";
+
+/// Derives the isolated internal OS keyring service name used exclusively for the profile AEAD
+/// master key from the user-facing BYOK keyring `byok_service_name`.
+#[cfg(any(feature = "desktop-keyring", test))]
+#[must_use]
+pub(crate) fn profile_master_keyring_service_name(byok_service_name: &str) -> String {
+    format!("{byok_service_name}{PROFILE_MASTER_KEYRING_SUFFIX}")
+}
+
+/// Returns `true` if `raw_handle` targets a reserved internal vault namespace (such as `profile/`
+/// or `internal/`, including whitespace-padded, case-varied, or leading-slash variants).
+#[must_use]
+pub(crate) fn is_reserved_internal_vault_handle(raw_handle: &str) -> bool {
+    let normalized = raw_handle
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    normalized == "profile"
+        || normalized == "internal"
+        || RESERVED_INTERNAL_VAULT_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+}
+
 fn actor_for_trust(trust: TrustLevel) -> ActorIdentity {
     match trust {
         TrustLevel::UserDirect | TrustLevel::TrustedSystem => ActorIdentity::Human,
@@ -126,6 +162,9 @@ impl BrowserApp {
         }
         let vault = browser_core::OsKeyringVault::new(service_name)?;
         let service_label = vault.service_name().to_owned();
+        let profile_master_service = profile_master_keyring_service_name(&service_label);
+        let profile_master_vault =
+            browser_core::OsKeyringVault::new(profile_master_service.clone())?;
         self.byok_vault = Arc::new(TaintGuardedVault::new(
             ByokVaultBackend::OsKeyring(vault),
             DefaultTaintFirewall::new(self.config.privacy.strict_taint_firewall),
@@ -139,12 +178,27 @@ impl BrowserApp {
             TrustLevel::TrustedSystem,
             AuditEventKind::SensitiveAction,
             AuditOutcome::Allowed,
-            format!("attached desktop OsKeyringVault service={service_label}"),
+            format!(
+                "attached desktop OsKeyringVault service={service_label} profile_master_service={profile_master_service}"
+            ),
         ));
         #[cfg(feature = "persistence")]
         if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
+            self.oauth_vault_cipher = Some(
+                crate::profile_vault::OAuthVaultCipher::pending_os_keyring(profile_master_vault),
+            );
             crate::profile_vault::rehydrate_oauth_vault_for_attached_store(&mut self, store, None)?;
+        } else if self
+            .oauth_vault_cipher
+            .as_ref()
+            .is_none_or(|cipher| !cipher.is_active())
+        {
+            self.oauth_vault_cipher = Some(
+                crate::profile_vault::OAuthVaultCipher::pending_os_keyring(profile_master_vault),
+            );
         }
+        #[cfg(not(feature = "persistence"))]
+        drop(profile_master_vault);
         Ok(self)
     }
 
@@ -208,6 +262,30 @@ impl BrowserApp {
         self.orchestrator.audit_sink().record(record);
     }
 
+    /// Rejects reserved internal vault handles (such as `profile/` or `internal/`) across all
+    /// user-facing BYOK and translator APIs, emitting a redacted [`AuditRecord`] on denial.
+    pub(crate) fn ensure_user_byok_handle(
+        &self,
+        trust: TrustLevel,
+        operation: &str,
+        handle: &VaultKeyHandle,
+    ) -> Result<(), CoreError> {
+        if is_reserved_internal_vault_handle(handle.as_str()) {
+            self.record_vault_audit(
+                trust,
+                operation,
+                handle,
+                AuditOutcome::Denied {
+                    reason: RESERVED_HANDLE_ERROR_MESSAGE.to_owned(),
+                },
+            );
+            return Err(CoreError::ConfigError(
+                RESERVED_HANDLE_ERROR_MESSAGE.to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stores a BYOK [`SecretApiKey`] under `handle` after evaluating [`TaintGuardedVault`]
     /// against `trust`, recording a redacted [`AuditRecord`] for every decision.
     ///
@@ -216,14 +294,19 @@ impl BrowserApp {
     /// - [`TrustLevel::UntrustedWebContent`] fails closed with [`CoreError::TaintBlocked`].
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`]
-    /// if the backing vault returns an error.
+    /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace,
+    /// [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`] if the
+    /// backing vault returns an error.
     pub fn store_byok_api_key(
         &self,
         trust: TrustLevel,
         handle: &VaultKeyHandle,
         secret: SecretApiKey,
     ) -> Result<VaultAccessOutcome<()>, CoreError> {
+        if let Err(err) = self.ensure_user_byok_handle(trust, "store_key", handle) {
+            drop(secret);
+            return Err(err);
+        }
         let result = self.byok_vault.store_key(trust, handle, secret);
         match &result {
             Ok(VaultAccessOutcome::Allowed(())) => {
@@ -255,13 +338,15 @@ impl BrowserApp {
     /// against `trust`, recording a redacted [`AuditRecord`] for every decision.
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`]
-    /// if the backing vault returns an error.
+    /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace,
+    /// [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`] if the
+    /// backing vault returns an error.
     pub fn has_byok_api_key(
         &self,
         trust: TrustLevel,
         handle: &VaultKeyHandle,
     ) -> Result<VaultAccessOutcome<bool>, CoreError> {
+        self.ensure_user_byok_handle(trust, "contains_key", handle)?;
         let result = self.byok_vault.contains_key(trust, handle);
         match &result {
             Ok(VaultAccessOutcome::Allowed(_)) => {
@@ -295,8 +380,9 @@ impl BrowserApp {
     /// Records a redacted [`AuditRecord`] for every decision without ever logging secret bytes.
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`]
-    /// if the backing vault returns an error.
+    /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace,
+    /// [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`] if the
+    /// backing vault returns an error.
     pub fn with_byok_api_key<R, F>(
         &self,
         trust: TrustLevel,
@@ -306,6 +392,7 @@ impl BrowserApp {
     where
         F: FnOnce(&SecretApiKey) -> R,
     {
+        self.ensure_user_byok_handle(trust, "use_key", handle)?;
         let result = self.byok_vault.get_key(trust, handle);
         match result {
             Ok(VaultAccessOutcome::Allowed(Some(secret))) => {
@@ -345,13 +432,15 @@ impl BrowserApp {
     /// against `trust`, recording a redacted [`AuditRecord`] for every decision.
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`]
-    /// if the backing vault returns an error.
+    /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace,
+    /// [`CoreError::TaintBlocked`] if denied by the taint firewall, or [`CoreError`] if the
+    /// backing vault returns an error.
     pub fn delete_byok_api_key(
         &self,
         trust: TrustLevel,
         handle: &VaultKeyHandle,
     ) -> Result<VaultAccessOutcome<bool>, CoreError> {
+        self.ensure_user_byok_handle(trust, "delete_key", handle)?;
         let result = self.byok_vault.delete_key(trust, handle);
         match &result {
             Ok(VaultAccessOutcome::Allowed(_)) => {
@@ -382,6 +471,8 @@ impl BrowserApp {
     /// Builds a zeroizing [`TranslationCredentialProvider`] callback backed by this app's
     /// [`TaintGuardedVault`].
     ///
+    /// Rejects reserved internal vault handles (such as `profile/` or `internal/`) eagerly with
+    /// [`CoreError::ConfigError`] and also re-checks inside the callback as defense in depth.
     /// On each translation request, the callback evaluates `TaintGuardedVault::get_key(trust, &handle)`,
     /// wraps the formatted header value in a zero-on-drop [`ZeroizingSecret`], and immediately drops
     /// the [`SecretApiKey`].
@@ -391,9 +482,15 @@ impl BrowserApp {
         handle: VaultKeyHandle,
         header_name: String,
         value_prefix: Option<String>,
-    ) -> Arc<dyn TranslationCredentialProvider> {
+    ) -> Result<Arc<dyn TranslationCredentialProvider>, CoreError> {
+        self.ensure_user_byok_handle(trust, "translation_credentials", &handle)?;
         let vault = Arc::clone(&self.byok_vault);
-        Arc::new(CallbackCredentialProvider::new(move || {
+        Ok(Arc::new(CallbackCredentialProvider::new(move || {
+            if is_reserved_internal_vault_handle(handle.as_str()) {
+                return Err(WebEngineError::TranslationError(
+                    RESERVED_HANDLE_ERROR_MESSAGE.to_owned(),
+                ));
+            }
             match vault.get_key(trust, &handle) {
                 Ok(VaultAccessOutcome::Allowed(Some(secret))) => {
                     let formatted = match &value_prefix {
@@ -420,6 +517,56 @@ impl BrowserApp {
                     handle.as_str()
                 ))),
             }
-        }))
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_internal_vault_handles_block_case_whitespace_and_slash_variants() {
+        for reserved in [
+            "profile/oauth-vault-master-key",
+            "PROFILE/oauth-vault-master-key",
+            " PROFILE/oauth-vault-master-key ",
+            "\tProfile/custom\n",
+            "/profile/oauth-vault-master-key",
+            "///PROFILE/oauth-vault-master-key",
+            "profile:oauth-vault-master-key",
+            "PROFILE:master",
+            "profile",
+            "internal/master-key",
+            " INTERNAL/master-key ",
+            "internal:master-key",
+            "internal",
+        ] {
+            assert!(
+                is_reserved_internal_vault_handle(reserved),
+                "expected reserved internal handle to be rejected: {reserved}"
+            );
+        }
+
+        for allowed in [
+            "byok:openai:primary",
+            "anthropic/main",
+            "openai-prod-handle",
+            "my-profile-key",
+            "profile-backup/key",
+            "internal-notes/key",
+        ] {
+            assert!(
+                !is_reserved_internal_vault_handle(allowed),
+                "expected normal user BYOK handle to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_master_keyring_service_name_is_isolated_from_byok_service() {
+        let isolated = profile_master_keyring_service_name("pure-rust-ai-hybrid-browser");
+        assert_eq!(isolated, "pure-rust-ai-hybrid-browser.profile-master");
+        assert_ne!(isolated, "pure-rust-ai-hybrid-browser");
     }
 }

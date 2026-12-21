@@ -904,3 +904,56 @@ fn browser_app_http_fetcher_forwards_midflight_cancellation_through_engine() {
     );
     canceller.join().expect("canceller thread");
 }
+
+#[test]
+fn mobile_host_device_class_preserves_tablet_on_landscape_rotation_and_never_exposes_desktop() {
+    use browser_core::DeviceFormFactor;
+
+    for host in [AppHostTarget::Android, AppHostTarget::Ios] {
+        // 1. Portrait tablet (820x1180) rotated to landscape (1180x820) remains DeviceClass::Tablet.
+        let mut tablet_app = BrowserApp::new(
+            host,
+            BrowserConfig::default(),
+            ViewportSize::new(820, 1180, 2.0),
+        );
+        assert_eq!(tablet_app.layout().form_factor, DeviceFormFactor::Tablet);
+        assert_eq!(tablet_app.device_class(), DeviceClass::Tablet);
+
+        tablet_app
+            .handle_viewport_resize(ViewportSize::new(1180, 820, 2.0), SafeAreaInsets::default());
+        assert_eq!(tablet_app.layout().form_factor, DeviceFormFactor::Tablet);
+        assert_eq!(tablet_app.device_class(), DeviceClass::Tablet);
+
+        // 2. Very large mobile tablet (1366x1024) maps Desktop form_factor fail-closed to Tablet
+        //    (never exposing DeviceClass::Desktop on Android/iOS).
+        tablet_app.handle_viewport_resize(
+            ViewportSize::new(1366, 1024, 2.0),
+            SafeAreaInsets::default(),
+        );
+        assert_eq!(tablet_app.layout().form_factor, DeviceFormFactor::Desktop);
+        assert_eq!(tablet_app.device_class(), DeviceClass::Tablet);
+
+        // 3. Portrait phone (390x844) rotated to landscape (844x390) remains DeviceClass::Phone.
+        let mut phone_app = BrowserApp::new(
+            host,
+            BrowserConfig::default(),
+            ViewportSize::new(390, 844, 3.0),
+        );
+        assert_eq!(phone_app.layout().form_factor, DeviceFormFactor::Phone);
+        assert_eq!(phone_app.device_class(), DeviceClass::Phone);
+
+        phone_app
+            .handle_viewport_resize(ViewportSize::new(844, 390, 3.0), SafeAreaInsets::default());
+        assert_eq!(phone_app.layout().form_factor, DeviceFormFactor::Phone);
+        assert_eq!(phone_app.device_class(), DeviceClass::Phone);
+    }
+
+    // 4. Desktop host at 1440x900 remains DeviceClass::Desktop.
+    let desktop_app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1440, 900, 1.0),
+    );
+    assert_eq!(desktop_app.layout().form_factor, DeviceFormFactor::Desktop);
+    assert_eq!(desktop_app.device_class(), DeviceClass::Desktop);
+}

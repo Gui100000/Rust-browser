@@ -637,7 +637,7 @@ fn viewport_orientation_geometry_and_touch_overlay_dispatch_roundtrip() {
     let right_click = take_json(outcome_ptr);
     assert_eq!(right_click["consumed"], false);
 
-    // Rotate to Landscape: 390x844 rotated -> 844x390 -> tablet_split_view with persistent sidebar.
+    // Rotate to Landscape: 390x844 rotated -> 844x390 -> stays phone_compact_single_pane without docked sidebar.
     assert_eq!(
         unsafe {
             browser_app_update_viewport_geometry_json(
@@ -659,8 +659,8 @@ fn viewport_orientation_geometry_and_touch_overlay_dispatch_roundtrip() {
     assert_eq!(landscape["orientation"], "landscape");
     assert_eq!(landscape["layout"]["viewport"]["width"], 844);
     assert_eq!(landscape["layout"]["viewport"]["height"], 390);
-    assert_eq!(landscape["layout"]["mode"], "tablet_split_view");
-    assert_eq!(landscape["sidebar_visible"], true);
+    assert_eq!(landscape["layout"]["mode"], "phone_compact_single_pane");
+    assert_eq!(landscape["sidebar_visible"], false);
 
     assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
 }

@@ -35,17 +35,17 @@ fn rect_overlap_area(a: Rect, b: Rect) -> u64 {
 #[test]
 fn desktop_responsive_layout_geometry_is_non_overlapping_across_viewports() {
     let viewports = [
-        (1024, 768, 1.0_f32),
-        (1280, 800, 1.0_f32),
-        (1440, 900, 1.5_f32),
-        (1920, 1080, 1.0_f32),
-        (2560, 1440, 2.0_f32),
+        (1024, 768, 1.0_f32, LayoutMode::TabletSplitView),
+        (1280, 800, 1.0_f32, LayoutMode::TabletSplitView),
+        (1440, 900, 1.5_f32, LayoutMode::DesktopMultiPane),
+        (1920, 1080, 1.0_f32, LayoutMode::DesktopMultiPane),
+        (2560, 1440, 2.0_f32, LayoutMode::DesktopMultiPane),
     ];
 
-    for (w, h, scale) in viewports {
+    for (w, h, scale, expected_mode) in viewports {
         let viewport = ViewportSize::new(w, h, scale);
         let layout = ResponsiveLayout::from_viewport(viewport, SafeAreaInsets::default());
-        assert_eq!(layout.mode, LayoutMode::DesktopMultiPane);
+        assert_eq!(layout.mode, expected_mode);
         assert!(layout.show_tab_sidebar);
 
         // Top chrome bar, tab sidebar, and central web viewport must never overlap each other.

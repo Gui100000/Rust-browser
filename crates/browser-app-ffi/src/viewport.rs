@@ -144,6 +144,11 @@ pub unsafe extern "C" fn browser_app_update_viewport_geometry_json(
             "touch_target_min_px": layout.min_touch_target_px,
             "touch_target_physical_px": layout.scale_metrics.min_touch_target_physical_px,
             "breakpoints": {
+                "classification_basis": "shortest_logical_side",
+                "phone_max_shortest_side_px": 599u32,
+                "tablet_min_shortest_side_px": 600u32,
+                "tablet_max_shortest_side_px": 899u32,
+                "desktop_min_shortest_side_px": 900u32,
                 "phone_max_width_px": 599u32,
                 "tablet_min_width_px": 600u32,
                 "tablet_max_width_px": 1023u32,
@@ -671,4 +676,183 @@ pub unsafe extern "C" fn browser_app_set_viewport_zoom(
         }
         FfiStatus::Ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+    use std::ptr;
+
+    use browser_app::DeviceClass;
+
+    use super::*;
+    use crate::string_ffi::browser_app_string_free;
+    use crate::types::{
+        BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_HOST_IOS,
+        BROWSER_APP_MODE_GUI,
+    };
+    use crate::{browser_app_create, browser_app_destroy};
+
+    fn take_json(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` was allocated by `write_json_string`.
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("valid UTF-8 JSON")
+            .to_owned();
+        // SAFETY: `ptr` was allocated by this FFI library and has not been freed.
+        assert_eq!(
+            unsafe { browser_app_string_free(ptr) },
+            FfiStatus::Ok as i32
+        );
+        serde_json::from_str(&text).expect("valid JSON payload")
+    }
+
+    #[test]
+    fn viewport_geometry_reports_shortest_side_breakpoints_and_preserves_landscape_classes() {
+        // 1. Android & iOS landscape tablet (820x1180 -> 1180x820) preserves Tablet + DeviceClass::Tablet.
+        for host in [BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_IOS] {
+            let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    browser_app_create(host, BROWSER_APP_MODE_GUI, 820, 1180, 2.0, &mut handle)
+                },
+                FfiStatus::Ok as i32
+            );
+            assert!(!handle.is_null());
+            let mut geom_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    browser_app_update_viewport_geometry_json(
+                        handle,
+                        820,
+                        1180,
+                        2.0,
+                        24,
+                        0,
+                        20,
+                        0,
+                        BROWSER_APP_ORIENTATION_LANDSCAPE,
+                        &mut geom_ptr,
+                    )
+                },
+                FfiStatus::Ok as i32
+            );
+            let geom = take_json(geom_ptr);
+            assert_eq!(geom["orientation"], "landscape");
+            assert_eq!(geom["layout"]["form_factor"], "tablet");
+            assert_eq!(geom["layout"]["mode"], "tablet_split_view");
+            assert!(geom["touch_target_min_px"].as_u64().unwrap_or(0) >= 44);
+            assert_eq!(
+                geom["breakpoints"]["classification_basis"],
+                "shortest_logical_side"
+            );
+            assert_eq!(geom["breakpoints"]["phone_max_shortest_side_px"], 599);
+            assert_eq!(geom["breakpoints"]["tablet_min_shortest_side_px"], 600);
+            assert_eq!(geom["breakpoints"]["tablet_max_shortest_side_px"], 899);
+            assert_eq!(geom["breakpoints"]["desktop_min_shortest_side_px"], 900);
+            // Legacy width keys preserved for backward compatibility.
+            assert_eq!(geom["breakpoints"]["phone_max_width_px"], 599);
+            assert_eq!(geom["breakpoints"]["tablet_min_width_px"], 600);
+            assert_eq!(geom["breakpoints"]["tablet_max_width_px"], 1023);
+            assert_eq!(geom["breakpoints"]["desktop_min_width_px"], 1024);
+
+            // SAFETY: `handle` is live and non-null.
+            let handle_ref = unsafe { handle.as_ref() }.expect("non-null handle");
+            assert_eq!(handle_ref.app.device_class(), DeviceClass::Tablet);
+
+            assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+        }
+
+        // 2. Landscape phone (844x390) stays PhoneCompactSinglePane with BottomReachableBar.
+        let mut phone_handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut phone_handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!phone_handle.is_null());
+        let mut phone_geom_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_update_viewport_geometry_json(
+                    phone_handle,
+                    390,
+                    844,
+                    3.0,
+                    0,
+                    44,
+                    21,
+                    44,
+                    BROWSER_APP_ORIENTATION_LANDSCAPE,
+                    &mut phone_geom_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let phone_geom = take_json(phone_geom_ptr);
+        assert_eq!(phone_geom["layout"]["form_factor"], "phone");
+        assert_eq!(phone_geom["layout"]["mode"], "phone_compact_single_pane");
+        assert_eq!(
+            phone_geom["layout"]["chrome_placement"],
+            "bottom_reachable_bar"
+        );
+        assert_eq!(phone_geom["sidebar_visible"], false);
+        // SAFETY: `phone_handle` is live and non-null.
+        let phone_handle_ref = unsafe { phone_handle.as_ref() }.expect("non-null phone handle");
+        assert_eq!(phone_handle_ref.app.device_class(), DeviceClass::Phone);
+        assert_eq!(
+            unsafe { browser_app_destroy(phone_handle) },
+            FfiStatus::Ok as i32
+        );
+
+        // 3. Desktop (1440x900) stays DesktopMultiPane.
+        let mut desktop_handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_DESKTOP,
+                    BROWSER_APP_MODE_GUI,
+                    1440,
+                    900,
+                    1.0,
+                    &mut desktop_handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let mut desktop_geom_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_update_viewport_geometry_json(
+                    desktop_handle,
+                    1440,
+                    900,
+                    1.0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    BROWSER_APP_ORIENTATION_LANDSCAPE,
+                    &mut desktop_geom_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let desktop_geom = take_json(desktop_geom_ptr);
+        assert_eq!(desktop_geom["layout"]["form_factor"], "desktop");
+        assert_eq!(desktop_geom["layout"]["mode"], "desktop_multi_pane");
+        assert_eq!(
+            unsafe { browser_app_destroy(desktop_handle) },
+            FfiStatus::Ok as i32
+        );
+    }
 }

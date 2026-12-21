@@ -807,7 +807,7 @@ fn viewport_subtree_reclamps_scroll_offsets_on_viewport_resize() {
     use crate::SafeAreaInsets;
 
     let small_layout = ResponsiveLayout::from_viewport(
-        ViewportSize::new(1280, 500, 1.0),
+        ViewportSize::new(1280, 900, 1.0),
         SafeAreaInsets::default(),
     );
     let mut btn = ViewportAccessibilityNode::new(42, ViewportNodeRole::Button, "Submit");
@@ -837,7 +837,7 @@ fn viewport_subtree_reclamps_scroll_offsets_on_viewport_resize() {
     // Grow viewport height by 300px: max_scroll_y shrinks from 400 to 100, so scroll_y clamps from
     // 300 to 100 and viewport_bounds.y shifts by +(300 - 100) = +200 (to 500).
     let tall_layout = ResponsiveLayout::from_viewport(
-        ViewportSize::new(1280, 800, 1.0),
+        ViewportSize::new(1280, 1200, 1.0),
         SafeAreaInsets::default(),
     );
     subtree.translate_bounds(&tall_layout);

@@ -109,7 +109,7 @@ fn sample_desktop_shell() -> HeadlessUiShell {
         .expect("sibling tab should be created");
 
     let mut shell = HeadlessUiShell::new(
-        ViewportSize::new(1280, 800, 1.0),
+        ViewportSize::new(1280, 900, 1.0),
         HandoffState::Active {
             mode: ControlMode::AutonomousAgent,
         },
@@ -1879,7 +1879,7 @@ fn desktop_chrome_tab_tree_truncates_long_urls_without_colliding_with_close_butt
         .expect("child tab");
 
     let mut shell = HeadlessUiShell::new(
-        ViewportSize::new(1280, 800, 1.0),
+        ViewportSize::new(1280, 900, 1.0),
         HandoffState::Active {
             mode: ControlMode::HumanGui,
         },
@@ -1892,7 +1892,7 @@ fn desktop_chrome_tab_tree_truncates_long_urls_without_colliding_with_close_butt
         .attach_accessibility_adapter(&mut shell, Box::new(RecordingAccessKitSink::new()));
 
     let (mut output, result) =
-        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 900.0));
     output.textures_delta.clear();
 
     let tab_bounds = result
@@ -2934,9 +2934,10 @@ fn wgpu_host_handle_scale_factor_changed_syncs_host_shell_and_emits_scale_event(
         "expected ScaleFactorChanged(2.0), got {events:?}"
     );
     assert!((shell.layout().scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+    // 1280x800 has shortest side 800px (Tablet, 44pt base target -> 88px physical at 2.0x).
     assert_eq!(
         shell.layout().scale_metrics.min_touch_target_physical_px,
-        64
+        88
     );
 
     // Transition back to 1.0x display.
@@ -2957,7 +2958,7 @@ fn wgpu_host_handle_scale_factor_changed_syncs_host_shell_and_emits_scale_event(
 #[test]
 fn responsive_min_target_px_scales_by_form_factor_without_double_scaling() {
     for (width, height, expected_target) in [
-        (1280_u32, 800_u32, 32.0_f32),
+        (1440_u32, 900_u32, 32.0_f32),
         (768_u32, 1024_u32, 44.0_f32),
         (375_u32, 667_u32, 48.0_f32),
     ] {

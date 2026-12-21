@@ -63,7 +63,7 @@ fn responsive_shell_integrates_tabs_handoff_settings_and_safety_prompts() {
         );
 
         // Responsive transitions: Tablet -> Phone with safe-area insets
-        shell_trait.update_viewport(ViewportSize::new(900, 1200, 2.0), SafeAreaInsets::default());
+        shell_trait.update_viewport(ViewportSize::new(820, 1180, 2.0), SafeAreaInsets::default());
         assert_eq!(shell_trait.layout().mode, LayoutMode::TabletSplitView);
 
         shell_trait.update_viewport(

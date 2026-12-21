@@ -15,6 +15,12 @@ class BrowserFfiBridge : BrowserBridge {
         val rgbaBytes: ByteArray
     )
 
+    data class ViewportScrollResult(
+        val status: Int,
+        val scrollX: Float,
+        val scrollY: Float
+    )
+
     private val ffiLock = Any()
 
     @Volatile
@@ -290,11 +296,17 @@ class BrowserFfiBridge : BrowserBridge {
         ViewportRgbaFrame(outW, outH, bytes)
     }
 
-    override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(ffiLock) {
+    override fun scrollViewport(deltaY: Float, deltaX: Float): ViewportScrollResult = synchronized(ffiLock) {
         val handle = nativeHandle
-        if (handle == 0L) return FFI_ERR_NULL_POINTER
-        if (!deltaX.isFinite() || !deltaY.isFinite()) return FFI_ERR_INVALID_ARGUMENT
-        nativeScrollViewport(handle, deltaX, deltaY)
+        if (handle == 0L) return ViewportScrollResult(FFI_ERR_NULL_POINTER, 0f, 0f)
+        if (!deltaX.isFinite() || !deltaY.isFinite()) {
+            return ViewportScrollResult(FFI_ERR_INVALID_ARGUMENT, 0f, 0f)
+        }
+        val offsets = FloatArray(2)
+        val status = nativeScrollViewport(handle, deltaX, deltaY, offsets)
+        val clampedX = if (offsets[0].isFinite() && offsets[0] >= 0f) offsets[0] else 0f
+        val clampedY = if (offsets[1].isFinite() && offsets[1] >= 0f) offsets[1] else 0f
+        ViewportScrollResult(status, clampedX, clampedY)
     }
 
     /**
@@ -551,7 +563,8 @@ class BrowserFfiBridge : BrowserBridge {
     private external fun nativeScrollViewport(
         handle: Long,
         deltaX: Float,
-        deltaY: Float
+        deltaY: Float,
+        outScrollOffsets: FloatArray?
     ): Int
 
     private external fun nativeSetViewportZoom(

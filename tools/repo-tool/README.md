@@ -62,7 +62,35 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows 
 | --- | --- | --- |
 | `--repo-root PATH` | Repository root | Root directory containing `.github/workflows/`. |
 
-### 3. `check-docs-sync`
+### 3. `build-docs-pages`
+
+Generates and validates SEO-ready GitHub Pages rustdoc artifacts (`index.html`, `robots.txt`, `sitemap.xml`, and `social-preview.png`) inside the rustdoc output directory from [`.github/repo-metadata.json`](../../.github/repo-metadata.json) and workspace crate manifests. Run `cargo doc --workspace --no-deps` first so crate documentation directories exist.
+
+```bash
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- build-docs-pages [options]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo-root PATH` | Repository root | Root directory containing `.github/repo-metadata.json` and workspace manifests. |
+| `--doc-root PATH` | `target/doc` | Rustdoc output directory (relative to `--repo-root` unless absolute) where Pages files are written and validated. |
+
+### 4. `check-docs-gate`
+
+Runs the unified Pure-Rust Docs CI gate: verifies required root, compliance, guide, and crate docs exist; checks ADR index registration and `.github/ISSUE_TEMPLATE/*.yml` parity; validates all internal Markdown links and `#fragment` anchors (including `llms.txt`); and invokes `check-docs-sync` unless `--skip-docs-sync` is passed.
+
+```bash
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-gate [options]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo-root PATH` | Repository root | Root directory of the repository to validate. |
+| `--max-commit-lag N` | `3` | Maximum allowed commit lag forwarded to `check-docs-sync` (CI uses `15` on PRs, `3` on `main`). |
+| `--require-git-history` | `false` | Require full Git history when checking milestone commit lag in `check-docs-sync`. |
+| `--skip-docs-sync` | `false` | Run only file-completeness, ADR/template, and link/`#anchor` checks without invoking `check-docs-sync`. |
+
+### 5. `check-docs-sync`
 
 Verifies that `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/roadmap.md`, `PRIVACY.md`, `SECURITY.md`, `ACCESSIBILITY.md`, and `THIRD_PARTY_LICENSES.md` stay aligned with live workspace metadata, `browser-app` CLI flags, `PrivacyConfig` defaults, and readability rules (`<= 500` chars per prose bullet/table row and `<= 2` inline `PR #NNN` citations per core guide).
 
@@ -77,7 +105,7 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync 
 | `README_PATH` | `<repo-root>/README.md` | Optional positional override for the root `README.md` path. |
 | `MAIN_RS_PATH` | `<repo-root>/crates/browser-app/src/main.rs` | Optional positional override for `browser-app`'s `main.rs`. |
 
-### 4. `check-hotsurface`
+### 6. `check-hotsurface`
 
 Validates the hot-surface lease registry (`hot-surfaces.json`), checks changed files for active lease conflicts, verifies `.github/labeler.yml` parity, and enforces C-ABI symbol uniqueness in `crates/browser-app-ffi/include/browser_app_ffi.h`.
 
@@ -97,7 +125,19 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface
 | `--check-labeler` | `false` | Verify every hot-surface label exists in `.github/labeler.yml`. |
 | `--json` | `false` | Emit machine-readable JSON evaluation output. |
 
-### 5. `generate-compliance-bundle`
+### 7. `check-module-size`
+
+Enforces the `< 1,000` production lines per Rust module invariant across `crates/*/src/` and `tools/*/src/` (skipping `#[cfg(test)]`-only files and trailing test blocks), emits non-blocking watchlist warnings for modules at `950..=999` production lines, and checks legacy ratchet ceilings.
+
+```bash
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size [--repo-root PATH]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo-root PATH` | Repository root | Root directory containing `crates/` and `tools/` packages to scan. |
+
+### 8. `generate-compliance-bundle`
 
 Coordinates pinned `cargo-about`, `cargo-cyclonedx`, and `cargo metadata --filter-platform <target> --locked` across one or more `(manifest, features)` pairs to produce a deduplicated `THIRD_PARTY_LICENSES.txt`, aggregated upstream `NOTICE`, and merged CycloneDX 1.5 `.cdx.json` SBOM with expected/forbidden crate validation.
 
@@ -124,7 +164,7 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-complia
 | `--expect-crate CSV` | *(none; repeatable)* | Crate name(s) that must appear in the resulting SBOM. |
 | `--forbid-crate CSV` | *(none; repeatable)* | Crate name(s) that must not appear in the resulting SBOM. |
 
-### 6. `generate-licenses`
+### 9. `generate-licenses`
 
 Deterministically generates or verifies [`THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md) from `cargo metadata --format-version 1 --all-features --locked` and `deny.toml` target/license metadata.
 
@@ -137,7 +177,7 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-license
 | `--check` | `false` | Verify the existing file matches regenerated output without writing; exits `1` on drift. |
 | `--output PATH` | `<repo-root>/THIRD_PARTY_LICENSES.md` | Target Markdown file to write or check. |
 
-### 7. `stage-wiki`
+### 10. `stage-wiki`
 
 Stages GitHub Wiki pages from [`.github/wiki-manifest.json`](../../.github/wiki-manifest.json), checks for missing files or slug collisions, rewrites relative Markdown links outside code blocks/spans (preserving `#fragment` anchors for Wiki slugs and converting non-Wiki links to `https://github.com/<owner>/<repo>/blob/<branch>/<path>`), generates `_Sidebar.md`, and fails if any relative link remains unrewritten.
 
@@ -161,9 +201,9 @@ See [`docs/github-automation.md`](../../docs/github-automation.md) for the full 
 
 | Workflow / Action | Invoked Commands |
 | --- | --- |
-| `.github/workflows/ci.yml` (`compliance-and-licenses`) | `cargo test`, `audit-workflows`, `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag`, `audit-repo-state --self-test --require-git-history --max-commit-lag` |
-| `.github/workflows/alignment-audit.yml` | `cargo test`, `audit-repo-state --self-test`, `audit-repo-state --require-git-history` (non-PR), `audit-workflows`, `check-hotsurface --check-labeler`, `check-docs-sync` |
-| `.github/workflows/docs.yml` | `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag` |
+| `.github/workflows/ci.yml` (`compliance-and-licenses`) | `cargo test`, `audit-workflows`, `check-module-size`, `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag`, `audit-repo-state --self-test --require-git-history --max-commit-lag` |
+| `.github/workflows/alignment-audit.yml` | `cargo test`, `audit-repo-state --self-test`, `audit-repo-state --require-git-history` (non-PR), `audit-workflows`, `check-hotsurface --check-labeler`, `check-module-size`, `check-docs-sync` |
+| `.github/workflows/docs.yml` | `check-docs-gate --require-git-history --max-commit-lag`, `build-docs-pages` |
 | `.github/workflows/devcontainer-ci.yml` | `audit-repo-state --self-test` |
 | `.github/actions/stage-wiki` (`wiki-sync.yml`) | `stage-wiki` |
 | `.github/actions/generate-compliance-bundle` (`release.yml`, `prerelease-windows-android.yml`, `build-artifacts.yml`) | `generate-compliance-bundle` |

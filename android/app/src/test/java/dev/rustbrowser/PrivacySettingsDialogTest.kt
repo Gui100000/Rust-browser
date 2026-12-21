@@ -215,4 +215,83 @@ class PrivacySettingsDialogTest {
             privacyDialog.dismiss()
         }
     }
+
+    @Test
+    fun privacySettingsDialogShowsZeroTelemetryDisclosureOfflineStartAndLicensesButton() {
+        val bridge = FakeBrowserBridge().apply {
+            adblockAvailable = true
+            adblockEnabled = true
+        }
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT, bridge = bridge).use { harness ->
+            val activity = harness.activity
+            setOfflineStartEnabled(activity, false)
+            try {
+                val dialog = activity.showPrivacySettingsDialog()
+                shadowOf(Looper.getMainLooper()).idle()
+
+                val root = dialog.window?.decorView as ViewGroup
+                val summary = root.findViewWithTag<TextView>(PRIVACY_SUMMARY_TEXT_TAG)
+                val offlineSwitch = root.findViewWithTag<Switch>(PRIVACY_OFFLINE_START_SWITCH_TAG)
+                val offlineStatus = root.findViewWithTag<TextView>(PRIVACY_OFFLINE_START_STATUS_TAG)
+
+                assertNotNull("Zero-telemetry privacy summary must exist", summary)
+                assertTrue(
+                    "Privacy summary must disclose zero telemetry",
+                    summary!!.text.toString().contains("Zero telemetry", ignoreCase = true)
+                )
+                assertTrue(
+                    "Privacy summary must disclose default startup URL",
+                    summary.text.toString().contains(DEFAULT_ANDROID_HOME_URL)
+                )
+
+                assertNotNull("Offline Start switch must exist", offlineSwitch)
+                assertNotNull("Offline Start status must exist", offlineStatus)
+                val minTouchPx =
+                    (BOTTOM_BAR_MIN_TOUCH_DP * activity.resources.displayMetrics.density).toInt()
+                assertTrue(
+                    "Offline Start switch minHeight must be >= 48dp",
+                    offlineSwitch!!.minHeight >= minTouchPx
+                )
+                assertFalse("Offline Start should default to off", offlineSwitch.isChecked)
+
+                offlineSwitch.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue("Offline Start preference should persist as true", isOfflineStartEnabled(activity))
+                assertTrue(
+                    "Offline Start status should mention about:blank",
+                    offlineStatus!!.text.toString().contains("about:blank")
+                )
+
+                offlineSwitch.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertFalse("Offline Start preference should persist as false", isOfflineStartEnabled(activity))
+
+                val licensesButton = dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)
+                assertNotNull("Privacy Settings dialog must provide Open Source Licenses button", licensesButton)
+                assertEquals("Open Source Licenses", licensesButton.text.toString())
+
+                dialog.dismiss()
+            } finally {
+                setOfflineStartEnabled(activity, false)
+            }
+        }
+    }
+
+    @Test
+    fun offlineStartPreferenceLaunchesOnAboutBlankInsteadOfDefaultHomeUrl() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        setOfflineStartEnabled(app, true)
+        try {
+            val bridge = FakeBrowserBridge()
+            AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT, bridge = bridge).use { harness ->
+                assertEquals(
+                    "Offline Start must launch on about:blank instead of remote default home",
+                    "about:blank",
+                    harness.activity.activeTabUrlForTesting
+                )
+            }
+        } finally {
+            setOfflineStartEnabled(app, false)
+        }
+    }
 }

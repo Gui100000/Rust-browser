@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONObject
@@ -29,6 +30,49 @@ internal const val PRIVACY_ADBLOCK_SWITCH_TAG = "privacy_adblock_switch"
 internal const val PRIVACY_ADBLOCK_STATUS_TAG = "privacy_adblock_status"
 internal const val PRIVACY_SETTINGS_CONTAINER_TAG = "privacy_settings_container"
 internal const val TAB_SWITCHER_PRIVACY_BUTTON_TAG = "tab_switcher_privacy_settings_button"
+
+internal const val PRIVACY_PREFS_NAME = "dev.rustbrowser.privacy_prefs"
+internal const val PREF_KEY_OFFLINE_START_ENABLED = "offline_start_enabled"
+internal const val PRIVACY_SUMMARY_TEXT_TAG = "privacy_summary_text"
+internal const val PRIVACY_OFFLINE_START_SWITCH_TAG = "privacy_offline_start_switch"
+internal const val PRIVACY_OFFLINE_START_STATUS_TAG = "privacy_offline_start_status"
+internal const val PRIVACY_OFFLINE_START_SWITCH_LABEL = "Offline Start (about:blank)"
+internal const val PRIVACY_ZERO_TELEMETRY_SUMMARY =
+    "Zero telemetry and no analytics. Cloud backup and device-to-device data transfer are disabled. " +
+        "When online, the default startup page is https://www.google.com unless Offline Start is enabled."
+
+internal fun isOfflineStartEnabled(context: Context): Boolean =
+    try {
+        context.getSharedPreferences(PRIVACY_PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(PREF_KEY_OFFLINE_START_ENABLED, false)
+    } catch (_: Throwable) {
+        false
+    }
+
+internal fun setOfflineStartEnabled(context: Context, enabled: Boolean) {
+    try {
+        context.getSharedPreferences(PRIVACY_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_KEY_OFFLINE_START_ENABLED, enabled)
+            .apply()
+    } catch (_: Throwable) {
+        // Ignore storage write failures fail-closed.
+    }
+}
+
+internal fun formatOfflineStartStatusText(enabled: Boolean): String =
+    if (enabled) {
+        "On. Starts on about:blank with zero outbound network requests until you submit a URL."
+    } else {
+        "Off. Starts on https://www.google.com when online. Turn on to start offline on about:blank."
+    }
+
+internal fun formatOfflineStartSwitchContentDescription(enabled: Boolean): String =
+    if (enabled) {
+        "$PRIVACY_OFFLINE_START_SWITCH_LABEL, on. Double tap to use default online homepage."
+    } else {
+        "$PRIVACY_OFFLINE_START_SWITCH_LABEL, off. Double tap to start offline on about:blank."
+    }
 
 /**
  * Parses `adblock_available` and `adblock_enabled` from `BrowserBridge.statusSummaryJson()`.
@@ -124,11 +168,47 @@ internal fun createAndShowPrivacySettingsDialog(
     context: Context,
     palette: AndroidChromePalette,
     initialStatus: AdblockStatus,
+    initialOfflineStartEnabled: Boolean = isOfflineStartEnabled(context),
+    onToggleOfflineStart: ((enabled: Boolean) -> Unit)? = null,
+    onOpenLicenses: (() -> Unit)? = null,
     onToggleAdblock: (requestedEnabled: Boolean, controller: PrivacySettingsDialogController) -> Unit
 ): PrivacySettingsDialogController {
     val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
     fun dpToPx(dp: Int): Int = (dp * density).roundToInt()
     val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+
+    fun makeCardBackground(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpToPx(12).toFloat()
+        setColor(palette.navPillBg)
+        setStroke(dpToPx(1), palette.navPillBorder)
+    }
+
+    fun makeSwitchThumbTint(): ColorStateList = ColorStateList(
+        arrayOf(
+            intArrayOf(-android.R.attr.state_enabled),
+            intArrayOf(android.R.attr.state_checked),
+            intArrayOf()
+        ),
+        intArrayOf(
+            palette.inkMuted,
+            palette.humanAccent,
+            palette.inkPrimary
+        )
+    )
+
+    fun makeSwitchTrackTint(): ColorStateList = ColorStateList(
+        arrayOf(
+            intArrayOf(-android.R.attr.state_enabled),
+            intArrayOf(android.R.attr.state_checked),
+            intArrayOf()
+        ),
+        intArrayOf(
+            palette.bottomDivider,
+            palette.humanBorder,
+            palette.bottomDivider
+        )
+    )
 
     val container = LinearLayout(context).apply {
         tag = PRIVACY_SETTINGS_CONTAINER_TAG
@@ -137,14 +217,97 @@ internal fun createAndShowPrivacySettingsDialog(
         setPadding(dpToPx(16), dpToPx(12), dpToPx(16), dpToPx(12))
     }
 
+    val summaryCard = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        background = makeCardBackground()
+        setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(12))
+    }
+    val summaryText = TextView(context).apply {
+        tag = PRIVACY_SUMMARY_TEXT_TAG
+        text = PRIVACY_ZERO_TELEMETRY_SUMMARY
+        textSize = 13f
+        setTextColor(palette.inkPrimary)
+        isFocusable = true
+    }
+    summaryCard.addView(
+        summaryText,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    )
+    container.addView(
+        summaryCard,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = dpToPx(10)
+        }
+    )
+
+    val offlineStartCard = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        background = makeCardBackground()
+        setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(12))
+    }
+    val offlineStartSwitch = Switch(context).apply {
+        tag = PRIVACY_OFFLINE_START_SWITCH_TAG
+        text = PRIVACY_OFFLINE_START_SWITCH_LABEL
+        textSize = 15f
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setTextColor(palette.inkPrimary)
+        minHeight = touchMinPx
+        minWidth = touchMinPx
+        gravity = Gravity.CENTER_VERTICAL
+        isFocusable = true
+        isChecked = initialOfflineStartEnabled
+        contentDescription = formatOfflineStartSwitchContentDescription(initialOfflineStartEnabled)
+        thumbTintList = makeSwitchThumbTint()
+        trackTintList = makeSwitchTrackTint()
+    }
+    val offlineStartStatusText = TextView(context).apply {
+        tag = PRIVACY_OFFLINE_START_STATUS_TAG
+        text = formatOfflineStartStatusText(initialOfflineStartEnabled)
+        textSize = 13f
+        setTextColor(palette.inkMuted)
+        setPadding(0, dpToPx(6), 0, 0)
+        isFocusable = true
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    offlineStartSwitch.setOnCheckedChangeListener { _, isChecked ->
+        setOfflineStartEnabled(context, isChecked)
+        offlineStartSwitch.contentDescription = formatOfflineStartSwitchContentDescription(isChecked)
+        offlineStartStatusText.text = formatOfflineStartStatusText(isChecked)
+        onToggleOfflineStart?.invoke(isChecked)
+    }
+    offlineStartCard.addView(
+        offlineStartSwitch,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    )
+    offlineStartCard.addView(
+        offlineStartStatusText,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    )
+    container.addView(
+        offlineStartCard,
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = dpToPx(10)
+        }
+    )
+
     val card = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dpToPx(12).toFloat()
-            setColor(palette.navPillBg)
-            setStroke(dpToPx(1), palette.navPillBorder)
-        }
+        background = makeCardBackground()
         setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(12))
     }
 
@@ -157,30 +320,8 @@ internal fun createAndShowPrivacySettingsDialog(
         minWidth = touchMinPx
         gravity = Gravity.CENTER_VERTICAL
         isFocusable = true
-        thumbTintList = ColorStateList(
-            arrayOf(
-                intArrayOf(-android.R.attr.state_enabled),
-                intArrayOf(android.R.attr.state_checked),
-                intArrayOf()
-            ),
-            intArrayOf(
-                palette.inkMuted,
-                palette.humanAccent,
-                palette.inkPrimary
-            )
-        )
-        trackTintList = ColorStateList(
-            arrayOf(
-                intArrayOf(-android.R.attr.state_enabled),
-                intArrayOf(android.R.attr.state_checked),
-                intArrayOf()
-            ),
-            intArrayOf(
-                palette.bottomDivider,
-                palette.humanBorder,
-                palette.bottomDivider
-            )
-        )
+        thumbTintList = makeSwitchThumbTint()
+        trackTintList = makeSwitchTrackTint()
     }
 
     val statusText = TextView(context).apply {
@@ -197,9 +338,7 @@ internal fun createAndShowPrivacySettingsDialog(
         LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            height = LinearLayout.LayoutParams.WRAP_CONTENT
-        }
+        )
     )
     card.addView(
         statusText,
@@ -216,11 +355,28 @@ internal fun createAndShowPrivacySettingsDialog(
         )
     )
 
-    val dialog = AlertDialog.Builder(context)
+    val scrollView = ScrollView(context).apply {
+        isFillViewport = true
+        setBackgroundColor(palette.rootSurface)
+        addView(
+            container,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    val builder = AlertDialog.Builder(context)
         .setTitle(PRIVACY_SETTINGS_DIALOG_TITLE)
-        .setView(container)
+        .setView(scrollView)
         .setNegativeButton("Close", null)
-        .show()
+    if (onOpenLicenses != null) {
+        builder.setNeutralButton("Open Source Licenses") { _, _ ->
+            onOpenLicenses()
+        }
+    }
+    val dialog = builder.show()
 
     val controller = PrivacySettingsDialogController(
         dialog = dialog,

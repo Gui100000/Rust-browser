@@ -1311,4 +1311,478 @@ class AccessibleViewportViewTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    @Config(sdk = [35])
+    fun scrollOffsetsSubtractFromVirtualNodeBoundsAndClipOffscreenNodes() {
+        val (view, executor) = createViewportView()
+        try {
+            // Lay out viewport at 720x400px (360x200dp at 2x density).
+            view.resources.displayMetrics.density = 2.0f
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 720, 400)
+
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Scrollable Page",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "button",
+                        "name": "Top Action",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": 20.0, "width": 180.0, "height": 40.0 }
+                      },
+                      "2": {
+                        "id": 2,
+                        "role": "button",
+                        "name": "Lower Action",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": 260.0, "width": 180.0, "height": 40.0 }
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/scroll", "")
+
+            val topNode = findVirtualNodeByLabel(parsed, "Top Action")
+            val lowerNode = findVirtualNodeByLabel(parsed, "Lower Action")
+            val provider = view.accessibilityNodeProvider
+
+            // At scrollY = 0: Top Action is visible, Lower Action (y=260dp -> 520px > 400px) is offscreen.
+            val topInfoBefore = requireNotNull(provider.createAccessibilityNodeInfo(topNode.virtualId))
+            val lowerInfoBefore = requireNotNull(provider.createAccessibilityNodeInfo(lowerNode.virtualId))
+            assertTrue("Top Action must be visible before scrolling", topInfoBefore.isVisibleToUser)
+            assertFalse("Lower Action must be invisible before scrolling", lowerInfoBefore.isVisibleToUser)
+
+            // Scroll down by 200dp -> Top Action (20 - 200 = -180dp) goes offscreen,
+            // Lower Action (260 - 200 = 60dp -> 120px..200px) moves into viewport.
+            view.updateScrollOffsets(0f, 200f)
+            assertEquals(200f, view.currentScrollYForTesting, 0.001f)
+
+            val topInfoAfter = requireNotNull(provider.createAccessibilityNodeInfo(topNode.virtualId))
+            val lowerInfoAfter = requireNotNull(provider.createAccessibilityNodeInfo(lowerNode.virtualId))
+            assertFalse("Top Action must be marked invisible after scrolling past it", topInfoAfter.isVisibleToUser)
+            assertTrue("Lower Action must become visible after scrolling into viewport", lowerInfoAfter.isVisibleToUser)
+
+            val lowerBounds = android.graphics.Rect()
+            lowerInfoAfter.getBoundsInScreen(lowerBounds)
+            assertEquals(120, lowerBounds.top)
+            assertEquals(200, lowerBounds.bottom)
+
+            // Hit-testing at scrolled coordinates (x=40px, y=150px) must resolve Lower Action.
+            val hitId = AccessibleViewportView.hitTestVirtualNodes(
+                virtualNodes = parsed.virtualNodes,
+                screenX = 40,
+                screenY = 150,
+                viewScreenX = 0,
+                viewScreenY = 0,
+                viewWidth = 720,
+                viewHeight = 400,
+                paddingLeft = 0,
+                paddingTop = 0,
+                paddingRight = 0,
+                density = 2.0f,
+                scrollX = 0f,
+                scrollY = 200f
+            )
+            assertEquals(lowerNode.virtualId, hitId)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun scrolledSnapshotBoundsDoNotDoubleSubtractAndSupportSignedScrollUpDelta() {
+        val (view, executor) = createViewportView()
+        try {
+            // Lay out viewport at 720x400px (360x200dp at 2x density).
+            view.resources.displayMetrics.density = 2.0f
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 720, 400)
+
+            // Snapshot already projected by Rust at scroll_y = 200dp:
+            // - "Above Fold" was at document y=180dp -> viewport_bounds.y = -20dp (partially offscreen top)
+            // - "Scrolled Visible" was at document y=260dp -> viewport_bounds.y = 60dp (visible at 120..200px)
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Already Scrolled Page",
+                    "scroll_x": 0.0,
+                    "scroll_y": 200.0,
+                    "max_scroll_y": 600.0,
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "button",
+                        "name": "Above Fold",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": -50.0, "width": 180.0, "height": 40.0 }
+                      },
+                      "2": {
+                        "id": 2,
+                        "role": "button",
+                        "name": "Scrolled Visible",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": 60.0, "width": 180.0, "height": 40.0 }
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/scrolled", "")
+
+            val aboveNode = findVirtualNodeByLabel(parsed, "Above Fold")
+            val visibleNode = findVirtualNodeByLabel(parsed, "Scrolled Visible")
+            val provider = view.accessibilityNodeProvider
+
+            // Delta is (200 - 200) = 0: must NOT double-subtract scroll_y = 200dp.
+            val visibleInfo = requireNotNull(provider.createAccessibilityNodeInfo(visibleNode.virtualId))
+            assertTrue("Scrolled Visible must remain visible (no double subtraction)", visibleInfo.isVisibleToUser)
+            val visibleRect = android.graphics.Rect()
+            visibleInfo.getBoundsInScreen(visibleRect)
+            assertEquals(120, visibleRect.top)
+            assertEquals(200, visibleRect.bottom)
+
+            val aboveInfoBefore = requireNotNull(provider.createAccessibilityNodeInfo(aboveNode.virtualId))
+            assertFalse("Above Fold (-50..-10dp) must be offscreen at scroll_y=200", aboveInfoBefore.isVisibleToUser)
+
+            // Syncing the same clamped scroll offset (200dp) is a no-op (delta stays 0).
+            view.updateScrollOffsets(0f, 200f)
+            val visibleRectAfterSame = android.graphics.Rect()
+            requireNotNull(provider.createAccessibilityNodeInfo(visibleNode.virtualId))
+                .getBoundsInScreen(visibleRectAfterSame)
+            assertEquals(120, visibleRectAfterSame.top)
+            assertEquals(200, visibleRectAfterSame.bottom)
+
+            // Scrolling further down to 230dp applies only the unapplied +30dp delta (60 - 30 = 30dp -> 60..140px).
+            view.updateScrollOffsets(0f, 230f)
+            val visibleRectDown = android.graphics.Rect()
+            requireNotNull(provider.createAccessibilityNodeInfo(visibleNode.virtualId))
+                .getBoundsInScreen(visibleRectDown)
+            assertEquals(60, visibleRectDown.top)
+            assertEquals(140, visibleRectDown.bottom)
+
+            // Scrolling UP to 120dp applies the negative signed delta (-80dp) without clamping to 0:
+            // Above Fold (-50 - (-80) = +30dp -> 60..140px) re-enters the viewport.
+            view.updateScrollOffsets(0f, 120f)
+            val aboveInfoUp = requireNotNull(provider.createAccessibilityNodeInfo(aboveNode.virtualId))
+            assertTrue("Above Fold must re-enter viewport on negative scroll-up delta", aboveInfoUp.isVisibleToUser)
+            val aboveRectUp = android.graphics.Rect()
+            aboveInfoUp.getBoundsInScreen(aboveRectUp)
+            assertEquals(60, aboveRectUp.top)
+            assertEquals(140, aboveRectUp.bottom)
+
+            // clearAccessibilityTree resets snapshotScroll offsets cleanly.
+            view.clearAccessibilityTree()
+            assertNull(provider.createAccessibilityNodeInfo(visibleNode.virtualId))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun nonEditableNodeWithValueExposesLabelInTextAndValueInStateDescriptionWithoutDuplicationOnApi30Plus() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Progress Page",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "progressbar",
+                        "name": "Download progress",
+                        "value": "65%",
+                        "required": true,
+                        "editable": false,
+                        "focusable": true
+                      },
+                      "2": {
+                        "id": 2,
+                        "role": "",
+                        "name": "",
+                        "value": "40%",
+                        "editable": false,
+                        "focusable": true
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/progress", "")
+            val provider = view.accessibilityNodeProvider
+
+            val labeledNode = findVirtualNodeByLabel(parsed, "Download progress")
+            val labeledInfo = requireNotNull(provider.createAccessibilityNodeInfo(labeledNode.virtualId))
+            assertNull(
+                "Non-editable node with value must clear contentDescription so TalkBack reads text + stateDescription",
+                labeledInfo.contentDescription
+            )
+            assertEquals(
+                "API 30+ text must contain only the label without duplicating value",
+                "Download progress",
+                labeledInfo.text?.toString()
+            )
+            assertEquals(
+                "API 30+ stateDescription must combine value and stateSummary",
+                "65%, required",
+                labeledInfo.stateDescription?.toString()
+            )
+
+            val unlabeledNode = parsed.virtualNodes.values.first { it.value == "40%" }
+            val unlabeledInfo = requireNotNull(provider.createAccessibilityNodeInfo(unlabeledNode.virtualId))
+            assertNull(unlabeledInfo.contentDescription)
+            assertEquals(
+                "API 30+ text must fall back to value when label is empty",
+                "40%",
+                unlabeledInfo.text?.toString()
+            )
+            assertEquals("40%", unlabeledInfo.stateDescription?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [29])
+    fun nonEditableNodeWithValueCombinesLabelAndValueInTextOnApi29() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "API 29 Progress Page",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "progressbar",
+                        "name": "Download progress",
+                        "value": "65%",
+                        "editable": false,
+                        "focusable": true
+                      },
+                      "2": {
+                        "id": 2,
+                        "role": "progressbar",
+                        "name": "Upload progress",
+                        "value": "80%",
+                        "required": true,
+                        "editable": false,
+                        "focusable": true
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/progress29", "")
+            val provider = view.accessibilityNodeProvider
+
+            val downloadNode = findVirtualNodeByLabel(parsed, "Download progress")
+            val downloadInfo = requireNotNull(provider.createAccessibilityNodeInfo(downloadNode.virtualId))
+            assertNull(downloadInfo.contentDescription)
+            assertEquals("Download progress: 65%", downloadInfo.text?.toString())
+
+            val uploadNode = findVirtualNodeByLabel(parsed, "Upload progress")
+            val uploadInfo = requireNotNull(provider.createAccessibilityNodeInfo(uploadNode.virtualId))
+            assertNull(uploadInfo.contentDescription)
+            assertEquals("Upload progress: 80%, required", uploadInfo.text?.toString())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun overlayLoadingAndErrorStatesExposeVirtualNodesAndTalkBackAnnouncements() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadowManager = shadowOf(manager)
+        shadowManager.setEnabled(true)
+        shadowManager.setTouchExplorationEnabled(true)
+
+        val (view, executor) = createViewportView()
+        try {
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 720, 400)
+            val provider = view.accessibilityNodeProvider
+
+            // Loading overlay -> virtual status node + polite announcement + focusable + hittable.
+            val eventsBeforeLoading = shadowManager.sentAccessibilityEvents.size
+            view.setOverlayState(loading = true, errorMessage = null)
+
+            val loadingInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID)
+            )
+            assertEquals("loading", loadingInfo.stateDescription?.toString())
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, loadingInfo.liveRegion)
+            assertTrue(loadingInfo.text?.toString()?.contains("Loading", ignoreCase = true) == true)
+            assertFalse(loadingInfo.isAccessibilityFocused)
+            assertTrue(
+                loadingInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
+            )
+
+            // Hit-testing hits the loading overlay when no bitmap is rendered.
+            assertEquals(
+                "Hit-testing loading overlay without bitmap must return OVERLAY_LOADING_VIRTUAL_ID",
+                AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID,
+                view.hitTestVirtualNode(100f, 100f)
+            )
+
+            // Focus and clear focus on OVERLAY_LOADING_VIRTUAL_ID.
+            assertTrue(
+                "performAction(ACTION_ACCESSIBILITY_FOCUS) must succeed for loading overlay",
+                provider.performAction(
+                    AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID,
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
+                    null
+                )
+            )
+            val focusedLoadingInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID)
+            )
+            assertTrue(focusedLoadingInfo.isAccessibilityFocused)
+            assertTrue(
+                focusedLoadingInfo.actionList.contains(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                )
+            )
+            assertFalse(
+                focusedLoadingInfo.actionList.contains(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS
+                )
+            )
+            assertNotNull(provider.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY))
+
+            assertTrue(
+                "performAction(ACTION_CLEAR_ACCESSIBILITY_FOCUS) must succeed for loading overlay",
+                provider.performAction(
+                    AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID,
+                    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS,
+                    null
+                )
+            )
+            assertNull(provider.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY))
+
+            // Re-focus loading overlay so we verify switching to error overlay clears loading focus.
+            assertTrue(
+                provider.performAction(
+                    AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID,
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
+                    null
+                )
+            )
+
+            val loadingEvents = shadowManager.sentAccessibilityEvents.drop(eventsBeforeLoading)
+            @Suppress("DEPRECATION")
+            assertTrue(loadingEvents.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT })
+            assertTrue(
+                "Loading overlay must emit TYPE_WINDOW_CONTENT_CHANGED with TEXT",
+                loadingEvents.any {
+                    it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                        (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT) != 0 &&
+                        it.text.any { txt -> txt.toString().contains("Loading", ignoreCase = true) }
+                }
+            )
+
+            // Error overlay -> virtual alert node + assertive announcement + clears stale loading focus.
+            val eventsBeforeError = shadowManager.sentAccessibilityEvents.size
+            view.setOverlayState(loading = false, errorMessage = "Unable to reach host")
+
+            assertNull(
+                "Dismissing loading overlay must clear its accessibility focus",
+                provider.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            )
+            assertNull(
+                "Loading virtual node must be absent when loading is false",
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID)
+            )
+            val errorInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID)
+            )
+            assertEquals("alert", errorInfo.stateDescription?.toString())
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE, errorInfo.liveRegion)
+            assertTrue(errorInfo.text?.toString()?.contains("Unable to reach host") == true)
+            assertFalse(errorInfo.isAccessibilityFocused)
+
+            assertEquals(
+                "Hit-testing error overlay must return OVERLAY_ERROR_VIRTUAL_ID",
+                AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID,
+                view.hitTestVirtualNode(120f, 120f)
+            )
+
+            assertTrue(
+                "performAction(ACTION_ACCESSIBILITY_FOCUS) must succeed for error overlay",
+                provider.performAction(
+                    AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID,
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
+                    null
+                )
+            )
+            val focusedErrorInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID)
+            )
+            assertTrue(focusedErrorInfo.isAccessibilityFocused)
+            assertTrue(
+                focusedErrorInfo.actionList.contains(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                )
+            )
+
+            val errorEvents = shadowManager.sentAccessibilityEvents.drop(eventsBeforeError)
+            @Suppress("DEPRECATION")
+            assertTrue(errorEvents.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT })
+            assertTrue(
+                "Error overlay must emit TYPE_WINDOW_CONTENT_CHANGED with TEXT",
+                errorEvents.any {
+                    it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                        (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT) != 0 &&
+                        it.text.any { txt -> txt.toString().contains("Unable to reach host") }
+                }
+            )
+
+            // Dismissing error overlay clears accessibility focus and rejects further overlay actions.
+            view.setOverlayState(loading = false, errorMessage = null)
+            assertNull(
+                "Dismissing error overlay must clear accessibility focus",
+                provider.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            )
+            assertFalse(
+                "performAction on dismissed error overlay must return false",
+                provider.performAction(
+                    AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID,
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
+                    null
+                )
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
 }

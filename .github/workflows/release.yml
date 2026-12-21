@@ -963,12 +963,17 @@ jobs:
       - android-apk
       - android-apk-preview-net
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v8
@@ -977,14 +982,21 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Generate update-manifest.json and SHA256 checksums
+      - name: Generate signed update-manifest.json and SHA256 checksums
         shell: bash
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
         run: |
           set -euo pipefail
-          cd release-assets
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            echo "ERROR: Tagged release signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
+            exit 1
+          fi
+
+          pushd release-assets >/dev/null
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
           bin_gzs=(*.bin.gz)
@@ -1053,10 +1065,17 @@ jobs:
               encoding="utf-8",
           )
           PY
+          popd >/dev/null
 
-          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json > SHA256SUMS.txt
+          cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
+            --manifest release-assets/update-manifest.json \
+            --output release-assets/update-manifest.json.sig
+
+          pushd release-assets >/dev/null
+          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json update-manifest.json.sig > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+          popd >/dev/null
 
       - name: Create GitHub Release
         env:

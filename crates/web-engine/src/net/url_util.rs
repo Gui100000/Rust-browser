@@ -208,13 +208,12 @@ impl ParsedHttpUrl {
 
     /// Returns `true` when transitioning from `self` to `other` remains schemefully same-site.
     ///
-    /// Two URLs are same-site when they share the same registrable domain (or identical IP-literal
-    /// host) and either keep the same scheme or upgrade from `http` to `https`. Cross-registrable-
-    /// domain hops, IP-literal host changes, and `https` to `http` downgrades return `false`.
+    /// Per RFC 6265bis Section 5.2 (Schemeful Same-Site), two URLs are same-site only when they
+    /// share the exact same scheme and the same registrable domain (or identical IP-literal host).
+    /// Both scheme upgrades (`http` to `https`) and downgrades (`https` to `http`),
+    /// cross-registrable-domain hops, and IP-literal host changes return `false`.
     pub(crate) fn same_site(&self, other: &Self) -> bool {
-        let scheme_compatible = self.scheme == other.scheme
-            || (self.scheme == HttpScheme::Http && other.scheme == HttpScheme::Https);
-        if !scheme_compatible {
+        if self.scheme != other.scheme {
             return false;
         }
 

@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::dom::{MAX_DOM_DEPTH, NodeVisualStyle};
 
@@ -211,7 +211,7 @@ impl SemanticNode {
 /// assert_eq!(diff.modified.len(), 1);
 /// assert_eq!(diff.modified[0].text, "Refreshing...");
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct SemanticGraph {
     /// Active page URL associated with this semantic snapshot.
     pub url: String,
@@ -239,6 +239,42 @@ pub struct SemanticGraph {
     dirty_nodes: BTreeSet<NodeId>,
     #[serde(skip)]
     stability_root_hash_cache: OnceLock<u64>,
+}
+
+#[derive(Deserialize)]
+struct SemanticGraphRaw {
+    url: String,
+    title: String,
+    #[serde(default)]
+    root_id: Option<NodeId>,
+    #[serde(default)]
+    focused_id: Option<NodeId>,
+    nodes: BTreeMap<NodeId, SemanticNode>,
+}
+
+impl<'de> Deserialize<'de> for SemanticGraph {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = SemanticGraphRaw::deserialize(deserializer)?;
+        let mut graph = Self {
+            url: raw.url,
+            title: raw.title,
+            root_id: raw.root_id,
+            focused_id: raw.focused_id,
+            nodes: raw.nodes,
+            visual_styles: BTreeMap::new(),
+            direct_texts: BTreeMap::new(),
+            node_hashes: HashMap::new(),
+            subtree_hash_cache: HashMap::new(),
+            parent_links: HashMap::new(),
+            dirty_nodes: BTreeSet::new(),
+            stability_root_hash_cache: OnceLock::new(),
+        };
+        graph.rebuild_parent_links();
+        Ok(graph)
+    }
 }
 
 impl PartialEq for SemanticGraph {
@@ -391,6 +427,21 @@ impl SemanticGraph {
     #[must_use]
     pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
         self.parent_links.get(&id).copied()
+    }
+
+    fn rebuild_parent_links(&mut self) {
+        self.parent_links.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        self.parent_links.reserve(self.nodes.len());
+        for (&id, node) in &self.nodes {
+            for &child_id in &node.children {
+                if child_id != id && self.nodes.contains_key(&child_id) {
+                    self.parent_links.entry(child_id).or_insert(id);
+                }
+            }
+        }
     }
 
     /// Recomputes cached subtree hashes exclusively for dirty nodes and their ancestors,

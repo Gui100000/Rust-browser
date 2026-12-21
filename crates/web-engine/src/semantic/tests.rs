@@ -2434,3 +2434,96 @@ fn remove_node_cleans_parent_children_merkle_hashes_and_graph_pointers() {
     assert_eq!(graph.root_id, None);
     assert_eq!(graph.parent_of(NodeId(2)), None);
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn serde_round_trip_rebuilds_parent_links_for_nested_and_empty_graphs() {
+    let mut graph = SemanticGraph::new("https://example.org/nested", "Nested");
+    let mut root = sample_node(1, AriaRole::Document, "Nested");
+    root.children = vec![NodeId(2), NodeId(5)];
+    let mut region = sample_node(2, AriaRole::Region, "Section");
+    region.children = vec![NodeId(3)];
+    let mut paragraph = sample_node(3, AriaRole::Paragraph, "Intro");
+    paragraph.children = vec![NodeId(4)];
+    let link = sample_node(4, AriaRole::Link, "Read more");
+    let button = sample_node(5, AriaRole::Button, "Submit");
+
+    graph.upsert_node(root);
+    graph.upsert_node(region);
+    graph.upsert_node(paragraph);
+    graph.upsert_node(link);
+    graph.upsert_node(button);
+    graph.root_id = Some(NodeId(1));
+    graph.focused_id = Some(NodeId(5));
+
+    let json = serde_json::to_string(&graph).expect("serialize nested graph");
+    let de: SemanticGraph = serde_json::from_str(&json).expect("deserialize nested graph");
+
+    assert_eq!(de, graph);
+    assert_eq!(de.root_id, Some(NodeId(1)));
+    assert_eq!(de.focused_id, Some(NodeId(5)));
+    assert_eq!(de.parent_of(NodeId(1)), None);
+    assert_eq!(de.parent_of(NodeId(2)), Some(NodeId(1)));
+    assert_eq!(de.parent_of(NodeId(3)), Some(NodeId(2)));
+    assert_eq!(de.parent_of(NodeId(4)), Some(NodeId(3)));
+    assert_eq!(de.parent_of(NodeId(5)), Some(NodeId(1)));
+    assert!(de.node_hashes.is_empty());
+    assert!(de.subtree_hash_cache.is_empty());
+
+    // Empty graph deserializes with an empty parent_links map and zero allocations.
+    let empty = SemanticGraph::new("https://example.org/empty", "Empty");
+    let empty_json = serde_json::to_string(&empty).expect("serialize empty graph");
+    let empty_de: SemanticGraph =
+        serde_json::from_str(&empty_json).expect("deserialize empty graph");
+    assert_eq!(empty_de, empty);
+    assert!(empty_de.parent_links.is_empty());
+    assert_eq!(empty_de.parent_links.capacity(), 0);
+    assert_eq!(empty_de.parent_of(NodeId(1)), None);
+
+    // Optional `root_id` and `focused_id` remain `#[serde(default)]` compatible.
+    let minimal_de: SemanticGraph =
+        serde_json::from_str(r#"{"url":"https://example.org/min","title":"Min","nodes":{}}"#)
+            .expect("deserialize graph omitting optional fields");
+    assert_eq!(minimal_de.root_id, None);
+    assert_eq!(minimal_de.focused_id, None);
+    assert!(minimal_de.parent_links.is_empty());
+    assert_eq!(minimal_de.parent_links.capacity(), 0);
+}
+
+#[cfg(feature = "js")]
+#[test]
+fn serde_deserialize_parent_links_guards_self_edges_missing_children_and_duplicates() {
+    let mut graph = SemanticGraph::new("https://untrusted.example", "Untrusted");
+    let mut n1 = sample_node(1, AriaRole::Document, "Root");
+    // Self-edge (1 -> 1), valid child (2), and dangling missing child (999).
+    n1.children = vec![NodeId(1), NodeId(2), NodeId(999)];
+    let mut n2 = sample_node(2, AriaRole::Region, "Branch");
+    n2.children = vec![NodeId(3)];
+    let mut n3 = sample_node(3, AriaRole::Region, "CycleAndDup");
+    // Cyclic/duplicate reference back to NodeId(2) plus valid child NodeId(4).
+    n3.children = vec![NodeId(2), NodeId(4)];
+    let n4 = sample_node(4, AriaRole::Paragraph, "Leaf");
+
+    graph.nodes.insert(NodeId(1), n1);
+    graph.nodes.insert(NodeId(2), n2);
+    graph.nodes.insert(NodeId(3), n3);
+    graph.nodes.insert(NodeId(4), n4);
+
+    let json = serde_json::to_string(&graph).expect("serialize untrusted graph");
+    let de: SemanticGraph = serde_json::from_str(&json).expect("deserialize untrusted graph");
+
+    assert_eq!(de.parent_of(NodeId(1)), None, "self-edge must be skipped");
+    assert_eq!(
+        de.parent_of(NodeId(999)),
+        None,
+        "missing child must not be inserted into parent_links"
+    );
+    assert_eq!(
+        de.parent_of(NodeId(2)),
+        Some(NodeId(1)),
+        "first parent in BTreeMap NodeId order must win over duplicate reference from NodeId(3)"
+    );
+    assert_eq!(de.parent_of(NodeId(3)), Some(NodeId(2)));
+    assert_eq!(de.parent_of(NodeId(4)), Some(NodeId(3)));
+    assert_eq!(de.parent_links.len(), 3);
+}

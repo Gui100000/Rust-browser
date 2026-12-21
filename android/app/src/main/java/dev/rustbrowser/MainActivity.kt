@@ -902,12 +902,14 @@ class MainActivity : Activity() {
 
         if (useHorizontalScroll) {
             if (::agentRefreshButton.isInitialized) {
-                (agentRefreshButton.layoutParams as? LinearLayout.LayoutParams)?.height =
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                (agentTakeControlButton.layoutParams as? LinearLayout.LayoutParams)?.height =
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                (agentInspectButton.layoutParams as? LinearLayout.LayoutParams)?.height =
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                listOf(agentRefreshButton, agentTakeControlButton, agentInspectButton).forEach { btn ->
+                    (btn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                        if (lp.height != LinearLayout.LayoutParams.WRAP_CONTENT) {
+                            lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+                            btn.requestLayout()
+                        }
+                    }
+                }
             }
             val scrollView = bottomBarScrollContainer ?: HorizontalScrollView(this).apply {
                 isFillViewport = true
@@ -956,9 +958,14 @@ class MainActivity : Activity() {
             }
         } else {
             if (::agentRefreshButton.isInitialized) {
-                (agentRefreshButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
-                (agentTakeControlButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
-                (agentInspectButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
+                listOf(agentRefreshButton, agentTakeControlButton, agentInspectButton).forEach { btn ->
+                    (btn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                        if (lp.height != touchMinPx) {
+                            lp.height = touchMinPx
+                            btn.requestLayout()
+                        }
+                    }
+                }
             }
             bottomBarScrollContainer?.let { scrollView ->
                 scrollView.removeView(bottomBar)
@@ -1928,15 +1935,15 @@ class MainActivity : Activity() {
                         return@postToUi
                     }
                     viewportSurface.setViewportZoom(syncedZoom)
-                    if (syncedScrollX != null && syncedScrollY != null) {
-                        viewportSurface.updateScrollOffsets(syncedScrollX, syncedScrollY)
-                    }
                     viewportSurface.updateBitmapFrame(frame)
                     if (isA11yActive) {
                         viewportSurface.refreshParsedAccessibilitySnapshot(
                             parsed = parsedA11y,
                             a11yUnchanged = a11yUnchanged
                         )
+                    }
+                    if (syncedScrollX != null && syncedScrollY != null) {
+                        viewportSurface.updateScrollOffsets(syncedScrollX, syncedScrollY)
                     }
                 }
             }

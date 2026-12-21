@@ -378,11 +378,7 @@ impl BrowserAppSession {
                     ("take_manual_control", AuditOutcome::Approved, redacted)
                 } else {
                     self.async_orchestrator
-                        .resolve_handoff(
-                            tab_id,
-                            HandoffResolution::Approved,
-                            (!redacted.is_empty()).then(|| redacted.clone()),
-                        )
+                        .resolve_handoff(tab_id, HandoffResolution::Approved, None)
                         .map_err(|err| err.to_string())?;
                     ("resume_agent", AuditOutcome::Approved, redacted)
                 }

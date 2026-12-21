@@ -10,7 +10,7 @@
       "label": "hot-surface:updater",
       "description": "Desktop self-updater and pinned update key verification modules.",
       "globs": [
-        "crates/browser-app/src/updater.rs",
+        "crates/browser-app/src/updater/**",
         "crates/browser-core/src/updater.rs"
       ],
       "lease": {

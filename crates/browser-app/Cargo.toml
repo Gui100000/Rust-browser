@@ -25,7 +25,8 @@ adblock = ["web-engine/adblock"]
 documents = ["file-normalizer/documents"]
 pdf = ["file-normalizer/pdf"]
 search = ["file-normalizer/search"]
-ocr = ["file-normalizer/ocr"]
+ocr = ["file-normalizer/ocr", "media-describer/ocr", "dep:ocrs"]
+candle = ["media-describer/candle"]
 accesskit = ["browser-ui/accesskit"]
 gui-wgpu = ["browser-ui/gui-wgpu"]
 net = ["web-engine/net"]
@@ -43,6 +44,7 @@ browser-ui.workspace = true
 file-normalizer.workspace = true
 media-describer.workspace = true
 miniz_oxide.workspace = true
+ocrs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 web-engine.workspace = true

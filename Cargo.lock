@@ -2192,6 +2192,7 @@ dependencies = [
  "web-engine",
  "yolowdoc",
  "yolowpdf",
+ "zip",
 ]
 
 [[package]]

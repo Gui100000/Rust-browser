@@ -34,6 +34,9 @@ Rust-browser is a strict 9-crate Directed Acyclic Graph (DAG) workspace targetin
 - [ADR 0004: GUI/GPU Stack Alignment](./docs/adr/0004-gui-gpu-stack-alignment.md): `wgpu 30`, `winit 0.30`, `egui 0.38`, `blitz-dom` alignment and main-thread `UiHost` boundary.
 - [ADR 0005: TLS Crypto Provider Policy](./docs/adr/0005-tls-crypto-provider-policy.md): Pure-Rust TLS crypto provider policy (`TlsProviderProfile`, `rustls-no-provider` seam) and post-quantum governance.
 - [ADR 0006: Live Transport & Async Orchestrator Contract](./docs/adr/0006-live-transport-and-orchestrator-contract.md): Shared-session `AsyncSharedStateOrchestrator` and layered opt-in MCP/CDP transport feature contract.
+- [ADR 0007: Ed25519 Self-Updater & redb Persistence](./docs/adr/0007-ed25519-updater-and-redb-persistence.md): Opt-in Pure-Rust Ed25519 signed update verification and default `redb 5.0.1` ACID persistence.
+- [ADR 0008: Standalone Pure-Rust repo-tool](./docs/adr/0008-standalone-pure-rust-repo-tool.md): Zero-dependency `std`-only `#![forbid(unsafe_code)]` governance CLI workspace under `tools/repo-tool`.
+- [ADR 0009: Isolated JS Worker Subprocess](./docs/adr/0009-isolated-js-worker-subprocess.md): Process-isolated Pure-Rust `boa_engine` JS worker over length-prefixed JSON stdio IPC with watchdog timeouts.
 
 ## Workspace Crates
 

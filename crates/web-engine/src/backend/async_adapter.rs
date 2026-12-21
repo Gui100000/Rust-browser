@@ -15,8 +15,8 @@ use crate::semantic::SemanticGraph;
 
 use super::capture_helpers::{compute_full_page_height, render_region_png_with_scroll};
 use super::{
-    DomMutation, EngineError, EngineNavigationPolicy, MockWebEngine, PureRustWebEngine,
-    SetOfMarkOverlay, WebEngineBackend, build_set_of_mark_overlay,
+    DomMutation, EngineError, EngineNavigationPolicy, LoadedDocumentSnapshot, MockWebEngine,
+    PureRustWebEngine, SetOfMarkOverlay, WebEngineBackend, build_set_of_mark_overlay,
 };
 
 /// Boxed `Send` future alias keeping [`AsyncWebEngineBackend`] object-safe with zero external
@@ -421,6 +421,16 @@ pub trait AsyncWebEngineBackend: Send + Sync {
             let graph = self.extract_semantic_graph().await;
             compute_full_page_height(&graph, min_height, 1.0)
         })
+    }
+
+    /// Returns a bounded snapshot of the most recently loaded live document, if available.
+    fn last_loaded_document(&self) -> BoxFuture<'_, Option<LoadedDocumentSnapshot>> {
+        Box::pin(async { None })
+    }
+
+    /// Configures the optional outbound `Agent-Disclosure` header for live network navigations.
+    fn set_outbound_disclosure_header(&self, _header: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -971,5 +981,13 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
         self.run_or_offload(move |guard| {
             guard.full_page_height_for_width(viewport_width, min_height)
         })
+    }
+
+    fn last_loaded_document(&self) -> BoxFuture<'_, Option<LoadedDocumentSnapshot>> {
+        self.run_or_offload(|guard| guard.last_loaded_document())
+    }
+
+    fn set_outbound_disclosure_header(&self, header: Option<String>) -> BoxFuture<'_, ()> {
+        self.run_or_offload(move |guard| guard.set_outbound_disclosure_header(header))
     }
 }

@@ -1,6 +1,10 @@
+use std::io::Cursor;
+
+use image::{ColorType, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader};
+
 use crate::bundle::NormalizedBundle;
 use crate::converter::{ConversionLimits, MediaFormat, MediaMetadata, parse_wav_header};
-use crate::format_sniff::{PNG_SIGNATURE as PNG_SIG, sniff_binary_magic_format};
+use crate::format_sniff::sniff_binary_magic_format;
 use crate::video::{VideoExtractionLimits, inspect_video_container};
 
 use super::embedded::find_subslice;
@@ -251,6 +255,35 @@ fn inspect_external(
 // Image Sniffers
 // ---------------------------------------------------------------------------
 
+fn color_type_metadata(color: ColorType) -> (&'static str, u8, bool) {
+    match color {
+        ColorType::L8 => ("Grayscale", 8, false),
+        ColorType::La8 => ("GrayscaleAlpha", 8, true),
+        ColorType::Rgb8 => ("RGB", 8, false),
+        ColorType::Rgba8 => ("RGBA", 8, true),
+        ColorType::L16 => ("Grayscale", 16, false),
+        ColorType::La16 => ("GrayscaleAlpha", 16, true),
+        ColorType::Rgb16 => ("RGB", 16, false),
+        ColorType::Rgba16 => ("RGBA", 16, true),
+        ColorType::Rgb32F => ("RGB", 32, false),
+        ColorType::Rgba32F => ("RGBA", 32, true),
+        _ => ("Unknown", 8, false),
+    }
+}
+
+fn read_image_header(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Option<(u32, u32, ColorType, ExtendedColorType)> {
+    let decoder = ImageReader::with_format(Cursor::new(bytes), format)
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    let color = decoder.color_type();
+    let original = decoder.original_color_type();
+    Some((width, height, color, original))
+}
+
 fn inspect_png(bytes: &[u8]) -> ImageMetadata {
     let mut meta = ImageMetadata {
         width: None,
@@ -261,19 +294,12 @@ fn inspect_png(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "png".to_owned(),
     };
-    if bytes.len() >= 29 && bytes.starts_with(&PNG_SIG) && &bytes[12..16] == b"IHDR" {
-        meta.width = read_u32_be(bytes, 16);
-        meta.height = read_u32_be(bytes, 20);
-        meta.bit_depth = Some(bytes[24]);
-        let (model, alpha) = match bytes[25] {
-            0 => ("Grayscale", false),
-            2 => ("RGB", false),
-            3 => ("Indexed", false),
-            4 => ("GrayscaleAlpha", true),
-            6 => ("RGBA", true),
-            _ => ("Unknown", false),
-        };
+    if let Some((width, height, color, _)) = read_image_header(bytes, ImageFormat::Png) {
+        let (model, depth, alpha) = color_type_metadata(color);
+        meta.width = Some(width);
+        meta.height = Some(height);
         meta.color_model = Some(model.to_owned());
+        meta.bit_depth = Some(depth);
         meta.has_alpha = Some(alpha);
 
         // Bounded scan for APNG `acTL` chunk in the first 4 KiB.
@@ -298,34 +324,13 @@ fn inspect_ppm(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "ppm".to_owned(),
     };
-    let head = &bytes[..bytes.len().min(256)];
-    let mut tokens = Vec::with_capacity(4);
-    let mut i = 0usize;
-    while i < head.len() && tokens.len() < 4 {
-        while i < head.len() && head[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < head.len() && head[i] == b'#' {
-            while i < head.len() && head[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while i < head.len() && !head[i].is_ascii_whitespace() && head[i] != b'#' {
-            i += 1;
-        }
-        if i > start {
-            tokens.push(&head[start..i]);
-        }
-    }
-    if tokens.len() >= 3 && tokens[0] == b"P6" {
-        meta.width = std::str::from_utf8(tokens[1])
-            .ok()
-            .and_then(|s| s.parse().ok());
-        meta.height = std::str::from_utf8(tokens[2])
-            .ok()
-            .and_then(|s| s.parse().ok());
+    if let Some((width, height, color, _)) = read_image_header(bytes, ImageFormat::Pnm) {
+        let (model, depth, alpha) = color_type_metadata(color);
+        meta.width = Some(width);
+        meta.height = Some(height);
+        meta.color_model = Some(model.to_owned());
+        meta.bit_depth = Some(depth);
+        meta.has_alpha = Some(alpha);
     }
     meta
 }
@@ -356,47 +361,24 @@ fn inspect_jpeg(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "jpeg".to_owned(),
     };
-    let limit = bytes.len().min(65_536);
-    let mut pos = 2usize;
-    while pos.saturating_add(4) <= limit {
-        if bytes[pos] != 0xFF {
-            break;
-        }
-        while pos < limit && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= limit {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xD9 || marker == 0xDA {
-            break;
-        }
-        let Some(seg_len) = read_u16_be(bytes, pos).map(usize::from) else {
-            break;
-        };
-        if seg_len < 2 || pos.saturating_add(seg_len) > limit {
-            break;
-        }
-        // SOF0..SOF3 (baseline, extended, progressive, lossless)
-        if matches!(marker, 0xC0..=0xC3) && seg_len >= 8 {
-            meta.bit_depth = Some(bytes[pos + 2]);
-            meta.height = read_u16_be(bytes, pos + 3).map(u32::from);
-            meta.width = read_u16_be(bytes, pos + 5).map(u32::from);
-            let comps = bytes[pos + 7];
-            meta.color_model = Some(
-                match comps {
-                    1 => "Grayscale",
-                    3 => "YCbCr",
-                    4 => "CMYK",
-                    _ => "Unknown",
+    if let Some((width, height, color, original)) = read_image_header(bytes, ImageFormat::Jpeg) {
+        let (model, depth) = match original {
+            ExtendedColorType::Cmyk8 => ("CMYK", 8),
+            _ => match color {
+                ColorType::L8 => ("Grayscale", 8),
+                ColorType::L16 => ("Grayscale", 16),
+                ColorType::Rgb8 => ("YCbCr", 8),
+                ColorType::Rgb16 => ("YCbCr", 16),
+                other => {
+                    let (m, d, _) = color_type_metadata(other);
+                    (m, d)
                 }
-                .to_owned(),
-            );
-            break;
-        }
-        pos += seg_len;
+            },
+        };
+        meta.width = Some(width);
+        meta.height = Some(height);
+        meta.color_model = Some(model.to_owned());
+        meta.bit_depth = Some(depth);
     }
     meta
 }
@@ -411,39 +393,13 @@ fn inspect_webp(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "webp".to_owned(),
     };
-    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return meta;
-    }
-    let chunk = &bytes[12..16];
-    if chunk == b"VP8X" && bytes.len() >= 30 {
-        let flags = bytes[20];
-        let has_alpha = (flags & 0x10) != 0;
-        meta.has_alpha = Some(has_alpha);
-        if has_alpha {
-            meta.color_model = Some("RGBA".to_owned());
-        }
-        let w_minus_1 =
-            u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16);
-        let h_minus_1 =
-            u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16);
-        meta.width = Some(w_minus_1.saturating_add(1));
-        meta.height = Some(h_minus_1.saturating_add(1));
-    } else if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
-        if let Some(bits) = read_u32_le(bytes, 21) {
-            meta.width = Some((bits & 0x3FFF) + 1);
-            meta.height = Some(((bits >> 14) & 0x3FFF) + 1);
-            let alpha = ((bits >> 28) & 1) != 0;
-            meta.has_alpha = Some(alpha);
-            meta.color_model = Some(if alpha { "RGBA" } else { "RGB" }.to_owned());
-        }
-    } else if chunk == b"VP8 "
-        && bytes.len() >= 30
-        && bytes[23] == 0x9D
-        && bytes[24] == 0x01
-        && bytes[25] == 0x2A
-    {
-        meta.width = read_u16_le(bytes, 26).map(|v| u32::from(v & 0x3FFF));
-        meta.height = read_u16_le(bytes, 28).map(|v| u32::from(v & 0x3FFF));
+    if let Some((width, height, color, _)) = read_image_header(bytes, ImageFormat::WebP) {
+        let (model, depth, alpha) = color_type_metadata(color);
+        meta.width = Some(width);
+        meta.height = Some(height);
+        meta.color_model = Some(model.to_owned());
+        meta.bit_depth = Some(depth);
+        meta.has_alpha = Some(alpha);
     }
     meta
 }
@@ -458,9 +414,11 @@ fn inspect_gif(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "gif".to_owned(),
     };
-    if bytes.len() >= 10 {
-        meta.width = read_u16_le(bytes, 6).map(u32::from);
-        meta.height = read_u16_le(bytes, 8).map(u32::from);
+    if let Ok((width, height)) =
+        ImageReader::with_format(Cursor::new(bytes), ImageFormat::Gif).into_dimensions()
+    {
+        meta.width = Some(width);
+        meta.height = Some(height);
     }
     meta
 }
@@ -475,21 +433,13 @@ fn inspect_bmp(bytes: &[u8]) -> ImageMetadata {
         frame_count: Some(1),
         format_detail: "bmp".to_owned(),
     };
-    if bytes.len() >= 30 {
-        if let Some(w) = read_u32_le(bytes, 18) {
-            meta.width = Some((w as i32).unsigned_abs());
-        }
-        if let Some(h) = read_u32_le(bytes, 22) {
-            meta.height = Some((h as i32).unsigned_abs());
-        }
-        if let Some(bpp) = read_u16_le(bytes, 28) {
-            meta.bit_depth = u8::try_from(bpp).ok();
-            let alpha = bpp == 32;
-            meta.has_alpha = Some(alpha);
-            if alpha {
-                meta.color_model = Some("RGBA".to_owned());
-            }
-        }
+    if let Some((width, height, color, _)) = read_image_header(bytes, ImageFormat::Bmp) {
+        let (model, depth, alpha) = color_type_metadata(color);
+        meta.width = Some(width);
+        meta.height = Some(height);
+        meta.color_model = Some(model.to_owned());
+        meta.bit_depth = Some(depth);
+        meta.has_alpha = Some(alpha);
     }
     meta
 }
@@ -803,71 +753,52 @@ fn inspect_pdf(
 
 fn inspect_zip(bytes: &[u8], container: &str, warnings: &mut Vec<String>) -> ArchiveMetadata {
     const MAX_ZIP_ENTRIES_SCAN: usize = 4_096;
+    let container = container.to_ascii_lowercase();
+
+    let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
+        Ok(archive) => archive,
+        Err(err) => {
+            warnings.push(format!(
+                "Unable to read ZIP archive directory (file may be malformed or truncated): {err}"
+            ));
+            return ArchiveMetadata {
+                container,
+                entry_count: None,
+                estimated_uncompressed_bytes: None,
+            };
+        }
+    };
+
+    let total_entries = archive.len();
+    let scan_limit = total_entries.min(MAX_ZIP_ENTRIES_SCAN);
     let mut entry_count = 0usize;
     let mut total_uncompressed = 0u64;
 
-    // Scan ZIP Central Directory file headers (`PK\x01\x02`) if present, else local headers (`PK\x03\x04`).
-    let mut pos = 0usize;
-    let mut saw_central_dir = false;
-    while pos.saturating_add(46) <= bytes.len() && entry_count < MAX_ZIP_ENTRIES_SCAN {
-        if let Some(rel) = find_subslice(&bytes[pos..], b"PK\x01\x02") {
-            saw_central_dir = true;
-            let hdr = pos + rel;
-            if hdr + 46 > bytes.len() {
-                break;
-            }
-            let uncomp = read_u32_le(bytes, hdr + 24).unwrap_or(0);
-            let name_len = read_u16_le(bytes, hdr + 28).unwrap_or(0) as usize;
-            let extra_len = read_u16_le(bytes, hdr + 30).unwrap_or(0) as usize;
-            let comment_len = read_u16_le(bytes, hdr + 32).unwrap_or(0) as usize;
-            entry_count += 1;
-            total_uncompressed = total_uncompressed.saturating_add(u64::from(uncomp));
-            pos = hdr
-                .saturating_add(46)
-                .saturating_add(name_len)
-                .saturating_add(extra_len)
-                .saturating_add(comment_len);
-        } else {
-            break;
-        }
-    }
-
-    if !saw_central_dir {
-        pos = 0;
-        while pos.saturating_add(30) <= bytes.len() && entry_count < MAX_ZIP_ENTRIES_SCAN {
-            if let Some(rel) = find_subslice(&bytes[pos..], b"PK\x03\x04") {
-                let hdr = pos + rel;
-                if hdr + 30 > bytes.len() {
-                    break;
-                }
-                let comp = read_u32_le(bytes, hdr + 18).unwrap_or(0) as usize;
-                let uncomp = read_u32_le(bytes, hdr + 22).unwrap_or(0);
-                let name_len = read_u16_le(bytes, hdr + 26).unwrap_or(0) as usize;
-                let extra_len = read_u16_le(bytes, hdr + 28).unwrap_or(0) as usize;
+    for index in 0..scan_limit {
+        match archive.by_index_raw(index) {
+            Ok(entry) => {
                 entry_count += 1;
-                total_uncompressed = total_uncompressed.saturating_add(u64::from(uncomp));
-                let next = hdr
-                    .saturating_add(30)
-                    .saturating_add(name_len)
-                    .saturating_add(extra_len)
-                    .saturating_add(comp);
-                pos = next.max(hdr + 4);
-            } else {
+                total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Stopped reading ZIP archive entries after encountering an invalid entry header: {err}"
+                ));
                 break;
             }
         }
     }
 
-    if entry_count >= MAX_ZIP_ENTRIES_SCAN {
+    if total_entries > MAX_ZIP_ENTRIES_SCAN {
         warnings.push(format!(
-            "ZIP archive entry scan capped at {MAX_ZIP_ENTRIES_SCAN} entries"
+            "ZIP archive entry scan capped at {MAX_ZIP_ENTRIES_SCAN} of {total_entries} entries"
         ));
     }
 
     ArchiveMetadata {
-        container: container.to_ascii_lowercase(),
-        entry_count: (entry_count > 0).then_some(entry_count),
-        estimated_uncompressed_bytes: (entry_count > 0).then_some(total_uncompressed),
+        container,
+        entry_count: Some(entry_count),
+        estimated_uncompressed_bytes: Some(total_uncompressed),
     }
 }
 
@@ -878,11 +809,6 @@ fn inspect_zip(bytes: &[u8], container: &str, warnings: &mut Vec<String>) -> Arc
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let arr: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
     Some(u16::from_le_bytes(arr))
-}
-
-fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
-    let arr: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
-    Some(u16::from_be_bytes(arr))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -902,6 +828,7 @@ mod tests {
         ConversionError, ExtractedMediaFrame, encode_avi_png_for_internal,
         encode_rgba_png_for_internal, encode_wav_pcm, inspect_avi_png_header_for_internal,
     };
+    use crate::format_sniff::PNG_SIGNATURE as PNG_SIG;
 
     #[test]
     fn header_only_wav_inspection_validates_and_extracts_metadata() {

@@ -30,6 +30,7 @@ fn setup_temp_repo_copy(repo_root: &Path, dest: &Path) {
         "README.md",
         "AGENTS.md",
         "CONTRIBUTING.md",
+        "docs/architecture.md",
         "repo-state.json",
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/workflows/ci.yml",

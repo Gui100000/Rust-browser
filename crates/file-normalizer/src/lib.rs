@@ -46,6 +46,7 @@ pub mod diagnostics;
 pub mod exact_copy;
 pub(crate) mod format_sniff;
 pub mod html;
+pub(crate) mod image_ocr;
 /// 100% Pure-Rust post-capture screenshot & video editing (zoom/crop, resize, FPS retiming) and
 /// universal format export pipeline.
 pub mod media_editor;

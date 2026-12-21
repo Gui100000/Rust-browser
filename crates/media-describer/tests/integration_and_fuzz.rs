@@ -362,11 +362,15 @@ fn candle_captioning_seam_prepares_normalized_cpu_tensor_and_enforces_policy() {
         duration_ms: None,
         alt_text: Some("Sample photo".to_owned()),
     };
-    let desc = block_on_ready(seam.describe_with_payload(&valid_meta, Some(&payload)))
-        .expect("candle seam describe_with_payload should succeed");
-    assert_eq!(desc.summary, "Sample photo");
-    assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
-    assert_eq!(desc.provenance, "https://cdn.example.org/photo.jpg");
+    let meta_desc = block_on_ready(seam.describe(&valid_meta))
+        .expect("candle seam metadata-only describe should succeed");
+    assert_eq!(meta_desc.summary, "Sample photo");
+    assert_eq!(meta_desc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(meta_desc.provenance, "https://cdn.example.org/photo.jpg");
+
+    let cap_err = block_on_ready(seam.describe_with_payload(&valid_meta, Some(&payload)))
+        .expect_err("candle seam must fail closed on image payloads without a loaded model");
+    assert!(matches!(cap_err, MediaError::CaptioningFailed(_)));
 
     let bad_meta = MediaMetadata {
         uri: "http://127.0.0.1/private.png".to_owned(),

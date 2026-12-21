@@ -109,6 +109,20 @@ impl BrowserApp {
         self.set_media_describer(Arc::new(describer));
     }
 
+    /// Configures the orchestrator's [`file_normalizer::UniversalNormalizer`] with a custom
+    /// [`file_normalizer::OcrTranscriber`] while preserving the normalizer's default ingestion
+    /// limits.
+    #[must_use]
+    pub fn with_ocr_transcriber(
+        mut self,
+        transcriber: Arc<dyn file_normalizer::OcrTranscriber>,
+    ) -> Self {
+        let normalizer =
+            file_normalizer::UniversalNormalizer::new().with_ocr_transcriber(transcriber);
+        self.orchestrator.set_normalizer_boxed(Box::new(normalizer));
+        self
+    }
+
     /// Exposes the async [`MediaDescriber`] boundary.
     #[must_use]
     pub fn media_describer(&self) -> &dyn MediaDescriber {

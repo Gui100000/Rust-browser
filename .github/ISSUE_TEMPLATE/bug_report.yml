@@ -26,6 +26,7 @@ body:
         - browser-app-ffi
         - CI / Build / Tooling
         - Multiple / Unknown
+        - Unsure
     validations:
       required: true
 

@@ -1149,4 +1149,94 @@ class AccessibleViewportViewTest {
         )
         assertEquals(1, hitId)
     }
+
+    @Test
+    fun parsesOptionalProgrammaticallyFocusableAndExposesActionFocus() {
+        val snapshotJson = """
+            {
+              "viewport_subtree": {
+                "url": "https://a11y.example/skip",
+                "title": "Skip Link Demo",
+                "lang": "en-US",
+                "root_ids": [1, 2, 3],
+                "nodes": {
+                  "1": {
+                    "id": 1,
+                    "role": "main",
+                    "name": "Main Content",
+                    "focusable": false,
+                    "programmatically_focusable": true,
+                    "disabled": false,
+                    "hidden": false
+                  },
+                  "2": {
+                    "id": 2,
+                    "role": "region",
+                    "name": "Disabled Modal",
+                    "focusable": false,
+                    "programmatically_focusable": true,
+                    "disabled": true,
+                    "hidden": false
+                  },
+                  "3": {
+                    "id": 3,
+                    "role": "paragraph",
+                    "name": "Legacy Static Text",
+                    "focusable": false,
+                    "disabled": false,
+                    "hidden": false
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+        val mainNode = findVirtualNodeByLabel(parsed, "Main Content")
+        val disabledNode = findVirtualNodeByLabel(parsed, "Disabled Modal")
+        val legacyNode = findVirtualNodeByLabel(parsed, "Legacy Static Text")
+
+        assertFalse(mainNode.focusable)
+        assertTrue(mainNode.programmaticallyFocusable)
+        assertFalse(disabledNode.focusable)
+        assertTrue(disabledNode.programmaticallyFocusable)
+        assertFalse(legacyNode.focusable)
+        assertFalse(legacyNode.programmaticallyFocusable)
+
+        val context = RuntimeEnvironment.getApplication()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val view = AccessibleViewportView(
+                context = context,
+                bridge = FakeBrowserBridge(),
+                ffiExecutor = executor,
+                onActionDispatched = {}
+            )
+            view.applyParsedSnapshot(parsed, "https://a11y.example/skip", "")
+            val provider = view.accessibilityNodeProvider
+
+            val mainInfo = requireNotNull(provider.createAccessibilityNodeInfo(mainNode.virtualId))
+            assertTrue("tabindex=-1 enabled node must be focusable", mainInfo.isFocusable)
+            assertTrue(
+                "tabindex=-1 enabled node must expose ACTION_FOCUS",
+                mainInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
+            )
+
+            val disabledInfo = requireNotNull(provider.createAccessibilityNodeInfo(disabledNode.virtualId))
+            assertFalse("disabled tabindex=-1 node must not be focusable", disabledInfo.isFocusable)
+            assertFalse(
+                "disabled tabindex=-1 node must not expose ACTION_FOCUS",
+                disabledInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
+            )
+
+            val legacyInfo = requireNotNull(provider.createAccessibilityNodeInfo(legacyNode.virtualId))
+            assertFalse("legacy non-focusable node must not be focusable", legacyInfo.isFocusable)
+            assertFalse(
+                "legacy non-focusable node must not expose ACTION_FOCUS",
+                legacyInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
 }

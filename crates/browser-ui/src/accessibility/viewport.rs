@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use browser_core::default_ui_language;
 use serde::{Deserialize, Serialize};
@@ -284,6 +284,11 @@ pub struct ViewportAccessibilityNode {
     /// Whether this node can participate in sequential keyboard focus traversal.
     #[serde(default)]
     pub focusable: bool,
+    /// Whether this node can receive programmatic or click focus (e.g. `tabindex="-1"`,
+    /// skip-link targets, modal dialogs, or roving-tabindex controls) even when excluded from
+    /// sequential `Tab` traversal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub programmatically_focusable: bool,
     /// Whether this control is disabled (`aria-disabled` / `disabled`).
     #[serde(default)]
     pub disabled: bool,
@@ -381,6 +386,7 @@ impl ViewportAccessibilityNode {
             viewport_bounds: None,
             window_bounds: None,
             focusable: role.is_interactive(),
+            programmatically_focusable: false,
             disabled: false,
             hidden: false,
             checked: None,
@@ -415,9 +421,15 @@ impl ViewportAccessibilityNode {
         }
     }
 
-    /// Returns `true` if this node is eligible to receive keyboard focus.
+    /// Returns `true` if this node is eligible to receive keyboard or programmatic focus.
     #[must_use]
     pub const fn can_receive_focus(&self) -> bool {
+        (self.focusable || self.programmatically_focusable) && !self.disabled && !self.hidden
+    }
+
+    /// Returns `true` if this node participates in sequential `Tab` / `Shift+Tab` focus traversal.
+    #[must_use]
+    pub const fn can_receive_sequential_focus(&self) -> bool {
         self.focusable && !self.disabled && !self.hidden
     }
 
@@ -642,53 +654,130 @@ impl ViewportAccessibilitySubtree {
         self.lang = lang;
     }
 
-    /// Returns the first focusable viewport node ID in document order, if any.
+    /// Returns the first sequentially focusable viewport node ID in focus order, if any.
     #[must_use]
     pub fn first_focusable(&self) -> Option<u64> {
         self.focus_order
             .iter()
             .copied()
-            .find(|id| self.is_focusable(*id))
+            .find(|id| self.is_sequentially_focusable(*id))
     }
 
-    /// Returns the last focusable viewport node ID in document order, if any.
+    /// Returns the last sequentially focusable viewport node ID in focus order, if any.
     #[must_use]
     pub fn last_focusable(&self) -> Option<u64> {
         self.focus_order
             .iter()
             .rev()
             .copied()
-            .find(|id| self.is_focusable(*id))
+            .find(|id| self.is_sequentially_focusable(*id))
     }
 
-    /// Returns the next focusable viewport node ID after `current`, or `None` when `current` is
-    /// at the end of the viewport (signaling a forward boundary exit back to chrome).
+    /// Returns the next sequentially focusable viewport node ID after `current`, or `None` when
+    /// `current` is at the end of the viewport (signaling a forward boundary exit back to chrome).
+    ///
+    /// When `current` is a programmatically focusable node (e.g. `tabindex="-1"`) that is present
+    /// in `nodes` but excluded from `focus_order`, traversal continues to the next sequentially
+    /// focusable node in document order.
     #[must_use]
     pub fn next_focusable(&self, current: u64) -> Option<u64> {
-        let pos = self.focus_order.iter().position(|&id| id == current)?;
-        self.focus_order[pos + 1..]
+        if let Some(pos) = self.focus_order.iter().position(|&id| id == current) {
+            return self.focus_order[pos + 1..]
+                .iter()
+                .copied()
+                .find(|id| self.is_sequentially_focusable(*id));
+        }
+        if !self.nodes.contains_key(&current) {
+            return None;
+        }
+        let doc_order = self.document_order_ids();
+        let pos = doc_order.iter().position(|&id| id == current)?;
+        doc_order[pos + 1..]
             .iter()
             .copied()
-            .find(|id| self.is_focusable(*id))
+            .find(|id| self.is_sequentially_focusable(*id))
     }
 
-    /// Returns the previous focusable viewport node ID before `current`, or `None` when `current`
-    /// is at the start of the viewport (signaling a backward boundary exit back to chrome).
+    /// Returns the previous sequentially focusable viewport node ID before `current`, or `None`
+    /// when `current` is at the start of the viewport (signaling a backward boundary exit back to
+    /// chrome).
+    ///
+    /// When `current` is a programmatically focusable node (e.g. `tabindex="-1"`) that is present
+    /// in `nodes` but excluded from `focus_order`, traversal continues to the previous sequentially
+    /// focusable node in document order.
     #[must_use]
     pub fn previous_focusable(&self, current: u64) -> Option<u64> {
-        let pos = self.focus_order.iter().position(|&id| id == current)?;
-        self.focus_order[..pos]
+        if let Some(pos) = self.focus_order.iter().position(|&id| id == current) {
+            return self.focus_order[..pos]
+                .iter()
+                .rev()
+                .copied()
+                .find(|id| self.is_sequentially_focusable(*id));
+        }
+        if !self.nodes.contains_key(&current) {
+            return None;
+        }
+        let doc_order = self.document_order_ids();
+        let pos = doc_order.iter().position(|&id| id == current)?;
+        doc_order[..pos]
             .iter()
             .rev()
             .copied()
-            .find(|id| self.is_focusable(*id))
+            .find(|id| self.is_sequentially_focusable(*id))
     }
 
-    /// Returns `true` if `node_id` exists in this subtree and can receive keyboard focus.
+    /// Returns `true` if `node_id` exists in this subtree and can receive keyboard or programmatic
+    /// focus.
     #[must_use]
     pub fn is_focusable(&self, node_id: u64) -> bool {
         self.nodes
             .get(&node_id)
             .is_some_and(ViewportAccessibilityNode::can_receive_focus)
+    }
+
+    fn is_sequentially_focusable(&self, node_id: u64) -> bool {
+        self.nodes
+            .get(&node_id)
+            .is_some_and(ViewportAccessibilityNode::can_receive_sequential_focus)
+    }
+
+    fn document_order_ids(&self) -> Vec<u64> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut visited = HashSet::with_capacity(self.nodes.len());
+        for &root_id in &self.root_ids {
+            self.collect_document_order(root_id, &mut visited, &mut order);
+        }
+        for &id in self.nodes.keys() {
+            if !visited.contains(&id) {
+                self.collect_document_order(id, &mut visited, &mut order);
+            }
+        }
+        order
+    }
+
+    fn collect_document_order(
+        &self,
+        start_id: u64,
+        visited: &mut HashSet<u64>,
+        order: &mut Vec<u64>,
+    ) {
+        let mut stack = vec![start_id];
+        while let Some(node_id) = stack.pop() {
+            if !visited.insert(node_id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&node_id) else {
+                continue;
+            };
+            if node.hidden {
+                continue;
+            }
+            order.push(node_id);
+            for &child_id in node.children.iter().rev() {
+                if !visited.contains(&child_id) {
+                    stack.push(child_id);
+                }
+            }
+        }
     }
 }

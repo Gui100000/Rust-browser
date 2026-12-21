@@ -63,6 +63,7 @@ pub(super) const DOWNLOADS_TABLE: TableDefinition<u64, &str> =
     TableDefinition::new("profile_downloads");
 pub(super) const OAUTH_VAULT_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("profile_oauth_vault");
+pub(super) const COOKIE_VAULT_KEY_PREFIX: &str = "cookie:";
 pub(super) const ACTION_LOG_TABLE: TableDefinition<u64, &str> =
     TableDefinition::new("profile_action_log");
 pub(super) const PRE_AUTH_GRANTS_TABLE: TableDefinition<&str, &str> =

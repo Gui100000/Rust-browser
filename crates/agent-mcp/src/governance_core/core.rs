@@ -4,11 +4,11 @@ use std::sync::Arc;
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
     AuditEventKind, AuditOutcome, ByokProviderRef, CircuitBreakerStatus, ControlMode, CoreError,
-    DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState,
-    HookDecision, HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry,
-    LifecycleEvent, LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
-    RightsMetadata, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision,
-    TaintFirewall, TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+    DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState, HookDecision,
+    HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent,
+    LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision, RightsMetadata,
+    RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision, TaintFirewall,
+    TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, PlainTextNormalizer};
 use serde_json::json;

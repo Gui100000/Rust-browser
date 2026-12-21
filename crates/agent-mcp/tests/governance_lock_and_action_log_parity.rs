@@ -19,10 +19,9 @@ use agent_mcp::{
 };
 use browser_core::{
     ActionLogFilter, ActionOutcome, ActorIdentity, ControlMode, CoreError, HandoffReason,
-    HandoffResolution, HookDecision, HumanAuthorizationDecision,
-    HumanAuthorizationResponse, LifecycleEvent, LifecycleHook, SandboxExecutionPolicy,
-    StoragePartitionId, TabId, TrustLevel, WasiExecutionRequest, WasiExecutionResult,
-    WasiResourceLimits, WasiSandbox,
+    HandoffResolution, HookDecision, HumanAuthorizationDecision, HumanAuthorizationResponse,
+    LifecycleEvent, LifecycleHook, SandboxExecutionPolicy, StoragePartitionId, TabId, TrustLevel,
+    WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits, WasiSandbox,
 };
 use serde_json::json;
 use web_engine::{AsyncMockWebEngineFactory, AsyncWebEngineBackend, MockWebEngine};

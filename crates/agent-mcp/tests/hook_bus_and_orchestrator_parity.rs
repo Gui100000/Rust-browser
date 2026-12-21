@@ -200,15 +200,17 @@ fn double_emergency_stop_emits_on_handoff_once_pauses_hooks_and_clears_subscript
     let sync_drained = sync_orch.drain_subscription_events(&filter);
     let async_drained = async_orch.drain_subscription_events(&filter);
     assert!(
-        sync_drained
-            .iter()
-            .all(|e| !matches!(e, agent_mcp::SubscriptionEvent::SemanticDiffAvailable { .. })),
+        sync_drained.iter().all(|e| !matches!(
+            e,
+            agent_mcp::SubscriptionEvent::SemanticDiffAvailable { .. }
+        )),
         "emergency_stop must clear queued SemanticDiffAvailable events on sync"
     );
     assert!(
-        async_drained
-            .iter()
-            .all(|e| !matches!(e, agent_mcp::SubscriptionEvent::SemanticDiffAvailable { .. })),
+        async_drained.iter().all(|e| !matches!(
+            e,
+            agent_mcp::SubscriptionEvent::SemanticDiffAvailable { .. }
+        )),
         "emergency_stop must clear queued SemanticDiffAvailable events on async"
     );
 }
@@ -351,8 +353,9 @@ fn navigate_human_and_switch_control_mode_parity() {
     let sync_bad = sync_orch
         .navigate_human("javascript:alert(1)", Some(TabId(1)))
         .expect_err("sync navigate_human must block javascript:");
-    let async_bad = block_on_ready(async_orch.navigate_human("javascript:alert(1)", Some(TabId(1))))
-        .expect_err("async navigate_human must block javascript:");
+    let async_bad =
+        block_on_ready(async_orch.navigate_human("javascript:alert(1)", Some(TabId(1))))
+            .expect_err("async navigate_human must block javascript:");
     assert!(matches!(sync_bad, AgentError::NavigationBlocked(_)));
     assert!(matches!(async_bad, AgentError::NavigationBlocked(_)));
 
@@ -411,8 +414,8 @@ fn download_and_run_wasi_tool_parity_via_governance_core() {
     let sync_dl = sync_orch
         .handle_tool_call(download_call.clone())
         .expect("sync download");
-    let async_dl = block_on_ready(async_orch.handle_tool_call(download_call))
-        .expect("async download");
+    let async_dl =
+        block_on_ready(async_orch.handle_tool_call(download_call)).expect("async download");
     assert_eq!(sync_dl.payload, async_dl.payload);
     assert_eq!(*sync_events.lock().unwrap(), *async_events.lock().unwrap());
     assert_eq!(
@@ -434,8 +437,8 @@ fn download_and_run_wasi_tool_parity_via_governance_core() {
     let sync_wasi = sync_orch
         .handle_tool_call(wasi_call.clone())
         .expect("sync run_wasi_tool");
-    let async_wasi = block_on_ready(async_orch.handle_tool_call(wasi_call))
-        .expect("async run_wasi_tool");
+    let async_wasi =
+        block_on_ready(async_orch.handle_tool_call(wasi_call)).expect("async run_wasi_tool");
     assert_eq!(sync_wasi.success, async_wasi.success);
     assert_eq!(sync_wasi.payload, async_wasi.payload);
 }
@@ -450,11 +453,15 @@ fn on_circuit_breaker_trip_dispatches_exactly_once_across_all_paths() {
     let sync_events = Arc::new(Mutex::new(Vec::new()));
     let async_events = Arc::new(Mutex::new(Vec::new()));
 
-    let mut sync_orch =
-        SharedStateOrchestrator::with_config(MockWebEngine::new(), ControlMode::AutonomousAgent, cfg.clone());
+    let mut sync_orch = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        cfg.clone(),
+    );
     sync_orch.register_hook(EventRecorderHook::new(Arc::clone(&sync_events)));
 
-    let async_orch = AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), cfg);
+    let async_orch =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), cfg);
     async_orch
         .register_tab(TabId(1), StoragePartitionId("p-1".to_owned()))
         .unwrap();
@@ -563,23 +570,29 @@ fn policy_constructors_and_accessors_parity() {
         DefaultTaintFirewall::new(true),
         nav_policy.clone(),
     );
-    assert_eq!(*sync_orch.navigation_policy(), async_orch.navigation_policy());
+    assert_eq!(
+        *sync_orch.navigation_policy(),
+        async_orch.navigation_policy()
+    );
     assert_eq!(
         sync_orch.skill_registry().list().len(),
         async_orch.skill_registry().list().len()
     );
     assert_eq!(
-        sync_orch
-            .taint_firewall()
-            .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::CredentialAccess),
-        async_orch
-            .taint_firewall()
-            .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::CredentialAccess)
+        sync_orch.taint_firewall().evaluate(
+            TrustLevel::UntrustedWebContent,
+            ActionSensitivity::CredentialAccess
+        ),
+        async_orch.taint_firewall().evaluate(
+            TrustLevel::UntrustedWebContent,
+            ActionSensitivity::CredentialAccess
+        )
     );
     assert!(matches!(
-        async_orch
-            .taint_firewall()
-            .evaluate(TrustLevel::UntrustedWebContent, ActionSensitivity::CredentialAccess),
+        async_orch.taint_firewall().evaluate(
+            TrustLevel::UntrustedWebContent,
+            ActionSensitivity::CredentialAccess
+        ),
         TaintDecision::Deny { .. }
     ));
 

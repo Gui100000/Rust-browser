@@ -197,9 +197,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let reg = self.read_registry();
             reg.tabs.values().cloned().collect()
         };
-        sessions
-            .into_iter()
-            .any(|session| matches!(session.handoff_state(), HandoffState::WaitingForHuman { .. }))
+        sessions.into_iter().any(|session| {
+            matches!(
+                session.handoff_state(),
+                HandoffState::WaitingForHuman { .. }
+            )
+        })
     }
 
     /// Immediately halts agent execution across all registered tabs ("Stop Agent / Take Control"),

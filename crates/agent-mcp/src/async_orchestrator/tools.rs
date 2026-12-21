@@ -1,6 +1,4 @@
-use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, TabId, TrustLevel,
-};
+use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, TabId, TrustLevel};
 use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
@@ -54,7 +52,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             HandoffState::WaitingForHuman { .. }
                         )
                     {
-                        let gate = Arc::clone(&session.handoff_gate);
+                        let gate = std::sync::Arc::clone(&session.handoff_gate);
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(wait_secs),
                             gate.wait_until_resumed(),

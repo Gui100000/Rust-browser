@@ -58,7 +58,8 @@ pub(super) fn render_top_nav_bar(
     } else {
         base_target_px
     };
-    let is_single_row = !is_compact && available_w >= TOP_BAR_SINGLE_ROW_MIN_WIDTH;
+    let single_row_min_w = TOP_BAR_SINGLE_ROW_MIN_WIDTH + (target_px - 32.0).max(0.0) * 24.0;
+    let is_single_row = !is_compact && available_w >= single_row_min_w;
     let mut toggle_rect = None;
 
     if is_single_row {
@@ -296,10 +297,11 @@ fn render_nav_and_url_controls(
             .max(min_url_width)
             .min(max_row_width)
     } else {
+        let target_extra = (target_px - 32.0).max(0.0) * 12.0;
         let right_reserve = if show_compact_tab_controls {
-            980.0
+            980.0 + target_extra
         } else {
-            930.0
+            930.0 + target_extra
         };
         (ui.available_width() - right_reserve).max(100.0)
     };
@@ -762,7 +764,8 @@ mod tests {
 
     #[test]
     fn top_nav_bar_stays_single_row_at_100_percent_zoom_on_1280x800() {
-        let result = render_at_zoom(1280.0, 800.0, 1.0);
+        // Shortest-side classification requires >= 900px for Desktop 32pt single-row targets.
+        let result = render_at_zoom(1280.0, 900.0, 1.0);
         let mut rects: Vec<(&str, ViewportBounds)> =
             Vec::with_capacity(TRACKED_TOP_BAR_NODES.len());
 

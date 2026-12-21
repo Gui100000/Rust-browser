@@ -334,7 +334,8 @@ fn unified_profile_redb_roundtrips_oauth_vault_and_all_governance_tables_without
         );
     }
 
-    // Restart #3: verify history AND encrypted OAuth records remain erased on disk!
+    // Restart #3: verify history AND encrypted `cookie:*` rows remain erased on disk,
+    // while persisted `oauth:*` client registrations survive cookie cleanup!
     {
         let (app3, _report) = BrowserApp::open_with_profile_and_vault_key(
             AppHostTarget::Desktop,
@@ -345,7 +346,13 @@ fn unified_profile_redb_roundtrips_oauth_vault_and_all_governance_tables_without
         )
         .expect("open profile #3");
         assert!(app3.browsing_history_store().is_empty());
-        assert!(app3.list_oauth_clients().expect("list clients").is_empty());
+        let remaining_clients = app3.list_oauth_clients().expect("list clients");
+        assert_eq!(
+            remaining_clients.len(),
+            1,
+            "persisted oauth:* client registrations must survive cookie-prefix cleanup"
+        );
+        assert_eq!(remaining_clients[0].provider_id, "github");
         assert!(
             app3.list_authorized_cookies()
                 .expect("list cookies")

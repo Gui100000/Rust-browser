@@ -16,11 +16,11 @@ use crate::tab::TabId;
 use crate::url_policy::NavigationPolicy;
 
 use super::{
-    BOOKMARKS_TABLE, DOWNLOADS_TABLE, HISTORY_TABLE, MAX_PERSISTED_BOOKMARK_ROWS,
-    MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS, NEXT_BOOKMARK_ID_KEY,
-    NEXT_DOWNLOAD_ID_KEY, NEXT_HISTORY_ID_KEY, OAUTH_VAULT_TABLE, PROFILE_META_TABLE,
-    RedbProfileStore, encode_bounded_json, evict_oldest_u64_rows, read_meta_next_id,
-    write_meta_next_id,
+    BOOKMARKS_TABLE, COOKIE_VAULT_KEY_PREFIX, DOWNLOADS_TABLE, HISTORY_TABLE,
+    MAX_PERSISTED_BOOKMARK_ROWS, MAX_PERSISTED_DOWNLOAD_ROWS, MAX_PERSISTED_HISTORY_ROWS,
+    NEXT_BOOKMARK_ID_KEY, NEXT_DOWNLOAD_ID_KEY, NEXT_HISTORY_ID_KEY, OAUTH_VAULT_TABLE,
+    PROFILE_META_TABLE, RedbProfileStore, encode_bounded_json, evict_oldest_u64_rows,
+    read_meta_next_id, write_meta_next_id,
 };
 
 fn sanitize_bookmark_entry(
@@ -380,16 +380,22 @@ impl RedbProfileStore {
                 let mut table = write_txn.open_table(OAUTH_VAULT_TABLE).map_err(|err| {
                     CoreError::ConfigError(format!("failed to open OAuth vault table: {err}"))
                 })?;
-                let count = usize::try_from(table.len().map_err(|err| {
+                let before_len = table.len().map_err(|err| {
                     CoreError::ConfigError(format!("failed to count OAuth vault rows: {err}"))
-                })?)
-                .unwrap_or(usize::MAX);
-                table.retain(|_, _| false).map_err(|err| {
+                })?;
+                table
+                    .retain(|key, _| !key.starts_with(COOKIE_VAULT_KEY_PREFIX))
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to clear encrypted cookie vault rows: {err}"
+                        ))
+                    })?;
+                let after_len = table.len().map_err(|err| {
                     CoreError::ConfigError(format!(
-                        "failed to clear encrypted OAuth vault rows: {err}"
+                        "failed to count remaining OAuth vault rows: {err}"
                     ))
                 })?;
-                count
+                usize::try_from(before_len.saturating_sub(after_len)).unwrap_or(usize::MAX)
             } else {
                 0
             };

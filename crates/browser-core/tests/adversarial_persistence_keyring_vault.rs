@@ -16,7 +16,7 @@ use browser_core::{DEFAULT_KEYRING_SERVICE, OsKeyringVault};
 #[cfg(feature = "persistence")]
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink, ClearBrowsingDataScope,
-    MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbTabManager, TabManager,
+    MAX_PERSISTED_JSON_BYTES, RedbAuditSink, RedbProfileStore, RedbTabManager, TabManager,
 };
 
 struct CountingSpyVault {
@@ -609,6 +609,127 @@ mod persistence_tests {
         assert!(after_clear.active_tab().is_none());
         assert!(after_clear.tab_history_snapshot(t2).is_none());
         assert_eq!(after_clear.session_id().0, "sess-clean-r1");
+    }
+
+    fn sample_encrypted_vault_envelope(tag: &str) -> String {
+        format!(
+            r#"{{"kdf":"argon2id","cipher":"xchacha20poly1305","nonce_b64":"bm9uY2Ut{tag}","ciphertext_b64":"Y2lwaGVydGV4dC0{tag}"}}"#
+        )
+    }
+
+    #[test]
+    fn persistence_profile_store_cookie_clear_preserves_oauth_and_lookalike_vault_records() {
+        let tmp = TempDirGuard::new("profile_cookie_prefix_clear");
+        let db_path = tmp.path("profile.redb");
+
+        let oauth_github = sample_encrypted_vault_envelope("oauth-github");
+        let oauth_google = sample_encrypted_vault_envelope("oauth-google");
+        let lookalike_my_cookie = sample_encrypted_vault_envelope("lookalike-my-cookie");
+        let lookalike_oauth_cookie = sample_encrypted_vault_envelope("lookalike-oauth-cookie");
+        let cookie_session = sample_encrypted_vault_envelope("cookie-session");
+        let cookie_prefs = sample_encrypted_vault_envelope("cookie-prefs");
+
+        {
+            let store = RedbProfileStore::open(&db_path).expect("open profile.redb");
+            store
+                .put_encrypted_oauth_record("oauth:github", &oauth_github)
+                .expect("persist oauth:github");
+            store
+                .put_encrypted_oauth_record("oauth:google", &oauth_google)
+                .expect("persist oauth:google");
+            store
+                .put_encrypted_oauth_record("my_cookie:1", &lookalike_my_cookie)
+                .expect("persist lookalike my_cookie:1");
+            store
+                .put_encrypted_oauth_record("oauth:cookie:1", &lookalike_oauth_cookie)
+                .expect("persist lookalike oauth:cookie:1");
+            store
+                .put_encrypted_oauth_record("cookie:session-1", &cookie_session)
+                .expect("persist cookie:session-1");
+            store
+                .put_encrypted_oauth_record("cookie:prefs-2", &cookie_prefs)
+                .expect("persist cookie:prefs-2");
+
+            let (history_removed, cookies_removed) = store
+                .clear_browsing_data_atomic(false, true)
+                .expect("clear only cookie:* rows");
+            assert_eq!(history_removed, 0);
+            assert_eq!(
+                cookies_removed, 2,
+                "must count only deleted cookie:* rows and exclude oauth:* / lookalike keys"
+            );
+
+            let remaining = store
+                .list_encrypted_oauth_records()
+                .expect("list remaining vault records");
+            assert_eq!(remaining.len(), 4);
+            assert_eq!(remaining.get("oauth:github"), Some(&oauth_github));
+            assert_eq!(remaining.get("oauth:google"), Some(&oauth_google));
+            assert_eq!(remaining.get("my_cookie:1"), Some(&lookalike_my_cookie));
+            assert_eq!(
+                remaining.get("oauth:cookie:1"),
+                Some(&lookalike_oauth_cookie)
+            );
+            assert!(!remaining.contains_key("cookie:session-1"));
+            assert!(!remaining.contains_key("cookie:prefs-2"));
+        }
+
+        // Reopen profile.redb to verify durable preservation and idempotent repeat clear.
+        let reopened = RedbProfileStore::open(&db_path).expect("reopen profile.redb");
+        let persisted = reopened
+            .list_encrypted_oauth_records()
+            .expect("list persisted records after reopen");
+        assert_eq!(persisted.len(), 4);
+        assert_eq!(persisted.get("oauth:github"), Some(&oauth_github));
+        assert_eq!(persisted.get("oauth:google"), Some(&oauth_google));
+        assert_eq!(persisted.get("my_cookie:1"), Some(&lookalike_my_cookie));
+        assert_eq!(
+            persisted.get("oauth:cookie:1"),
+            Some(&lookalike_oauth_cookie)
+        );
+
+        let (history_removed_again, cookies_removed_again) = reopened
+            .clear_browsing_data_atomic(false, true)
+            .expect("repeat cookie clear on non-cookie vault");
+        assert_eq!((history_removed_again, cookies_removed_again), (0, 0));
+        assert_eq!(
+            reopened
+                .list_encrypted_oauth_records()
+                .expect("records still intact")
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn persistence_profile_store_cookie_clear_handles_empty_and_oauth_only_tables() {
+        let tmp = TempDirGuard::new("profile_cookie_clear_empty_oauth_only");
+        let db_path = tmp.path("profile.redb");
+
+        let store = RedbProfileStore::open(&db_path).expect("open fresh profile.redb");
+
+        // 1. Empty OAUTH_VAULT_TABLE returns (0, 0).
+        let (h_empty, c_empty) = store
+            .clear_browsing_data_atomic(false, true)
+            .expect("clear cookies on empty vault");
+        assert_eq!((h_empty, c_empty), (0, 0));
+
+        // 2. OAuth-only table returns (0, 0) and preserves all OAuth rows.
+        let oauth_env = sample_encrypted_vault_envelope("oauth-only");
+        store
+            .put_encrypted_oauth_record("oauth:provider-alpha", &oauth_env)
+            .expect("persist oauth:provider-alpha");
+
+        let (h_oauth_only, c_oauth_only) = store
+            .clear_browsing_data_atomic(false, true)
+            .expect("clear cookies on oauth-only vault");
+        assert_eq!((h_oauth_only, c_oauth_only), (0, 0));
+
+        let remaining = store
+            .list_encrypted_oauth_records()
+            .expect("list oauth-only vault");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.get("oauth:provider-alpha"), Some(&oauth_env));
     }
 }
 

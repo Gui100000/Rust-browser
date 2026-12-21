@@ -14,7 +14,7 @@ use crate::shell::{HeadlessUiShell, UiShell};
 use crate::translation_ui::AgentTranslationOverrideMode;
 use crate::wgpu_host::chrome::{
     ChromeRenderAction, ChromeRenderResult, paint_focus_ring, paint_focus_ring_if_focused,
-    selectable_button_text,
+    responsive_min_target_px, selectable_button_text,
 };
 use crate::wgpu_host::keyboard::{record_chrome_bounds, translation_language_egui_id};
 use crate::wgpu_host::settings_privacy::render_settings_privacy_and_background_sections;
@@ -22,6 +22,13 @@ use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 pub(super) const MIN_DRAWER_TARGET_PX: f32 = 24.0;
+
+/// Derives the logical `egui` minimum interactive target size for drawer controls from
+/// `ResponsiveLayout::min_touch_target_px` without double-scaling under `font_scale`.
+#[must_use]
+pub(super) fn drawer_target_px(shell: &HeadlessUiShell) -> f32 {
+    responsive_min_target_px(shell)
+}
 
 /// Maximum byte length rendered in the read-only Action Log export preview.
 pub(super) const MAX_EXPORT_PREVIEW_BYTES: usize = 8 * 1024;
@@ -155,11 +162,12 @@ pub(crate) fn render_settings_drawer(
     result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
+    let target_px = drawer_target_px(shell);
     let header_resp = ui.horizontal(|ui| {
         ui.heading("Settings");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close_resp = ui
-                .add_sized([24.0, 24.0], egui::Button::new("×"))
+                .add_sized([target_px, target_px], egui::Button::new("×"))
                 .on_hover_text("Close Settings");
             drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
             if close_resp.clicked() {
@@ -191,7 +199,7 @@ pub(crate) fn render_settings_drawer(
             let btn_resp = ui.add(
                 egui::Button::new(selectable_button_text(label, is_selected, &palette))
                     .selected(is_selected)
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    .min_size(egui::vec2(target_px, target_px)),
             );
             drawer_state.record_focusable_response(ui, shell, &palette, &btn_resp);
             if btn_resp.clicked() && !is_selected {
@@ -320,6 +328,7 @@ pub(crate) fn render_translation_override_section(
     result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
+    let target_px = drawer_target_px(shell);
     let section_resp = ui.vertical(|ui| {
         ui.strong("Agent Translation Override");
         let active_mode = shell.translation_override().active_mode.clone();
@@ -337,7 +346,7 @@ pub(crate) fn render_translation_override_section(
                     &palette,
                 ))
                 .selected(is_default)
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                .min_size(egui::vec2(target_px, target_px)),
             );
             drawer_state.record_focusable_response(ui, shell, &palette, &default_resp);
             if default_resp.clicked() {
@@ -352,7 +361,7 @@ pub(crate) fn render_translation_override_section(
                     &palette,
                 ))
                 .selected(is_original)
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                .min_size(egui::vec2(target_px, target_px)),
             );
             drawer_state.record_focusable_response(ui, shell, &palette, &original_resp);
             if original_resp.clicked() {
@@ -363,10 +372,7 @@ pub(crate) fn render_translation_override_section(
         ui.horizontal(|ui| {
             let mut draft = shell.translation_override().custom_language_draft.clone();
             let edit_resp = ui.add_sized(
-                [
-                    (ui.available_width() - 72.0).max(96.0),
-                    MIN_DRAWER_TARGET_PX,
-                ],
+                [(ui.available_width() - 72.0).max(96.0), target_px],
                 egui::TextEdit::singleline(&mut draft)
                     .id(translation_language_egui_id())
                     .hint_text("BCP-47 (e.g. fr, pt-BR, zh-Hans)"),
@@ -395,7 +401,7 @@ pub(crate) fn render_translation_override_section(
                     .set_custom_language_draft(draft);
             }
             let apply_resp =
-                ui.add(egui::Button::new("Apply").min_size(egui::vec2(60.0, MIN_DRAWER_TARGET_PX)));
+                ui.add(egui::Button::new("Apply").min_size(egui::vec2(60.0, target_px)));
             drawer_state.record_focusable_response(ui, shell, &palette, &apply_resp);
             if apply_resp.clicked() {
                 let tag = shell.translation_override().custom_language_draft.clone();
@@ -432,6 +438,7 @@ pub(crate) fn render_utility_drawer(
     result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
+    let target_px = drawer_target_px(shell);
     let drawer_focus_target = match drawer {
         BrowserDrawerKind::Bookmarks => ChromeFocusTarget::BookmarksDrawer,
         BrowserDrawerKind::History => ChromeFocusTarget::HistoryDrawer,
@@ -443,7 +450,7 @@ pub(crate) fn render_utility_drawer(
         ui.heading(drawer.accessible_name());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close_resp = ui
-                .add_sized([24.0, 24.0], egui::Button::new("×"))
+                .add_sized([target_px, target_px], egui::Button::new("×"))
                 .on_hover_text("Close panel");
             drawer_state.record_focusable_response(ui, shell, &palette, &close_resp);
             if close_resp.clicked() {

@@ -4,9 +4,9 @@
 //! Stores BYOK API keys directly in the platform credential store (never in
 //! plaintext files or `redb` tables):
 //!
-//! - **Linux**: Primary Pure-Rust `keyring` (`zbus-secret-service-keyring-store`
-//!   with `crypto-rust`), automatically falling back to `oo7` (XDG Secret Portal
-//!   with `native_crypto`) when Secret Service is unavailable.
+//! - **Linux**: Pure-Rust `oo7` (`native_crypto` over `zbus` 6), supporting both
+//!   host D-Bus Secret Service and XDG Secret Portal, with legacy read/delete
+//!   compatibility for entries stored under the `username` attribute.
 //! - **macOS**: Native Keychain Services via `keyring`.
 //! - **Windows**: Windows Credential Manager via `keyring`.
 
@@ -21,9 +21,9 @@ pub const DEFAULT_KEYRING_SERVICE: &str = "pure-rust-ai-hybrid-browser";
 /// Identifies which OS keyring backend handled an [`OsKeyringVault`] operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsKeyringBackendKind {
-    /// Primary platform keyring (`keyring` v4: ZBus Secret Service / Keychain / Credential Manager).
+    /// Platform keyring (`keyring` v4: macOS Keychain / Windows Credential Manager).
     SystemKeyring,
-    /// Linux XDG Secret Portal fallback (`oo7` with Pure-Rust `native_crypto`).
+    /// Linux Pure-Rust Secret Service & XDG Secret Portal backend (`oo7` with `native_crypto`).
     LinuxSecretPortal,
     /// Custom injected backend (used for deterministic testing without a live OS daemon).
     Custom,
@@ -33,6 +33,14 @@ pub enum OsKeyringBackendKind {
 enum KeyringBackendError {
     Unavailable(String),
     Other(String),
+}
+
+impl fmt::Display for KeyringBackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
 }
 
 trait KeyringStoreBackend: Send + Sync {
@@ -51,10 +59,10 @@ trait KeyringStoreBackend: Send + Sync {
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, KeyringBackendError>;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct SystemKeyringBackend;
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl SystemKeyringBackend {
     fn map_err(err: keyring::Error) -> KeyringBackendError {
         match err {
@@ -68,7 +76,7 @@ impl SystemKeyringBackend {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl KeyringStoreBackend for SystemKeyringBackend {
     fn kind(&self) -> OsKeyringBackendKind {
         OsKeyringBackendKind::SystemKeyring
@@ -107,6 +115,20 @@ impl KeyringStoreBackend for SystemKeyringBackend {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const OO7_PRIMARY_ACCOUNT_ATTR: &str = "account";
+
+#[cfg(any(target_os = "linux", test))]
+const OO7_LEGACY_USERNAME_ATTR: &str = "username";
+
+#[cfg(any(target_os = "linux", test))]
+fn oo7_search_attr_sets<'a>(service: &'a str, account: &'a str) -> [[(&'a str, &'a str); 2]; 2] {
+    [
+        [("service", service), (OO7_PRIMARY_ACCOUNT_ATTR, account)],
+        [("service", service), (OO7_LEGACY_USERNAME_ATTR, account)],
+    ]
+}
+
 #[cfg(target_os = "linux")]
 struct Oo7PortalBackend;
 
@@ -126,7 +148,7 @@ impl KeyringStoreBackend for Oo7PortalBackend {
             let keyring = oo7::Keyring::new()
                 .await
                 .map_err(|err| KeyringBackendError::Unavailable(err.to_string()))?;
-            let attrs = [("service", service), ("account", account)];
+            let attrs = [("service", service), (OO7_PRIMARY_ACCOUNT_ATTR, account)];
             let label = format!("{service}:{account}");
             keyring
                 .create_item(&label, &attrs, secret.as_bytes(), true)
@@ -144,22 +166,27 @@ impl KeyringStoreBackend for Oo7PortalBackend {
             let keyring = oo7::Keyring::new()
                 .await
                 .map_err(|err| KeyringBackendError::Unavailable(err.to_string()))?;
-            let attrs = [("service", service), ("account", account)];
-            let items = keyring
-                .search_items(&attrs)
-                .await
-                .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
-            let Some(item) = items.into_iter().next() else {
-                return Ok(None);
-            };
-            let secret = item
-                .secret()
-                .await
-                .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
-            let text = std::str::from_utf8(secret.as_bytes())
-                .map(str::to_owned)
-                .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
-            Ok(Some(text))
+            for attrs in oo7_search_attr_sets(service, account) {
+                let items = keyring
+                    .search_items(&attrs)
+                    .await
+                    .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
+                if let Some(item) = items.into_iter().next() {
+                    let secret = item
+                        .secret()
+                        .await
+                        .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
+                    let text = std::str::from_utf8(secret.as_bytes())
+                        .map(str::to_owned)
+                        .map_err(|_| {
+                            KeyringBackendError::Other(
+                                "Stored credential is not valid UTF-8 text".to_owned(),
+                            )
+                        })?;
+                    return Ok(Some(text));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -168,19 +195,21 @@ impl KeyringStoreBackend for Oo7PortalBackend {
             let keyring = oo7::Keyring::new()
                 .await
                 .map_err(|err| KeyringBackendError::Unavailable(err.to_string()))?;
-            let attrs = [("service", service), ("account", account)];
-            let existing = keyring
-                .search_items(&attrs)
-                .await
-                .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
-            if existing.is_empty() {
-                return Ok(false);
+            let mut deleted = false;
+            for attrs in oo7_search_attr_sets(service, account) {
+                let existing = keyring
+                    .search_items(&attrs)
+                    .await
+                    .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
+                if !existing.is_empty() {
+                    keyring
+                        .delete(&attrs)
+                        .await
+                        .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
+                    deleted = true;
+                }
             }
-            keyring
-                .delete(&attrs)
-                .await
-                .map_err(|err| KeyringBackendError::Other(err.to_string()))?;
-            Ok(true)
+            Ok(deleted)
         })
     }
 }
@@ -266,10 +295,7 @@ impl OsKeyringVault {
         let (primary, fallback): (
             Box<dyn KeyringStoreBackend>,
             Option<Box<dyn KeyringStoreBackend>>,
-        ) = (
-            Box::new(SystemKeyringBackend),
-            Some(Box::new(Oo7PortalBackend)),
-        );
+        ) = (Box::new(Oo7PortalBackend), None);
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let (primary, fallback): (
@@ -297,10 +323,7 @@ impl OsKeyringVault {
         let (primary, fallback): (
             Box<dyn KeyringStoreBackend>,
             Option<Box<dyn KeyringStoreBackend>>,
-        ) = (
-            Box::new(SystemKeyringBackend),
-            Some(Box::new(Oo7PortalBackend)),
-        );
+        ) = (Box::new(Oo7PortalBackend), None);
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let (primary, fallback): (
@@ -327,7 +350,7 @@ impl OsKeyringVault {
         &self.service_name
     }
 
-    /// Returns whether a fallback backend (such as Linux `oo7` Secret Portal) is configured.
+    /// Returns whether a secondary fallback backend is configured.
     #[must_use]
     pub fn has_fallback(&self) -> bool {
         self.fallback.is_some()
@@ -356,7 +379,7 @@ impl OsKeyringVault {
                 if let Some(fallback) = &self.fallback {
                     f(fallback.as_ref()).map_err(|fallback_err| {
                         CoreError::ConfigError(format!(
-                            "OS keyring {op_name} failed on primary ({primary_err}) and fallback ({fallback_err:?})"
+                            "OS keyring {op_name} failed on primary ({primary_err}) and fallback ({fallback_err})"
                         ))
                     })
                 } else {

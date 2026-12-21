@@ -4,6 +4,8 @@
 //! without external runtimes, C/C++ FFI, or desktop-only assumptions.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,7 +178,7 @@ pub trait LifecycleHook: Send + Sync {
 ///     }
 /// }
 ///
-/// let mut bus = InMemoryHookBus::new();
+/// let bus = InMemoryHookBus::new();
 /// bus.register(BlockUntrustedNav);
 ///
 /// let event = LifecycleEvent::OnNavigate {
@@ -189,10 +191,15 @@ pub trait LifecycleHook: Send + Sync {
 /// bus.set_paused(true);
 /// assert_eq!(bus.dispatch(&event), HookDecision::Continue);
 /// ```
+#[derive(Clone)]
 pub struct InMemoryHookBus {
-    hooks: Vec<Box<dyn LifecycleHook>>,
-    enabled: bool,
-    paused: bool,
+    inner: Arc<InMemoryHookBusInner>,
+}
+
+struct InMemoryHookBusInner {
+    hooks: RwLock<Vec<Arc<dyn LifecycleHook>>>,
+    enabled: AtomicBool,
+    paused: AtomicBool,
 }
 
 impl Default for InMemoryHookBus {
@@ -203,11 +210,12 @@ impl Default for InMemoryHookBus {
 
 impl fmt::Debug for InMemoryHookBus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hook_names: Vec<&str> = self.hooks.iter().map(|h| h.name()).collect();
+        let hooks = self.snapshot_hooks();
+        let hook_names: Vec<&str> = hooks.iter().map(|h| h.name()).collect();
         f.debug_struct("InMemoryHookBus")
             .field("hooks", &hook_names)
-            .field("enabled", &self.enabled)
-            .field("paused", &self.paused)
+            .field("enabled", &self.is_enabled())
+            .field("paused", &self.is_paused())
             .finish()
     }
 }
@@ -216,77 +224,106 @@ impl InMemoryHookBus {
     /// Creates an enabled, unpaused [`InMemoryHookBus`] with no registered hooks.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            hooks: Vec::new(),
-            enabled: true,
-            paused: false,
-        }
+        Self::with_enabled(true)
     }
 
     /// Creates an [`InMemoryHookBus`] with explicit initial `enabled` state.
     #[must_use]
     pub fn with_enabled(enabled: bool) -> Self {
         Self {
-            hooks: Vec::new(),
-            enabled,
-            paused: false,
+            inner: Arc::new(InMemoryHookBusInner {
+                hooks: RwLock::new(Vec::new()),
+                enabled: AtomicBool::new(enabled),
+                paused: AtomicBool::new(false),
+            }),
         }
     }
 
     /// Returns whether lifecycle hook dispatch is enabled by configuration.
     #[must_use]
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled.load(Ordering::Acquire)
     }
 
     /// Enables or disables lifecycle hook dispatch.
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.enabled.store(enabled, Ordering::Release);
     }
 
     /// Returns whether hook dispatch is currently paused (e.g., during Zero-Token Sleep).
     #[must_use]
-    pub const fn is_paused(&self) -> bool {
-        self.paused
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::Acquire)
     }
 
     /// Sets the pause flag used to suppress agent-facing hooks during Zero-Token Sleep.
-    pub fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
+    pub fn set_paused(&self, paused: bool) {
+        self.inner.paused.store(paused, Ordering::Release);
     }
 
     /// Registers a [`LifecycleHook`] at the end of the deterministic execution chain.
-    pub fn register<H: LifecycleHook + 'static>(&mut self, hook: H) {
-        self.hooks.push(Box::new(hook));
+    pub fn register<H: LifecycleHook + 'static>(&self, hook: H) {
+        self.register_arc(Arc::new(hook));
     }
 
     /// Registers a boxed [`LifecycleHook`] at the end of the deterministic execution chain.
-    pub fn register_boxed(&mut self, hook: Box<dyn LifecycleHook>) {
-        self.hooks.push(hook);
+    pub fn register_boxed(&self, hook: Box<dyn LifecycleHook>) {
+        self.register_arc(Arc::from(hook));
+    }
+
+    /// Registers a shared `Arc` [`LifecycleHook`] at the end of the deterministic execution chain.
+    pub fn register_arc(&self, hook: Arc<dyn LifecycleHook>) {
+        self.inner
+            .hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
+    }
+
+    /// Returns a cloned snapshot of all registered hooks in registration order, dropping the
+    /// internal read lock before returning.
+    #[must_use]
+    pub fn snapshot_hooks(&self) -> Vec<Arc<dyn LifecycleHook>> {
+        self.inner
+            .hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the number of registered hooks.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.hooks.len()
+        self.inner
+            .hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Returns `true` if no hooks are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.hooks.is_empty()
+        self.inner
+            .hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Synchronously dispatches `event` to all registered hooks in registration order.
     ///
     /// Returns [`HookDecision::Continue`] without invoking any hooks if the bus is
-    /// disabled or paused. Short-circuits immediately on the first non-`Continue` decision.
+    /// disabled or paused. Snapshots the hook list under a short read lock, drops the
+    /// lock guard, and invokes [`LifecycleHook::on_event`] outside all locks,
+    /// short-circuiting immediately on the first non-`Continue` decision.
     #[must_use]
     pub fn dispatch(&self, event: &LifecycleEvent) -> HookDecision {
-        if !self.enabled || self.paused {
+        if !self.is_enabled() || self.is_paused() {
             return HookDecision::Continue;
         }
-        for hook in &self.hooks {
+        let hooks = self.snapshot_hooks();
+        for hook in &hooks {
             let decision = hook.on_event(event);
             if decision.is_blocking() {
                 return decision;
@@ -325,7 +362,7 @@ mod tests {
     #[test]
     fn dispatches_in_registration_order_and_short_circuits_on_block() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut bus = InMemoryHookBus::new();
+        let bus = InMemoryHookBus::new();
 
         bus.register(RecordingHook {
             name: "first".to_owned(),
@@ -366,7 +403,7 @@ mod tests {
     #[test]
     fn short_circuits_on_require_human_approval() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut bus = InMemoryHookBus::new();
+        let bus = InMemoryHookBus::new();
 
         bus.register(RecordingHook {
             name: "hitl_gate".to_owned(),
@@ -400,7 +437,7 @@ mod tests {
     #[test]
     fn disabled_or_paused_bus_suppresses_all_dispatches() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut bus = InMemoryHookBus::new();
+        let bus = InMemoryHookBus::new();
         bus.register(RecordingHook {
             name: "audit".to_owned(),
             log: Arc::clone(&log),
@@ -485,5 +522,62 @@ mod tests {
                 "on_sensitive_action",
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_dispatch_allows_reentrant_mutation_and_shares_atomic_state_across_clones() {
+        struct ReentrantHook {
+            bus: InMemoryHookBus,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl LifecycleHook for ReentrantHook {
+            fn name(&self) -> &'static str {
+                "reentrant"
+            }
+
+            fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+                // Mutating hooks and atomic pause flag inside on_event must not deadlock
+                // because snapshot dispatch drops the RwLock read guard before invoking hooks.
+                self.bus.set_paused(true);
+                self.bus.register(RecordingHook {
+                    name: "added_during_dispatch".to_owned(),
+                    log: Arc::clone(&self.log),
+                    decision: HookDecision::Continue,
+                });
+                self.log
+                    .lock()
+                    .expect("mutex")
+                    .push(format!("reentrant:{}", event.kind_name()));
+                HookDecision::Continue
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bus = InMemoryHookBus::new();
+        let cloned = bus.clone();
+
+        bus.register(ReentrantHook {
+            bus: cloned.clone(),
+            log: Arc::clone(&log),
+        });
+
+        let event = LifecycleEvent::OnNavigate {
+            tab_id: TabId(1),
+            url: "https://example.org".to_owned(),
+            trust: TrustLevel::UserDirect,
+        };
+        assert_eq!(bus.dispatch(&event), HookDecision::Continue);
+        assert!(bus.is_paused());
+        assert!(cloned.is_paused());
+        assert_eq!(bus.len(), 2);
+        assert_eq!(*log.lock().expect("mutex"), vec!["reentrant:on_navigate"]);
+
+        // Subsequent dispatch is suppressed via shared AtomicBool until unpaused.
+        assert_eq!(cloned.dispatch(&event), HookDecision::Continue);
+        assert_eq!(log.lock().expect("mutex").len(), 1);
+
+        cloned.set_paused(false);
+        assert!(!bus.is_paused());
     }
 }

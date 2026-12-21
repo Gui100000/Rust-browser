@@ -5223,3 +5223,99 @@ fn decode_body_text_without_net_feature_strips_utf8_bom_and_falls_back_lossily()
     assert!(decoded.starts_with("<meta charset=\"windows-1252\">"));
     assert!(decoded.contains("Caf\u{FFFD}"));
 }
+
+#[test]
+fn strip_sensitive_headers_preserves_agent_disclosure_and_keeps_allowlist_sorted() {
+    use std::collections::BTreeSet;
+
+    use super::privacy::{SAFE_CROSS_ORIGIN_REDIRECT_HEADERS, strip_sensitive_headers};
+
+    assert!(
+        SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "SAFE_CROSS_ORIGIN_REDIRECT_HEADERS must be strictly sorted lowercase for binary search"
+    );
+    assert!(
+        SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
+            .binary_search(&"agent-disclosure")
+            .is_ok(),
+        "SAFE_CROSS_ORIGIN_REDIRECT_HEADERS must include agent-disclosure"
+    );
+
+    let mut headers = BTreeMap::from([
+        (
+            "Agent-Disclosure".to_owned(),
+            "automated; agent=\"RustBrowserAgent\"; compliance=\"eu-ai-act-art50\"".to_owned(),
+        ),
+        ("Authorization".to_owned(), "Bearer secret-token".to_owned()),
+        ("Cookie".to_owned(), "session=secret-cookie".to_owned()),
+        ("X-Api-Key".to_owned(), "secret-api-key".to_owned()),
+        ("Accept".to_owned(), "text/html".to_owned()),
+    ]);
+    let sensitive = BTreeSet::new();
+
+    strip_sensitive_headers(&mut headers, &sensitive);
+
+    assert_eq!(headers.len(), 2, "remaining headers: {headers:?}");
+    assert_eq!(
+        headers.get("Agent-Disclosure").map(String::as_str),
+        Some("automated; agent=\"RustBrowserAgent\"; compliance=\"eu-ai-act-art50\"")
+    );
+    assert_eq!(headers.get("Accept").map(String::as_str), Some("text/html"));
+    assert!(!headers.contains_key("Authorization"));
+    assert!(!headers.contains_key("Cookie"));
+    assert!(!headers.contains_key("X-Api-Key"));
+}
+
+#[test]
+fn cross_origin_redirect_preserves_agent_disclosure_while_stripping_auth_and_cookies() {
+    let (origin_b, handle_b) = spawn_mock_server(1, |req| {
+        let out = req.to_owned();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{out}",
+            out.len()
+        )
+        .into_bytes()
+    });
+
+    let origin_b_for_a = origin_b.clone();
+    let (origin_a, handle_a) = spawn_mock_server(1, move |_| {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {origin_b_for_a}/dest\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let fetcher = PureRustHttpFetcher::new().with_allow_loopback_for_tests(true);
+    let disclosure_val = "automated; agent=\"RustBrowserAgent\"; compliance=\"eu-ai-act-art50\"";
+    let mut req = HttpRequest::get(format!("{origin_a}/start"));
+    req.headers
+        .insert("Agent-Disclosure".to_owned(), disclosure_val.to_owned());
+    req.headers
+        .insert("Authorization".to_owned(), "Bearer top-secret".to_owned());
+    req.headers
+        .insert("Cookie".to_owned(), "sid=top-secret".to_owned());
+
+    let resp = fetcher
+        .fetch(&req)
+        .expect("cross-origin redirect should succeed");
+    let echoed = resp.body_text_lossy();
+    let echoed_lower = echoed.to_ascii_lowercase();
+
+    assert!(
+        echoed_lower.contains("agent-disclosure:") && echoed.contains("RustBrowserAgent"),
+        "destination origin must receive Agent-Disclosure across cross-origin redirect, got:\n{echoed}"
+    );
+    assert!(
+        !echoed_lower.contains("authorization:"),
+        "Authorization must be stripped on cross-origin redirect, got:\n{echoed}"
+    );
+    assert!(
+        !echoed_lower.contains("cookie:"),
+        "Cookie must be stripped on cross-origin redirect, got:\n{echoed}"
+    );
+
+    handle_a.join().expect("origin A thread finished");
+    handle_b.join().expect("origin B thread finished");
+}

@@ -13,6 +13,7 @@ mod cdp;
 mod cdp_format;
 mod core;
 mod dispatch;
+mod eviction;
 mod handlers;
 mod media_and_metadata;
 mod parsing;
@@ -31,6 +32,9 @@ pub use tab_context::TabContextInspection;
 
 pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
 pub(crate) use capture_page::{build_capture_page_response, map_capture_error};
+pub(crate) use eviction::{
+    evict_async_session_if_rights_blocked, evict_sync_engine_if_rights_blocked,
+};
 pub(crate) use handlers::{
     execute_action_log_analyze, execute_action_log_export, execute_action_log_query,
     execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,

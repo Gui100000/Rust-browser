@@ -7,7 +7,7 @@ use web_engine::{SemanticGraph, WebEngineBackend};
 
 use crate::governance_core::{
     DEFAULT_MAX_DIFF_NODES, GovernanceCore, PreparedCdpCommand, TabTargetSnapshot,
-    bounded_semantic_diff_json, extract_origin,
+    bounded_semantic_diff_json, evict_sync_engine_if_rights_blocked, extract_origin,
 };
 use crate::protocol::jsonrpc_resources::{
     ParsedBrowserResourceUri, build_resources_list, encode_resource_read_content,
@@ -146,7 +146,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         nav_res?;
         let current_url = self.engine.current_url().to_owned();
         let loaded_document = self.engine.last_loaded_document();
-        self.core.enforce_page_rights_after_navigation(
+        if let Err(err) = self.core.enforce_page_rights_after_navigation(
             &self.services,
             target_tab,
             mode,
@@ -156,7 +156,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             actor,
             trust,
             correlation_id,
-        )?;
+        ) {
+            let tab_gov = self.tabs.get_mut(&target_tab).map(|t| &mut t.gov);
+            evict_sync_engine_if_rights_blocked(&mut self.engine, tab_gov, &err);
+            return Err(err);
+        }
         let current_graph = self.engine.extract_semantic_graph();
         let stability_hash = current_graph.stability_root_hash();
         let commit_outcome = {
@@ -399,7 +403,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     nav_res?;
                     let loaded_url = self.engine.current_url().to_owned();
                     let loaded_document = self.engine.last_loaded_document();
-                    self.core.enforce_page_rights_after_navigation(
+                    if let Err(err) = self.core.enforce_page_rights_after_navigation(
                         &self.services,
                         next_id,
                         mode,
@@ -409,7 +413,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         actor,
                         command.trust,
                         correlation_id,
-                    )?;
+                    ) {
+                        let tab_gov = self.tabs.get_mut(&next_id).map(|t| &mut t.gov);
+                        evict_sync_engine_if_rights_blocked(&mut self.engine, tab_gov, &err);
+                        return Err(err);
+                    }
                     let graph = self.engine.extract_semantic_graph();
                     let origin = extract_origin(&loaded_url);
                     if let Some(tab) = self.tabs.get_mut(&next_id) {

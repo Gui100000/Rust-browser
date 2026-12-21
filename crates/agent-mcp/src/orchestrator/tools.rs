@@ -7,8 +7,8 @@ use web_engine::WebEngineBackend;
 use crate::governance_core::{
     CapturePageMode, GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome,
     attach_rollback_notice, audit_outcome_for_error, build_capture_page_response,
-    classify_mcp_tool, execute_translate_page_on_graph, map_capture_error,
-    parse_capture_page_arguments, parse_list_checkpoints_arguments,
+    classify_mcp_tool, evict_sync_engine_if_rights_blocked, execute_translate_page_on_graph,
+    map_capture_error, parse_capture_page_arguments, parse_list_checkpoints_arguments,
     parse_optional_auth_message_arg, parse_rollback_arguments, try_execute_privileged_mcp_tool,
     validate_resource_uri,
 };
@@ -489,7 +489,14 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         correlation_id,
                     )
                 };
-                let (resp, subscription_event) = self.unwrap_gate(commit_outcome)?;
+                let (resp, subscription_event) = match self.unwrap_gate(commit_outcome) {
+                    Ok(committed) => committed,
+                    Err(err) => {
+                        let tab_gov = self.tabs.get_mut(&target_tab).map(|t| &mut t.gov);
+                        evict_sync_engine_if_rights_blocked(&mut self.engine, tab_gov, &err);
+                        return Err(err);
+                    }
+                };
                 if let Some(event) = subscription_event {
                     self.services.enqueue_subscription_event(event);
                 }
@@ -729,7 +736,14 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 correlation_id,
             )
         };
-        let committed = self.unwrap_gate(commit_outcome)?;
+        let committed = match self.unwrap_gate(commit_outcome) {
+            Ok(committed) => committed,
+            Err(err) => {
+                let tab_gov = self.tabs.get_mut(&target_tab).map(|t| &mut t.gov);
+                evict_sync_engine_if_rights_blocked(&mut self.engine, tab_gov, &err);
+                return Err(err);
+            }
+        };
 
         let set_of_mark = if prepared.include_set_of_mark {
             Some(

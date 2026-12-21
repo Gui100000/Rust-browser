@@ -707,6 +707,16 @@ impl TabGovernanceState {
         self.pending_rollback_notice = Some(notice);
     }
 
+    pub(crate) fn clear_document_state_to_blank(&mut self) {
+        let default_graph = SemanticGraph::default();
+        self.last_url = Some("about:blank".to_owned());
+        self.last_origin = None;
+        self.last_graph = None;
+        self.last_merkle_root_hash = Some(default_graph.merkle_root_hash());
+        self.last_stability_root_hash = Some(default_graph.stability_root_hash());
+        self.last_diff = None;
+    }
+
     pub(crate) fn reset_circuit_breaker(&mut self) {
         let seed_hash = self.last_stability_root_hash.unwrap_or_else(|| {
             self.last_graph.as_deref().map_or_else(

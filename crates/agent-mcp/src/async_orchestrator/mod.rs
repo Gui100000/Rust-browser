@@ -119,6 +119,10 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn clear_document_state_to_blank(&self) {
+        self.lock_state().gov.clear_document_state_to_blank();
+    }
+
     /// Returns the [`TabId`] owned by this session.
     #[must_use]
     pub const fn tab_id(&self) -> TabId {

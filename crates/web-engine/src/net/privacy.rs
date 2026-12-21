@@ -113,10 +113,11 @@ pub(super) const KNOWN_SENSITIVE_HEADERS: &[&str] = &[
 ///
 /// All other headers (including [`KNOWN_SENSITIVE_HEADERS`] and any custom application headers)
 /// are stripped fail-closed and zeroized in memory.
-const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
+pub(super) const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
     "accept",
     "accept-encoding",
     "accept-language",
+    "agent-disclosure",
     "cache-control",
     "content-encoding",
     "content-language",

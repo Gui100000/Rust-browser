@@ -4,9 +4,10 @@ use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
 use crate::governance_core::{
     CapturePageMode, GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error,
-    build_capture_page_response, classify_mcp_tool, execute_translate_page_on_graph,
-    map_capture_error, parse_capture_page_arguments, parse_list_checkpoints_arguments,
-    parse_optional_auth_message_arg, parse_rollback_arguments, try_execute_privileged_mcp_tool,
+    build_capture_page_response, classify_mcp_tool, evict_async_session_if_rights_blocked,
+    execute_translate_page_on_graph, map_capture_error, parse_capture_page_arguments,
+    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
+    try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
@@ -520,12 +521,20 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 };
 
                 // Strictly zero locks held across all engine `.await` calls.
+                let disclosure = GovernanceCore::agent_disclosure_for_state(
+                    session.lock_state().handoff.state(),
+                )
+                .map(|d| d.disclosure_header_value());
                 let engine = session.engine();
-                engine.navigate(prepared.validated_url.as_str()).await?;
+                engine.set_outbound_disclosure_header(disclosure).await;
+                let nav_res = engine.navigate(prepared.validated_url.as_str()).await;
+                engine.set_outbound_disclosure_header(None).await;
+                nav_res?;
                 let current_url = engine
                     .current_url()
                     .await
                     .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
+                let loaded_document = engine.last_loaded_document().await;
                 let current = engine.extract_semantic_graph().await;
                 let compatibility_diagnostics = engine.diagnostics().await;
                 let stability_hash = current.stability_root_hash();
@@ -539,7 +548,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         rollback_journal,
                         ..
                     } = &mut *state;
-                    core_snapshot.commit_navigate(
+                    core_snapshot.commit_navigate_with_document(
                         &self.services,
                         &prepared,
                         target_tab,
@@ -550,6 +559,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         current,
                         stability_hash,
                         compatibility_diagnostics,
+                        loaded_document.as_ref(),
                         actor,
                         call.trust,
                         correlation_id,
@@ -566,6 +576,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         error,
                         trigger_handoff,
                     } => {
+                        evict_async_session_if_rights_blocked(&session, &error).await;
                         if let Some(trigger) = trigger_handoff {
                             self.apply_handoff_trigger(&session, trigger);
                         }

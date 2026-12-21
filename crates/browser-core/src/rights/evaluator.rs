@@ -304,9 +304,73 @@ impl RightsPolicyEvaluator {
     }
 }
 
+fn parse_optional_port(port_str: &str) -> Option<Option<u16>> {
+    if port_str.is_empty() {
+        return Some(None);
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    Some(Some(port))
+}
+
+fn canonicalize_http_authority(scheme: &str, authority: &str) -> Option<String> {
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, after_at)) => after_at,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (ipv6_raw, rest) = after_open.split_once(']')?;
+        if ipv6_raw.is_empty()
+            || ipv6_raw.contains('[')
+            || ipv6_raw.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let port_str = rest.strip_prefix(':')?;
+            parse_optional_port(port_str)?
+        };
+        (format!("[{}]", ipv6_raw.to_ascii_lowercase()), port)
+    } else {
+        let (raw_host, port) = match host_port.split_once(':') {
+            Some((h, port_str)) => (h, parse_optional_port(port_str)?),
+            None => (host_port, None),
+        };
+        let trimmed_host = raw_host.trim_end_matches('.');
+        if trimmed_host.is_empty()
+            || trimmed_host.contains(['[', ']'])
+            || trimmed_host.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        (trimmed_host.to_ascii_lowercase(), port)
+    };
+
+    let is_default_port = (scheme.eq_ignore_ascii_case("http") && port == Some(80))
+        || (scheme.eq_ignore_ascii_case("https") && port == Some(443));
+
+    match port {
+        Some(p) if !is_default_port => Some(format!("{host}:{p}")),
+        _ => Some(host),
+    }
+}
+
 /// Extracts the HTTP/HTTPS `(origin, path_and_query)` pair from a URL.
 ///
-/// Returns `None` for non-HTTP(S) URLs such as `about:blank` or `file://`.
+/// Canonicalizes the authority to `scheme://host[:non-default-port]` by stripping `userinfo@`
+/// prefixes, lowercasing the host, trimming trailing DNS root dots, and omitting default ports
+/// (`:80` for `http`, `:443` for `https`).
+///
+/// Returns `None` for non-HTTP(S) URLs such as `about:blank` or `file://`, or when the authority
+/// has an empty host or invalid port.
 #[must_use]
 pub fn split_http_origin_and_path(url: &str) -> Option<(String, String)> {
     let trimmed = url.trim();
@@ -320,10 +384,8 @@ pub fn split_http_origin_and_path(url: &str) -> Option<(String, String)> {
         .find(['/', '?', '#'])
         .unwrap_or(after_slashes.len());
     let authority = &after_slashes[..authority_end];
-    if authority.is_empty() {
-        return None;
-    }
-    let origin = format!("{scheme}://{}", authority.to_ascii_lowercase());
+    let canonical_authority = canonicalize_http_authority(&scheme, authority)?;
+    let origin = format!("{scheme}://{canonical_authority}");
 
     let remainder = &after_slashes[authority_end..];
     let without_fragment = remainder
@@ -341,6 +403,9 @@ pub fn split_http_origin_and_path(url: &str) -> Option<(String, String)> {
 }
 
 fn normalize_origin_key(origin: &str) -> String {
+    if let Some((canonical_origin, _)) = split_http_origin_and_path(origin) {
+        return canonical_origin;
+    }
     let trimmed = origin.trim().trim_end_matches('/');
     trimmed.to_ascii_lowercase()
 }

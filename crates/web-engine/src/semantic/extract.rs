@@ -186,7 +186,7 @@ fn has_global_aria_property(el: &ElementData) -> bool {
 fn has_focusable_tabindex(el: &ElementData) -> bool {
     el.attr("tabindex")
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .is_some_and(|idx| idx >= 0)
+        .is_some()
 }
 
 fn is_semantic(el: &ElementData, role: &AriaRole) -> bool {

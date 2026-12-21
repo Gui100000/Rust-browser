@@ -1,0 +1,897 @@
+use super::ci_parity::*;
+use super::codeql::*;
+use super::workflows::*;
+use super::*;
+use crate::json::{JsonValue, parse_json};
+
+const SAMPLE_CI_YML: &str = r#"name: CI
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check workspace
+        run: cargo check --workspace
+
+  cargo-deny:
+    name: Cargo Deny (Licenses & Pure-Rust Bans)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run cargo-deny
+        run: cargo deny check
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - cargo-deny
+    steps:
+      - name: Verify all CI jobs succeeded
+        run: echo ok
+"#;
+
+const SAMPLE_PR_AUTOMATION_YML: &str = r#"name: PR Automation
+jobs:
+  auto-merge:
+    name: Auto-Merge Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        run: |
+          ci_ready="$(printf '%s' "$check_runs_json" | jq -r '
+            def required_checks: [
+              "CI Required Gate"
+            ];
+            "true"
+          ')"
+"#;
+
+const SAMPLE_DOCS_MD: &str = r#"# GitHub Actions Guide
+
+## Recommended Branch Protection (`main`)
+
+Under **Settings -> Branches -> Add branch protection rule** for `main`:
+
+- Enable **Require status checks to pass before merging**.
+- Select the following required status check from `ci.yml`:
+  - `CI Required Gate`
+"#;
+
+#[test]
+fn ci_cross_workflow_parity_passes_when_aligned() {
+    let errors = check_ci_cross_workflow_parity(
+        SAMPLE_CI_YML,
+        Some(SAMPLE_PR_AUTOMATION_YML),
+        Some(SAMPLE_DOCS_MD),
+    );
+    assert!(
+        errors.is_empty(),
+        "expected valid parity without errors, got: {errors:?}"
+    );
+}
+
+#[test]
+fn ci_cross_workflow_parity_detects_missing_gate_needs() {
+    let missing_needs_ci = SAMPLE_CI_YML.replace("      - cargo-deny\n", "");
+    let errors = check_ci_cross_workflow_parity(
+        &missing_needs_ci,
+        Some(SAMPLE_PR_AUTOMATION_YML),
+        Some(SAMPLE_DOCS_MD),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("ci-required-gate") && e.contains("cargo-deny")),
+        "expected missing `needs` error for cargo-deny, got: {errors:?}"
+    );
+}
+
+#[test]
+fn ci_cross_workflow_parity_detects_stale_pr_automation_check() {
+    let stale_pr_auto = SAMPLE_PR_AUTOMATION_YML.replace("\"CI Required Gate\"", "\"Clippy Lint\"");
+    let errors =
+        check_ci_cross_workflow_parity(SAMPLE_CI_YML, Some(&stale_pr_auto), Some(SAMPLE_DOCS_MD));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("pr-automation.yml") && e.contains("Clippy Lint")),
+        "expected stale pr-automation.yml check error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn ci_cross_workflow_parity_detects_stale_docs_check() {
+    let stale_docs = SAMPLE_DOCS_MD.replace("`CI Required Gate`", "`Cross-Device Portable Checks`");
+    let errors = check_ci_cross_workflow_parity(
+        SAMPLE_CI_YML,
+        Some(SAMPLE_PR_AUTOMATION_YML),
+        Some(&stale_docs),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/github-automation.md")
+                && e.contains("Cross-Device Portable Checks")),
+        "expected stale docs/github-automation.md check error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn ci_cross_workflow_parity_allows_non_blocking_advisory_jobs_outside_gate() {
+    let ci_with_advisory = r#"name: CI
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - run: cargo test --workspace
+
+  workspace-macos-advisory:
+    name: Workspace Check & Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - run: cargo test --workspace
+
+  mobile-and-arm64-check:
+    name: Mobile & ARM64 Cross-Check (Android, Linux & Windows ARM64)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo aarch64-linux-android
+
+  mobile-ios-advisory:
+    name: Mobile & ARM64 Cross-Check (aarch64-apple-ios)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - run: echo aarch64-apple-ios
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - mobile-and-arm64-check
+    steps:
+      - run: echo ok
+"#;
+    let errors = check_ci_cross_workflow_parity(
+        ci_with_advisory,
+        Some(SAMPLE_PR_AUTOMATION_YML),
+        Some(SAMPLE_DOCS_MD),
+    );
+    assert!(
+        errors.is_empty(),
+        "expected non-blocking macOS/iOS advisory jobs outside gate to pass, got: {errors:?}"
+    );
+}
+
+#[test]
+fn ci_cross_workflow_parity_rejects_advisory_job_in_gate_and_apple_in_blocking_jobs() {
+    let bad_ci = r#"name: CI
+jobs:
+  workspace-matrix:
+    name: Workspace Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - run: cargo test --workspace
+
+  workspace-macos-advisory:
+    name: Workspace Check & Test (macos-latest)
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - run: cargo test --workspace
+
+  mobile-and-arm64-check:
+    name: Mobile & ARM64 Cross-Check
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo aarch64-linux-android aarch64-apple-ios
+
+  ci-required-gate:
+    name: CI Required Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - workspace-matrix
+      - workspace-macos-advisory
+      - mobile-and-arm64-check
+    steps:
+      - run: echo ok
+"#;
+    let errors = check_ci_cross_workflow_parity(
+        bad_ci,
+        Some(SAMPLE_PR_AUTOMATION_YML),
+        Some(SAMPLE_DOCS_MD),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("must not gate non-blocking advisory")
+                && e.contains("workspace-macos-advisory")),
+        "expected gated advisory job error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("workspace-matrix") && e.contains("macos-latest")),
+        "expected macos-latest in blocking workspace-matrix error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("mobile-and-arm64-check") && e.contains("apple-ios")),
+        "expected apple-ios in blocking mobile-and-arm64-check error, got: {errors:?}"
+    );
+}
+
+struct TempDirCleanup(PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_synthetic_workflow_repo(label: &str) -> (PathBuf, TempDirCleanup) {
+    let root = std::env::temp_dir().join(format!(
+        "repo_tool_wf_hygiene_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(root.join(".github/workflows"));
+    let _ = fs::create_dir_all(root.join(".github/actions/setup-rust"));
+    let _ = fs::create_dir_all(root.join(".github/actions/smoke-test-desktop"));
+    let _ = fs::create_dir_all(root.join(".github/actions/stage-wiki"));
+
+    let _ = fs::write(
+        root.join(".github/actions/setup-rust/action.yml"),
+        "name: Setup Rust\nruns:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master\n      with:\n        toolchain: ${{ steps.read-toolchain.outputs.channel }}\n    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3\n",
+    );
+    let _ = fs::write(
+        root.join(".github/actions/smoke-test-desktop/action.yml"),
+        "name: Smoke Test\nruns:\n  using: composite\n  steps:\n    - run: echo ok\n",
+    );
+    let _ = fs::write(
+        root.join(".github/actions/stage-wiki/action.yml"),
+        "name: Stage Wiki\nruns:\n  using: composite\n  steps:\n    - uses: ./.github/actions/setup-rust\n",
+    );
+
+    let _ = fs::write(
+        root.join(".github/workflows/ci.yml"),
+        "name: CI\npermissions:\n  contents: read\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3\n      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n          uses: actions/checkout@v3\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - uses: ./.github/actions/smoke-test-desktop\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/build-artifacts.yml"),
+        "name: Build\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n      - uses: ./.github/actions/smoke-test-desktop\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/prerelease-windows-android.yml"),
+        "name: Prerelease\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
+    );
+    let _ = fs::create_dir_all(root.join(".github/codeql"));
+    let _ = fs::write(
+        root.join(".github/workflows/codeql.yml"),
+        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n          build-mode: ${{ matrix.build-mode }}\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
+    );
+    let _ = fs::write(
+        root.join(".github/codeql/codeql-config.yml"),
+        "name: \"Rust-browser CodeQL Config\"\npaths-ignore:\n  - \"**/tests/**\"\n  - \"**/src/tests.rs\"\n  - \"**/src/**/tests.rs\"\n  - \"**/src/*_tests.rs\"\n  - \"**/src/**/*_tests.rs\"\n  - \"**/benches/**\"\n",
+    );
+
+    let guard = TempDirCleanup(root.clone());
+    (root, guard)
+}
+
+#[test]
+fn workflow_hygiene_passes_on_clean_repo_and_ignores_run_blocks() {
+    let (root, _guard) = make_synthetic_workflow_repo("clean");
+    let report = audit_workflows(&root);
+    assert!(
+        report.errors.is_empty(),
+        "expected clean synthetic workflow repo to pass, got: {:?}",
+        report.errors
+    );
+    assert_eq!(report.workflow_files_checked, 5);
+    assert_eq!(report.action_files_checked, 3);
+}
+
+#[test]
+fn workflow_hygiene_rejects_codeql_v3_actions() {
+    let (root, _guard) = make_synthetic_workflow_repo("codeql_v3");
+    let _ = fs::write(
+        root.join(".github/workflows/codeql.yml"),
+        "name: CodeQL\njobs:\n  analyze:\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v3\n      - uses: github/codeql-action/analyze@v3\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml:6:")
+                && e.contains("github/codeql-action/init@v3")
+                && e.contains("github/codeql-action/init@v4")),
+        "expected codeql init@v3 error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml:7:")
+                && e.contains("github/codeql-action/analyze@v3")
+                && e.contains("github/codeql-action/analyze@v4")),
+        "expected codeql analyze@v3 error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_deprecated_github_script_v7() {
+    let (root, _guard) = make_synthetic_workflow_repo("github_script_v7");
+    let _ = fs::write(
+        root.join(".github/workflows/issue-triage.yml"),
+        "name: Triage\njobs:\n  triage:\n    steps:\n      - uses: actions/github-script@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/issue-triage.yml:5:")
+                && e.contains("actions/github-script@v7")
+                && e.contains("actions/github-script@v9")),
+        "expected github-script@v7 error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_unpinned_master_ref_in_composite_action() {
+    let (root, _guard) = make_synthetic_workflow_repo("unpinned_master");
+    let _ = fs::write(
+        root.join(".github/actions/setup-rust/action.yml"),
+        "name: Setup Rust\nruns:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@master\n      with:\n        toolchain: ${{ steps.read-toolchain.outputs.channel }}\n    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/actions/setup-rust/action.yml:5:")
+                && e.contains("dtolnay/rust-toolchain@master")
+                && e.contains("mutable branch")),
+        "expected mutable branch error in composite action, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_unlisted_third_party_action() {
+    let (root, _guard) = make_synthetic_workflow_repo("unlisted_third_party");
+    let _ = fs::write(
+        root.join(".github/workflows/extra.yml"),
+        "name: Extra\njobs:\n  extra:\n    steps:\n      - uses: unknown-org/unapproved-action@0123456789abcdef0123456789abcdef01234567 # v1.0.0\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/extra.yml:5:")
+                && e.contains("unlisted third-party action")
+                && e.contains("unknown-org/unapproved-action")),
+        "expected unlisted third-party action error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_job_missing_timeout_minutes() {
+    let (root, _guard) = make_synthetic_workflow_repo("missing_timeout");
+    let _ = fs::write(
+        root.join(".github/workflows/extra.yml"),
+        "name: Extra\njobs:\n  unbounded-job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/extra.yml")
+                && e.contains("unbounded-job")
+                && e.contains("timeout-minutes")),
+        "expected missing timeout-minutes error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_allows_reusable_workflow_caller_without_job_timeout() {
+    let (root, _guard) = make_synthetic_workflow_repo("reusable_caller");
+    let _ = fs::write(
+        root.join(".github/workflows/orchestrator.yml"),
+        "name: Orchestrator\npermissions:\n  contents: read\njobs:\n  detect:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n  call-ci:\n    needs: detect\n    uses: ./.github/workflows/ci.yml\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report.errors.is_empty(),
+        "expected reusable workflow caller job to pass hygiene audit without job-level timeout-minutes, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_top_level_write_permissions_in_core_workflows() {
+    let (root, _guard) = make_synthetic_workflow_repo("top_level_write_perms");
+    let _ = fs::write(
+        root.join(".github/workflows/ci.yml"),
+        "name: CI\npermissions:\n  contents: read\n  pull-requests: write\nenv:\n  MOBILE_FFI_FEATURES: net,vector-render,layout\njobs:\n  test:\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: |\n          # browser-app updater,net\n          # browser-app-ffi net,vector-render,layout\n          echo --features net,vector-render,layout --target \"$TARGET\"\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/pr-automation.yml"),
+        "name: PR Automation\npermissions:\n  contents: write\njobs:\n  label:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/ci.yml") && e.contains("pull-requests: write")),
+        "expected top-level write permission error for ci.yml, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/pr-automation.yml")
+                && e.contains("contents: write")),
+        "expected top-level write permission error for pr-automation.yml, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_top_level_write_all_and_write_grants_in_any_workflow() {
+    let (root, _guard) = make_synthetic_workflow_repo("all_workflows_top_level_perms");
+    let _ = fs::write(
+        root.join(".github/workflows/codeql.yml"),
+        "name: CodeQL\npermissions:\n  contents: read\n  security-events: write\njobs:\n  analyze:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n      - uses: github/codeql-action/analyze@v4\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/pr-recovery.yml"),
+        "name: PR Recovery\npermissions: write-all\njobs:\n  recover:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/custom.yml"),
+        "name: Custom\njobs:\n  run:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml")
+                && e.contains("security-events: write")),
+        "expected top-level security-events: write error for codeql.yml, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/pr-recovery.yml")
+                && e.contains("permissions: write-all")),
+        "expected top-level write-all error for pr-recovery.yml, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/custom.yml")
+                && e.contains("missing explicit top-level `permissions:`")),
+        "expected missing top-level permissions error for custom.yml, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_allows_read_only_top_level_shorthands_with_job_writes() {
+    let (root, _guard) = make_synthetic_workflow_repo("readonly_top_level_shorthands");
+    let _ = fs::write(
+        root.join(".github/workflows/empty-root.yml"),
+        "name: Empty Root\npermissions: {}\njobs:\n  cancel:\n    timeout-minutes: 10\n    permissions:\n      actions: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/read-all-root.yml"),
+        "name: Read All Root\npermissions: read-all\njobs:\n  triage:\n    timeout-minutes: 10\n    permissions:\n      issues: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report.errors.is_empty(),
+        "expected read-only top-level permissions shorthands to pass, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_missing_permissions_and_non_publish_release_write() {
+    let (root, _guard) = make_synthetic_workflow_repo("release_write_scope");
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/release.yml")
+                && e.contains("missing explicit top-level `permissions:`")),
+        "expected missing top-level permissions error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/release.yml")
+                && e.contains("non-publish job `build`")
+                && e.contains("contents: write")),
+        "expected non-publish job contents: write error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_cached_release_setup_rust_and_setup_gradle() {
+    let (root, _guard) = make_synthetic_workflow_repo("release_cached_steps");
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust without cache false\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n      - name: Setup Gradle without cache-disabled\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n      - uses: ./.github/actions/smoke-test-desktop\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/release.yml")
+                && e.contains("./.github/actions/setup-rust")
+                && e.contains("cache: \"false\"")),
+        "expected setup-rust cache error in release.yml, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/release.yml")
+                && e.contains("gradle/actions/setup-gradle")
+                && e.contains("cache-disabled: true")),
+        "expected setup-gradle cache-disabled error in release.yml, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_allows_release_with_disabled_caches_and_ignores_run_blocks() {
+    let (root, _guard) = make_synthetic_workflow_repo("release_clean_caches");
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n          echo android-arm64-apk-offline android-arm64-apk-preview-net\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report.errors.is_empty(),
+        "expected hardened release.yml to pass, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_codeql_missing_language_or_wrong_build_mode() {
+    let (root, _guard) = make_synthetic_workflow_repo("codeql_missing_lang");
+    let _ = fs::write(
+        root.join(".github/workflows/codeql.yml"),
+        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n      actions: read\n      security-events: write\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: autobuild\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: none\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          config-file: ./.github/codeql/codeql-config.yml\n      - uses: github/codeql-action/analyze@v4\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml")
+                && e.contains("rust")
+                && e.contains("build-mode: none")),
+        "expected wrong build-mode error for rust, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml")
+                && e.contains("c-cpp")
+                && e.contains("build-mode: manual")),
+        "expected wrong build-mode error for c-cpp, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml")
+                && e.contains("java-kotlin")
+                && e.contains("missing required language")),
+        "expected missing java-kotlin language error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_codeql_missing_config_file_and_permissions() {
+    let (root, _guard) = make_synthetic_workflow_repo("codeql_missing_config_perm");
+    let _ = fs::write(
+        root.join(".github/workflows/codeql.yml"),
+        "name: CodeQL\npermissions:\n  contents: read\njobs:\n  analyze:\n    timeout-minutes: 30\n    permissions:\n      contents: read\n    strategy:\n      matrix:\n        include:\n          - language: rust\n            build-mode: none\n          - language: actions\n            build-mode: none\n          - language: c-cpp\n            build-mode: manual\n          - language: java-kotlin\n            build-mode: manual\n    steps:\n      - uses: actions/checkout@v7\n      - uses: github/codeql-action/init@v4\n        with:\n          languages: ${{ matrix.language }}\n      - uses: github/codeql-action/analyze@v4\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml")
+                && e.contains("security-events: write")),
+        "expected missing security-events: write error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml") && e.contains("actions: read")),
+        "expected missing actions: read error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/codeql.yml") && e.contains("config-file")),
+        "expected missing config-file error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_rejects_codeql_config_production_paths_ignore_and_missing_test_ignores() {
+    let (root, _guard) = make_synthetic_workflow_repo("codeql_config_prod_ignore");
+    let _ = fs::write(
+        root.join(".github/codeql/codeql-config.yml"),
+        "name: \"Broken\"\npaths-ignore:\n  - \"**/src/tests.rs\"\n  - \"**/src/**/tests.rs\"\n  - \"**/src/*_tests.rs\"\n  - \"**/src/**/*_tests.rs\"\n  - \"**/benches/**\"\n  - \"crates/**\"\n  - \"./tools/repo-tool/**\"\n  - \"**/android/**\"\n  - \".github/workflows/**\"\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/codeql/codeql-config.yml") && e.contains("**/tests/**")),
+        "expected missing **/tests/** exclusion error, got: {:?}",
+        report.errors
+    );
+    for forbidden in [
+        "crates/**",
+        "./tools/repo-tool/**",
+        "**/android/**",
+        ".github/workflows/**",
+    ] {
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains(".github/codeql/codeql-config.yml")
+                    && e.contains(forbidden)
+                    && e.contains("excludes production code")),
+            "expected forbidden production paths-ignore error for `{forbidden}`, got: {:?}",
+            report.errors
+        );
+    }
+}
+
+#[test]
+fn validate_repo_state_rejects_missing_codeql_and_security_governance_files() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let manifest_raw = fs::read_to_string(repo_root.join("repo-state.json"))
+        .expect("live repo-state.json must be readable");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "repo_tool_sec_gov_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let _guard = TempDirCleanup(tmp_dir.clone());
+
+    for &required_path in REQUIRED_SECURITY_GOVERNANCE_FILES {
+        let mut parsed = parse_json(&manifest_raw).expect("valid repo-state.json");
+        if let Some(arr) = parsed
+            .get_mut("governance_files")
+            .and_then(JsonValue::as_array_mut)
+        {
+            arr.retain(|v| v.as_str() != Some(required_path));
+        }
+        let manifest_path = tmp_dir.join(format!(
+            "missing_{}.json",
+            required_path.replace(['/', '.'], "_")
+        ));
+        fs::write(&manifest_path, parsed.to_json_string()).expect("write mutated manifest");
+
+        let errors = validate_repo_state(
+            repo_root,
+            &manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Security governance drift") && e.contains(required_path)),
+            "expected security governance drift error when `{required_path}` is omitted, got: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn workflow_hygiene_enforces_dual_offline_and_preview_net_release_lanes() {
+    let (root, _guard) = make_synthetic_workflow_repo("release_dual_lanes_bad");
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: ring\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: openssl-sys\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("ADR 0005 violation")),
+        "expected ADR 0005 offline net error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("MOBILE_FFI_PREVIEW_NET_FEATURES must include `net`")),
+        "expected preview-net mobile net error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("DESKTOP_FFI_PREVIEW_NET_FEATURES must include `net`")),
+        "expected preview-net desktop net error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("must forbid `rustls-rustcrypto`")),
+        "expected offline rustls-rustcrypto ban error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("must require `rustls`")),
+        "expected preview-net rustls requirement error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("must forbid `aws-lc-sys`")),
+        "expected preview-net aws-lc-sys ban error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("android-arm64-apk-preview-net")),
+        "expected missing preview-net APK lane error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_policy_self_test_passes() {
+    assert!(
+        run_workflow_policy_self_test().is_ok(),
+        "expected workflow policy self-test to pass"
+    );
+}
+
+#[test]
+fn workflow_hygiene_passes_on_live_repository() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let report = audit_workflows(repo_root);
+    assert!(
+        report.errors.is_empty(),
+        "expected live repository workflows to pass hygiene audit, got: {:?}",
+        report.errors
+    );
+    assert!(report.workflow_files_checked > 0);
+    assert!(report.action_files_checked >= 3);
+}
+
+#[test]
+fn extract_milestone_pr_commit_supports_plain_and_backticked_tokens() {
+    assert_eq!(
+        extract_milestone_pr_commit("Merged through PR #386 (2ac0fcdd, covering Wave 2)"),
+        Some(("386".into(), "2ac0fcdd".into()))
+    );
+    assert_eq!(
+        extract_milestone_pr_commit("Entries through PR #386 (`2ac0fcdd`, covering PRs)."),
+        Some(("386".into(), "2ac0fcdd".into()))
+    );
+    assert_eq!(
+        extract_milestone_pr_commit("Entries through PR `#386` (`2ac0fcdd`)."),
+        Some(("386".into(), "2ac0fcdd".into()))
+    );
+    assert_eq!(
+        extract_milestone_pr_commit("Current baseline (`#386` / `2ac0fcdd`) on main."),
+        Some(("386".into(), "2ac0fcdd".into()))
+    );
+    assert_eq!(
+        extract_milestone_pr_commit("Current baseline (#386 / 2ac0fcdd) on main."),
+        Some(("386".into(), "2ac0fcdd".into()))
+    );
+    assert_eq!(
+        extract_milestone_pr_commit("Too short PR #386 (abc123) or unclosed PR #386 (`2ac0fcdd)"),
+        None
+    );
+}

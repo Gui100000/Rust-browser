@@ -20,11 +20,16 @@
 //!   [`ZeroizingOAuthCookieVault`], and [`TaintGuardedOAuthAccess`] isolate agent OAuth client
 //!   credentials and grant-bound cookies behind fail-closed [`crate::taint::TaintFirewall`] checks while
 //!   exposing metadata-only listings.
+//! - **WebAuthn / Passkeys Provider Seam**: [`WebAuthnProvider`], sanitized request/response DTOs
+//!   with redacted `Debug` output, [`enforce_webauthn_taint_policy`], and fail-closed
+//!   [`DisabledWebAuthnProvider`] enforce [`crate::taint::ActionSensitivity::CredentialAccess`]
+//!   before any passkey operation.
 
 mod messages;
 mod oauth_vault;
 mod risk;
 mod store;
+mod webauthn;
 
 #[cfg(test)]
 mod tests;
@@ -44,4 +49,12 @@ pub use self::risk::{ActionRiskLevel, AuthorizationRiskAssessment, assess_action
 pub use self::store::{
     GrantDuration, PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope,
     PreAuthorizationStore,
+};
+pub use self::webauthn::{
+    DisabledWebAuthnProvider, MAX_WEBAUTHN_ALLOW_CREDENTIALS, MAX_WEBAUTHN_CHALLENGE_BYTES,
+    MAX_WEBAUTHN_CREDENTIAL_ID_BYTES, MAX_WEBAUTHN_DISPLAY_LEN, MAX_WEBAUTHN_PAYLOAD_BYTES,
+    MAX_WEBAUTHN_RP_ID_LEN, MAX_WEBAUTHN_USER_HANDLE_BYTES, MIN_WEBAUTHN_CHALLENGE_BYTES,
+    WebAuthnAssertionRequest, WebAuthnAssertionResponse, WebAuthnCreationRequest,
+    WebAuthnCreationResponse, WebAuthnError, WebAuthnProvider, WebAuthnUserVerification,
+    enforce_webauthn_taint_policy,
 };

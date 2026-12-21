@@ -175,5 +175,45 @@ fn os_keyring_vault_rejects_empty_service_name() {
     let default_vault = OsKeyringVault::with_default_service();
     assert_eq!(default_vault.service_name(), DEFAULT_KEYRING_SERVICE);
     #[cfg(target_os = "linux")]
-    assert!(default_vault.has_fallback());
+    assert!(!default_vault.has_fallback());
+}
+
+#[test]
+fn oo7_search_attr_sets_checks_account_then_legacy_username() {
+    let sets = oo7_search_attr_sets("pure-rust-ai-hybrid-browser", "byok:openai:prod");
+    assert_eq!(
+        sets,
+        [
+            [
+                ("service", "pure-rust-ai-hybrid-browser"),
+                ("account", "byok:openai:prod"),
+            ],
+            [
+                ("service", "pure-rust-ai-hybrid-browser"),
+                ("username", "byok:openai:prod"),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn os_keyring_fallback_error_uses_plain_language_without_debug_formatting() {
+    let vault = OsKeyringVault::with_backends(
+        "test-browser-service",
+        Box::new(UnavailableBackend),
+        Some(Box::new(UnavailableBackend)),
+    );
+    let handle = VaultKeyHandle::new("byok:openai:prod").expect("valid handle");
+    let err = vault
+        .get_key(&handle)
+        .expect_err("both backends unavailable should error");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("Unavailable(") && !msg.contains("Other("),
+        "error message must not expose raw Debug formatting: {msg}"
+    );
+    assert!(
+        msg.contains("D-Bus Secret Service daemon unavailable"),
+        "error message should include plain-language backend detail: {msg}"
+    );
 }

@@ -66,6 +66,7 @@ internal class AccessibleViewportView(
         val value: String?,
         val logicalBounds: LogicalBounds?,
         val focusable: Boolean,
+        val programmaticallyFocusable: Boolean = false,
         val clickable: Boolean,
         val editable: Boolean,
         val disabled: Boolean,
@@ -1005,8 +1006,9 @@ internal class AccessibleViewportView(
                 info.hintText = desc
             }
 
+            val canReceiveFocus = (node.focusable || node.programmaticallyFocusable) && !node.disabled
             info.isEnabled = !node.disabled
-            info.isFocusable = node.focusable && !node.disabled
+            info.isFocusable = canReceiveFocus
             info.isClickable = node.clickable && !node.disabled
             info.isEditable = node.editable && !node.disabled
             info.isVisibleToUser = true
@@ -1046,7 +1048,7 @@ internal class AccessibleViewportView(
             } else {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
             }
-            if (node.focusable && !node.disabled) {
+            if (canReceiveFocus) {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
             }
             if (node.clickable && !node.disabled) {
@@ -1289,6 +1291,7 @@ internal class AccessibleViewportView(
             val hidden: Boolean = false,
             val disabled: Boolean = false,
             val focusable: Boolean = isInteractiveRole(role),
+            val programmaticallyFocusable: Boolean = false,
             val checked: Boolean? = null,
             val checkedMixed: Boolean = false,
             val pressed: Boolean? = null,
@@ -1559,6 +1562,8 @@ internal class AccessibleViewportView(
                         disabled = ViewportAriaMetadata.optStrictBoolean(raw, "disabled"),
                         focusable = ViewportAriaMetadata.optStrictNullableBoolean(raw, "focusable")
                             ?: isInteractiveRole(role),
+                        programmaticallyFocusable =
+                            ViewportAriaMetadata.optStrictBoolean(raw, "programmatically_focusable"),
                         checked = ViewportAriaMetadata.optStrictNullableBoolean(raw, "checked"),
                         checkedMixed = ViewportAriaMetadata.optStrictBoolean(raw, "checked_mixed"),
                         pressed = ViewportAriaMetadata.optStrictNullableBoolean(raw, "pressed"),
@@ -1640,6 +1645,7 @@ internal class AccessibleViewportView(
                     value = raw.value,
                     logicalBounds = raw.logicalBounds,
                     focusable = raw.focusable,
+                    programmaticallyFocusable = raw.programmaticallyFocusable,
                     clickable = clickable,
                     editable = editable,
                     disabled = raw.disabled,

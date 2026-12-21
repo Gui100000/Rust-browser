@@ -254,7 +254,7 @@ pub(crate) fn hit_test_viewport_interactive_node(
                 .attributes
                 .get("tabindex")
                 .and_then(|val| val.trim().parse::<i32>().ok())
-                .is_some_and(|idx| idx >= 0);
+                .is_some();
 
             if cur_node.role.is_interactive() || href.is_some() || tabindex_focusable {
                 resolved = Some((cur_id.0, href));
@@ -958,6 +958,68 @@ mod tests {
         let target = super::hit_test_viewport_interactive_node(handle_ref, lx, ly)
             .expect("nested link should be hit on large DOM");
         assert_eq!(target.href.as_deref(), Some("about:blank"));
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn hit_test_resolves_negative_tabindex_and_rejects_disabled_or_invalid() {
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!handle.is_null());
+
+        let html = "<html><body>\
+            <div tabindex=\"-1\">Skip Target</div>\
+            <div tabindex=\"-1\" aria-disabled=\"true\">Disabled Target</div>\
+            <div tabindex=\"abc\">Invalid Tabindex</div>\
+            </body></html>";
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }
+            .load_html_for_testing("https://tabindex.e2e.invalid/page", html);
+
+        let (tx, ty) = find_node_bounds(handle, ViewportNodeRole::Generic, "Skip Target", false);
+        let (dx, dy) =
+            find_node_bounds(handle, ViewportNodeRole::Generic, "Disabled Target", false);
+        let (ix, iy) =
+            find_node_bounds(handle, ViewportNodeRole::Generic, "Invalid Tabindex", false);
+
+        let handle_ref = unsafe { handle.as_ref().expect("non-null BrowserAppHandle") };
+        let hit = super::hit_test_viewport_interactive_node(handle_ref, tx, ty)
+            .expect("enabled visible tabindex=-1 node must be hit-testable");
+        assert_eq!(hit.href, None);
+
+        assert!(
+            super::hit_test_viewport_interactive_node(handle_ref, dx, dy).is_none(),
+            "disabled tabindex=-1 node must not be hit-testable"
+        );
+        assert!(
+            super::hit_test_viewport_interactive_node(handle_ref, ix, iy).is_none(),
+            "non-integer tabindex node must not be hit-testable"
+        );
+
+        // Verify backward-compatible JSON deserialization when `programmatically_focusable`
+        // is omitted from legacy snapshots, and omission when `false`.
+        let legacy_json = r#"{"id":99,"role":"generic","name":"Legacy","focusable":false}"#;
+        let parsed: browser_ui::ViewportAccessibilityNode =
+            serde_json::from_str(legacy_json).expect("legacy node JSON must deserialize");
+        assert!(!parsed.focusable);
+        assert!(!parsed.programmatically_focusable);
+        let serialized_legacy = serde_json::to_string(&parsed).expect("legacy node must serialize");
+        assert!(
+            !serialized_legacy.contains("programmatically_focusable"),
+            "false programmatically_focusable must be omitted from serialized JSON"
+        );
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }

@@ -7,7 +7,7 @@ This document describes the GitHub Actions workflows, repository hygiene files, 
 ## Workflows (`.github/workflows/`)
 
 ### 1. `ci.yml` — Workspace CI
-Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workflow_dispatch`. Cancels superseded PR runs automatically while letting `main` runs complete.
+Triggers on `push` to `main`, `pull_request` targeting `main`, daily `schedule` (`17 3 * * *` UTC), manual `workflow_dispatch`, and `workflow_call` (with optional `ref` input). Cancels superseded PR runs automatically while letting `main` runs complete.
 
 | Job ID | Display Name (Status Check) | What It Verifies |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Triggers on `push` to `main`, `pull_request` targeting `main`, and manual `workf
 | `mobile-ios-advisory` | `Mobile & ARM64 Cross-Check (aarch64-apple-ios)` | Advisory (`continue-on-error: true`, `timeout-minutes: 30`, excluded from `CI Required Gate`) cross-compilation checks for deferred Apple targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `x86_64-apple-darwin`) |
 | `cargo-deny` | `Cargo Deny (Licenses & Pure-Rust Bans)` | `cargo deny check advisories licenses bans sources` via `taiki-e/install-action@cargo-deny` |
 | `cargo-audit` | `Cargo Audit (Security Advisories)` | RustSec advisory scan via `rustsec/audit-check@v2` |
-| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `generate-licenses --check`, `check-docs-sync`, and `audit-repo-state --self-test` |
+| `compliance-and-licenses` | `Compliance Docs, License Notices & PrivacyConfig Sync` | Runs `repo-tool` unit tests, `audit-workflows`, `generate-licenses --check`, `check-docs-sync --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`), and `audit-repo-state --self-test --require-git-history --max-commit-lag` |
 | `android-tests` | `Android JNI & Kotlin Unit Tests` | Runs Android JNI C sanitizer tests, Gradle Kotlin JUnit tests (`testDebugUnitTest`), and `androidTest` compilation (`compileDebugAndroidTestKotlin`) |
 | `ci-required-gate` | `CI Required Gate` | Aggregator gate (`if: always()`) that succeeds when all 10 required blocking CI jobs (Linux, Windows, Android, feature matrices, clippy, minimal deps, cargo-deny, cargo-audit, compliance) report `success`, excluding non-blocking macOS/iOS advisory jobs |
 
@@ -51,18 +51,18 @@ Triggered manually via **Actions -> PR Recovery -> Run workflow** (`workflow_dis
   - Only when a label is missing does the workflow check out the repository with `actions/checkout@v7`, read its canonical color and description from `.github/labels.yml`, and create it without `--force` (falling back to creating without `--force` if unlisted).
 
 ### 4. `docs.yml` — Docs CI & Rustdoc GitHub Pages Artifact
-Triggers on `push` to `main`, `pull_request` targeting `main`, and `workflow_dispatch`.
+Triggers on `push` to `main`, `pull_request` targeting `main`, daily `schedule` (`47 3 * * *` UTC), `workflow_dispatch`, and `workflow_call` (with optional `ref` input).
 
 - Verifies required root documentation, community health, compliance, ADR, and crate `README.md` files exist.
 - Verifies all internal Markdown links (including `llms.txt` relative links) resolve cleanly inside the repository.
-- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check`), and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` passes.
-- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, then generates and validates an SEO-ready 9-crate `target/doc/index.html` landing page (with meta description, canonical URL, OpenGraph/Twitter Card tags from `.github/repo-metadata.json`, and `social-preview.png`), `target/doc/robots.txt`, and `target/doc/sitemap.xml` on all triggers (including `pull_request`).
-- On `push` or `workflow_dispatch` on `refs/heads/main`, uploads `target/doc` via `actions/upload-pages-artifact@v5` and runs the guarded `deploy-pages` job, which checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5` so CI never fails while Pages is disabled.
+- Verifies `.gitignore` excludes `vendor_reference/`, `THIRD_PARTY_LICENSES.md` is fresh (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check`), and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync --require-git-history --max-commit-lag` (`15` on PRs, `3` on `main`) passes.
+- Builds workspace rustdoc with `RUSTDOCFLAGS="-D warnings"` (`--no-default-features`, `--all-features`, and default `cargo doc --workspace --no-deps`), then generates and validates an SEO-ready 9-crate `target/doc/index.html` landing page (with meta description, canonical URL, OpenGraph/Twitter Card tags from `.github/repo-metadata.json`, and `social-preview.png`), `target/doc/robots.txt`, and `target/doc/sitemap.xml` on all triggers (including `pull_request`).
+- On `push`, `workflow_dispatch`, or `schedule` on `refs/heads/main`, uploads `target/doc` via `actions/upload-pages-artifact@v5` and runs the guarded `deploy-pages` job, which checks whether GitHub Pages is configured for GitHub Actions (`build_type == "workflow"`) before invoking `actions/deploy-pages@v5` so CI never fails while Pages is disabled.
 
 ### 5. `release.yml` — Tag-Triggered Cross-Platform Releases
 Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 
-- Runs `cargo test --workspace` and builds both the full-feature `browser-app` release binary (`DESKTOP_FEATURES="desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater"`) and the `browser-app-ffi` (`--no-default-features`) static and dynamic C-ABI libraries across **6 release targets**:
+- Runs `cargo test --workspace` and builds both the production `browser-app` release binary (`DESKTOP_FEATURES="desktop-profiles,gui-wgpu,wasmi,persistence,desktop-keyring,media,vector-render,updater,adblock"`) and the `browser-app-ffi` static and dynamic C-ABI libraries across **6 desktop release targets** (plus dedicated `mobile-ffi-android`, `mobile-ffi-ios`, `android-apk`, and `*-preview-net` mobile jobs):
 
 | Runner | Target Triple | Archive | Binary | FFI Libraries (`ffi/lib/`) |
 | --- | --- | --- | --- | --- |
@@ -78,11 +78,12 @@ Triggers on version tags matching `v*` (e.g., `v0.1.0`).
 - Generates and verifies `SHA256SUMS.txt` covering all 6 release archives and all 6 CycloneDX SBOM files, then publishes a GitHub Release with categorized release notes (`gh release create --generate-notes` configured by `.github/release.yml`).
 
 ### 6. `alignment-audit.yml` — Post-Merge Alignment Audit
-Triggers on `push` to `main` and manual `workflow_dispatch`. Uses `actions/checkout@v7` with `fetch-depth: 0` (Git SHA-256 compatible with full commit history) to catch manifest, ban-list, and documentation drift automatically after merges:
+Triggers on `push` to `main`, `pull_request` targeting `main`, manual `workflow_dispatch`, and `workflow_call` (with optional `ref` input). Uses `actions/checkout@v7` with `fetch-depth: 1` on `pull_request` and `fetch-depth: 0` on non-PR runs (Git SHA-256 compatible with full commit history) to catch manifest, ban-list, hot-surface, and documentation drift automatically:
 
 - Runs `cargo test --manifest-path tools/repo-tool/Cargo.toml` and `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test` to verify the Pure-Rust audit tool's own ban-list, drift, and spec-scanning checks.
-- Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --require-git-history` to verify `repo-state.json` matches `Cargo.toml` workspace crates (9 crates including `browser-app-ffi`), `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` and `AGENTS.md` match the live crate count, and `repo-state.json` milestone commit metadata does not lag `main` by more than 3 commits.
+- On non-PR events (`github.event_name != 'pull_request'`), runs `audit-repo-state --require-git-history` to verify `repo-state.json` matches all 9 workspace crates, `deny.toml` enforces all required bans (including `wasmtime` and `wasmtime-wasi`), `README.md` / `AGENTS.md` match the live crate count, `io_cancel_lint` passes, and milestone commit lag stays within 3 commits.
 - Verifies workflow hygiene across all `.github/workflows/*.yml` via `audit-workflows`, rejecting hardcoded `toolchain:` inputs, direct `dtolnay/rust-toolchain@*` / `@stable` tags (requiring `./.github/actions/setup-rust`), deprecated Node 20 action majors, and non-read-only top-level `permissions:` (requiring explicit read-only root `permissions:` such as `contents: read`, rejecting missing `permissions:`, `write-all`, or any top-level `: write` grant so write scopes stay job-local).
+- Validates the hot-surface lease registry (`hot-surfaces.json`), `.github/labeler.yml` parity, and C-ABI symbol uniqueness via `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler`.
 - Runs `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync` to verify internal workspace dependency tables, CLI flags, compliance docs, `PrivacyConfig` defaults, and `THIRD_PARTY_LICENSES.md` freshness.
 
 ### 7. `repo-metadata-sync.yml` — Automated Repository Metadata & Social Preview Sync
@@ -97,13 +98,15 @@ Triggers on `pull_request` and `push` to `main` when `.github/repo-metadata.json
   - **Dry-Run & Missing-Token Drift Summary:** When `REPO_ADMIN_TOKEN` is unset or `dry_run` is `true`, reads live `description`, `homepage`, `topics`, and `has_pages` via `GITHUB_TOKEN`, emits a `::warning::`, writes a live-vs-manifest drift table, copy-pasteable `gh api` fallback commands, and remaining one-time owner UI steps (GitHub Pages + `.github/social-preview.png`) to `$GITHUB_STEP_SUMMARY`, and exits `0` so `main` and forks stay non-blocking.
 
 ### 8. `prerelease-windows-android.yml` — Manifest-Driven Windows & Android Prereleases
-Triggers on `push` to `main` when `.github/prerelease-manifest.json` or `.github/workflows/prerelease-windows-android.yml` changes, manual `workflow_dispatch` (with optional `publish_windows` and `publish_android` boolean overrides), and `pull_request` to `main` on the same paths.
-Authorized same-repo PRs (`google-labs-stitch[bot]` / `Gui100000`) build and idempotently publish from `origin/main` when the manifest tag is not yet published (working around GitHub's `GITHUB_TOKEN` push-event suppression), while fork PRs remain validation-only.
+Triggers on `push` to `main` and `pull_request` targeting `main` when `.github/prerelease-manifest.json`, `.github/workflows/prerelease-windows-android.yml`, or `.github/actions/{smoke-test-desktop,generate-compliance-bundle,prerelease-cleanup-renumber}/**` changes.
+Also triggers on manual `workflow_dispatch` (`publish_windows`/`publish_android` overrides) and guarded `workflow_run` (`completed` runs of `"CI"` and `"PR Automation"` with `conclusion == 'success'` and same-repo `head_repository`).
+All `pull_request` runs are **validation-only** (`publish_windows` and `publish_android` are forced to `false`); builds and idempotent publishing run only on `push` to `main`, `workflow_dispatch`, or guarded same-repo `workflow_run` (handling GitHub's `GITHUB_TOKEN` push-event suppression after auto-merge).
 
-- **`validate-manifest` (`contents: read`):** Validates `.github/prerelease-manifest.json` (version, distinct `v*` tags, single-line titles, boolean `enabled` flags, and positive integer `android.version_code`), resolves `target_sha` (`origin/main` for authorized same-repo PRs, `github.sha` otherwise), skips platforms whose release tag already exists, and emits effective `publish_windows` / `publish_android` / `android_version_code` outputs.
-- **Windows x86_64 pipeline (`build-windows` -> `publish-windows`):** Builds the full-feature `browser-app.exe` (`desktop-profiles,gui-wgpu,vector-render,wasmi,net,persistence,desktop-keyring,media,updater`), runs `--help`, `--dry-run`, `--mcp-stdio`, `--mcp-http`, and `--remote-debugging-port` smoke tests, and packages `rust-browser-<version>-windows-x86_64.zip`.
-  - Generates and verifies inner and outer `SHA256SUMS.txt`, then idempotently publishes the prerelease via `gh release create --prerelease` (skipping cleanly if the tag already exists).
-- **Android ARM64 pipeline (`build-android-ffi` -> `build-android-apk` -> `publish-android`):** Cross-compiles `libbrowser_app_ffi.so` for `aarch64-linux-android` (`--no-default-features --features net,vector-render,layout`) with C99 header validation and passes `-PrustBrowserVersionCode` / `-PrustBrowserVersionName` to Gradle.
+- **`ensure-prerelease-cleanup` (`contents: write`, skipped on `pull_request`):** Runs `./.github/actions/prerelease-cleanup-renumber` under `prerelease-lifecycle-main` concurrency before manifest validation.
+- **`validate-manifest` (`contents: read`):** Validates `.github/prerelease-manifest.json` (version, distinct `v*` tags, single-line titles, boolean `enabled` flags, and positive integer `android.version_code`), resolves `target_sha` (`git rev-parse HEAD` on `workflow_run`, `github.sha` otherwise), skips platforms whose release tag already exists, and emits effective `publish_windows` / `publish_android` / `android_version_code` outputs.
+- **Windows x86_64 pipeline (`build-windows` -> `publish-windows`):** Builds the full-feature `browser-app.exe` (`DESKTOP_FEATURES="desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"`), runs `./.github/actions/smoke-test-desktop`, generates compliance notices and CycloneDX SBOM via `./.github/actions/generate-compliance-bundle`, and packages `rust-browser-<version>-windows-x86_64.zip` plus standalone `.bin.gz`.
+  - Generates and verifies inner and outer `SHA256SUMS.txt`, signs `update-manifest.json` with `UPDATE_SIGNING_KEY_*`, idempotently publishes the versioned prerelease via `gh release create --prerelease`, and updates the floating `prerelease` channel tag.
+- **Android ARM64 pipeline (`build-android-ffi` -> `build-android-apk` -> `publish-android`):** Cross-compiles `libbrowser_app_ffi.so` for `aarch64-linux-android` (`--no-default-features --features "$MOBILE_FFI_FEATURES"`, i.e. `net,vector-render,layout,js,persistence,adblock,wasmi`) with C99 header validation, runs `./.github/actions/generate-compliance-bundle`, and passes `-PrustBrowserVersionCode` / `-PrustBrowserVersionName` to Gradle.
   - Optionally signs `app-release.apk` with v2/v3 signatures when `ANDROID_KEYSTORE_*` secrets are configured (falling back to unsigned release + debug APK when absent).
   - Verifies `unzip -l`, `aapt2 dump badging` (`versionCode` and `versionName`), and `apksigner verify --print-certs` (when signed), then idempotently publishes the Android prerelease with `SHA256SUMS.txt`.
 
@@ -220,6 +223,24 @@ Provides end-to-end operator and Stitch automation control over Pull Request che
 | `modify` | `CI Required Gate` (`check-run`) | Updates an existing check run in-place via `checks.update` (falling back to a superseding `checks.create` when owned by another GitHub App or workflow run) and/or updates a commit status. |
 
 - **Audit Trail:** Every run writes a structured Markdown table of planned (`dry_run: true`) or executed mutations to `$GITHUB_STEP_SUMMARY` and optionally posts the audit summary on the PR when `post_pr_comment` is `true` (default on `/pr-check` comments).
+
+---
+
+## `tools/repo-tool` Governance CLI Reference
+
+All repository governance, license-notice, hot-surface, compliance-bundle, and Wiki staging checks are implemented in the standalone `std`-only Pure-Rust CLI at [`tools/repo-tool/`](../tools/repo-tool/README.md) (`cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- <subcommand>`):
+
+| Subcommand | What It Verifies or Generates | Workflows / Composite Actions |
+| --- | --- | --- |
+| `audit-repo-state` | Validates `repo-state.json`, `deny.toml` bans, crate counts, milestone freshness, spec scans, and built-in `io_cancel_lint` (`ErrorKind::Interrupted` guard). | `ci.yml`, `alignment-audit.yml`, `devcontainer-ci.yml` |
+| `audit-workflows` | Enforces `.github/workflows/*.yml` hygiene (`setup-rust`, SHA-pinned third-party actions, Node 24 majors, read-only top-level `permissions:`). | `ci.yml`, `alignment-audit.yml` |
+| `check-docs-sync` | Checks `README.md` crate tables, CLI flags, compliance docs, `PrivacyConfig` defaults, line length (`<= 500` chars), and `PR #NNN` citation caps. | `ci.yml`, `docs.yml`, `alignment-audit.yml` |
+| `check-hotsurface` | Validates `hot-surfaces.json`, `.github/labeler.yml` parity (`--check-labeler`), lease conflicts, and C-ABI symbol uniqueness in `browser_app_ffi.h`. | `alignment-audit.yml` |
+| `generate-compliance-bundle` | Coordinates `cargo-about`, `cargo-cyclonedx`, and `cargo metadata` to emit `THIRD_PARTY_LICENSES.txt`, `NOTICE`, and CycloneDX 1.5 SBOMs. | `.github/actions/generate-compliance-bundle` (`release.yml`, `prerelease-windows-android.yml`, `build-artifacts.yml`) |
+| `generate-licenses` | Regenerates or verifies (`--check`) `THIRD_PARTY_LICENSES.md` from `Cargo.lock` and `deny.toml`. | `ci.yml`, `docs.yml` |
+| `stage-wiki` | Stages and validates GitHub Wiki pages and `_Sidebar.md` from `.github/wiki-manifest.json`, rewriting relative Markdown links. | `.github/actions/stage-wiki` (`wiki-sync.yml`) |
+
+See [`tools/repo-tool/README.md`](../tools/repo-tool/README.md) for full flag descriptions, defaults, and exit codes.
 
 ---
 

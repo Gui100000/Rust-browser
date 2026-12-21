@@ -67,6 +67,7 @@ fn compound_selector_matches_colons_and_brackets_inside_attribute_selectors() {
     let html = r#"<html><head><style>
         a[href="https://example.com"] { display: none; }
         div[data-url="http://foo:8080"]:hover { white-space: pre; }
+        div[data-url="http://foo:8080"]:not(.disabled) { font-weight: 700; }
         span[data-expr="a]b:c"] { visibility: hidden; }
     </style></head><body>
         <a id="ext" href="https://example.com">External</a>
@@ -88,7 +89,9 @@ fn compound_selector_matches_colons_and_brackets_inside_attribute_selectors() {
         .iter()
         .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("api")))
         .expect("api div should exist");
-    assert_eq!(api.computed_style.white_space, CssWhiteSpace::Pre);
+    // Dynamic `:hover` fails closed in static cascade, while `:not(.disabled)` matches.
+    assert_eq!(api.computed_style.white_space, CssWhiteSpace::Normal);
+    assert_eq!(api.computed_style.font_weight, 700);
 
     let expr = doc
         .nodes
@@ -1139,4 +1142,505 @@ fn arena_tree_sink_enforces_parse_error_count_and_byte_budget_caps() {
     oversize_sink.parse_error(Cow::Borrowed("small error"));
     let oversize_doc = oversize_sink.finish();
     assert_eq!(oversize_doc.parse_errors, vec!["small error".to_owned()]);
+}
+
+#[test]
+fn css_color_4_functions_and_all_148_named_colors_parse_cleanly() {
+    // hsl() / hsla()
+    assert_eq!(parse_css_color("hsl(0, 100%, 50%)"), Some([255, 0, 0, 255]));
+    assert_eq!(parse_css_color("hsl(120 100% 50%)"), Some([0, 255, 0, 255]));
+    assert_eq!(
+        parse_css_color("hsla(240, 100%, 50%, 0.5)"),
+        Some([0, 0, 255, 128])
+    );
+
+    // hwb()
+    assert_eq!(parse_css_color("hwb(0 0% 0%)"), Some([255, 0, 0, 255]));
+    assert_eq!(
+        parse_css_color("hwb(120 0% 0% / 50%)"),
+        Some([0, 255, 0, 128])
+    );
+
+    // lab(), lch(), oklab(), oklch(), color()
+    assert_eq!(parse_css_color("lab(100 0 0)"), Some([255, 255, 255, 255]));
+    assert_eq!(parse_css_color("lab(0 0 0)"), Some([0, 0, 0, 255]));
+    assert_eq!(parse_css_color("lch(100 0 0)"), Some([255, 255, 255, 255]));
+    assert_eq!(parse_css_color("oklab(0 0 0)"), Some([0, 0, 0, 255]));
+    assert_eq!(parse_css_color("oklab(1 0 0)"), Some([255, 255, 255, 255]));
+    let oklch_sample =
+        parse_css_color("oklch(0.62796 0.25768 29.23388 / 0.5)").expect("oklch() must parse");
+    assert!(oklch_sample[0] >= 250 && oklch_sample[1] <= 5 && oklch_sample[2] <= 5);
+    assert_eq!(oklch_sample[3], 128);
+    assert_eq!(
+        parse_css_color("color(srgb 1 0.5 0 / 0.5)"),
+        Some([255, 128, 0, 128])
+    );
+    assert!(parse_css_color("color(display-p3 1 0 0)").is_some());
+
+    // All 148 CSS Color 4 named colors + `transparent`
+    const ALL_148_NAMED_COLORS: [&str; 148] = [
+        "aliceblue",
+        "antiquewhite",
+        "aqua",
+        "aquamarine",
+        "azure",
+        "beige",
+        "bisque",
+        "black",
+        "blanchedalmond",
+        "blue",
+        "blueviolet",
+        "brown",
+        "burlywood",
+        "cadetblue",
+        "chartreuse",
+        "chocolate",
+        "coral",
+        "cornflowerblue",
+        "cornsilk",
+        "crimson",
+        "cyan",
+        "darkblue",
+        "darkcyan",
+        "darkgoldenrod",
+        "darkgray",
+        "darkgreen",
+        "darkgrey",
+        "darkkhaki",
+        "darkmagenta",
+        "darkolivegreen",
+        "darkorange",
+        "darkorchid",
+        "darkred",
+        "darksalmon",
+        "darkseagreen",
+        "darkslateblue",
+        "darkslategray",
+        "darkslategrey",
+        "darkturquoise",
+        "darkviolet",
+        "deeppink",
+        "deepskyblue",
+        "dimgray",
+        "dimgrey",
+        "dodgerblue",
+        "firebrick",
+        "floralwhite",
+        "forestgreen",
+        "fuchsia",
+        "gainsboro",
+        "ghostwhite",
+        "gold",
+        "goldenrod",
+        "gray",
+        "green",
+        "greenyellow",
+        "grey",
+        "honeydew",
+        "hotpink",
+        "indianred",
+        "indigo",
+        "ivory",
+        "khaki",
+        "lavender",
+        "lavenderblush",
+        "lawngreen",
+        "lemonchiffon",
+        "lightblue",
+        "lightcoral",
+        "lightcyan",
+        "lightgoldenrodyellow",
+        "lightgray",
+        "lightgreen",
+        "lightgrey",
+        "lightpink",
+        "lightsalmon",
+        "lightseagreen",
+        "lightskyblue",
+        "lightslategray",
+        "lightslategrey",
+        "lightsteelblue",
+        "lightyellow",
+        "lime",
+        "limegreen",
+        "linen",
+        "magenta",
+        "maroon",
+        "mediumaquamarine",
+        "mediumblue",
+        "mediumorchid",
+        "mediumpurple",
+        "mediumseagreen",
+        "mediumslateblue",
+        "mediumspringgreen",
+        "mediumturquoise",
+        "mediumvioletred",
+        "midnightblue",
+        "mintcream",
+        "mistyrose",
+        "moccasin",
+        "navajowhite",
+        "navy",
+        "oldlace",
+        "olive",
+        "olivedrab",
+        "orange",
+        "orangered",
+        "orchid",
+        "palegoldenrod",
+        "palegreen",
+        "paleturquoise",
+        "palevioletred",
+        "papayawhip",
+        "peachpuff",
+        "peru",
+        "pink",
+        "plum",
+        "powderblue",
+        "purple",
+        "rebeccapurple",
+        "red",
+        "rosybrown",
+        "royalblue",
+        "saddlebrown",
+        "salmon",
+        "sandybrown",
+        "seagreen",
+        "seashell",
+        "sienna",
+        "silver",
+        "skyblue",
+        "slateblue",
+        "slategray",
+        "slategrey",
+        "snow",
+        "springgreen",
+        "steelblue",
+        "tan",
+        "teal",
+        "thistle",
+        "tomato",
+        "turquoise",
+        "violet",
+        "wheat",
+        "white",
+        "whitesmoke",
+        "yellow",
+        "yellowgreen",
+    ];
+    for name in ALL_148_NAMED_COLORS {
+        assert!(
+            parse_css_color(name).is_some(),
+            "named color {name:?} must parse"
+        );
+    }
+    assert_eq!(parse_css_color("DARKSLATEGREY"), Some([47, 79, 79, 255]));
+    assert_eq!(parse_css_color("transparent"), Some([0, 0, 0, 0]));
+    assert_eq!(parse_css_color("currentColor"), None);
+
+    // Malformed / NaN inputs fail cleanly without panicking
+    for bad in [
+        "hsl(NaN, 100%, 50%)",
+        "oklch(NaN 0.2 120)",
+        "color(unknown-space 1 0 0)",
+        "hwb(120 10%)",
+        "lab(50)",
+    ] {
+        assert_eq!(parse_css_color(bad), None, "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn current_color_resolves_against_computed_and_inherited_foreground_color() {
+    let html = r#"<!doctype html>
+    <html><head><style>
+        #parent { color: rebeccapurple; }
+        #inherit-child {
+            color: red;
+            color: CURRENTCOLOR;
+            border: 2px solid currentColor;
+            background-color: CurrentColor;
+        }
+        #order-independent {
+            background: currentColor;
+            border-color: currentColor;
+            color: hsl(120, 100%, 25%);
+        }
+        #overridden {
+            color: #112233;
+            background-color: currentColor;
+            background-color: #445566;
+        }
+        #unstyled-current {
+            border-color: currentColor;
+        }
+    </style></head><body>
+        <div id="parent">
+            <span id="inherit-child">Child</span>
+        </div>
+        <div id="order-independent">Order independent</div>
+        <div id="overridden">Overridden</div>
+        <div id="unstyled-current">Unstyled</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let style_by_id = |target: &str| {
+        &doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing #{target}"))
+            .computed_style
+    };
+
+    let rebeccapurple = [102, 51, 153, 255];
+    let child = style_by_id("inherit-child");
+    assert_eq!(child.color, Some(rebeccapurple));
+    assert_eq!(child.border_color, Some(rebeccapurple));
+    assert_eq!(child.background_color, Some(rebeccapurple));
+    assert_eq!(child.border_width, 2.0);
+
+    // `background` and `border-color` declared before `color` resolve to final computed `color`.
+    let order = style_by_id("order-independent");
+    assert_eq!(order.color, Some([0, 128, 0, 255]));
+    assert_eq!(order.background_color, Some([0, 128, 0, 255]));
+    assert_eq!(order.border_color, Some([0, 128, 0, 255]));
+
+    // Later concrete color clears deferred `currentColor`.
+    let overridden = style_by_id("overridden");
+    assert_eq!(overridden.background_color, Some([0x44, 0x55, 0x66, 255]));
+
+    // Unstyled element falls back to CSS initial black for `currentColor`.
+    let unstyled = style_by_id("unstyled-current");
+    assert_eq!(unstyled.border_color, Some([0, 0, 0, 255]));
+}
+
+#[test]
+fn three_tuple_specificity_beats_ten_classes_and_where_has_zero_specificity() {
+    let html = r#"<!doctype html>
+    <html><head><style>
+        #hero { color: #ff0000; }
+        .c1.c2.c3.c4.c5.c6.c7.c8.c9.c10.c11 { color: #00ff00; }
+
+        .single-class { width: 200px; }
+        html body main section article div div div div div p { width: 100px; }
+
+        :where(#where-target.w1.w2) { color: #111111; }
+        div { color: #222222; }
+
+        :is(#is-target, .low) { background-color: #aa0000; }
+        .c1.c2.c3.c4.c5.c6.c7.c8.c9.c10 { background-color: #00aa00; }
+
+        div:not(#other-id) { border-color: #0000aa; }
+        .c1.c2.c3.c4.c5.c6.c7.c8.c9.c10 { border-color: #aa00aa; }
+    </style></head><body>
+        <div id="hero" class="c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11">Hero</div>
+        <main><section><article><div><div><div><div><div>
+            <p id="deep-p" class="single-class">Deep</p>
+        </div></div></div></div></div></article></section></main>
+        <div id="where-target" class="w1 w2">Where</div>
+        <div id="is-target" class="c1 c2 c3 c4 c5 c6 c7 c8 c9 c10">Is</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let style_by_id = |target: &str| {
+        &doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing #{target}"))
+            .computed_style
+    };
+
+    // Single ID `(1, 0, 0)` beats 11 classes `(0, 11, 0)` even when declared earlier.
+    assert_eq!(style_by_id("hero").color, Some([0xFF, 0x00, 0x00, 255]));
+    // Single class `(0, 1, 0)` beats 11 type selectors `(0, 0, 11)`.
+    assert_eq!(style_by_id("deep-p").width_px, Some(200.0));
+    // `:where(#where-target.w1.w2)` has `(0, 0, 0)`, so `div` `(0, 0, 1)` wins.
+    assert_eq!(
+        style_by_id("where-target").color,
+        Some([0x22, 0x22, 0x22, 255])
+    );
+    // `:is(#is-target, .low)` has max specificity `(1, 0, 0)`, beating 10 classes `(0, 10, 0)`.
+    assert_eq!(
+        style_by_id("is-target").background_color,
+        Some([0xAA, 0x00, 0x00, 255])
+    );
+    // `div:not(#other-id)` has specificity `(1, 0, 1)`, beating 10 classes `(0, 10, 0)`.
+    assert_eq!(
+        style_by_id("is-target").border_color,
+        Some([0x00, 0x00, 0xAA, 255])
+    );
+}
+
+#[test]
+fn structured_pseudo_classes_evaluate_accurately_and_unknown_fail_closed() {
+    let html = r#"<!doctype html>
+    <html id="doc-root"><head><style>
+        :root { font-size: 20px; }
+        div:empty { display: none; }
+        ul > li:first-child { color: #ff0000; }
+        ul > li:last-child { background-color: #00ff00; }
+        ul > li:nth-child(2) { border-color: #0000ff; }
+        ul > li:nth-child(odd) { font-weight: 700; }
+        ul > li:nth-child(2n + 2) { padding: 8px; }
+        ul > li:nth-child(-n + 2) { margin: 4px; }
+        .solo:only-child { width: 123px; }
+        .item:not(.hidden) { opacity: 0.8; }
+        :is(.alpha, .beta) { height: 42px; }
+        :where(section > .gamma) { border-radius: 6px; }
+        /* Unsupported / unknown pseudo-classes must fail closed */
+        #fail-closed:hover { display: none; }
+        #fail-closed:focus { color: #ff0000; }
+        #fail-closed:unknown-pseudo { background-color: #ff0000; }
+        #fail-closed::before { width: 999px; }
+        #fail-closed:nth-child(not-valid) { height: 999px; }
+    </style></head><body>
+        <div id="empty-el"><!-- comment only --></div>
+        <div id="non-empty-text">hi</div>
+        <div id="non-empty-child"><span></span></div>
+        <ul>
+            <!-- comment before first -->
+            <li id="li1">One</li>
+            text between
+            <li id="li2">Two</li>
+            <li id="li3">Three</li>
+            <li id="li4">Four</li>
+        </ul>
+        <div><span id="only" class="solo">Only</span></div>
+        <div><span id="not-only" class="solo">First</span><span>Second</span></div>
+        <p id="shown" class="item">Shown</p>
+        <p id="hidden" class="item hidden">Hidden</p>
+        <div id="is-alpha" class="alpha">A</div>
+        <div id="is-beta" class="beta">B</div>
+        <section><div id="where-gamma" class="gamma">G</div></section>
+        <div id="fail-closed">Safe</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let style_by_id = |target: &str| {
+        &doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing #{target}"))
+            .computed_style
+    };
+
+    // `:root`
+    assert_eq!(style_by_id("doc-root").font_size, Some(20.0));
+    // `:empty`
+    assert_eq!(style_by_id("empty-el").display, CssDisplay::None);
+    assert_eq!(style_by_id("non-empty-text").display, CssDisplay::Block);
+    assert_eq!(style_by_id("non-empty-child").display, CssDisplay::Block);
+
+    // `:first-child`, `:last-child`, `:nth-child(...)`
+    let li1 = style_by_id("li1");
+    assert_eq!(li1.color, Some([0xFF, 0x00, 0x00, 255]));
+    assert_eq!(li1.background_color, None);
+    assert_eq!(li1.font_weight, 700);
+    assert_eq!(li1.padding_px, 0.0);
+    assert_eq!(li1.margin_px, 4.0);
+
+    let li2 = style_by_id("li2");
+    assert_eq!(li2.color, None);
+    assert_eq!(li2.border_color, Some([0x00, 0x00, 0xFF, 255]));
+    assert_eq!(li2.font_weight, 400);
+    assert_eq!(li2.padding_px, 8.0);
+    assert_eq!(li2.margin_px, 4.0);
+
+    let li3 = style_by_id("li3");
+    assert_eq!(li3.font_weight, 700);
+    assert_eq!(li3.margin_px, 0.0);
+
+    let li4 = style_by_id("li4");
+    assert_eq!(li4.background_color, Some([0x00, 0xFF, 0x00, 255]));
+    assert_eq!(li4.padding_px, 8.0);
+    assert_eq!(li4.margin_px, 0.0);
+
+    // `:only-child`
+    assert_eq!(style_by_id("only").width_px, Some(123.0));
+    assert_eq!(style_by_id("not-only").width_px, None);
+
+    // `:not(...)`, `:is(...)`, `:where(...)`
+    assert!((style_by_id("shown").opacity - 0.8).abs() < f32::EPSILON);
+    assert!((style_by_id("hidden").opacity - 1.0).abs() < f32::EPSILON);
+    assert_eq!(style_by_id("is-alpha").height_px, Some(42.0));
+    assert_eq!(style_by_id("is-beta").height_px, Some(42.0));
+    assert_eq!(style_by_id("where-gamma").border_radius, 6.0);
+
+    // Fail-closed unknown/unsupported pseudo-classes & pseudo-elements
+    let fc = style_by_id("fail-closed");
+    assert_eq!(fc.display, CssDisplay::Block);
+    assert_eq!(fc.color, None);
+    assert_eq!(fc.background_color, None);
+    assert_eq!(fc.width_px, None);
+    assert_eq!(fc.height_px, None);
+
+    // Deeply nested adversarial `:is(...)` fails closed without stack overflow.
+    let deep_sel = format!("{}.x{}", ":is(".repeat(40), ")".repeat(40));
+    let adversarial = format!(
+        "<html><head><style>{deep_sel} {{ display: none; }}</style></head><body><div id=\"adv\" class=\"x\">ok</div></body></html>"
+    );
+    let adv_doc = DomDocument::parse_html(&adversarial);
+    let adv = adv_doc
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some("adv")))
+        .expect("adv div must exist");
+    assert_eq!(adv.computed_style.display, CssDisplay::Block);
+}
+
+#[test]
+fn attribute_selectors_support_all_six_operators_and_case_flags() {
+    let html = r#"<!doctype html>
+    <html><head><style>
+        [data-exact="Hello"] { width: 10px; }
+        [data-exact="hello" i] { height: 20px; }
+        [data-exact="hello" s] { padding: 99px; }
+        [data-words~="beta"] { color: #111111; }
+        [data-words~="GAMMA" I] { background-color: #222222; }
+        [lang|="en"] { font-weight: 700; }
+        [data-url^="https://"] { border-width: 3px; }
+        [data-file$=".PDF" i] { border-radius: 9px; }
+        [data-sub*="needle"] { margin: 12px; }
+        [data-sub*=""] { display: none; }
+        [data-words~="a b"] { display: none; }
+    </style></head><body>
+        <div id="exact" data-exact="Hello">Exact</div>
+        <div id="words" data-words="alpha beta gamma">Words</div>
+        <div id="lang-exact" lang="en">En</div>
+        <div id="lang-sub" lang="en-US">En-US</div>
+        <div id="lang-miss" lang="english">English</div>
+        <div id="url" data-url="https://example.org/docs">URL</div>
+        <div id="file" data-file="report.pdf">PDF</div>
+        <div id="sub" data-sub="haystack-needle-end">Sub</div>
+    </body></html>"#;
+
+    let doc = DomDocument::parse_html(html);
+    let style_by_id = |target: &str| {
+        &doc.nodes
+            .iter()
+            .find(|n| matches!(&n.data, DomNodeData::Element(el) if el.attr("id") == Some(target)))
+            .unwrap_or_else(|| panic!("missing #{target}"))
+            .computed_style
+    };
+
+    let exact = style_by_id("exact");
+    assert_eq!(exact.width_px, Some(10.0));
+    assert_eq!(exact.height_px, Some(20.0));
+    assert_eq!(exact.padding_px, 0.0);
+
+    let words = style_by_id("words");
+    assert_eq!(words.color, Some([0x11, 0x11, 0x11, 255]));
+    assert_eq!(words.background_color, Some([0x22, 0x22, 0x22, 255]));
+    assert_eq!(words.display, CssDisplay::Block);
+
+    assert_eq!(style_by_id("lang-exact").font_weight, 700);
+    assert_eq!(style_by_id("lang-sub").font_weight, 700);
+    assert_eq!(style_by_id("lang-miss").font_weight, 400);
+
+    assert_eq!(style_by_id("url").border_width, 3.0);
+    assert_eq!(style_by_id("file").border_radius, 9.0);
+
+    let sub = style_by_id("sub");
+    assert_eq!(sub.margin_px, 12.0);
+    assert_eq!(sub.display, CssDisplay::Block);
 }

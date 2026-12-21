@@ -1,6 +1,6 @@
 //! SSRF- and DNS-rebinding-hardened 100% Pure-Rust HTTP/1.1 & HTTPS client.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -26,6 +26,10 @@ use super::cookies::{CookieJar, current_epoch_secs};
 use super::hyper_transport::{HyperConnectionPool, execute_hyper_hop};
 #[cfg(not(feature = "net"))]
 use super::pool::{ConnectionPool, PoolKey, PooledTransport};
+#[cfg(test)]
+pub(super) use super::privacy::KNOWN_SENSITIVE_HEADERS;
+pub(super) use super::privacy::strip_sensitive_headers;
+use super::privacy::{SharedPrivacySignals, strip_body_headers};
 #[cfg(feature = "net")]
 use super::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 use super::url_util::{HttpScheme, ParsedHttpUrl};
@@ -48,6 +52,7 @@ pub struct PureRustHttpFetcher {
     limits: HttpFetchLimits,
     user_agent: String,
     cookie_jar: Option<Arc<CookieJar>>,
+    privacy_signals: SharedPrivacySignals,
     allow_cross_origin_body_redirects: bool,
     #[cfg(not(feature = "net"))]
     connection_pool: ConnectionPool,
@@ -74,6 +79,7 @@ impl std::fmt::Debug for PureRustHttpFetcher {
             .field("limits", &self.limits)
             .field("user_agent", &self.user_agent)
             .field("has_cookie_jar", &self.cookie_jar.is_some())
+            .field("privacy_signals", &self.privacy_signals)
             .field(
                 "allow_https_downgrade_redirects",
                 &!self.policy.block_https_downgrades,
@@ -409,6 +415,7 @@ impl PureRustHttpFetcher {
             limits: HttpFetchLimits::default(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             cookie_jar: None,
+            privacy_signals: SharedPrivacySignals::default(),
             allow_cross_origin_body_redirects: false,
             #[cfg(not(feature = "net"))]
             connection_pool: ConnectionPool::new(),
@@ -462,6 +469,20 @@ impl PureRustHttpFetcher {
     #[must_use]
     pub fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
         self.cookie_jar.as_ref()
+    }
+
+    /// Attaches a lock-free [`SharedPrivacySignals`] policy handle for live `Sec-GPC: 1` and
+    /// `DNT: 1` header injection on initial requests and redirect hops.
+    #[must_use]
+    pub fn with_privacy_signals(mut self, privacy_signals: SharedPrivacySignals) -> Self {
+        self.privacy_signals = privacy_signals;
+        self
+    }
+
+    /// Returns a reference to the active [`SharedPrivacySignals`] policy handle.
+    #[must_use]
+    pub const fn privacy_signals(&self) -> &SharedPrivacySignals {
+        &self.privacy_signals
     }
 
     /// Configures the [`EngineNavigationPolicy`] enforced on initial URLs, redirects, and resolved
@@ -1170,6 +1191,7 @@ impl PureRustHttpFetcher {
             if let Some(cookie_header) = pending_jar_cookie.take() {
                 hop_headers.insert("Cookie".to_owned(), cookie_header);
             }
+            self.privacy_signals.apply_headers(&mut hop_headers);
 
             let RawHopResponse {
                 status_code,
@@ -1301,82 +1323,4 @@ fn fingerprint_cookie_header(cookie_header: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     cookie_header.hash(&mut hasher);
     hasher.finish()
-}
-
-/// Known credential, API key, and token header names (strictly sorted lowercase) that must
-/// always be stripped and zeroized on cross-origin redirects.
-pub(super) const KNOWN_SENSITIVE_HEADERS: &[&str] = &[
-    "api-key",
-    "authorization",
-    "cookie",
-    "proxy-authorization",
-    "x-access-token",
-    "x-api-key",
-    "x-api-token",
-    "x-auth-token",
-    "x-csrf-token",
-    "x-goog-api-key",
-    "x-xsrf-token",
-];
-
-/// Safe request headers permitted to survive a cross-origin redirect unless explicitly marked
-/// sensitive by the caller.
-///
-/// All other headers (including [`KNOWN_SENSITIVE_HEADERS`] and any custom application headers)
-/// are stripped fail-closed and zeroized in memory.
-const SAFE_CROSS_ORIGIN_REDIRECT_HEADERS: &[&str] = &[
-    "accept",
-    "accept-encoding",
-    "accept-language",
-    "cache-control",
-    "content-encoding",
-    "content-language",
-    "content-type",
-    "pragma",
-    "upgrade-insecure-requests",
-    "user-agent",
-];
-
-fn zeroize_header_value(value: String) {
-    let mut bytes = value.into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&mut bytes);
-}
-
-pub(super) fn strip_sensitive_headers(
-    headers: &mut BTreeMap<String, String>,
-    sensitive_headers: &BTreeSet<String>,
-) {
-    let keys_to_remove: Vec<String> = headers
-        .keys()
-        .filter(|k| {
-            let lower = k.to_ascii_lowercase();
-            let is_known_sensitive = KNOWN_SENSITIVE_HEADERS
-                .binary_search(&lower.as_str())
-                .is_ok();
-            let is_caller_sensitive = sensitive_headers
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&lower));
-            let is_allowlisted = SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
-                .binary_search(&lower.as_str())
-                .is_ok();
-            is_known_sensitive || is_caller_sensitive || !is_allowlisted
-        })
-        .cloned()
-        .collect();
-
-    for key in keys_to_remove {
-        if let Some(value) = headers.remove(&key) {
-            zeroize_header_value(value);
-        }
-    }
-}
-
-fn strip_body_headers(headers: &mut BTreeMap<String, String>) {
-    headers.retain(|k, _| {
-        !matches!(
-            k.to_ascii_lowercase().as_str(),
-            "content-length" | "content-type" | "content-encoding" | "transfer-encoding"
-        )
-    });
 }

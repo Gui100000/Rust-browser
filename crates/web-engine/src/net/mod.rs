@@ -23,6 +23,7 @@ mod hyper_pool;
 #[cfg(feature = "net")]
 mod hyper_transport;
 mod pool;
+mod privacy;
 #[cfg(feature = "net")]
 mod tls;
 mod url_util;
@@ -45,6 +46,7 @@ pub use self::client::PureRustHttpFetcher;
 pub use self::cookies::{
     CookieJar, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES, SameSite, StoredCookie,
 };
+pub use self::privacy::SharedPrivacySignals;
 #[cfg(feature = "net")]
 pub use self::tls::{build_pure_rust_tls_config, default_pure_rust_crypto_provider};
 pub use self::url_util::redact_url_for_error;

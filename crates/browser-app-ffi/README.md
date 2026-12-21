@@ -28,7 +28,7 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 
 ## Exported C-ABI Entrypoints
 
-All 67 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+All 68 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
 
 | Symbol | Responsibility |
 | --- | --- |
@@ -69,6 +69,7 @@ All 67 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_set_media_preferences` | Synchronizes WCAG 2.2 user media preferences (`prefers-color-scheme`, `prefers-contrast`, `prefers-reduced-motion`). |
 | `browser_app_set_font_scale` | Synchronizes the host OS accessibility font-scale factor (clamped to `0.5..=3.0`), recomputing web viewport metrics and bumping the accessibility snapshot revision. |
 | `browser_app_set_adblock_enabled` | Enables or disables the live Pure-Rust Ad & Tracker Blocker (`1`/`0`), persisting to `config.toml` when a profile is attached and failing closed when the `adblock` feature is absent. |
+| `browser_app_set_privacy_signals` | Updates live Global Privacy Control (`Sec-GPC: 1` / `navigator.globalPrivacyControl`) and Do Not Track (`DNT: 1` / `navigator.doNotTrack`) flags (`1`/`0`) in place without rebuilding the HTTP fetcher or losing cookie/TLS state. |
 | `browser_app_status_summary_json` | Serializes `AppStatusSummary` as a heap-allocated UTF-8 JSON C string. |
 | `browser_app_ui_snapshot_json` | Serializes a coalesced UI chrome snapshot (tabs, navigation flags, handoff, and optional accessibility revision delta) as JSON. |
 | `browser_app_inspect_file_metadata_json` | Inspects file bytes via `FileMetadataInspector`, updates UI/audit state, and returns the `FileMetadataReport` JSON string. |

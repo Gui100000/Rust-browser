@@ -1,11 +1,14 @@
 use browser_core::{
-    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent,
-    RightsDecision, TabId, TrustLevel, ValidatedUrl,
+    ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode,
+    DEFAULT_RIGHTS_USER_AGENT, LifecycleEvent, RightsDecision, RightsMetadata, TabId, TrustLevel,
+    ValidatedUrl,
 };
 use file_normalizer::{
-    ChannelSelection, DocumentNormalizer, NormalizationInput, ProjectedNormalizedBundle,
+    ChannelSelection, DocumentNormalizer, HtmlNormalizer, NormalizationHeaders, NormalizationInput,
+    NormalizedBundle, NormalizerError, ProjectedNormalizedBundle,
 };
 use serde_json::json;
+use web_engine::backend::LoadedDocumentSnapshot;
 use web_engine::{CompatibilityDiagnostic, SemanticGraph, SetOfMarkOverlay};
 
 use crate::protocol::{
@@ -20,7 +23,116 @@ use super::{
     parse_max_diff_nodes, parse_optional_bool,
 };
 
+fn record_rights_denied_audit(
+    services: &GovernanceServices,
+    tab_id: TabId,
+    actor: &ActorIdentity,
+    trust: TrustLevel,
+    correlation_id: Option<&str>,
+    url: &str,
+    error: &AgentError,
+) {
+    services.record_audit(
+        actor.clone(),
+        trust,
+        correlation_id,
+        Some(tab_id),
+        AuditEventKind::Navigation,
+        AuditOutcome::Denied {
+            reason: error.to_string(),
+        },
+        format!("rights policy blocked automated navigation to {url}"),
+    );
+}
+
 impl GovernanceCore {
+    /// Extracts page-level [`RightsMetadata`] from a live [`LoadedDocumentSnapshot`] using
+    /// HTTP response headers (`X-Robots-Tag`, `TDM-Reservation`, `TDM-Policy`) and HTML `<meta>`
+    /// directives.
+    pub(crate) fn extract_page_rights_from_snapshot(
+        &self,
+        snapshot: Option<&LoadedDocumentSnapshot>,
+    ) -> Option<RightsMetadata> {
+        let snap = snapshot?;
+        let input = NormalizationInput {
+            source_uri: snap.final_url.clone(),
+            mime_type: snap
+                .content_type
+                .clone()
+                .unwrap_or_else(|| "text/html".to_owned()),
+            content: snap.raw_html.clone(),
+        };
+        if let Ok(bundle) = self
+            .normalizer
+            .normalize_with_headers(&input, &snap.headers)
+            && bundle.rights_metadata.is_some()
+        {
+            return bundle.rights_metadata;
+        }
+        match HtmlNormalizer.normalize_with_headers(&input, &snap.headers) {
+            Ok(bundle) if bundle.rights_metadata.is_some() => bundle.rights_metadata,
+            Err(NormalizerError::InvalidSourceUri(_)) => {
+                let fallback_input = NormalizationInput {
+                    source_uri: "https://local.invalid/".to_owned(),
+                    mime_type: "text/html".to_owned(),
+                    content: snap.raw_html.clone(),
+                };
+                HtmlNormalizer
+                    .normalize_with_headers(&fallback_input, &snap.headers)
+                    .ok()
+                    .and_then(|bundle| bundle.rights_metadata)
+                    .or_else(|| {
+                        let meta = RightsMetadata::from_http_headers(
+                            &snap.headers,
+                            DEFAULT_RIGHTS_USER_AGENT,
+                        );
+                        (!meta.is_empty()).then_some(meta)
+                    })
+            }
+            _ => {
+                let meta =
+                    RightsMetadata::from_http_headers(&snap.headers, DEFAULT_RIGHTS_USER_AGENT);
+                (!meta.is_empty()).then_some(meta)
+            }
+        }
+    }
+
+    /// Enforces post-redirect and page-level [`RightsMetadata`] after a navigation completes,
+    /// recording a denied [`browser_core::AuditRecord`] whenever automated ingestion is blocked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enforce_page_rights_after_navigation(
+        &self,
+        services: &GovernanceServices,
+        tab_id: TabId,
+        mode: ControlMode,
+        expected_url: &str,
+        current_url: &str,
+        loaded_document: Option<&LoadedDocumentSnapshot>,
+        actor: &ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+    ) -> Result<RightsDecision, AgentError> {
+        let page_rights = self.extract_page_rights_from_snapshot(loaded_document);
+        if current_url != expected_url || page_rights.is_some() {
+            match self.enforce_rights_policy(current_url, mode, page_rights.as_ref()) {
+                Ok(decision) => return Ok(decision),
+                Err(error) => {
+                    record_rights_denied_audit(
+                        services,
+                        tab_id,
+                        actor,
+                        trust,
+                        correlation_id,
+                        current_url,
+                        &error,
+                    );
+                    return Err(error);
+                }
+            }
+        }
+        Ok(RightsDecision::Allow)
+    }
+
     /// Evaluates pre-I/O checks for an MCP `navigate` call (URL validation, rights check,
     /// `OnNavigate` hook). Caller must already have checked Zero-Token Sleep and taint policy.
     #[allow(clippy::too_many_arguments)]
@@ -96,6 +208,15 @@ impl GovernanceCore {
             };
         }
         if let Err(error) = self.enforce_rights_policy(validated.as_str(), mode, None) {
+            record_rights_denied_audit(
+                services,
+                tab_id,
+                actor,
+                trust,
+                correlation_id,
+                validated.as_str(),
+                &error,
+            );
             return GateOutcome::Reject {
                 error,
                 trigger_handoff: None,
@@ -151,9 +272,55 @@ impl GovernanceCore {
         trust: TrustLevel,
         correlation_id: Option<&str>,
     ) -> GateOutcome<(McpToolResponse, Option<SubscriptionEvent>)> {
-        if current_url != prepared.validated_url.as_str()
-            && let Err(error) = self.enforce_rights_policy(&current_url, prepared.mode, None)
-        {
+        self.commit_navigate_with_document(
+            services,
+            prepared,
+            tab_id,
+            tab_state,
+            rollback_journal,
+            can_emit,
+            current_url,
+            current_graph,
+            stability_hash,
+            compatibility_diagnostics,
+            None,
+            actor,
+            trust,
+            correlation_id,
+        )
+    }
+
+    /// Commits post-I/O state transitions for an MCP `navigate` call with an optional live
+    /// [`LoadedDocumentSnapshot`] for page-level HTTP header and HTML `<meta>` rights checks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_navigate_with_document(
+        &self,
+        services: &GovernanceServices,
+        prepared: &PreparedNavigate,
+        tab_id: TabId,
+        tab_state: &mut TabGovernanceState,
+        rollback_journal: &mut ActionRollbackJournal,
+        can_emit: bool,
+        current_url: String,
+        current_graph: SemanticGraph,
+        stability_hash: u64,
+        compatibility_diagnostics: Vec<CompatibilityDiagnostic>,
+        loaded_document: Option<&LoadedDocumentSnapshot>,
+        actor: &ActorIdentity,
+        trust: TrustLevel,
+        correlation_id: Option<&str>,
+    ) -> GateOutcome<(McpToolResponse, Option<SubscriptionEvent>)> {
+        if let Err(error) = self.enforce_page_rights_after_navigation(
+            services,
+            tab_id,
+            prepared.mode,
+            prepared.validated_url.as_str(),
+            &current_url,
+            loaded_document,
+            actor,
+            trust,
+            correlation_id,
+        ) {
             return GateOutcome::Reject {
                 error,
                 trigger_handoff: None,
@@ -428,6 +595,15 @@ impl GovernanceCore {
             };
         }
         if let Err(error) = self.enforce_rights_policy(validated.as_str(), mode, None) {
+            record_rights_denied_audit(
+                services,
+                tab_id,
+                actor,
+                request.trust,
+                correlation_id,
+                validated.as_str(),
+                &error,
+            );
             return GateOutcome::Reject {
                 error,
                 trigger_handoff: None,
@@ -465,25 +641,99 @@ impl GovernanceCore {
         })
     }
 
-    /// Normalizes a semantic graph into a compact [`ProjectedNormalizedBundle`] using
-    /// [`ChannelSelection::llm_compact()`] outside of any governance or per-tab state locks.
-    pub(crate) fn normalize_graph_for_ground(
+    fn normalize_full_from_snapshot_or_graph(
         normalizer: &dyn DocumentNormalizer,
         current_url: &str,
         current_graph: &SemanticGraph,
-    ) -> Option<ProjectedNormalizedBundle> {
+        loaded_document: Option<&LoadedDocumentSnapshot>,
+    ) -> Option<NormalizedBundle> {
+        if let Some(snap) = loaded_document {
+            let input = NormalizationInput {
+                source_uri: snap.final_url.clone(),
+                mime_type: snap
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "text/html".to_owned()),
+                content: snap.raw_html.clone(),
+            };
+            if let Ok(bundle) = normalizer.normalize_with_headers(&input, &snap.headers) {
+                return Some(bundle);
+            }
+        }
+        let headers: NormalizationHeaders = loaded_document
+            .map(|snap| snap.headers.clone())
+            .unwrap_or_default();
         build_page_text_for_normalization(current_graph).and_then(|content| {
             normalizer
-                .normalize_projected(
+                .normalize_with_headers(
                     &NormalizationInput {
                         source_uri: current_url.to_owned(),
                         mime_type: "text/markdown".to_owned(),
                         content,
                     },
-                    ChannelSelection::llm_compact(),
+                    &headers,
                 )
                 .ok()
         })
+    }
+
+    fn normalize_projected_from_snapshot_or_graph(
+        normalizer: &dyn DocumentNormalizer,
+        current_url: &str,
+        current_graph: &SemanticGraph,
+        loaded_document: Option<&LoadedDocumentSnapshot>,
+        selection: ChannelSelection,
+    ) -> Option<ProjectedNormalizedBundle> {
+        if let Some(snap) = loaded_document {
+            let input = NormalizationInput {
+                source_uri: snap.final_url.clone(),
+                mime_type: snap
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "text/html".to_owned()),
+                content: snap.raw_html.clone(),
+            };
+            if let Ok(bundle) =
+                normalizer.normalize_projected_with_headers(&input, &snap.headers, selection)
+            {
+                return Some(bundle);
+            }
+        }
+        let headers: NormalizationHeaders = loaded_document
+            .map(|snap| snap.headers.clone())
+            .unwrap_or_default();
+        build_page_text_for_normalization(current_graph).and_then(|content| {
+            normalizer
+                .normalize_projected_with_headers(
+                    &NormalizationInput {
+                        source_uri: current_url.to_owned(),
+                        mime_type: "text/markdown".to_owned(),
+                        content,
+                    },
+                    &headers,
+                    selection,
+                )
+                .ok()
+        })
+    }
+
+    /// Normalizes a live [`LoadedDocumentSnapshot`] (raw HTML + HTTP headers) or falls back to
+    /// normalizing the semantic graph as `text/markdown` into a compact
+    /// [`ProjectedNormalizedBundle`] using [`ChannelSelection::llm_compact()`] outside of any
+    /// governance or per-tab state locks.
+    pub(crate) fn normalize_graph_for_ground(
+        normalizer: &dyn DocumentNormalizer,
+        current_url: &str,
+        current_graph: &SemanticGraph,
+        loaded_document: Option<&LoadedDocumentSnapshot>,
+    ) -> Option<ProjectedNormalizedBundle> {
+        Self::normalize_projected_from_snapshot_or_graph(
+            normalizer,
+            current_url,
+            current_graph,
+            loaded_document,
+            ChannelSelection::llm_compact(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -498,6 +748,7 @@ impl GovernanceCore {
         current_url: String,
         current_graph: SemanticGraph,
         stability_hash: u64,
+        loaded_document: Option<&LoadedDocumentSnapshot>,
         projected_bundle: Option<ProjectedNormalizedBundle>,
         actor: &ActorIdentity,
         trust: TrustLevel,
@@ -546,46 +797,43 @@ impl GovernanceCore {
         }
 
         let (mut normalized_bundle, mut projected_bundle) = if prepared.include_full_bundle {
-            let full = build_page_text_for_normalization(&current_graph).and_then(|content| {
-                self.normalizer
-                    .normalize(&NormalizationInput {
-                        source_uri: current_url.clone(),
-                        mime_type: "text/markdown".to_owned(),
-                        content,
-                    })
-                    .ok()
-            });
+            let full = Self::normalize_full_from_snapshot_or_graph(
+                &*self.normalizer,
+                &current_url,
+                &current_graph,
+                loaded_document,
+            );
             (full, None)
         } else if let Some(selection) = prepared.channel_selection
             && selection != ChannelSelection::llm_compact()
         {
-            let custom = build_page_text_for_normalization(&current_graph).and_then(|content| {
-                self.normalizer
-                    .normalize_projected(
-                        &NormalizationInput {
-                            source_uri: current_url.clone(),
-                            mime_type: "text/markdown".to_owned(),
-                            content,
-                        },
-                        selection,
-                    )
-                    .ok()
-            });
+            let custom = Self::normalize_projected_from_snapshot_or_graph(
+                &*self.normalizer,
+                &current_url,
+                &current_graph,
+                loaded_document,
+                selection,
+            );
             (None, custom)
         } else {
             (None, projected_bundle)
         };
 
-        let page_rights = normalized_bundle
+        let extracted_page_rights = normalized_bundle
             .as_ref()
-            .and_then(|bundle| bundle.rights_metadata.as_ref())
+            .and_then(|bundle| bundle.rights_metadata.clone())
             .or_else(|| {
                 projected_bundle
                     .as_ref()
-                    .and_then(|bundle| bundle.rights_metadata.as_ref())
-            });
-        if current_url != prepared.validated_url.as_str() || page_rights.is_some() {
-            match self.enforce_rights_policy(&current_url, prepared.mode, page_rights) {
+                    .and_then(|bundle| bundle.rights_metadata.clone())
+            })
+            .or_else(|| self.extract_page_rights_from_snapshot(loaded_document));
+        if current_url != prepared.validated_url.as_str() || extracted_page_rights.is_some() {
+            match self.enforce_rights_policy(
+                &current_url,
+                prepared.mode,
+                extracted_page_rights.as_ref(),
+            ) {
                 Ok(decision) => {
                     if decision == RightsDecision::DisallowImageAi {
                         if let Some(bundle) = normalized_bundle.as_mut() {
@@ -599,6 +847,15 @@ impl GovernanceCore {
                     }
                 }
                 Err(error) => {
+                    record_rights_denied_audit(
+                        services,
+                        tab_id,
+                        actor,
+                        trust,
+                        correlation_id,
+                        &current_url,
+                        &error,
+                    );
                     return GateOutcome::Reject {
                         error,
                         trigger_handoff: None,

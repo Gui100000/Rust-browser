@@ -2681,71 +2681,115 @@ fn loopback_control_bridge_rejects_non_loopback_and_forwards_attach_and_shutdown
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
     use crate::host::{GraphicsStackProfile, UiHostCommand};
+    use crate::wgpu_host::loopback_bridge::LoopbackBridgeSecret;
     use crate::wgpu_host::{LoopbackControlBridge, WgpuHostProxy};
 
     let viewport = ViewportSize::new(1280, 800, 1.0);
     let stack = GraphicsStackProfile::UnifiedWgpu30Egui;
     let proxy = WgpuHostProxy::recording();
 
+    // Secret validation and Debug redaction.
+    assert!(LoopbackBridgeSecret::from_token("").is_none());
+    assert!(LoopbackBridgeSecret::from_token("has space").is_none());
+    assert!(LoopbackBridgeSecret::from_token("has\nnewline").is_none());
+    let raw_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let secret = LoopbackBridgeSecret::from_token(raw_token).expect("valid token");
+    let debug_output = format!("{secret:?}");
+    assert!(debug_output.contains("REDACTED"));
+    assert!(
+        !debug_output.contains(raw_token),
+        "Debug output must never leak raw loopback bridge secret"
+    );
+
     // Non-loopback bind address must fail closed with PermissionDenied.
     let non_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    let err = LoopbackControlBridge::bind(non_loopback, proxy.clone(), viewport, stack)
-        .expect_err("non-loopback bind must be rejected");
+    let err =
+        LoopbackControlBridge::bind(non_loopback, proxy.clone(), viewport, stack, secret.clone())
+            .expect_err("non-loopback bind must be rejected");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
-    let mut bridge = LoopbackControlBridge::bind_ephemeral(proxy.clone(), viewport, stack)
+    let mut bridge = LoopbackControlBridge::bind_ephemeral(proxy.clone(), viewport, stack, secret)
         .expect("ephemeral loopback bridge must bind");
     let addr = bridge.local_addr();
     assert!(addr.ip().is_loopback());
 
-    // PING returns OK pong without queueing a UiHostCommand.
-    let mut ping_stream = TcpStream::connect(addr).expect("connect for PING");
-    ping_stream.write_all(b"PING\n").expect("write PING");
-    let mut ping_reply = String::new();
-    ping_stream
-        .read_to_string(&mut ping_reply)
-        .expect("read PING reply");
+    let send_cmd = |line: &str| -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to loopback bridge");
+        stream.write_all(line.as_bytes()).expect("write command");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("read reply");
+        reply
+    };
+
+    // Unauthenticated and wrong-token requests must be rejected with ERR unauthorized without
+    // leaking the expected secret or queueing any UiHostCommand.
+    for rejected in [
+        "PING\n",
+        "ATTACH\n",
+        "SHUTDOWN\n",
+        "PING wrong-token\n",
+        "ATTACH wrong-token\n",
+        "SHUTDOWN wrong-token\n",
+        "EXPLODE\n",
+        &format!("PING {raw_token} extra\n"),
+    ] {
+        let reply = send_cmd(rejected);
+        assert_eq!(
+            reply, "ERR unauthorized\n",
+            "expected ERR unauthorized for `{rejected:?}`, got `{reply:?}`"
+        );
+        assert!(
+            !reply.contains(raw_token),
+            "error response must never leak raw secret"
+        );
+        assert!(
+            proxy.drain_recorded_commands().is_empty(),
+            "rejected request `{rejected:?}` must not enqueue UiHostCommand"
+        );
+    }
+
+    // Authenticated PING returns OK pong without queueing a UiHostCommand.
+    let ping_reply = send_cmd(&format!("PING {raw_token}\n"));
     assert!(ping_reply.starts_with("OK pong"));
     assert!(proxy.drain_recorded_commands().is_empty());
 
-    // ATTACH forwards UiHostCommand::AttachSurface.
-    let mut attach_stream = TcpStream::connect(addr).expect("connect for ATTACH");
-    attach_stream.write_all(b"ATTACH\n").expect("write ATTACH");
-    let mut attach_reply = String::new();
-    attach_stream
-        .read_to_string(&mut attach_reply)
-        .expect("read ATTACH reply");
+    // Authenticated ATTACH forwards UiHostCommand::AttachSurface.
+    let attach_reply = send_cmd(&format!("ATTACH {raw_token}\n"));
     assert!(attach_reply.starts_with("OK attach"));
     assert_eq!(
         proxy.drain_recorded_commands(),
         vec![UiHostCommand::AttachSurface { viewport, stack }]
     );
 
-    // Unknown command returns ERR and queues nothing.
-    let mut bad_stream = TcpStream::connect(addr).expect("connect for invalid cmd");
-    bad_stream.write_all(b"EXPLODE\n").expect("write invalid");
-    let mut bad_reply = String::new();
-    bad_stream
-        .read_to_string(&mut bad_reply)
-        .expect("read invalid reply");
-    assert!(bad_reply.starts_with("ERR"));
+    // Authenticated unknown command returns ERR unknown command and queues nothing.
+    let bad_reply = send_cmd(&format!("EXPLODE {raw_token}\n"));
+    assert!(bad_reply.starts_with("ERR unknown command"));
+    assert!(!bad_reply.contains(raw_token));
     assert!(proxy.drain_recorded_commands().is_empty());
 
-    // SHUTDOWN forwards UiHostCommand::Shutdown and exits the bridge loop.
-    let mut shutdown_stream = TcpStream::connect(addr).expect("connect for SHUTDOWN");
-    shutdown_stream
-        .write_all(b"SHUTDOWN\n")
-        .expect("write SHUTDOWN");
-    let mut shutdown_reply = String::new();
-    shutdown_stream
-        .read_to_string(&mut shutdown_reply)
-        .expect("read SHUTDOWN reply");
+    // Authenticated SHUTDOWN forwards UiHostCommand::Shutdown and exits the bridge loop.
+    let shutdown_reply = send_cmd(&format!("SHUTDOWN {raw_token}\n"));
     assert!(shutdown_reply.starts_with("OK shutdown"));
     assert_eq!(
         proxy.drain_recorded_commands(),
         vec![UiHostCommand::Shutdown]
     );
     bridge.stop();
+
+    // After stop(), the bridge must no longer accept connections.
+    let mut bridge2 = LoopbackControlBridge::bind_ephemeral(
+        proxy.clone(),
+        viewport,
+        stack,
+        LoopbackBridgeSecret::from_token(raw_token).expect("valid token"),
+    )
+    .expect("second bridge must bind");
+    let addr2 = bridge2.local_addr();
+    bridge2.stop();
+    assert!(
+        TcpStream::connect(addr2).is_err(),
+        "stopped loopback bridge must refuse new TCP connections"
+    );
 }
 
 #[test]

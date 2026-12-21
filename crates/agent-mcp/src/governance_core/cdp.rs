@@ -1,21 +1,153 @@
 use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent,
-    TabId, TrustLevel, redact_sensitive_text,
+    TabId, TrustLevel, ValidatedUrl,
 };
 use serde_json::{Value, json};
-use web_engine::{RenderedFrame, SemanticGraph};
+use web_engine::SemanticGraph;
 
-use crate::protocol::{AgentError, CdpCommand, CdpResponse};
+use crate::protocol::{AgentError, CdpCommand, CdpResponse, SubscriptionEvent};
 use crate::rollback::{ActionActor, ActionRollbackJournal};
-use crate::wasi_runtime::encode_base64;
 
 use super::{
-    GateOutcome, GovernanceCore, GovernanceServices, PreparedCdpCommand, TabGovernanceState,
-    TabTargetSnapshot, classify_cdp_method, extract_origin,
+    GateOutcome, GovernanceCore, GovernanceServices, TabGovernanceState, classify_cdp_method,
+    extract_origin,
 };
 
 /// CDP protocol version advertised by `Browser.getVersion` and `/json/version`.
 pub const CDP_PROTOCOL_VERSION: &str = "1.3";
+
+/// Maximum bounded byte length accepted for `Input.insertText`.
+const MAX_CDP_INSERT_TEXT_BYTES: usize = 64 * 1024;
+
+/// Validated pre-I/O state for a governed CDP command.
+pub(crate) enum PreparedCdpCommand {
+    /// `Page.navigate` targeting a validated URL.
+    Navigate {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+        mode: ControlMode,
+    },
+    /// `Page.reload` targeting the tab's validated current URL.
+    Reload {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+        mode: ControlMode,
+    },
+    /// `Page.navigateToHistoryEntry` targeting a validated historical URL.
+    NavigateToHistoryEntry {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+        mode: ControlMode,
+    },
+    /// `Page.enable`/`Page.disable`, `DOM.enable`/`DOM.disable`, `Runtime.enable`/`Runtime.disable`.
+    DomainToggle { command_id: u64 },
+    /// `Page.captureScreenshot` capturing a PNG viewport screenshot.
+    CaptureScreenshot { command_id: u64, include_som: bool },
+    /// `DOM.getDocument` returning the tab's semantic document representation.
+    GetDocument { command_id: u64, depth: Option<i64> },
+    /// `DOM.querySelector` or `DOM.querySelectorAll` over the tab's semantic graph.
+    QuerySelector {
+        command_id: u64,
+        node_id: u64,
+        selector: String,
+        all: bool,
+    },
+    /// `Runtime.evaluate` evaluating a JavaScript expression.
+    RuntimeEvaluate { command_id: u64, expression: String },
+    /// `Runtime.callFunctionOn` evaluating a validated JS function declaration with arguments.
+    RuntimeCallFunctionOn { command_id: u64, expression: String },
+    /// `Runtime.getProperties` inspecting object/node properties.
+    RuntimeGetProperties { command_id: u64, object_id: String },
+    /// `Input.dispatchMouseEvent` dispatching a governed mouse event.
+    InputDispatchMouseEvent {
+        command_id: u64,
+        event_type: String,
+        x: f64,
+        y: f64,
+    },
+    /// `Input.dispatchKeyEvent` dispatching a governed keyboard event.
+    InputDispatchKeyEvent {
+        command_id: u64,
+        event_type: String,
+        key: Option<String>,
+    },
+    /// `Input.insertText` inserting governed text into the active target.
+    InputInsertText { command_id: u64, text: String },
+    /// `Target.getTargets` enumerating registered browser tabs.
+    GetTargets { command_id: u64 },
+    /// `Target.createTarget` creating a new browser tab targeting a validated URL.
+    CreateTarget {
+        command_id: u64,
+        validated_url: ValidatedUrl,
+    },
+    /// `Target.closeTarget` closing a registered browser tab.
+    CloseTarget { command_id: u64, target_tab: TabId },
+    /// `Target.activateTarget` switching the active browser tab.
+    ActivateTarget { command_id: u64, target_tab: TabId },
+    /// `Target.setDiscoverTargets` toggling target lifecycle notifications.
+    SetDiscoverTargets { command_id: u64, discover: bool },
+    /// `Browser.getVersion` returning browser and CDP protocol version metadata.
+    BrowserGetVersion { command_id: u64 },
+}
+
+fn parse_target_tab_id(params: &Value, method: &str) -> Result<TabId, AgentError> {
+    let Some(raw) = params.get("targetId") else {
+        return Err(AgentError::Protocol(format!(
+            "{method} requires `targetId`"
+        )));
+    };
+    if let Some(id) = raw.as_u64() {
+        return Ok(TabId(id));
+    }
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        let numeric = trimmed.strip_prefix("tab-").unwrap_or(trimmed);
+        if let Ok(id) = numeric.parse::<u64>() {
+            return Ok(TabId(id));
+        }
+    }
+    Err(AgentError::Protocol(format!(
+        "{method} `targetId` must be a valid tab identifier"
+    )))
+}
+
+fn build_call_function_expression(
+    function_declaration: &str,
+    arguments: Option<&Value>,
+) -> Result<String, AgentError> {
+    let mut encoded_args = Vec::new();
+    if let Some(args_val) = arguments {
+        let Some(arr) = args_val.as_array() else {
+            return Err(AgentError::Protocol(
+                "Runtime.callFunctionOn `arguments` must be a JSON array".to_owned(),
+            ));
+        };
+        if arr.len() > 32 {
+            return Err(AgentError::Protocol(
+                "Runtime.callFunctionOn accepts at most 32 arguments".to_owned(),
+            ));
+        }
+        for arg in arr {
+            if let Some(val) = arg.get("value") {
+                encoded_args.push(val.to_string());
+            } else if let Some(unserializable) =
+                arg.get("unserializableValue").and_then(Value::as_str)
+            {
+                let safe = match unserializable {
+                    "NaN" | "Infinity" | "-Infinity" | "-0" => unserializable,
+                    _ => "undefined",
+                };
+                encoded_args.push(safe.to_owned());
+            } else {
+                encoded_args.push("undefined".to_owned());
+            }
+        }
+    }
+    Ok(format!(
+        "({function_declaration}).apply(globalThis, [{}])",
+        encoded_args.join(",")
+    ))
+}
 
 impl GovernanceCore {
     /// Evaluates pre-I/O governance gates (Zero-Token Sleep, URL validation, taint firewall,
@@ -28,6 +160,7 @@ impl GovernanceCore {
         mode: ControlMode,
         can_emit: bool,
         current_tab_url: &str,
+        tab_history: &[String],
         command: &CdpCommand,
         actor: &ActorIdentity,
         correlation_id: Option<&str>,
@@ -62,6 +195,54 @@ impl GovernanceCore {
                     current_tab_url
                 };
                 match self.validate_navigation_url(target_url) {
+                    Ok(v) => Some(v),
+                    Err(error) => {
+                        return GateOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        };
+                    }
+                }
+            }
+            "Page.navigateToHistoryEntry" => {
+                let Some(entry_id) = command.params.get("entryId").and_then(Value::as_i64) else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Page.navigateToHistoryEntry requires integer `entryId`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                let Some(entry_url) = usize::try_from(entry_id)
+                    .ok()
+                    .and_then(|idx| tab_history.get(idx))
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(format!(
+                            "Page.navigateToHistoryEntry unknown `entryId`: {entry_id}"
+                        )),
+                        trigger_handoff: None,
+                    };
+                };
+                match self.validate_navigation_url(entry_url) {
+                    Ok(v) => Some(v),
+                    Err(error) => {
+                        return GateOutcome::Reject {
+                            error,
+                            trigger_handoff: None,
+                        };
+                    }
+                }
+            }
+            "Target.createTarget" => {
+                let raw_url = command
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("about:blank");
+                match self.validate_navigation_url(raw_url) {
                     Ok(v) => Some(v),
                     Err(error) => {
                         return GateOutcome::Reject {
@@ -208,6 +389,52 @@ impl GovernanceCore {
                     mode,
                 })
             }
+            "Page.navigateToHistoryEntry" => {
+                let Some(validated) = validated_nav_url else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Page.navigateToHistoryEntry could not resolve history URL".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                if let Err(error) = self.enforce_rights_policy(validated.as_str(), mode, None) {
+                    return GateOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    };
+                }
+                if let GateOutcome::Reject {
+                    error,
+                    trigger_handoff,
+                } = self.dispatch_hook(
+                    services,
+                    can_emit,
+                    LifecycleEvent::OnNavigate {
+                        tab_id,
+                        url: validated.as_str().to_owned(),
+                        trust: command.trust,
+                    },
+                    tab_id,
+                    actor,
+                    command.trust,
+                    correlation_id,
+                ) {
+                    return GateOutcome::Reject {
+                        error,
+                        trigger_handoff,
+                    };
+                }
+                GateOutcome::Proceed(PreparedCdpCommand::NavigateToHistoryEntry {
+                    command_id: command.id,
+                    validated_url: validated,
+                    mode,
+                })
+            }
+            "Page.enable" | "Page.disable" | "DOM.enable" | "DOM.disable" | "Runtime.enable"
+            | "Runtime.disable" => GateOutcome::Proceed(PreparedCdpCommand::DomainToggle {
+                command_id: command.id,
+            }),
             "Page.captureScreenshot" => {
                 let include_som = command
                     .params
@@ -239,6 +466,45 @@ impl GovernanceCore {
                     depth,
                 })
             }
+            "DOM.querySelector" | "DOM.querySelectorAll" => {
+                let all = command.method == "DOM.querySelectorAll";
+                let node_id = match command.params.get("nodeId") {
+                    None | Some(Value::Null) => 1,
+                    Some(v) => match v.as_u64() {
+                        Some(id) => id,
+                        None => {
+                            return GateOutcome::Reject {
+                                error: AgentError::Protocol(format!(
+                                    "{} `nodeId` must be a non-negative integer",
+                                    command.method
+                                )),
+                                trigger_handoff: None,
+                            };
+                        }
+                    },
+                };
+                let Some(selector) = command
+                    .params
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(format!(
+                            "{} requires non-empty string `selector`",
+                            command.method
+                        )),
+                        trigger_handoff: None,
+                    };
+                };
+                GateOutcome::Proceed(PreparedCdpCommand::QuerySelector {
+                    command_id: command.id,
+                    node_id,
+                    selector: selector.to_owned(),
+                    all,
+                })
+            }
             "Runtime.evaluate" => {
                 let Some(expression) = command
                     .params
@@ -258,9 +524,210 @@ impl GovernanceCore {
                     expression: expression.to_owned(),
                 })
             }
+            "Runtime.callFunctionOn" => {
+                let Some(fn_decl) = command
+                    .params
+                    .get("functionDeclaration")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Runtime.callFunctionOn requires non-empty string `functionDeclaration`"
+                                .to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                match build_call_function_expression(fn_decl, command.params.get("arguments")) {
+                    Ok(expression) => {
+                        GateOutcome::Proceed(PreparedCdpCommand::RuntimeCallFunctionOn {
+                            command_id: command.id,
+                            expression,
+                        })
+                    }
+                    Err(error) => GateOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    },
+                }
+            }
+            "Runtime.getProperties" => {
+                let Some(object_id) = command
+                    .params
+                    .get("objectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Runtime.getProperties requires non-empty string `objectId`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                GateOutcome::Proceed(PreparedCdpCommand::RuntimeGetProperties {
+                    command_id: command.id,
+                    object_id: object_id.to_owned(),
+                })
+            }
+            "Input.dispatchMouseEvent" => {
+                let Some(event_type) =
+                    command
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|t| {
+                            matches!(
+                                *t,
+                                "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel"
+                            )
+                        })
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Input.dispatchMouseEvent requires valid `type`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                let (Some(x), Some(y)) = (
+                    command
+                        .params
+                        .get("x")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite()),
+                    command
+                        .params
+                        .get("y")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite()),
+                ) else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Input.dispatchMouseEvent requires finite numeric `x` and `y`"
+                                .to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                GateOutcome::Proceed(PreparedCdpCommand::InputDispatchMouseEvent {
+                    command_id: command.id,
+                    event_type: event_type.to_owned(),
+                    x,
+                    y,
+                })
+            }
+            "Input.dispatchKeyEvent" => {
+                let Some(event_type) = command
+                    .params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|t| matches!(*t, "keyDown" | "keyUp" | "rawKeyDown" | "char"))
+                else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Input.dispatchKeyEvent requires valid `type`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                let key = command
+                    .params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                GateOutcome::Proceed(PreparedCdpCommand::InputDispatchKeyEvent {
+                    command_id: command.id,
+                    event_type: event_type.to_owned(),
+                    key,
+                })
+            }
+            "Input.insertText" => {
+                let Some(text) = command.params.get("text").and_then(Value::as_str) else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Input.insertText requires string `text`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                if text.len() > MAX_CDP_INSERT_TEXT_BYTES {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(format!(
+                            "Input.insertText `text` exceeds {MAX_CDP_INSERT_TEXT_BYTES} byte limit"
+                        )),
+                        trigger_handoff: None,
+                    };
+                }
+                GateOutcome::Proceed(PreparedCdpCommand::InputInsertText {
+                    command_id: command.id,
+                    text: text.to_owned(),
+                })
+            }
             "Target.getTargets" => GateOutcome::Proceed(PreparedCdpCommand::GetTargets {
                 command_id: command.id,
             }),
+            "Target.createTarget" => {
+                let Some(validated) = validated_nav_url else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Target.createTarget could not resolve a valid URL".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                if let Err(error) = self.enforce_rights_policy(validated.as_str(), mode, None) {
+                    return GateOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    };
+                }
+                GateOutcome::Proceed(PreparedCdpCommand::CreateTarget {
+                    command_id: command.id,
+                    validated_url: validated,
+                })
+            }
+            "Target.closeTarget" => {
+                match parse_target_tab_id(&command.params, "Target.closeTarget") {
+                    Ok(target_tab) => GateOutcome::Proceed(PreparedCdpCommand::CloseTarget {
+                        command_id: command.id,
+                        target_tab,
+                    }),
+                    Err(error) => GateOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    },
+                }
+            }
+            "Target.activateTarget" => {
+                match parse_target_tab_id(&command.params, "Target.activateTarget") {
+                    Ok(target_tab) => GateOutcome::Proceed(PreparedCdpCommand::ActivateTarget {
+                        command_id: command.id,
+                        target_tab,
+                    }),
+                    Err(error) => GateOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    },
+                }
+            }
+            "Target.setDiscoverTargets" => {
+                let Some(discover) = command.params.get("discover").and_then(Value::as_bool) else {
+                    return GateOutcome::Reject {
+                        error: AgentError::Protocol(
+                            "Target.setDiscoverTargets requires boolean `discover`".to_owned(),
+                        ),
+                        trigger_handoff: None,
+                    };
+                };
+                GateOutcome::Proceed(PreparedCdpCommand::SetDiscoverTargets {
+                    command_id: command.id,
+                    discover,
+                })
+            }
             "Browser.getVersion" => GateOutcome::Proceed(PreparedCdpCommand::BrowserGetVersion {
                 command_id: command.id,
             }),
@@ -271,7 +738,9 @@ impl GovernanceCore {
         }
     }
 
-    /// Commits post-I/O state transitions for CDP `Page.navigate` or `Page.reload`.
+    /// Commits post-I/O state transitions for CDP `Page.navigate`, `Page.reload`, or
+    /// `Page.navigateToHistoryEntry`, returning an optional [`SubscriptionEvent`] for callers
+    /// to enqueue outside `GovernanceCore` / tab-state locks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_cdp_navigation(
         &self,
@@ -290,7 +759,7 @@ impl GovernanceCore {
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
-    ) -> GateOutcome<CdpResponse> {
+    ) -> GateOutcome<(CdpResponse, Option<SubscriptionEvent>)> {
         if current_url != expected_url
             && let Err(error) = self.enforce_rights_policy(&current_url, mode, None)
         {
@@ -300,6 +769,7 @@ impl GovernanceCore {
             };
         }
         let new_origin = extract_origin(&current_url);
+        let diff = tab_state.compute_diff(&new_origin, &current_graph);
         let root_hash = current_graph.merkle_root_hash();
         if let GateOutcome::Reject {
             error,
@@ -346,7 +816,7 @@ impl GovernanceCore {
             current_graph,
             root_hash,
             stability_hash,
-            None,
+            Some(diff.clone()),
         );
         let _ = rollback_journal.record_checkpoint(
             tab_id,
@@ -356,6 +826,8 @@ impl GovernanceCore {
             root_hash,
             pre_snapshot,
         );
+        let subscription_event =
+            can_emit.then_some(SubscriptionEvent::SemanticDiffAvailable { tab_id, diff });
         services.record_audit(
             actor.clone(),
             trust,
@@ -365,131 +837,16 @@ impl GovernanceCore {
             AuditOutcome::Allowed,
             format!("cdp {method_label} to {current_url}"),
         );
-        GateOutcome::Proceed(CdpResponse {
-            id: command_id,
-            result: json!({
-                "frameId": "main",
-                "tabId": tab_id,
-                "url": current_url,
-            }),
-        })
-    }
-
-    /// Formats a CDP `Page.captureScreenshot` response from a rendered PNG frame.
-    pub(crate) fn format_cdp_screenshot(
-        command_id: u64,
-        tab_id: TabId,
-        frame: &RenderedFrame,
-    ) -> CdpResponse {
-        let encoded = encode_base64(&frame.png_bytes);
-        CdpResponse {
-            id: command_id,
-            result: json!({
-                "data": encoded,
-                "format": "png",
-                "width": frame.width,
-                "height": frame.height,
-                "tabId": tab_id,
-            }),
-        }
-    }
-
-    /// Formats a CDP `DOM.getDocument` response from a tab's [`SemanticGraph`].
-    pub(crate) fn format_cdp_document(
-        command_id: u64,
-        tab_id: TabId,
-        graph: &SemanticGraph,
-        depth: Option<i64>,
-    ) -> CdpResponse {
-        let max_nodes: usize = match depth {
-            Some(0) => 0,
-            Some(d) if d > 0 => usize::try_from(d).unwrap_or(64).saturating_mul(32).min(512),
-            _ => 256,
-        };
-        let children: Vec<Value> = graph
-            .nodes
-            .values()
-            .take(max_nodes)
-            .map(|node| {
-                json!({
-                    "nodeId": node.id.0,
-                    "nodeType": 1,
-                    "nodeName": format!("{:?}", node.role),
-                    "nodeValue": redact_sensitive_text(&node.text),
-                    "childNodeCount": node.children.len(),
-                })
-            })
-            .collect();
-        CdpResponse {
-            id: command_id,
-            result: json!({
-                "root": {
-                    "nodeId": 1,
-                    "backendNodeId": 1,
-                    "nodeType": 9,
-                    "nodeName": "#document",
-                    "documentURL": redact_sensitive_text(&graph.url),
-                    "title": redact_sensitive_text(&graph.title),
+        GateOutcome::Proceed((
+            CdpResponse {
+                id: command_id,
+                result: json!({
+                    "frameId": "main",
                     "tabId": tab_id,
-                    "merkleRootHash": graph.merkle_root_hash(),
-                    "childNodeCount": graph.nodes.len(),
-                    "children": children,
-                }
-            }),
-        }
-    }
-
-    /// Formats a CDP `Runtime.evaluate` response with secret-redacted output.
-    pub(crate) fn format_cdp_runtime_evaluate(
-        command_id: u64,
-        tab_id: TabId,
-        output: &str,
-    ) -> CdpResponse {
-        CdpResponse {
-            id: command_id,
-            result: json!({
-                "tabId": tab_id,
-                "result": {
-                    "type": "string",
-                    "value": redact_sensitive_text(output),
-                }
-            }),
-        }
-    }
-
-    /// Formats a CDP `Target.getTargets` response from registered tab snapshots.
-    pub(crate) fn format_cdp_targets(command_id: u64, tabs: &[TabTargetSnapshot]) -> CdpResponse {
-        let target_infos: Vec<Value> = tabs
-            .iter()
-            .map(|tab| {
-                json!({
-                    "targetId": format!("tab-{}", tab.tab_id.0),
-                    "tabId": tab.tab_id.0,
-                    "type": "page",
-                    "title": redact_sensitive_text(&tab.title),
-                    "url": redact_sensitive_text(&tab.url),
-                    "attached": tab.active,
-                })
-            })
-            .collect();
-        CdpResponse {
-            id: command_id,
-            result: json!({ "targetInfos": target_infos }),
-        }
-    }
-
-    /// Formats a CDP `Browser.getVersion` response.
-    pub(crate) fn format_cdp_browser_version(command_id: u64) -> CdpResponse {
-        let pkg_version = env!("CARGO_PKG_VERSION");
-        CdpResponse {
-            id: command_id,
-            result: json!({
-                "protocolVersion": CDP_PROTOCOL_VERSION,
-                "product": format!("Rust-Browser/{pkg_version}"),
-                "revision": pkg_version,
-                "userAgent": format!("Rust-Browser/{pkg_version}"),
-                "jsVersion": "boa",
-            }),
-        }
+                    "url": current_url,
+                }),
+            },
+            subscription_event,
+        ))
     }
 }

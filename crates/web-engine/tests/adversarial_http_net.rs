@@ -59,6 +59,72 @@ fn loopback_fetcher() -> PureRustHttpFetcher {
         })
 }
 
+fn read_mock_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let n = stream.read(&mut chunk).unwrap_or(0);
+    if n == 0 {
+        return buf;
+    }
+    buf.extend_from_slice(&chunk[..n]);
+
+    // Only frame HTTP headers/body for plaintext HTTP requests so raw binary
+    // probes (e.g. TLS ClientHello tests) return immediately without blocking.
+    let looks_like_http = [
+        b"GET ".as_slice(),
+        b"POST ",
+        b"PUT ",
+        b"HEAD ",
+        b"DELETE ",
+        b"PATCH ",
+        b"OPTIONS ",
+    ]
+    .iter()
+    .any(|prefix| buf.starts_with(prefix));
+    if !looks_like_http {
+        return buf;
+    }
+
+    let mut header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+    while header_end.is_none() && buf.len() < 65_536 {
+        let Ok(read_n) = stream.read(&mut chunk) else {
+            break;
+        };
+        if read_n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read_n]);
+        header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+    }
+
+    if let Some(hdr_end) = header_end {
+        let header_str = String::from_utf8_lossy(&buf[..hdr_end]);
+        let content_length = header_str
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let expected_total = hdr_end.saturating_add(content_length).min(65_536);
+        while buf.len() < expected_total {
+            let Ok(read_n) = stream.read(&mut chunk) else {
+                break;
+            };
+            if read_n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read_n]);
+        }
+    }
+
+    buf
+}
+
 fn spawn_mock_server<F>(max_requests: usize, handler: F) -> (String, thread::JoinHandle<()>)
 where
     F: Fn(&str) -> Vec<u8> + Send + 'static,
@@ -75,14 +141,14 @@ where
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let mut req_buf = [0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            if n == 0 {
+            let req_bytes = read_mock_http_request(&mut stream);
+            if req_bytes.is_empty() {
                 continue;
             }
-            let resp = handler(&String::from_utf8_lossy(&req_buf[..n]));
+            let resp = handler(&String::from_utf8_lossy(&req_bytes));
             let _ = stream.write_all(&resp);
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
     (base_url, handle)

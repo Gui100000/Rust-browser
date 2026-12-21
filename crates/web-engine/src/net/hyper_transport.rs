@@ -373,7 +373,7 @@ fn build_hyper_request(
         builder = builder.header(http::header::ACCEPT_LANGUAGE, DEFAULT_ACCEPT_LANGUAGE);
     }
     if !has_accept_encoding {
-        builder = builder.header(http::header::ACCEPT_ENCODING, "gzip, deflate, br");
+        builder = builder.header(http::header::ACCEPT_ENCODING, "gzip, deflate, br, zstd");
     }
     if !is_h2 && !has_connection {
         builder = builder.header(http::header::CONNECTION, "keep-alive");

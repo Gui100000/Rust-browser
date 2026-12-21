@@ -1,5 +1,5 @@
 //! Pure-Rust HTTP/1.1 wire codec, bounded `miniz_oxide` gzip/deflate decompression, and opt-in
-//! `brotli-decompressor` (`br`) decompression.
+//! `brotli-decompressor` (`br`) and `ruzstd` (`zstd`) decompression.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -192,7 +192,7 @@ pub(crate) fn write_http1_request<W: Write>(
     }
     if !has_accept_encoding {
         #[cfg(feature = "net")]
-        request_buf.push_str("Accept-Encoding: gzip, deflate, br\r\n");
+        request_buf.push_str("Accept-Encoding: gzip, deflate, br, zstd\r\n");
         #[cfg(not(feature = "net"))]
         request_buf.push_str("Accept-Encoding: gzip, deflate\r\n");
     }
@@ -852,6 +852,20 @@ pub(crate) fn decode_content_encoding_cow<'a>(
                             .to_owned(),
                 });
             }
+        } else if enc.eq_ignore_ascii_case("zstd") {
+            #[cfg(feature = "net")]
+            {
+                super::zstd_codec::decompress_zstd_bounded(&current, redacted_url, layer_limit)
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                return Err(HttpFetchError::DecompressionError {
+                    redacted_url: redacted_url.to_owned(),
+                    reason:
+                        "Zstandard (zstd) Content-Encoding requires the opt-in `web-engine/net` Cargo feature"
+                            .to_owned(),
+                });
+            }
         } else {
             return Err(HttpFetchError::DecompressionError {
                 redacted_url: redacted_url.to_owned(),
@@ -887,9 +901,9 @@ pub(crate) fn decode_content_encoding_cow<'a>(
     Ok(current)
 }
 
-/// Decodes `gzip` / `x-gzip` / `deflate` / `br` (when `net` is enabled) / `identity` content
-/// encodings with a strict upper bound on decompressed size to prevent decompression-bomb memory
-/// exhaustion.
+/// Decodes `gzip` / `x-gzip` / `deflate` / `br` / `zstd` (when `net` is enabled) / `identity`
+/// content encodings with a strict upper bound on decompressed size to prevent decompression-bomb
+/// memory exhaustion.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode_content_encoding(
     raw: &[u8],

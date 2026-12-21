@@ -87,6 +87,8 @@ internal interface BrowserBridge : Closeable {
 
     fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int
 
+    fun setFontScale(fontScale: Float): Int
+
     fun statusSummaryJson(): String?
 
     fun uiSnapshotJson(
@@ -100,4 +102,67 @@ internal interface BrowserBridge : Closeable {
     fun scrollViewport(deltaY: Float, deltaX: Float = 0f): Int
 
     fun setViewportZoom(zoomFactor: Float): Float?
+
+    // Pre-Authorization
+    fun pendingPreAuthJson(): String?
+
+    fun submitPreAuthDecisionWithMessage(
+        origin: String,
+        actionKind: String,
+        decision: Int,
+        allowTimesCount: Int = 1,
+        maxRiskLevel: Int = BrowserFfiBridge.RISK_HIGH,
+        rationale: String = "Human pre-authorization decision",
+        humanMessage: String? = null
+    ): String?
+
+    fun listPreAuthGrantsJson(): String?
+
+    fun revokePreAuthGrant(grantId: String): Int
+
+    // Live AI Inspector & Rollback
+    fun aiInspectorSnapshotJson(): String?
+
+    fun aiInspectorPause(reason: String): String?
+
+    fun aiInspectorResume(): String?
+
+    fun aiInspectorInjectDirective(directive: String): String?
+
+    fun rollbackAgentSteps(steps: Int, reason: String): String?
+
+    fun restoreCheckpoint(checkpointId: Long, reason: String): String?
+
+    // Segmented Action Log
+    fun actionLogQueryJson(segmentFilter: Int = BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL, search: String? = null): String?
+
+    fun actionLogDeleteIds(ids: LongArray): Long
+
+    fun actionLogClearAll(): Long
+
+    fun actionLogExport(
+        format: Int = BrowserFfiBridge.ACTION_LOG_FORMAT_JSON,
+        segmentFilter: Int = BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL
+    ): String?
+
+    fun actionLogImport(
+        format: Int,
+        importMode: Int,
+        payload: String
+    ): String?
+
+    // Browsing Drawers (Bookmarks, History, Downloads)
+    fun browsingDrawersJson(search: String? = null): String?
+
+    fun toggleBookmark(folder: String? = null): String?
+
+    fun removeBookmark(bookmarkId: Long): Int
+
+    fun removeHistoryEntry(historyId: Long): Int
+
+    fun clearHistory(): Long
+
+    fun cancelDownload(downloadId: Long): String?
+
+    fun removeDownload(downloadId: Long): Int
 }

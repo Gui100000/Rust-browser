@@ -213,6 +213,8 @@ fn hot_swap_mode_updates_handoff_badge_and_preserves_hitl_gate() {
             viewport_height: 900,
             trust: TrustLevel::UntrustedWebContent,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("wired orchestrator must gate untrusted navigation");
     assert!(matches!(err, AgentError::HumanApprovalRequired(_)));
@@ -566,6 +568,8 @@ fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(tab2),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("tab2 grounding should succeed");
     assert_ne!(
@@ -576,7 +580,8 @@ fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
         !grounding_resp.semantic_diff.added.is_empty()
             || !grounding_resp.semantic_diff.modified.is_empty()
     );
-    assert!(grounding_resp.normalized_bundle.is_some());
+    assert!(grounding_resp.projected_bundle.is_some());
+    assert!(grounding_resp.normalized_bundle.is_none());
 
     app.close_tab(tab2).expect("tab2 closes cleanly");
     let err = app
@@ -588,6 +593,8 @@ fn open_and_close_tab_isolates_orchestrator_contexts_and_partitions() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(tab2),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("closed tab must be rejected");
     assert_eq!(err, AgentError::Core(CoreError::TabNotFound(tab2)));

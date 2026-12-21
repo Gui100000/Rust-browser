@@ -9,6 +9,8 @@
 mod accesskit_bounds;
 #[cfg(feature = "accesskit")]
 mod accesskit_bridge;
+#[cfg(feature = "accesskit")]
+mod accesskit_viewport;
 mod bridge;
 mod focus;
 pub(crate) mod node_ids;

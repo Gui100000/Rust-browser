@@ -5,7 +5,8 @@
 //! storage crates.
 
 use std::cell::RefCell;
-use std::io::ErrorKind;
+use std::fs::OpenOptions;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, WriteTransaction};
@@ -248,9 +249,98 @@ where
     Ok(Some(backup))
 }
 
+struct ProbeFileCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for ProbeFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Copies `path` to an exclusive randomized sibling temporary file (`O_EXCL`, `0o600` on Unix),
+/// runs `redb` crash repair and schema-version inspection on that isolated copy, and always
+/// removes the probe file before returning.
+fn probe_schema_version_on_repair_copy<R>(
+    path: &Path,
+    store_label: &str,
+    read_schema_version: &mut R,
+) -> Result<Option<u32>, CoreError>
+where
+    R: FnMut(&redb::ReadTransaction) -> Result<Option<u32>, CoreError>,
+{
+    let (probe_path, probe_file) =
+        secure_fs::create_exclusive_sibling_temp_file(path, "repair-probe")
+            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+    // Declared before any moved/opened handles so `probe_file` and `probe_db` always drop first
+    // (required on Windows before removing the file) on every return path.
+    let _cleanup_guard = ProbeFileCleanupGuard {
+        path: probe_path.clone(),
+    };
+
+    {
+        let mut probe_file = probe_file;
+        let mut open_src = OpenOptions::new();
+        open_src.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let nofollow = crate::path_guard::unix_o_nofollow_flag();
+            if nofollow != 0 {
+                open_src.custom_flags(nofollow);
+            }
+        }
+        let mut src = open_src.open(path).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to open {store_label} '{}' for isolated repair probe: {err}",
+                path.display()
+            ))
+        })?;
+        let src_meta = src.metadata().map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to inspect {store_label} '{}' for isolated repair probe: {err}",
+                path.display()
+            ))
+        })?;
+        if !src_meta.is_file() {
+            return Err(CoreError::ConfigError(format!(
+                "{store_label} '{}' must be a regular file",
+                path.display()
+            )));
+        }
+        let expected_len = src_meta.len();
+        let copied = io::copy(&mut src, &mut probe_file).map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to copy {store_label} '{}' into isolated repair probe: {err}",
+                path.display()
+            ))
+        })?;
+        if copied != expected_len {
+            return Err(CoreError::ConfigError(format!(
+                "isolated repair probe copy size mismatch for {store_label} '{}' (expected {expected_len} bytes, copied {copied})",
+                path.display()
+            )));
+        }
+    }
+
+    let probe_db = open_or_create_redb_database(&probe_path, store_label)?;
+    let version = {
+        let read_txn = probe_db.begin_read().map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to begin {store_label} read during isolated repair probe: {err}"
+            ))
+        })?;
+        read_schema_version(&read_txn)?
+    };
+    drop(probe_db);
+    Ok(version)
+}
+
 /// Opens or creates a `redb` store at `path` with shared path validation, read-only schema
-/// pre-check, `RepairAborted` post-open deferral, future-schema rejection, pre-upgrade
-/// versioned `.v{N}.bak` backup, permission hardening, and atomic [`migrate_redb_store`].
+/// pre-check, isolated sibling-copy probing on `RepairAborted`, future-schema rejection,
+/// pre-upgrade versioned `.v{N}.bak` backup, permission hardening, and atomic
+/// [`migrate_redb_store`].
 pub(crate) fn open_and_migrate_redb_store<R, F, W>(
     path: &Path,
     store_label: &str,
@@ -268,10 +358,9 @@ where
 
     // Inspect existing database read-only first so unsupported future schema versions
     // fail closed without opening the file read-write or mutating a single byte on disk.
-    // If an unclean prior shutdown requires redb crash repair (`RepairAborted`), defer
-    // inspection until after `Database::create` completes recovery.
-    let mut needs_post_open_check = false;
-    let mut detected_version = if path.exists() {
+    // If an unclean prior shutdown requires redb crash repair (`RepairAborted`), probe
+    // on an isolated sibling temporary copy before ever opening the live path read-write.
+    let detected_version = if path.exists() {
         match redb::ReadOnlyDatabase::open(path) {
             Ok(ro_db) => {
                 let version = {
@@ -284,8 +373,7 @@ where
                 version
             }
             Err(redb::DatabaseError::RepairAborted) => {
-                needs_post_open_check = true;
-                None
+                probe_schema_version_on_repair_copy(path, store_label, &mut read_schema_version)?
             }
             Err(err) => {
                 return Err(CoreError::ConfigError(format!(
@@ -308,7 +396,7 @@ where
         )));
     }
 
-    let mut pre_upgrade_backup = if let Some(current_version) = detected_version
+    let pre_upgrade_backup = if let Some(current_version) = detected_version
         && current_version < target_version
     {
         Some(backup_store_file(path, current_version)?)
@@ -316,29 +404,9 @@ where
         None
     };
 
-    let mut db = open_or_create_redb_database(path, store_label)?;
+    let db = open_or_create_redb_database(path, store_label)?;
     secure_fs::harden_file_permissions(path, store_label)
         .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-
-    if needs_post_open_check {
-        detected_version = {
-            let read_txn = db.begin_read().map_err(|err| {
-                CoreError::ConfigError(format!(
-                    "failed to begin {store_label} read after repair: {err}"
-                ))
-            })?;
-            read_schema_version(&read_txn)?
-        };
-        if let Some(current_version) = detected_version
-            && current_version < target_version
-        {
-            drop(db);
-            pre_upgrade_backup = Some(backup_store_file(path, current_version)?);
-            db = open_or_create_redb_database(path, store_label)?;
-            secure_fs::harden_file_permissions(path, store_label)
-                .map_err(|err| CoreError::ConfigError(err.to_string()))?;
-        }
-    }
 
     if let Some(current_version) = detected_version {
         let _ = migrate_redb_store(
@@ -382,7 +450,7 @@ pub(crate) fn validate_store_path(path: &Path) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redb::TableDefinition;
+    use redb::{ReadableTable, TableDefinition};
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -522,6 +590,234 @@ mod tests {
         let (_tabs2, tabs_bak2) = RedbTabManager::open_with_migration_backup(&tabs_path, "sess")
             .expect("v1 tab store should reopen without backup");
         assert_eq!(tabs_bak2, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const PROBE_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("probe_test_meta");
+
+    fn seed_versioned_probe_store(path: &Path, version: u64) {
+        let db = open_or_create_redb_database(path, "probe test seed").expect("create probe db");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = txn.open_table(PROBE_META_TABLE).expect("open meta table");
+            meta.insert(SCHEMA_VERSION_KEY, version)
+                .expect("insert schema_version");
+        }
+        txn.commit().expect("commit probe seed");
+    }
+
+    /// Sets the `redb` god byte `RECOVERY_REQUIRED` bit (byte offset 9, bit 1 = `0x02`)
+    /// so `ReadOnlyDatabase::open` returns `DatabaseError::RepairAborted`.
+    fn mark_redb_recovery_required(path: &Path) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open redb file to set recovery flag");
+        let mut god_byte = [0u8; 1];
+        file.seek(SeekFrom::Start(9)).expect("seek god byte");
+        file.read_exact(&mut god_byte).expect("read god byte");
+        god_byte[0] |= 0x02;
+        file.seek(SeekFrom::Start(9)).expect("seek god byte");
+        file.write_all(&god_byte).expect("write god byte");
+        file.sync_all().expect("sync god byte");
+        drop(file);
+
+        assert!(
+            matches!(
+                redb::ReadOnlyDatabase::open(path),
+                Err(redb::DatabaseError::RepairAborted)
+            ),
+            "setting RECOVERY_REQUIRED must trigger ReadOnlyDatabase::open -> RepairAborted"
+        );
+    }
+
+    fn read_probe_schema_version(txn: &redb::ReadTransaction) -> Result<Option<u32>, CoreError> {
+        let table = match txn.open_table(PROBE_META_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to open probe meta table: {err}"
+                )));
+            }
+        };
+        match table.get(SCHEMA_VERSION_KEY) {
+            Ok(Some(v)) => Ok(Some(v.value() as u32)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(CoreError::ConfigError(format!(
+                "failed to read probe schema version: {err}"
+            ))),
+        }
+    }
+
+    fn list_repair_probe_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read test dir")
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_owned();
+                name.contains(".repair-probe.").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repair_aborted_future_schema_leaves_live_file_untouched_and_cleans_probe() {
+        let dir = temp_store_dir("repair-aborted-future");
+        let db_path = dir.join("future.redb");
+        seed_versioned_probe_store(&db_path, 99);
+        mark_redb_recovery_required(&db_path);
+
+        let before_bytes = fs::read(&db_path).expect("read live bytes before open");
+
+        let err = open_and_migrate_redb_store(
+            &db_path,
+            "test store",
+            1,
+            read_probe_schema_version,
+            |_txn, _v| Ok(()),
+            |_txn, _v| Ok(()),
+        )
+        .expect_err("future schema under RepairAborted must fail closed");
+
+        match err {
+            CoreError::ConfigError(msg) => {
+                assert!(
+                    msg.contains("unsupported future test store schema_version 99"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::ConfigError, got {other:?}"),
+        }
+
+        let after_bytes = fs::read(&db_path).expect("read live bytes after open");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "live future-schema database must remain byte-for-byte untouched on disk"
+        );
+        assert!(
+            list_repair_probe_files(&dir).is_empty(),
+            "temporary repair-probe file must be cleaned up on future-schema rejection"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_aborted_supported_and_legacy_schema_repairs_and_cleans_probe() {
+        // 1. Current schema (v1) requiring crash repair: repairs live DB and removes probe file.
+        let dir = temp_store_dir("repair-aborted-supported");
+        let current_path = dir.join("current.redb");
+        seed_versioned_probe_store(&current_path, 1);
+        mark_redb_recovery_required(&current_path);
+
+        let (db, detected) = open_and_migrate_redb_store(
+            &current_path,
+            "test store",
+            1,
+            read_probe_schema_version,
+            |_txn, _v| Ok(()),
+            |_txn, _v| Ok(()),
+        )
+        .expect("v1 RepairAborted database should repair and open cleanly");
+        assert_eq!(detected, Some(1));
+        drop(db);
+        assert!(
+            list_repair_probe_files(&dir).is_empty(),
+            "temporary repair-probe file must be cleaned up after successful repair"
+        );
+        // Live DB should now open read-only without RepairAborted.
+        let ro = redb::ReadOnlyDatabase::open(&current_path)
+            .expect("repaired live database should open read-only");
+        let _ = ro.close();
+
+        // 2. Legacy schema (v0) requiring crash repair + migration to v1.
+        let legacy_path = dir.join("legacy.redb");
+        seed_versioned_probe_store(&legacy_path, 0);
+        mark_redb_recovery_required(&legacy_path);
+
+        let (db, detected) = open_and_migrate_redb_store(
+            &legacy_path,
+            "test store",
+            1,
+            read_probe_schema_version,
+            |_txn, _v| Ok(()),
+            |txn, new_ver| {
+                let mut meta = txn
+                    .open_table(PROBE_META_TABLE)
+                    .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+                meta.insert(SCHEMA_VERSION_KEY, u64::from(new_ver))
+                    .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+                Ok(())
+            },
+        )
+        .expect("v0 RepairAborted database should repair and migrate cleanly");
+        assert_eq!(detected, Some(0));
+        let read_txn = db.begin_read().expect("begin read after migration");
+        assert_eq!(
+            read_probe_schema_version(&read_txn).expect("read migrated version"),
+            Some(1)
+        );
+        drop(read_txn);
+        drop(db);
+        assert!(
+            versioned_backup_path_for(&legacy_path, 0).exists(),
+            "pre-upgrade v0 backup should exist"
+        );
+        assert!(
+            list_repair_probe_files(&dir).is_empty(),
+            "temporary repair-probe file must be cleaned up after legacy migration"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_aborted_probe_error_leaves_live_file_untouched_and_cleans_probe() {
+        let dir = temp_store_dir("repair-aborted-error");
+        let db_path = dir.join("probe-err.redb");
+        seed_versioned_probe_store(&db_path, 1);
+        mark_redb_recovery_required(&db_path);
+
+        let before_bytes = fs::read(&db_path).expect("read live bytes before open");
+
+        let err = open_and_migrate_redb_store(
+            &db_path,
+            "test store",
+            1,
+            |_txn| {
+                Err(CoreError::ConfigError(
+                    "simulated schema read failure".to_owned(),
+                ))
+            },
+            |_txn, _v| Ok(()),
+            |_txn, _v| Ok(()),
+        )
+        .expect_err("probe schema read error must fail closed");
+
+        match err {
+            CoreError::ConfigError(msg) => {
+                assert!(
+                    msg.contains("simulated schema read failure"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::ConfigError, got {other:?}"),
+        }
+
+        let after_bytes = fs::read(&db_path).expect("read live bytes after open");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "live database must remain byte-for-byte untouched when probe inspection fails"
+        );
+        assert!(
+            list_repair_probe_files(&dir).is_empty(),
+            "temporary repair-probe file must be cleaned up on probe error"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

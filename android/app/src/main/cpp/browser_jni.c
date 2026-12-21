@@ -655,6 +655,22 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeSetMediaPreferences(
     );
 }
 
+JNIEXPORT jint JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeSetFontScale(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jfloat font_scale
+) {
+    (void)env;
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    return (jint)browser_app_set_font_scale(ptr, (float)font_scale);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_dev_rustbrowser_BrowserFfiBridge_nativeStatusSummaryJson(
     JNIEnv *env,
@@ -806,3 +822,5 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeSetViewportZoom(
     }
     return (jfloat)applied;
 }
+
+#include "browser_jni_oversight.h"

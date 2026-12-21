@@ -1,9 +1,14 @@
 use std::sync::Arc;
 
-use browser_core::{ActorIdentity, LifecycleEvent, TabId};
+use browser_core::{
+    ActorIdentity, AuditEventKind, AuditOutcome, LifecycleEvent, StoragePartitionId, TabId,
+    redact_sensitive_text,
+};
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
-use crate::governance_core::{GateOutcome, GovernanceCore, PreparedCdpCommand, TabTargetSnapshot};
+use crate::governance_core::{
+    GateOutcome, GovernanceCore, PreparedCdpCommand, TabTargetSnapshot, extract_origin,
+};
 use crate::protocol::{AgentError, CdpCommand, CdpResponse, GroundingRequest, GroundingResponse};
 
 use super::{AsyncSharedStateOrchestrator, AsyncTabSession, TabSessionState};
@@ -131,13 +136,17 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let session = self.resolve_session(command.tab_id)?;
         let target_tab = session.tab_id;
         let mode = Self::check_tab_active_and_mode(&session)?;
-        let current_tab_url = {
-            let saved = session.lock_state().gov.url_str().to_owned();
-            if saved.is_empty() {
-                session.engine().current_url().await.unwrap_or_default()
-            } else {
-                saved
-            }
+        let (saved_url, tab_history) = {
+            let state = session.lock_state();
+            (
+                state.gov.url_str().to_owned(),
+                state.gov.nav_history.clone(),
+            )
+        };
+        let current_tab_url = if saved_url.is_empty() {
+            session.engine().current_url().await.unwrap_or_default()
+        } else {
+            saved_url
         };
 
         let prepared = {
@@ -148,6 +157,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 mode,
                 true,
                 &current_tab_url,
+                &tab_history,
                 &command,
                 actor,
                 correlation_id,
@@ -201,6 +211,26 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 )
                 .await
             }
+            PreparedCdpCommand::NavigateToHistoryEntry {
+                command_id,
+                validated_url,
+                mode,
+            } => {
+                self.execute_async_cdp_navigation(
+                    &session,
+                    command_id,
+                    "Page.navigateToHistoryEntry",
+                    validated_url.as_str(),
+                    mode,
+                    actor,
+                    command.trust,
+                    correlation_id,
+                )
+                .await
+            }
+            PreparedCdpCommand::DomainToggle { command_id } => {
+                Ok((target_tab, GovernanceCore::format_cdp_empty(command_id)))
+            }
             PreparedCdpCommand::CaptureScreenshot {
                 command_id,
                 include_som,
@@ -222,7 +252,26 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     GovernanceCore::format_cdp_document(command_id, target_tab, &graph, depth),
                 ))
             }
+            PreparedCdpCommand::QuerySelector {
+                command_id,
+                node_id,
+                selector,
+                all,
+            } => {
+                let engine = session.engine();
+                let graph = engine.extract_semantic_graph().await;
+                Ok((
+                    target_tab,
+                    GovernanceCore::format_cdp_query_selector(
+                        command_id, &graph, node_id, &selector, all,
+                    ),
+                ))
+            }
             PreparedCdpCommand::RuntimeEvaluate {
+                command_id,
+                expression,
+            }
+            | PreparedCdpCommand::RuntimeCallFunctionOn {
                 command_id,
                 expression,
             } => {
@@ -233,6 +282,66 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     GovernanceCore::format_cdp_runtime_evaluate(command_id, target_tab, &output),
                 ))
             }
+            PreparedCdpCommand::RuntimeGetProperties {
+                command_id,
+                object_id,
+            } => {
+                let engine = session.engine();
+                let graph = engine.extract_semantic_graph().await;
+                Ok((
+                    target_tab,
+                    GovernanceCore::format_cdp_runtime_properties(command_id, &object_id, &graph),
+                ))
+            }
+            PreparedCdpCommand::InputDispatchMouseEvent {
+                command_id,
+                event_type,
+                x,
+                y,
+            } => {
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!("cdp Input.dispatchMouseEvent {event_type} at ({x:.1},{y:.1})"),
+                );
+                Ok((target_tab, GovernanceCore::format_cdp_empty(command_id)))
+            }
+            PreparedCdpCommand::InputDispatchKeyEvent {
+                command_id,
+                event_type,
+                key,
+            } => {
+                let key_label = key
+                    .as_deref()
+                    .map(redact_sensitive_text)
+                    .unwrap_or_default();
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!("cdp Input.dispatchKeyEvent {event_type} key={key_label}"),
+                );
+                Ok((target_tab, GovernanceCore::format_cdp_empty(command_id)))
+            }
+            PreparedCdpCommand::InputInsertText { command_id, text } => {
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(target_tab),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!("cdp Input.insertText ({} bytes)", text.len()),
+                );
+                Ok((target_tab, GovernanceCore::format_cdp_empty(command_id)))
+            }
             PreparedCdpCommand::GetTargets { command_id } => {
                 let tabs = self.tab_targets_snapshot();
                 Ok((
@@ -240,6 +349,102 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     GovernanceCore::format_cdp_targets(command_id, &tabs),
                 ))
             }
+            PreparedCdpCommand::CreateTarget {
+                command_id,
+                validated_url,
+            } => {
+                let next_id = {
+                    let reg = self.read_registry();
+                    TabId(
+                        reg.tabs
+                            .keys()
+                            .map(|t| t.0)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1),
+                    )
+                };
+                self.register_tab(
+                    next_id,
+                    StoragePartitionId(format!("cdp:tab-{}", next_id.0)),
+                )?;
+                let url_str = validated_url.as_str().to_owned();
+                if let Ok(new_session) = self.tab_session(next_id) {
+                    if url_str != "about:blank" {
+                        let engine = new_session.engine();
+                        engine.navigate(&url_str).await?;
+                        let loaded_url = engine
+                            .current_url()
+                            .await
+                            .unwrap_or_else(|| url_str.clone());
+                        let graph = engine.extract_semantic_graph().await;
+                        let origin = extract_origin(&loaded_url);
+                        let mut st = new_session.lock_state();
+                        let _ = st.gov.commit_navigation(loaded_url, origin, graph, None);
+                    } else {
+                        new_session.lock_state().gov.last_url = Some("about:blank".to_owned());
+                    }
+                }
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(next_id),
+                    AuditEventKind::Navigation,
+                    AuditOutcome::Allowed,
+                    format!("cdp Target.createTarget tab {} -> {url_str}", next_id.0),
+                );
+                self.services.notify_subscription_waiters();
+                Ok((
+                    next_id,
+                    GovernanceCore::format_cdp_target_created(command_id, next_id),
+                ))
+            }
+            PreparedCdpCommand::CloseTarget {
+                command_id,
+                target_tab: close_id,
+            } => {
+                self.close_tab(close_id)?;
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(close_id),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!("cdp Target.closeTarget tab {}", close_id.0),
+                );
+                Ok((
+                    close_id,
+                    GovernanceCore::format_cdp_target_closed(command_id, close_id),
+                ))
+            }
+            PreparedCdpCommand::ActivateTarget {
+                command_id,
+                target_tab: activate_id,
+            } => {
+                self.set_active_tab(activate_id)?;
+                self.services.record_audit(
+                    actor.clone(),
+                    command.trust,
+                    correlation_id,
+                    Some(activate_id),
+                    AuditEventKind::SensitiveAction,
+                    AuditOutcome::Allowed,
+                    format!("cdp Target.activateTarget tab {}", activate_id.0),
+                );
+                Ok((
+                    activate_id,
+                    GovernanceCore::format_cdp_target_activated(command_id, activate_id),
+                ))
+            }
+            PreparedCdpCommand::SetDiscoverTargets {
+                command_id,
+                discover,
+            } => Ok((
+                target_tab,
+                GovernanceCore::format_cdp_discover_targets(command_id, discover),
+            )),
             PreparedCdpCommand::BrowserGetVersion { command_id } => Ok((
                 target_tab,
                 GovernanceCore::format_cdp_browser_version(command_id),
@@ -340,7 +545,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             )
         };
         match commit_res {
-            GateOutcome::Proceed(resp) => Ok((target_tab, resp)),
+            GateOutcome::Proceed((resp, sub_event)) => {
+                if let Some(event) = sub_event {
+                    self.services.enqueue_subscription_event(event);
+                }
+                Ok((target_tab, resp))
+            }
             GateOutcome::Reject {
                 error,
                 trigger_handoff,
@@ -511,8 +721,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         };
 
-        let set_of_mark = if request.include_set_of_mark {
-            Some(engine.capture_set_of_mark().await)
+        let set_of_mark = if prepared.include_set_of_mark {
+            Some(
+                engine
+                    .capture_set_of_mark_for_size(prepared.viewport_width, prepared.viewport_height)
+                    .await,
+            )
         } else {
             None
         };

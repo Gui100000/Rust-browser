@@ -59,6 +59,8 @@ fn make_grounding_request(url: &str, trust: TrustLevel) -> GroundingRequest {
         viewport_height: 720,
         trust,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     }
 }
 

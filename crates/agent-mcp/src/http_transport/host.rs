@@ -6,7 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use browser_core::TabId;
+use browser_core::{TabId, TrustLevel};
+use serde_json::json;
 use web_engine::WebEngineBackend;
 
 use crate::governance_core::{SubscriptionEventNotifier, TabTargetSnapshot};
@@ -91,6 +92,93 @@ pub trait OrchestratorHost: Send + Sync {
 
     /// Dispatches a single CDP command, returning `None` if the host state is unavailable.
     fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>>;
+
+    /// Creates a new browser tab target through `GovernanceCore` (`Target.createTarget`) for
+    /// CDP `PUT /json/new`, returning the created [`TabTargetSnapshot`].
+    ///
+    /// Defaults to delegating through [`Self::dispatch_cdp`] and [`Self::tab_targets_snapshot`]
+    /// so custom [`OrchestratorHost`] implementations remain source-compatible.
+    fn create_cdp_target(
+        &self,
+        url: Option<&str>,
+        trust: TrustLevel,
+    ) -> Option<Result<TabTargetSnapshot, AgentError>> {
+        let target_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("about:blank");
+        let cmd = CdpCommand {
+            id: 0,
+            method: "Target.createTarget".to_owned(),
+            params: json!({ "url": target_url }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        };
+        let resp = match self.dispatch_cdp(cmd)? {
+            Ok(resp) => resp,
+            Err(err) => return Some(Err(err)),
+        };
+        let created_id = resp
+            .result
+            .get("tabId")
+            .and_then(serde_json::Value::as_u64)
+            .map(TabId)?;
+        if let Some(snapshot) = self
+            .tab_targets_snapshot()
+            .and_then(|tabs| tabs.into_iter().find(|t| t.tab_id == created_id))
+        {
+            Some(Ok(snapshot))
+        } else {
+            Some(Ok(TabTargetSnapshot {
+                tab_id: created_id,
+                url: target_url.to_owned(),
+                title: String::new(),
+                active: false,
+            }))
+        }
+    }
+
+    /// Activates an existing browser tab target through `GovernanceCore` (`Target.activateTarget`)
+    /// for CDP `GET /json/activate/{id}`.
+    ///
+    /// Defaults to delegating through [`Self::dispatch_cdp`] so custom [`OrchestratorHost`]
+    /// implementations remain source-compatible.
+    fn activate_cdp_target(
+        &self,
+        tab_id: TabId,
+        trust: TrustLevel,
+    ) -> Option<Result<(), AgentError>> {
+        let cmd = CdpCommand {
+            id: 0,
+            method: "Target.activateTarget".to_owned(),
+            params: json!({ "targetId": format!("tab-{}", tab_id.0) }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        };
+        Some(self.dispatch_cdp(cmd)?.map(|_| ()))
+    }
+
+    /// Closes an existing browser tab target through `GovernanceCore` (`Target.closeTarget`) for
+    /// CDP `GET /json/close/{id}`.
+    ///
+    /// Defaults to delegating through [`Self::dispatch_cdp`] so custom [`OrchestratorHost`]
+    /// implementations remain source-compatible.
+    fn close_cdp_target(&self, tab_id: TabId, trust: TrustLevel) -> Option<Result<(), AgentError>> {
+        let cmd = CdpCommand {
+            id: 0,
+            method: "Target.closeTarget".to_owned(),
+            params: json!({ "targetId": format!("tab-{}", tab_id.0) }),
+            trust,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        };
+        Some(self.dispatch_cdp(cmd)?.map(|_| ()))
+    }
 
     /// Requests re-attachment of a detached desktop GUI surface (`POST /control/attach`).
     ///
@@ -233,5 +321,25 @@ impl<E: WebEngineBackend + Send + 'static> OrchestratorHost
 
     fn dispatch_cdp(&self, command: CdpCommand) -> Option<Result<CdpResponse, AgentError>> {
         (**self).dispatch_cdp(command)
+    }
+
+    fn create_cdp_target(
+        &self,
+        url: Option<&str>,
+        trust: TrustLevel,
+    ) -> Option<Result<TabTargetSnapshot, AgentError>> {
+        (**self).create_cdp_target(url, trust)
+    }
+
+    fn activate_cdp_target(
+        &self,
+        tab_id: TabId,
+        trust: TrustLevel,
+    ) -> Option<Result<(), AgentError>> {
+        (**self).activate_cdp_target(tab_id, trust)
+    }
+
+    fn close_cdp_target(&self, tab_id: TabId, trust: TrustLevel) -> Option<Result<(), AgentError>> {
+        (**self).close_cdp_target(tab_id, trust)
     }
 }

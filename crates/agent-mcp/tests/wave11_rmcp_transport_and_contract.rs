@@ -573,3 +573,298 @@ async fn rmcp_stdio_and_streamable_http_zero_polling_wakeup_and_concurrent_sse()
 
     handle.shutdown();
 }
+
+fn decode_base64_for_test(input: &str) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' || byte.is_ascii_whitespace() {
+            continue;
+        }
+        let val = TABLE
+            .iter()
+            .position(|&c| c == byte)
+            .expect("valid base64 character") as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn png_ihdr_dimensions(png_bytes: &[u8]) -> (u32, u32) {
+    assert!(
+        png_bytes.len() >= 24 && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected valid PNG header"
+    );
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    (width, height)
+}
+
+fn build_tall_mock_graph(url: &str, bottom_y: f32) -> web_engine::SemanticGraph {
+    use std::collections::BTreeMap;
+    use web_engine::{AriaRole, BoundingBox, NodeId, SemanticGraph, SemanticNode};
+
+    let mut graph = SemanticGraph::new(url, "Tall Page");
+    graph.upsert_node(SemanticNode {
+        id: NodeId(1),
+        role: AriaRole::Document,
+        text: "Tall Document".to_owned(),
+        attributes: BTreeMap::new(),
+        children: vec![NodeId(2), NodeId(3)],
+        bounds: Some(BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: bottom_y,
+        }),
+    });
+    graph.upsert_node(SemanticNode {
+        id: NodeId(2),
+        role: AriaRole::Button,
+        text: "Top Button".to_owned(),
+        attributes: BTreeMap::new(),
+        children: Vec::new(),
+        bounds: Some(BoundingBox {
+            x: 20.0,
+            y: 20.0,
+            width: 120.0,
+            height: 40.0,
+        }),
+    });
+    graph.upsert_node(SemanticNode {
+        id: NodeId(3),
+        role: AriaRole::Button,
+        text: "Bottom Button".to_owned(),
+        attributes: BTreeMap::new(),
+        children: Vec::new(),
+        bounds: Some(BoundingBox {
+            x: 20.0,
+            y: (bottom_y - 60.0).max(80.0),
+            width: 140.0,
+            height: 60.0,
+        }),
+    });
+    graph.root_id = Some(NodeId(1));
+    graph.rebuild_hash_cache();
+    graph
+}
+
+#[derive(Clone)]
+struct TallGraphFactory {
+    bottom_y: f32,
+}
+
+impl WebEngineFactory for TallGraphFactory {
+    type Engine = AsyncMockWebEngine;
+
+    fn create_engine(&self, _tab_key: u64) -> Self::Engine {
+        let mut mock = MockWebEngine::new();
+        mock.set_graph(build_tall_mock_graph(
+            "https://example.org/tall",
+            self.bottom_y,
+        ));
+        AsyncMockWebEngine::from_engine(mock)
+    }
+}
+
+#[test]
+fn capture_page_viewport_region_full_page_and_som_sync_async_parity() {
+    use agent_mcp::{
+        AgentError, AsyncGroundingEndpoint, GroundingEndpoint, GroundingRequest, mcp_tool_catalog,
+    };
+
+    // 0. Tool catalog advertises `region` schema on `capture_page`.
+    let catalog = mcp_tool_catalog();
+    let capture_tool = catalog
+        .iter()
+        .find(|t| t.name == "capture_page")
+        .expect("capture_page in catalog");
+    let region_schema = &capture_tool.input_schema["properties"]["region"];
+    assert_eq!(region_schema["type"], "object");
+    assert_eq!(region_schema["properties"]["x"]["type"], "integer");
+    assert_eq!(region_schema["properties"]["y"]["type"], "integer");
+    assert_eq!(region_schema["properties"]["width"]["type"], "integer");
+    assert_eq!(region_schema["properties"]["height"]["type"], "integer");
+
+    // 1. Sync & async orchestrators with a 2000px-tall page.
+    let mut sync_mock = MockWebEngine::new();
+    sync_mock.set_graph(build_tall_mock_graph("https://example.org/tall", 2000.0));
+    let mut sync_orch = SharedStateOrchestrator::new(sync_mock, ControlMode::AutonomousAgent);
+    let async_orch = AsyncSharedStateOrchestrator::new(TallGraphFactory { bottom_y: 2000.0 });
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("tab-1".to_owned()))
+        .expect("register async tab");
+
+    let call_both = |sync_o: &mut SharedStateOrchestrator<MockWebEngine>,
+                     async_o: &AsyncSharedStateOrchestrator<TallGraphFactory>,
+                     args: Value| {
+        let make_call = || McpToolCall {
+            tool_name: "capture_page".to_owned(),
+            arguments: args.clone(),
+            trust: TrustLevel::UserDirect,
+            tab_id: None,
+            actor: None,
+            correlation_id: None,
+        };
+        let sync_res = sync_o.handle_tool_call(make_call());
+        let async_res = block_on_ready(async_o.handle_tool_call(make_call()));
+        (sync_res, async_res)
+    };
+
+    // 2. Custom viewport sizing (`640x360`).
+    let (s_vp, a_vp) = call_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({ "mode": "viewport", "viewport_width": 640, "viewport_height": 360 }),
+    );
+    for resp in [s_vp.expect("sync viewport"), a_vp.expect("async viewport")] {
+        assert_eq!(resp.payload["mode"], "viewport");
+        assert_eq!(resp.payload["width"], 640);
+        assert_eq!(resp.payload["height"], 360);
+        let png = decode_base64_for_test(resp.payload["png_base64"].as_str().expect("b64"));
+        assert_eq!(png_ihdr_dimensions(&png), (640, 360));
+    }
+
+    // 3. Set-of-Mark sized capture (`640x360`).
+    let (s_som, a_som) = call_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({ "mode": "set_of_mark", "viewport_width": 640, "viewport_height": 360 }),
+    );
+    for resp in [s_som.expect("sync som"), a_som.expect("async som")] {
+        assert_eq!(resp.payload["mode"], "set_of_mark");
+        assert_eq!(resp.payload["width"], 640);
+        assert_eq!(resp.payload["height"], 360);
+        assert_eq!(resp.payload["set_of_mark"]["viewport_width"], 640);
+        assert_eq!(resp.payload["set_of_mark"]["viewport_height"], 360);
+        let png = decode_base64_for_test(resp.payload["png_base64"].as_str().expect("b64"));
+        assert_eq!(png_ihdr_dimensions(&png), (640, 360));
+    }
+
+    // 4. Valid region crop (`200x120` inside `640x360`).
+    let (s_reg, a_reg) = call_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({
+            "mode": "region",
+            "viewport_width": 640,
+            "viewport_height": 360,
+            "region": { "x": 20, "y": 30, "width": 200, "height": 120 }
+        }),
+    );
+    for resp in [s_reg.expect("sync region"), a_reg.expect("async region")] {
+        assert_eq!(resp.payload["mode"], "region");
+        assert_eq!(resp.payload["width"], 200);
+        assert_eq!(resp.payload["height"], 120);
+        let png = decode_base64_for_test(resp.payload["png_base64"].as_str().expect("b64"));
+        assert_eq!(png_ihdr_dimensions(&png), (200, 120));
+    }
+
+    // 5. Invalid / out-of-bounds region cases rejected with `AgentError::Protocol`.
+    let invalid_cases = [
+        json!({ "mode": "region", "viewport_width": 640, "viewport_height": 360 }),
+        json!({
+            "mode": "viewport",
+            "viewport_width": 640,
+            "viewport_height": 360,
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 }
+        }),
+        json!({
+            "mode": "region",
+            "viewport_width": 640,
+            "viewport_height": 360,
+            "region": { "x": 10, "y": 10, "width": 0, "height": 50 }
+        }),
+        json!({
+            "mode": "region",
+            "viewport_width": 640,
+            "viewport_height": 360,
+            "region": { "x": 500, "y": 10, "width": 200, "height": 50 }
+        }),
+        json!({
+            "mode": "region",
+            "viewport_width": 640,
+            "viewport_height": 360,
+            "region": { "x": 10, "y": 300, "width": 100, "height": 100 }
+        }),
+    ];
+    for args in invalid_cases {
+        let (s_err, a_err) = call_both(&mut sync_orch, &async_orch, args.clone());
+        assert!(
+            matches!(s_err, Err(AgentError::Protocol(_))),
+            "sync must reject invalid region {args} with Protocol error, got {s_err:?}"
+        );
+        assert!(
+            matches!(a_err, Err(AgentError::Protocol(_))),
+            "async must reject invalid region {args} with Protocol error, got {a_err:?}"
+        );
+    }
+
+    // 6. Full-page expansion (`2000px` tall content with `600px` viewport height).
+    let (s_fp, a_fp) = call_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({ "mode": "full_page", "viewport_width": 800, "viewport_height": 600 }),
+    );
+    for resp in [
+        s_fp.expect("sync full_page"),
+        a_fp.expect("async full_page"),
+    ] {
+        assert_eq!(resp.payload["mode"], "full_page");
+        assert_eq!(resp.payload["width"], 800);
+        assert_eq!(resp.payload["height"], 2000);
+        let png = decode_base64_for_test(resp.payload["png_base64"].as_str().expect("b64"));
+        assert_eq!(png_ihdr_dimensions(&png), (800, 2000));
+    }
+
+    // 7. Full-page clamping at `4096px` for extremely tall pages (`6500px`).
+    let mut clamped_sync_mock = MockWebEngine::new();
+    clamped_sync_mock.set_graph(build_tall_mock_graph("https://example.org/huge", 6500.0));
+    let mut clamped_sync =
+        SharedStateOrchestrator::new(clamped_sync_mock, ControlMode::AutonomousAgent);
+    let clamped_async = AsyncSharedStateOrchestrator::new(TallGraphFactory { bottom_y: 6500.0 });
+    clamped_async
+        .register_tab(TabId(1), StoragePartitionId("tab-1".to_owned()))
+        .expect("register clamped async tab");
+    let (s_clamp, a_clamp) = call_both(
+        &mut clamped_sync,
+        &clamped_async,
+        json!({ "mode": "full_page", "viewport_width": 640, "viewport_height": 480 }),
+    );
+    for resp in [
+        s_clamp.expect("sync clamped full_page"),
+        a_clamp.expect("async clamped full_page"),
+    ] {
+        assert_eq!(resp.payload["width"], 640);
+        assert_eq!(resp.payload["height"], 4096);
+        let png = decode_base64_for_test(resp.payload["png_base64"].as_str().expect("b64"));
+        assert_eq!(png_ihdr_dimensions(&png), (640, 4096));
+    }
+
+    // 8. Async `ground_inner` Set-of-Mark viewport alignment matches sync `ground`.
+    let req = GroundingRequest {
+        url: "https://example.org/grounded".to_owned(),
+        trust: TrustLevel::UserDirect,
+        include_set_of_mark: true,
+        viewport_width: 800,
+        viewport_height: 450,
+        tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
+    };
+    let sync_ground = sync_orch.ground(req.clone()).expect("sync ground");
+    let async_ground = block_on_ready(async_orch.ground(req)).expect("async ground");
+    let sync_som = sync_ground.set_of_mark.expect("sync som");
+    let async_som = async_ground.set_of_mark.expect("async som");
+    assert_eq!(sync_som.viewport_width, 800);
+    assert_eq!(sync_som.viewport_height, 450);
+    assert_eq!(async_som.viewport_width, 800);
+    assert_eq!(async_som.viewport_height, 450);
+}

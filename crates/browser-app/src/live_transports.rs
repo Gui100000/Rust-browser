@@ -24,8 +24,8 @@ use agent_mcp::{
     OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpHandle,
     StreamableHttpServer,
 };
-use browser_core::TrustLevel;
 use browser_core::secure_fs::{ensure_private_dir, write_file_atomic};
+use browser_core::{TrustLevel, ViewportSize};
 use web_engine::PureRustWebEngine;
 
 use crate::BrowserApp;
@@ -508,6 +508,35 @@ impl From<CdpServerError> for LiveTransportError {
     }
 }
 
+/// Outcome returned by [`LiveTransportHandles::wait_until_shutdown_or_attach`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeadlessWaitOutcome {
+    /// Shutdown was requested locally or via loopback `POST /control/shutdown`.
+    Shutdown,
+    /// A live desktop GUI attach was requested (for example via `POST /control/attach`) with the
+    /// target logical [`ViewportSize`]. Active HTTP and CDP transports remain running.
+    AttachGui(ViewportSize),
+}
+
+/// RAII background watcher that forwards loopback transport shutdown (`POST /control/shutdown`)
+/// into [`BrowserAppSession::request_host_shutdown`] while a desktop GUI host is active.
+///
+/// Dropping this guard stops and joins the watcher thread promptly so [`LiveTransportHandles`]
+/// can finish tearing down cleanly.
+pub struct ShutdownForwarderGuard {
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ShutdownForwarderGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Running loopback transport handles sharing a single live [`BrowserAppSession`].
 ///
 /// Retains the full [`BrowserApp`] (including `RedbTabManager`, vaults, bookmarks, history, and
@@ -516,7 +545,7 @@ impl From<CdpServerError> for LiveTransportError {
 pub struct LiveTransportHandles {
     session: Arc<BrowserAppSession>,
     shutdown: Arc<AtomicBool>,
-    mcp_http: Option<StreamableHttpHandle>,
+    mcp_http: Option<Arc<StreamableHttpHandle>>,
     cdp: Option<CdpServerHandle>,
 }
 
@@ -535,8 +564,8 @@ impl LiveTransportHandles {
 
     /// Returns a reference to the running Streamable-HTTP MCP handle, if enabled.
     #[must_use]
-    pub const fn mcp_http(&self) -> Option<&StreamableHttpHandle> {
-        self.mcp_http.as_ref()
+    pub fn mcp_http(&self) -> Option<&StreamableHttpHandle> {
+        self.mcp_http.as_deref()
     }
 
     /// Returns a reference to the running CDP server handle, if enabled.
@@ -559,7 +588,7 @@ impl LiveTransportHandles {
         self.shutdown.load(Ordering::SeqCst)
             || self
                 .mcp_http
-                .as_ref()
+                .as_deref()
                 .is_some_and(StreamableHttpHandle::is_shutdown)
     }
 
@@ -583,6 +612,56 @@ impl LiveTransportHandles {
         }
         self.shutdown();
     }
+
+    /// Blocks in bounded 50 ms increments until either [`Self::is_shutdown`] becomes `true` or
+    /// `check_attach` returns `Some(viewport)`.
+    ///
+    /// Returning [`HeadlessWaitOutcome::AttachGui`] leaves all active HTTP and CDP listeners
+    /// running so the main thread can enter the desktop GUI session without dropping open tabs or
+    /// transport connections.
+    pub fn wait_until_shutdown_or_attach<F>(&self, mut check_attach: F) -> HeadlessWaitOutcome
+    where
+        F: FnMut() -> Option<ViewportSize>,
+    {
+        loop {
+            if self.is_shutdown() {
+                self.shutdown();
+                return HeadlessWaitOutcome::Shutdown;
+            }
+            if let Some(viewport) = check_attach() {
+                return HeadlessWaitOutcome::AttachGui(viewport);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Spawns a lightweight RAII background watcher that forwards loopback transport shutdown
+    /// (`POST /control/shutdown`) to [`BrowserAppSession::request_host_shutdown`] so an active
+    /// desktop GUI event loop exits cleanly.
+    #[must_use]
+    pub fn spawn_session_shutdown_forwarder(&self) -> ShutdownForwarderGuard {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let session = Arc::clone(&self.session);
+        let shutdown = Arc::clone(&self.shutdown);
+        let mcp_http = self.mcp_http.as_ref().map(Arc::clone);
+        let worker = thread::Builder::new()
+            .name("rust-browser-shutdown-forwarder".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let triggered = shutdown.load(Ordering::SeqCst)
+                        || mcp_http
+                            .as_deref()
+                            .is_some_and(StreamableHttpHandle::is_shutdown);
+                    if triggered && session.request_host_shutdown() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })
+            .ok();
+        ShutdownForwarderGuard { stop_flag, worker }
+    }
 }
 
 impl BrowserAppSession {
@@ -603,7 +682,7 @@ impl BrowserAppSession {
         let mcp_handle = match mcp_http {
             Some(cfg) => {
                 let host: Arc<dyn OrchestratorHost> = self.clone();
-                Some(StreamableHttpServer::bind_host(host, cfg)?)
+                Some(Arc::new(StreamableHttpServer::bind_host(host, cfg)?))
             }
             None => None,
         };

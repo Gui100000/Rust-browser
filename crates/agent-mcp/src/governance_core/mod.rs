@@ -8,7 +8,9 @@
 //! orchestrators share a single source of truth with zero duplicated pipelines.
 
 mod audit;
+mod capture_page;
 mod cdp;
+mod cdp_format;
 mod core;
 mod dispatch;
 mod handlers;
@@ -23,10 +25,12 @@ mod translate_page;
 mod translation_and_copy;
 
 pub use cdp::CDP_PROTOCOL_VERSION;
+pub(crate) use cdp::PreparedCdpCommand;
 pub use services::{SubscriptionEventNotifier, TabTargetSnapshot};
 pub use tab_context::TabContextInspection;
 
 pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
+pub(crate) use capture_page::{build_capture_page_response, map_capture_error};
 pub(crate) use handlers::{
     execute_action_log_analyze, execute_action_log_export, execute_action_log_query,
     execute_handoff_delete, execute_handoff_list, execute_handoff_load, execute_handoff_save,
@@ -37,8 +41,8 @@ pub(crate) use media_and_metadata::{
     inspect_file_metadata_inner,
 };
 pub(crate) use parsing::{
-    ActionLogDeleteTarget, CapturePageMode, PreAuthRevokeTarget, RollbackTarget,
-    parse_action_log_analyze_arguments, parse_action_log_delete_arguments,
+    ActionLogDeleteTarget, CapturePageMode, CapturePageRequest, PreAuthRevokeTarget,
+    RollbackTarget, parse_action_log_analyze_arguments, parse_action_log_delete_arguments,
     parse_action_log_export_arguments, parse_action_log_filter, parse_bridge_inspect_arguments,
     parse_bridge_intervene_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
     parse_capped_wait_secs, parse_capture_page_arguments, parse_handoff_delete_arguments,
@@ -56,8 +60,8 @@ pub(crate) use policy::{
 };
 pub(crate) use services::{
     ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
-    GovernanceServices, HandoffTriggerRequest, PreparedCdpCommand, PreparedGround,
-    PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
+    GovernanceServices, HandoffTriggerRequest, PreparedGround, PreparedNavigate,
+    PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
 };
 pub(crate) use tab_context::{
     apply_human_authorization_response_inner, execute_pre_auth_respond,

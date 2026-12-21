@@ -2,6 +2,7 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -17,6 +18,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -130,6 +132,18 @@ class MainActivity : Activity() {
     internal lateinit var newTabButton: Button
         private set
     internal lateinit var emergencyStopButton: Button
+        private set
+    internal lateinit var viewportSplitContainer: LinearLayout
+        private set
+    internal lateinit var preAuthModalController: PreAuthModalController
+        private set
+    internal lateinit var aiInspectorController: AiInspectorSheetController
+        private set
+    internal lateinit var actionLogController: ActionLogSheetController
+        private set
+    internal lateinit var browsingDrawerController: BrowsingDrawerController
+        private set
+    internal lateinit var responsiveLayoutCoordinator: ResponsiveLayoutCoordinator
         private set
 
     internal var isAiModeActive: Boolean = false
@@ -247,7 +261,7 @@ class MainActivity : Activity() {
             isNightModeActive = nightNow
             applyModeChromeStyling(isAiMode = isAiModeActive)
         }
-        syncSystemMediaPreferences()
+        syncSystemMediaPreferences(newConfig)
         reportViewportGeometry()
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             "Landscape"
@@ -258,6 +272,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::preAuthModalController.isInitialized) preAuthModalController.dismiss()
+        if (::aiInspectorController.isInitialized) aiInspectorController.activeDialog?.dismiss()
+        if (::actionLogController.isInitialized) actionLogController.activeDialog?.dismiss()
+        if (::browsingDrawerController.isInitialized) browsingDrawerController.activeDialog?.dismiss()
         accessibilityStateChangeListener?.let { listener ->
             accessibilityManager?.removeAccessibilityStateChangeListener(listener)
         }
@@ -386,6 +404,15 @@ class MainActivity : Activity() {
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             isClickable = true
             isFocusable = true
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfo
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
+                }
+            }
             setOnClickListener {
                 toggleControlMode()
             }
@@ -478,7 +505,6 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            contentDescription = "Browser status and AI handoff state"
             visibility = View.GONE
         }
         rootLayout.addView(
@@ -501,7 +527,6 @@ class MainActivity : Activity() {
         }
         agentModeStatusText = TextView(this).apply {
             text = formatAgentModeStatus("headless", isLiveTlsActive)
-            contentDescription = "AI Agent automation status"
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setSingleLine(true)
@@ -515,7 +540,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -530,7 +555,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -548,7 +573,7 @@ class MainActivity : Activity() {
             agentRefreshButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             ).apply {
                 marginEnd = dpToPx(6)
             }
@@ -557,7 +582,7 @@ class MainActivity : Activity() {
             agentTakeControlButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -574,7 +599,6 @@ class MainActivity : Activity() {
         }
         agentSemanticSummaryText = TextView(this).apply {
             text = formatAgentSemanticSummary(0, 0)
-            contentDescription = "AI Agent live semantic snapshot summary"
             textSize = 11f
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
@@ -587,7 +611,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -605,7 +629,7 @@ class MainActivity : Activity() {
             agentInspectButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -649,14 +673,55 @@ class MainActivity : Activity() {
                 scheduleViewportRefresh(null, showBanner = false, preserveExistingBanner = true)
             }
         )
+        preAuthModalController = PreAuthModalController(this, bridge) { message ->
+            showStatusBanner(message, isError = false)
+        }
+        aiInspectorController = AiInspectorSheetController(
+            activity = this,
+            bridge = bridge,
+            onEmergencyStop = { triggerEmergencyStop() },
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+        )
+        actionLogController = ActionLogSheetController(this, bridge) { message ->
+            showStatusBanner(message, isError = false)
+        }
+        browsingDrawerController = BrowsingDrawerController(
+            activity = this,
+            bridge = bridge,
+            onNavigateUrl = { targetUrl ->
+                urlInput.setText(targetUrl)
+                navigateToOmniboxUrl()
+            },
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+        )
+        responsiveLayoutCoordinator = ResponsiveLayoutCoordinator(
+            activity = this,
+            aiInspectorController = aiInspectorController,
+            actionLogController = actionLogController,
+            browsingDrawerController = browsingDrawerController
+        )
+
+        viewportSplitContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                viewportSurface,
+                LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    1f
+                )
+            )
+            addView(responsiveLayoutCoordinator.buildTabletSideRail())
+        }
         rootLayout.addView(
-            viewportSurface,
+            viewportSplitContainer,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
         )
+        rootLayout.addView(responsiveLayoutCoordinator.buildPhoneQuickToolsBar())
 
         bottomDivider = View(this).apply {
             setBackgroundColor(palette.bottomDivider)
@@ -893,6 +958,11 @@ class MainActivity : Activity() {
 
     private fun showStatusBanner(message: String, isError: Boolean) {
         lastStatusBannerIsError = isError
+        statusBanner.accessibilityLiveRegion = if (isError) {
+            View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+        } else {
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
         applyStatusBannerColors(AndroidChromePalette.forNightMode(isNightModeActive), isError)
@@ -979,7 +1049,7 @@ class MainActivity : Activity() {
 
     private fun applyViewportGeometry(geometry: ViewportGeometry) {
         if (!bridge.isInitialized) return
-        bridge.updateViewportGeometryJson(
+        val geometryJson = bridge.updateViewportGeometryJson(
             width = geometry.width,
             height = geometry.height,
             devicePixelRatio = geometry.density,
@@ -989,6 +1059,11 @@ class MainActivity : Activity() {
             safeLeft = geometry.safeLeft,
             orientation = geometry.orientation
         )
+        postToUi {
+            if (::responsiveLayoutCoordinator.isInitialized) {
+                responsiveLayoutCoordinator.applyGeometryJson(geometryJson, geometry.width, geometry.height)
+            }
+        }
     }
 
     private fun reportViewportGeometry() {
@@ -999,14 +1074,40 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun syncSystemMediaPreferences() {
+    private fun resolveSystemContrastPreference(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val contrast = try {
+                uiModeManager?.contrast
+            } catch (_: Throwable) {
+                null
+            }
+            if (contrast != null && contrast.isFinite()) {
+                if (contrast > 0f) return BrowserFfiBridge.CONTRAST_MORE
+                if (contrast < 0f) return BrowserFfiBridge.CONTRAST_LESS
+            }
+        }
+        val highTextContrast = try {
+            Settings.Secure.getInt(contentResolver, "high_text_contrast_enabled", 0)
+        } catch (_: Throwable) {
+            0
+        }
+        return if (highTextContrast == 1) {
+            BrowserFfiBridge.CONTRAST_MORE
+        } else {
+            BrowserFfiBridge.CONTRAST_NO_PREFERENCE
+        }
+    }
+
+    internal fun syncSystemMediaPreferences(config: Configuration = resources.configuration) {
         if (!bridge.isInitialized) return
-        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightMask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
         val colorScheme = when (nightMask) {
             Configuration.UI_MODE_NIGHT_YES -> BrowserFfiBridge.COLOR_SCHEME_DARK
             Configuration.UI_MODE_NIGHT_NO -> BrowserFfiBridge.COLOR_SCHEME_LIGHT
             else -> BrowserFfiBridge.COLOR_SCHEME_NO_PREFERENCE
         }
+        val contrast = resolveSystemContrastPreference()
         val animScale = try {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         } catch (_: Throwable) {
@@ -1017,13 +1118,19 @@ class MainActivity : Activity() {
         } else {
             BrowserFfiBridge.REDUCED_MOTION_NO_PREFERENCE
         }
+        val fontScale = if (config.fontScale.isFinite() && config.fontScale > 0f) {
+            config.fontScale
+        } else {
+            1.0f
+        }
         runOnFfiThread {
             if (!bridge.isInitialized) return@runOnFfiThread
             bridge.setMediaPreferences(
                 colorScheme = colorScheme,
-                contrast = BrowserFfiBridge.CONTRAST_NO_PREFERENCE,
+                contrast = contrast,
                 reducedMotion = reducedMotion
             )
+            bridge.setFontScale(fontScale)
         }
     }
 
@@ -1372,7 +1479,6 @@ class MainActivity : Activity() {
                     showBanner = true,
                     isError = banner.isError
                 )
-                statusBanner.announceForAccessibility(banner.message)
             }
         }
     }
@@ -2061,7 +2167,8 @@ class MainActivity : Activity() {
         val emergencyStopTriggered: Boolean,
         val a11yRevision: Long,
         val a11yUnchanged: Boolean,
-        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?
+        val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?,
+        val pendingPreAuthPrompt: PreAuthModalController.PendingPreAuthPrompt? = null
     )
 
     private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
@@ -2153,6 +2260,10 @@ class MainActivity : Activity() {
             }
         }
 
+        val pendingPreAuthPrompt = bridge.pendingPreAuthJson()?.let {
+            PreAuthModalController.parsePendingPrompt(it)
+        }
+
         return UiSnapshot(
             tabCount = count,
             activeTabId = resolvedActiveTabId,
@@ -2169,7 +2280,8 @@ class MainActivity : Activity() {
             emergencyStopTriggered = emergencyStopTriggered,
             a11yRevision = reportedA11yRevision,
             a11yUnchanged = a11yUnchanged,
-            parsedA11ySnapshot = parsedA11ySnapshot
+            parsedA11ySnapshot = parsedA11ySnapshot,
+            pendingPreAuthPrompt = pendingPreAuthPrompt
         )
     }
 
@@ -2218,6 +2330,9 @@ class MainActivity : Activity() {
         forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
         if (::backNavigationController.isInitialized) {
             backNavigationController.updateCanGoBack(snapshot.canGoBack)
+        }
+        if (::preAuthModalController.isInitialized) {
+            preAuthModalController.showIfPending(snapshot.pendingPreAuthPrompt)
         }
         goReloadButton.contentDescription = if (snapshot.isLoading) {
             "Reloading active tab"

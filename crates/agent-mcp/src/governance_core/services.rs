@@ -14,7 +14,9 @@ use browser_core::{
     RightsPolicyEvaluator, SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall,
     TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
 };
-use file_normalizer::{DocumentNormalizer, NormalizedBundle};
+use file_normalizer::{
+    ChannelSelection, DocumentNormalizer, NormalizedBundle, ProjectedNormalizedBundle,
+};
 use web_engine::{
     AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph, WebPageTranslationEngine,
 };
@@ -442,6 +444,10 @@ impl GovernanceServices {
         Arc::clone(&self.subscription_notifier)
     }
 
+    pub(crate) fn notify_subscription_waiters(&self) {
+        self.subscription_notifier.notify_all();
+    }
+
     pub(crate) fn set_audit_sink<S: AuditSink + 'static>(&mut self, sink: S) {
         self.set_audit_sink_arc(Arc::new(sink));
     }
@@ -473,6 +479,9 @@ impl GovernanceServices {
     }
 }
 
+/// Maximum bounded navigation history entries retained per tab for `Page.navigateToHistoryEntry`.
+const MAX_TAB_NAV_HISTORY: usize = 128;
+
 /// Per-tab semantic baseline, circuit breaker, and rollback notice state shared by both
 /// synchronous and asynchronous orchestrators.
 pub(crate) struct TabGovernanceState {
@@ -482,6 +491,7 @@ pub(crate) struct TabGovernanceState {
     pub last_merkle_root_hash: Option<u64>,
     pub last_stability_root_hash: Option<u64>,
     pub last_diff: Option<SemanticDiff>,
+    pub nav_history: Vec<String>,
     pub circuit_breaker: MerkleCircuitBreaker,
     pub pending_rollback_notice: Option<RollbackNotice>,
 }
@@ -500,6 +510,7 @@ impl TabGovernanceState {
             last_merkle_root_hash: Some(default_merkle),
             last_stability_root_hash: Some(default_stability),
             last_diff: None,
+            nav_history: Vec::new(),
             circuit_breaker,
             pending_rollback_notice: None,
         }
@@ -511,6 +522,11 @@ impl TabGovernanceState {
         let stability_hash = graph.stability_root_hash();
         let mut circuit_breaker = MerkleCircuitBreaker::new(max_repeats);
         let _ = circuit_breaker.record_action_hash(stability_hash);
+        let nav_history = if url.is_empty() {
+            Vec::new()
+        } else {
+            vec![url.clone()]
+        };
         Self {
             last_url: if url.is_empty() { None } else { Some(url) },
             last_origin: if origin.is_empty() {
@@ -522,6 +538,7 @@ impl TabGovernanceState {
             last_merkle_root_hash: Some(merkle_hash),
             last_stability_root_hash: Some(stability_hash),
             last_diff: None,
+            nav_history,
             circuit_breaker,
             pending_rollback_notice: None,
         }
@@ -632,6 +649,14 @@ impl TabGovernanceState {
             prev_graph,
         );
 
+        if !current_url.is_empty()
+            && self.nav_history.last().map(String::as_str) != Some(current_url.as_str())
+        {
+            if self.nav_history.len() >= MAX_TAB_NAV_HISTORY {
+                self.nav_history.remove(0);
+            }
+            self.nav_history.push(current_url.clone());
+        }
         self.last_url = if current_url.is_empty() {
             None
         } else {
@@ -759,32 +784,6 @@ pub struct TabTargetSnapshot {
     pub active: bool,
 }
 
-/// Validated pre-I/O state for a governed CDP command.
-pub(crate) enum PreparedCdpCommand {
-    /// `Page.navigate` targeting a validated URL.
-    Navigate {
-        command_id: u64,
-        validated_url: ValidatedUrl,
-        mode: ControlMode,
-    },
-    /// `Page.reload` targeting the tab's validated current URL.
-    Reload {
-        command_id: u64,
-        validated_url: ValidatedUrl,
-        mode: ControlMode,
-    },
-    /// `Page.captureScreenshot` capturing a PNG viewport screenshot.
-    CaptureScreenshot { command_id: u64, include_som: bool },
-    /// `DOM.getDocument` returning the tab's semantic document representation.
-    GetDocument { command_id: u64, depth: Option<i64> },
-    /// `Runtime.evaluate` evaluating a JavaScript expression.
-    RuntimeEvaluate { command_id: u64, expression: String },
-    /// `Target.getTargets` enumerating registered browser tabs.
-    GetTargets { command_id: u64 },
-    /// `Browser.getVersion` returning browser and CDP protocol version metadata.
-    BrowserGetVersion { command_id: u64 },
-}
-
 /// Validated pre-I/O state for a headless grounding request.
 pub(crate) struct PreparedGround {
     pub validated_url: ValidatedUrl,
@@ -792,6 +791,8 @@ pub(crate) struct PreparedGround {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub mode: ControlMode,
+    pub channel_selection: Option<ChannelSelection>,
+    pub include_full_bundle: bool,
 }
 
 /// Post-navigation state computed during grounding before optional SoM/diagnostics capture.
@@ -799,6 +800,7 @@ pub(crate) struct CommittedGroundNav {
     pub current_url: String,
     pub diff: SemanticDiff,
     pub normalized_bundle: Option<NormalizedBundle>,
+    pub projected_bundle: Option<ProjectedNormalizedBundle>,
 }
 
 /// Outcome of executing a sans-I/O MCP tool through [`GovernanceCore`].

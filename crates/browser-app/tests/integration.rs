@@ -163,6 +163,8 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("trusted grounding should succeed");
     assert_ne!(response.semantic_diff.current_root_hash, 0);
@@ -177,6 +179,8 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
             viewport_height: 720,
             trust: TrustLevel::UntrustedWebContent,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("untrusted grounding must require human approval");
     assert!(matches!(hitl_err, AgentError::HumanApprovalRequired(_)));
@@ -198,6 +202,8 @@ fn real_cross_crate_wiring_orchestrator_with_pure_rust_web_engine() {
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     };
     assert!(orchestrator.ground(req()).is_ok());
     assert!(orchestrator.ground(req()).is_ok());
@@ -260,13 +266,16 @@ fn browser_app_per_tab_isolation_tab2_breaker_and_emergency_stop_wiring() {
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: Some(tab2),
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("tab 2 ground");
     assert_ne!(untrusted.semantic_diff.previous_root_hash, bank_hash);
     assert!(
         !untrusted.semantic_diff.added.is_empty() || !untrusted.semantic_diff.modified.is_empty()
     );
-    assert!(untrusted.normalized_bundle.is_some());
+    assert!(untrusted.projected_bundle.is_some());
+    assert!(untrusted.normalized_bundle.is_none());
 
     // Tripping breaker on Tab 2 emits elicitation targeting TabId(2)
     let probe2 = McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(tab2);
@@ -1098,4 +1107,87 @@ fn integration_wasi_terminal_boundaries_and_tls_policy_governance() {
         pq.tls_policy_diagnostic()
             .contains("audited-post-quantum-external")
     );
+}
+
+#[test]
+fn browser_app_normalize_document_projected_emits_lifecycle_hook_and_preserves_indentation() {
+    use std::sync::{Arc, Mutex};
+
+    use browser_core::{HookDecision, LifecycleEvent, LifecycleHook};
+    use file_normalizer::{ChannelSelection, NormalizationInput};
+
+    type NormalizedHookRecord = (String, String, usize, usize);
+
+    struct RecordingHook {
+        events: Arc<Mutex<Vec<NormalizedHookRecord>>>,
+    }
+
+    impl LifecycleHook for RecordingHook {
+        fn name(&self) -> &'static str {
+            "recording-projected-hook"
+        }
+
+        fn on_event(&self, event: &LifecycleEvent) -> HookDecision {
+            if let LifecycleEvent::On4ChannelNormalized {
+                source_uri,
+                mime_type,
+                markdown_len,
+                code_block_count,
+            } = event
+            {
+                self.events.lock().unwrap().push((
+                    source_uri.clone(),
+                    mime_type.clone(),
+                    *markdown_len,
+                    *code_block_count,
+                ));
+            }
+            HookDecision::Continue
+        }
+    }
+
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig::default(),
+        ViewportSize::new(1280, 720, 1.0),
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    app.register_hook(RecordingHook {
+        events: Arc::clone(&events),
+    });
+
+    let input = NormalizationInput {
+        source_uri: "https://example.org/snippet.html".to_owned(),
+        mime_type: "text/html".to_owned(),
+        content: "<html><body><h1>Doc</h1><pre><code class=\"language-rust\">fn f() {\n    42\n}</code></pre></body></html>".to_owned(),
+    };
+
+    let compact = app
+        .normalize_document_projected(&input, ChannelSelection::llm_compact())
+        .expect("compact projected normalization should succeed");
+    assert_eq!(compact.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(compact.provenance, "https://example.org/snippet.html");
+    assert!(compact.raw.is_none());
+    assert!(compact.semantic_graph.is_none());
+    assert!(compact.code_blocks.is_none());
+    let md = compact
+        .markdown
+        .as_deref()
+        .expect("markdown channel must be populated");
+    assert!(md.contains("# Doc"));
+    assert!(md.contains("    42"));
+
+    let with_code = app
+        .normalize_document_projected(&input, ChannelSelection::llm_compact_with_code_blocks())
+        .expect("projected normalization with code_blocks should succeed");
+    assert_eq!(with_code.code_blocks.as_ref().map(Vec::len), Some(1));
+
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "https://example.org/snippet.html");
+    assert_eq!(recorded[0].1, "text/html");
+    assert!(recorded[0].2 > 0);
+    assert_eq!(recorded[0].3, 0);
+    assert_eq!(recorded[1].0, "https://example.org/snippet.html");
+    assert_eq!(recorded[1].3, 1);
 }

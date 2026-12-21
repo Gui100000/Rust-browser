@@ -8,9 +8,9 @@ use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
 use crate::governance_core::{
     CapturePageMode, GateOutcome, GovernanceCore, SansIoToolOutcome, audit_outcome_for_error,
-    classify_mcp_tool, execute_translate_page_on_graph, parse_capture_page_arguments,
-    parse_list_checkpoints_arguments, parse_optional_auth_message_arg, parse_rollback_arguments,
-    try_execute_privileged_mcp_tool,
+    build_capture_page_response, classify_mcp_tool, execute_translate_page_on_graph,
+    map_capture_error, parse_capture_page_arguments, parse_list_checkpoints_arguments,
+    parse_optional_auth_message_arg, parse_rollback_arguments, try_execute_privileged_mcp_tool,
 };
 use crate::handoff_gate::BoxFuture;
 use crate::protocol::{
@@ -18,7 +18,6 @@ use crate::protocol::{
     GroundingResponse, McpToolCall, McpToolOutcome, McpToolResponse,
 };
 use crate::rollback::RollbackReceiptSummary;
-use crate::wasi_runtime::encode_base64;
 
 use super::{AsyncSharedStateOrchestrator, TabSessionState};
 
@@ -673,13 +672,66 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
             "capture_page" => {
                 let req = parse_capture_page_arguments(&call.arguments)?;
-                let som = req.mode == CapturePageMode::SetOfMark;
                 let engine = session.engine();
-                let frame = engine.render_viewport_png(RenderMode::Auto, som).await?;
-                let set_of_mark = if som {
-                    Some(engine.capture_set_of_mark().await)
-                } else {
-                    None
+                let (frame, set_of_mark) = match req.mode {
+                    CapturePageMode::Viewport => (
+                        engine
+                            .render_viewport_png_for_size(
+                                RenderMode::Auto,
+                                req.viewport_width,
+                                req.viewport_height,
+                                false,
+                            )
+                            .await?,
+                        None,
+                    ),
+                    CapturePageMode::SetOfMark => {
+                        let frame = engine
+                            .render_viewport_png_for_size(
+                                RenderMode::Auto,
+                                req.viewport_width,
+                                req.viewport_height,
+                                true,
+                            )
+                            .await?;
+                        let som = engine
+                            .capture_set_of_mark_for_size(req.viewport_width, req.viewport_height)
+                            .await;
+                        (frame, Some(som))
+                    }
+                    CapturePageMode::Region => {
+                        let rect = req.region.ok_or_else(|| {
+                            AgentError::Protocol(
+                                "capture_page `mode: \"region\"` requires a `region` rectangle"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let frame = engine
+                            .render_region_png_for_size(
+                                RenderMode::Auto,
+                                req.viewport_width,
+                                req.viewport_height,
+                                rect,
+                                false,
+                            )
+                            .await
+                            .map_err(map_capture_error)?;
+                        (frame, None)
+                    }
+                    CapturePageMode::FullPage => {
+                        let full_height = engine
+                            .full_page_height_for_width(req.viewport_width, req.viewport_height)
+                            .await;
+                        let frame = engine
+                            .render_viewport_png_for_size(
+                                RenderMode::Auto,
+                                req.viewport_width,
+                                full_height,
+                                false,
+                            )
+                            .await?;
+                        (frame, None)
+                    }
                 };
                 let tab_url = { session.lock_state().gov.url_str().to_owned() };
                 let url = if tab_url.is_empty() {
@@ -689,15 +741,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 };
                 Ok((
                     target_tab,
-                    McpToolResponse {
-                        success: true,
-                        payload: json!({
-                            "tab_id": target_tab, "mode": req.mode.as_str(), "url": url,
-                            "mime_type": "image/png", "width": frame.width, "height": frame.height,
-                            "png_base64": encode_base64(&frame.png_bytes), "set_of_mark": set_of_mark,
-                            "trust": TrustLevel::UntrustedWebContent, "content_tag": "UntrustedData",
-                        }),
-                    },
+                    build_capture_page_response(target_tab, req, url, frame, set_of_mark),
                 ))
             }
             "translate_page" => {

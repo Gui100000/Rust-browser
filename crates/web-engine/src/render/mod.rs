@@ -404,7 +404,8 @@ pub(super) const fn role_palette(role: &AriaRole) -> ([u8; 4], [u8; 4]) {
         | AriaRole::Article
         | AriaRole::Region
         | AriaRole::Form
-        | AriaRole::Group => ([241, 245, 249, 180], [203, 213, 225, 255]),
+        | AriaRole::Group
+        | AriaRole::Details => ([241, 245, 249, 180], [203, 213, 225, 255]),
         AriaRole::Navigation | AriaRole::Banner | AriaRole::ContentInfo | AriaRole::Search => {
             ([226, 232, 240, 200], [148, 163, 184, 255])
         }
@@ -413,10 +414,18 @@ pub(super) const fn role_palette(role: &AriaRole) -> ([u8; 4], [u8; 4]) {
             ([248, 250, 252, 160], [203, 213, 225, 180])
         }
         AriaRole::CodeBlock => ([224, 231, 255, 210], [99, 102, 241, 220]),
-        AriaRole::Button | AriaRole::Tab => ([219, 234, 254, 235], [37, 99, 235, 255]),
+        AriaRole::Button | AriaRole::Tab | AriaRole::DisclosureTriangle => {
+            ([219, 234, 254, 235], [37, 99, 235, 255])
+        }
         AriaRole::Link => ([224, 242, 254, 220], [2, 132, 199, 255]),
-        AriaRole::TextBox | AriaRole::ComboBox => ([255, 255, 255, 255], [71, 85, 105, 255]),
-        AriaRole::CheckBox | AriaRole::Radio => ([236, 253, 245, 235], [5, 150, 105, 255]),
+        AriaRole::TextBox
+        | AriaRole::ComboBox
+        | AriaRole::Slider
+        | AriaRole::SpinButton
+        | AriaRole::Option => ([255, 255, 255, 255], [71, 85, 105, 255]),
+        AriaRole::CheckBox | AriaRole::Radio | AriaRole::ProgressBar | AriaRole::Meter => {
+            ([236, 253, 245, 235], [5, 150, 105, 255])
+        }
         AriaRole::Image => ([243, 232, 255, 220], [147, 51, 234, 220]),
         AriaRole::Dialog | AriaRole::Alert | AriaRole::Status => {
             ([254, 243, 199, 235], [217, 119, 6, 255])
@@ -424,6 +433,8 @@ pub(super) const fn role_palette(role: &AriaRole) -> ([u8; 4], [u8; 4]) {
         AriaRole::Table
         | AriaRole::Row
         | AriaRole::Cell
+        | AriaRole::ColumnHeader
+        | AriaRole::RowHeader
         | AriaRole::TabList
         | AriaRole::TabPanel => ([241, 245, 249, 190], [148, 163, 184, 220]),
         AriaRole::Generic => ([241, 245, 249, 90], [203, 213, 225, 140]),

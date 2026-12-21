@@ -96,6 +96,20 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_A11Y_ACTION_EXPAND           ((int32_t)4)
 #define BROWSER_APP_A11Y_ACTION_COLLAPSE         ((int32_t)5)
 
+/* Action log actor segment filter discriminants */
+#define BROWSER_APP_ACTION_LOG_SEGMENT_ALL             ((uint32_t)0)
+#define BROWSER_APP_ACTION_LOG_SEGMENT_HUMAN           ((uint32_t)1)
+#define BROWSER_APP_ACTION_LOG_SEGMENT_AI_AGENT        ((uint32_t)2)
+#define BROWSER_APP_ACTION_LOG_SEGMENT_NON_AGENTIC_LLM ((uint32_t)3)
+
+/* Action log serialization format discriminants */
+#define BROWSER_APP_ACTION_LOG_FORMAT_JSON   ((uint32_t)0)
+#define BROWSER_APP_ACTION_LOG_FORMAT_NDJSON ((uint32_t)1)
+
+/* Action log import mode discriminants */
+#define BROWSER_APP_ACTION_LOG_IMPORT_APPEND  ((uint32_t)0)
+#define BROWSER_APP_ACTION_LOG_IMPORT_REPLACE ((uint32_t)1)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -579,6 +593,19 @@ int32_t browser_app_set_media_preferences(
 );
 
 /**
+ * Synchronizes the host OS accessibility font-scale factor (e.g. Android
+ * Configuration.fontScale) into the live web engine and accessibility model.
+ * Rejects null handles with BROWSER_APP_FFI_ERR_NULL_POINTER and non-finite or
+ * non-positive values fail-closed with BROWSER_APP_FFI_ERR_INVALID_ARGUMENT.
+ * Positive finite values are clamped to [0.5, 3.0] and bump the accessibility
+ * snapshot revision.
+ */
+int32_t browser_app_set_font_scale(
+    BrowserAppHandle *handle,
+    float font_scale
+);
+
+/**
  * Serializes the current AppStatusSummary snapshot as a NUL-terminated UTF-8
  * JSON string. On success, writes a heap-allocated string pointer into
  * *out_json. The caller must free the string with browser_app_string_free().
@@ -689,6 +716,255 @@ int32_t browser_app_set_viewport_zoom(
     BrowserAppHandle *handle,
     float zoom_factor,
     float *out_zoom_factor
+);
+
+/**
+ * Serializes the currently pending pre-authorization prompt details (if any)
+ * as a NUL-terminated UTF-8 JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_pending_preauth_json(
+    const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Serializes all active pre-authorization grants as a NUL-terminated UTF-8
+ * JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_list_preauth_grants_json(
+    const BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Revokes an existing pre-authorization grant by grant_id_utf8 and any bound
+ * cookies. out_revoked is optional (may be NULL) and receives 1 if a matching
+ * grant existed or 0 otherwise.
+ */
+int32_t browser_app_revoke_preauth_grant(
+    BrowserAppHandle *handle,
+    const char *grant_id_utf8,
+    uint32_t *out_revoked
+);
+
+/**
+ * Synchronizes checkpoints for the active tab and serializes the Live AI
+ * Inspector snapshot (pause state, handoff state, activity stream, checkpoints,
+ * and chat policy) as a UTF-8 JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_ai_inspector_snapshot_json(
+    BrowserAppHandle *handle,
+    char **out_json
+);
+
+/**
+ * Pauses autonomous agent execution with a mandatory non-empty UTF-8 reason
+ * and writes the JSON outcome into *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_ai_inspector_pause(
+    BrowserAppHandle *handle,
+    const char *reason_utf8,
+    char **out_result_json
+);
+
+/**
+ * Resumes paused autonomous agent execution and writes the JSON outcome into
+ * *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_ai_inspector_resume(
+    BrowserAppHandle *handle,
+    char **out_result_json
+);
+
+/**
+ * Injects a human steering directive into the Live AI Inspector with a
+ * mandatory non-empty UTF-8 directive string, writing the JSON outcome into
+ * *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_ai_inspector_inject_directive(
+    BrowserAppHandle *handle,
+    const char *directive_utf8,
+    char **out_result_json
+);
+
+/**
+ * Rolls back N (>= 1) recorded agent steps on the active tab with a mandatory
+ * non-empty human reason_utf8, failing closed with
+ * BROWSER_APP_FFI_ERR_INVALID_ARGUMENT if steps == 0 or reason_utf8 is blank.
+ *
+ * Writes the RollbackReceipt JSON into *out_result_json. The caller must free
+ * *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_rollback_agent_steps(
+    BrowserAppHandle *handle,
+    uint32_t steps,
+    const char *reason_utf8,
+    char **out_result_json
+);
+
+/**
+ * Restores the active tab to a specific checkpoint_id with a mandatory
+ * non-empty human reason_utf8, writing the RollbackReceipt JSON into
+ * *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_restore_checkpoint(
+    BrowserAppHandle *handle,
+    uint64_t checkpoint_id,
+    const char *reason_utf8,
+    char **out_result_json
+);
+
+/**
+ * Queries the segmented Action Log store filtered by segment_filter
+ * (BROWSER_APP_ACTION_LOG_SEGMENT_*) and optional search_utf8 (NULL to omit),
+ * writing entries and automated error-analysis JSON into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_action_log_query_json(
+    const BrowserAppHandle *handle,
+    uint32_t segment_filter,
+    const char *search_utf8,
+    char **out_json
+);
+
+/**
+ * Deletes specific action log entries by their 64-bit entry IDs. out_removed
+ * is optional (may be NULL) and receives the number of removed entries.
+ */
+int32_t browser_app_action_log_delete_ids(
+    BrowserAppHandle *handle,
+    const uint64_t *ids_ptr,
+    size_t ids_len,
+    uint64_t *out_removed
+);
+
+/**
+ * Clears all user-facing action log entries (preserving the non-pausable
+ * compliance audit sink). out_removed is optional (may be NULL).
+ */
+int32_t browser_app_action_log_clear_all(
+    BrowserAppHandle *handle,
+    uint64_t *out_removed
+);
+
+/**
+ * Exports filtered action log entries in JSON or NDJSON format
+ * (BROWSER_APP_ACTION_LOG_FORMAT_*) into *out_payload.
+ *
+ * The caller must free *out_payload with browser_app_string_free().
+ */
+int32_t browser_app_action_log_export(
+    const BrowserAppHandle *handle,
+    uint32_t format,
+    uint32_t segment_filter,
+    char **out_payload
+);
+
+/**
+ * Imports action log entries from a JSON or NDJSON UTF-8 payload using
+ * import_mode (BROWSER_APP_ACTION_LOG_IMPORT_*), writing the ImportReport JSON
+ * into *out_report_json.
+ *
+ * The caller must free *out_report_json with browser_app_string_free().
+ */
+int32_t browser_app_action_log_import(
+    BrowserAppHandle *handle,
+    uint32_t format,
+    uint32_t import_mode,
+    const char *payload_utf8,
+    char **out_report_json
+);
+
+/**
+ * Serializes the browsing drawers (bookmarks, history, downloads, active tab
+ * bookmark state, and adblock privacy status) optionally filtered by
+ * search_utf8 (NULL to omit) as a UTF-8 JSON string into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_browsing_drawers_json(
+    const BrowserAppHandle *handle,
+    const char *search_utf8,
+    char **out_json
+);
+
+/**
+ * Toggles the bookmark state for the currently active tab's URL in optional
+ * folder_utf8 (NULL for root folder), writing the JSON result into
+ * *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_toggle_bookmark(
+    BrowserAppHandle *handle,
+    const char *folder_utf8,
+    char **out_result_json
+);
+
+/**
+ * Removes a bookmark by bookmark_id. out_removed is optional (may be NULL) and
+ * receives 1 if a bookmark was removed or 0 otherwise.
+ */
+int32_t browser_app_remove_bookmark(
+    BrowserAppHandle *handle,
+    uint64_t bookmark_id,
+    uint32_t *out_removed
+);
+
+/**
+ * Removes a browsing history entry by history_id. out_removed is optional (may
+ * be NULL) and receives 1 if an entry was removed or 0 otherwise.
+ */
+int32_t browser_app_remove_history_entry(
+    BrowserAppHandle *handle,
+    uint64_t history_id,
+    uint32_t *out_removed
+);
+
+/**
+ * Clears all browsing history entries. out_removed is optional (may be NULL)
+ * and receives the number of cleared entries.
+ */
+int32_t browser_app_clear_history(
+    BrowserAppHandle *handle,
+    uint64_t *out_removed
+);
+
+/**
+ * Cancels an active tracked download by download_id and writes the updated
+ * DownloadItem JSON into *out_result_json.
+ *
+ * The caller must free *out_result_json with browser_app_string_free().
+ */
+int32_t browser_app_cancel_download(
+    BrowserAppHandle *handle,
+    uint64_t download_id,
+    char **out_result_json
+);
+
+/**
+ * Removes a tracked download by download_id. out_removed is optional (may be
+ * NULL) and receives 1 if a download was removed or 0 otherwise.
+ */
+int32_t browser_app_remove_download(
+    BrowserAppHandle *handle,
+    uint64_t download_id,
+    uint32_t *out_removed
 );
 
 /**

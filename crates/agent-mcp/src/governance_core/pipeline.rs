@@ -2,7 +2,9 @@ use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ControlMode, LifecycleEvent,
     RightsDecision, TabId, TrustLevel, ValidatedUrl,
 };
-use file_normalizer::{DocumentNormalizer, NormalizationInput, NormalizedBundle};
+use file_normalizer::{
+    ChannelSelection, DocumentNormalizer, NormalizationInput, ProjectedNormalizedBundle,
+};
 use serde_json::json;
 use web_engine::{CompatibilityDiagnostic, SemanticGraph, SetOfMarkOverlay};
 
@@ -458,23 +460,28 @@ impl GovernanceCore {
             viewport_width: request.viewport_width,
             viewport_height: request.viewport_height,
             mode,
+            channel_selection: request.channel_selection,
+            include_full_bundle: request.include_full_bundle,
         })
     }
 
-    /// Normalizes a semantic graph into a [`NormalizedBundle`] outside of any governance or
-    /// per-tab state locks.
+    /// Normalizes a semantic graph into a compact [`ProjectedNormalizedBundle`] using
+    /// [`ChannelSelection::llm_compact()`] outside of any governance or per-tab state locks.
     pub(crate) fn normalize_graph_for_ground(
         normalizer: &dyn DocumentNormalizer,
         current_url: &str,
         current_graph: &SemanticGraph,
-    ) -> Option<NormalizedBundle> {
+    ) -> Option<ProjectedNormalizedBundle> {
         build_page_text_for_normalization(current_graph).and_then(|content| {
             normalizer
-                .normalize(&NormalizationInput {
-                    source_uri: current_url.to_owned(),
-                    mime_type: "text/markdown".to_owned(),
-                    content,
-                })
+                .normalize_projected(
+                    &NormalizationInput {
+                        source_uri: current_url.to_owned(),
+                        mime_type: "text/markdown".to_owned(),
+                        content,
+                    },
+                    ChannelSelection::llm_compact(),
+                )
                 .ok()
         })
     }
@@ -491,7 +498,7 @@ impl GovernanceCore {
         current_url: String,
         current_graph: SemanticGraph,
         stability_hash: u64,
-        mut normalized_bundle: Option<NormalizedBundle>,
+        projected_bundle: Option<ProjectedNormalizedBundle>,
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
@@ -538,16 +545,57 @@ impl GovernanceCore {
             };
         }
 
+        let (mut normalized_bundle, mut projected_bundle) = if prepared.include_full_bundle {
+            let full = build_page_text_for_normalization(&current_graph).and_then(|content| {
+                self.normalizer
+                    .normalize(&NormalizationInput {
+                        source_uri: current_url.clone(),
+                        mime_type: "text/markdown".to_owned(),
+                        content,
+                    })
+                    .ok()
+            });
+            (full, None)
+        } else if let Some(selection) = prepared.channel_selection
+            && selection != ChannelSelection::llm_compact()
+        {
+            let custom = build_page_text_for_normalization(&current_graph).and_then(|content| {
+                self.normalizer
+                    .normalize_projected(
+                        &NormalizationInput {
+                            source_uri: current_url.clone(),
+                            mime_type: "text/markdown".to_owned(),
+                            content,
+                        },
+                        selection,
+                    )
+                    .ok()
+            });
+            (None, custom)
+        } else {
+            (None, projected_bundle)
+        };
+
         let page_rights = normalized_bundle
             .as_ref()
-            .and_then(|bundle| bundle.rights_metadata.as_ref());
+            .and_then(|bundle| bundle.rights_metadata.as_ref())
+            .or_else(|| {
+                projected_bundle
+                    .as_ref()
+                    .and_then(|bundle| bundle.rights_metadata.as_ref())
+            });
         if current_url != prepared.validated_url.as_str() || page_rights.is_some() {
             match self.enforce_rights_policy(&current_url, prepared.mode, page_rights) {
                 Ok(decision) => {
-                    if decision == RightsDecision::DisallowImageAi
-                        && let Some(bundle) = normalized_bundle.as_mut()
-                    {
-                        bundle.images.clear();
+                    if decision == RightsDecision::DisallowImageAi {
+                        if let Some(bundle) = normalized_bundle.as_mut() {
+                            bundle.images.clear();
+                        }
+                        if let Some(bundle) = projected_bundle.as_mut()
+                            && let Some(images) = bundle.images.as_mut()
+                        {
+                            images.clear();
+                        }
                     }
                 }
                 Err(error) => {
@@ -587,6 +635,7 @@ impl GovernanceCore {
             current_url,
             diff,
             normalized_bundle,
+            projected_bundle,
         })
     }
 
@@ -615,6 +664,7 @@ impl GovernanceCore {
             semantic_diff: committed.diff,
             set_of_mark,
             normalized_bundle: committed.normalized_bundle,
+            projected_bundle: committed.projected_bundle,
             compatibility_diagnostics,
         }
     }

@@ -157,6 +157,8 @@ fn sixteen_concurrent_pure_rust_engine_tabs_run_in_parallel() {
                     viewport_height: 720,
                     trust: TrustLevel::UserDirect,
                     tab_id: Some(TabId(i)),
+                    channel_selection: None,
+                    include_full_bundle: false,
                 }))
                 .expect("grounding should succeed on isolated PureRustWebEngine");
                 assert_eq!(grounded.url, url);
@@ -279,6 +281,8 @@ fn circuit_breaker_on_tab_2_suspends_only_tab_2_and_wakes_exactly_once_on_resolv
         viewport_height: 768,
         trust: TrustLevel::UserDirect,
         tab_id: Some(TabId(1)),
+        channel_selection: None,
+        include_full_bundle: false,
     }))
     .expect("Tab 1 grounding must remain unimpeded");
     assert_eq!(tab1_ground.url, "https://tab1.example.org/step-4");
@@ -714,6 +718,8 @@ fn grounding_runs_document_normalizer_with_zero_orchestrator_locks_held() {
             include_set_of_mark: false,
             viewport_width: 800,
             viewport_height: 600,
+            channel_selection: None,
+            include_full_bundle: false,
         }))
     });
     let t2 = std::thread::spawn(move || {
@@ -724,6 +730,8 @@ fn grounding_runs_document_normalizer_with_zero_orchestrator_locks_held() {
             include_set_of_mark: false,
             viewport_width: 800,
             viewport_height: 600,
+            channel_selection: None,
+            include_full_bundle: false,
         }))
     });
 
@@ -759,8 +767,10 @@ fn grounding_runs_document_normalizer_with_zero_orchestrator_locks_held() {
         .expect("tab 2 ground succeeds");
     assert_eq!(r1.url, "https://ground-tab1.example.org");
     assert_eq!(r2.url, "https://ground-tab2.example.org");
-    assert!(r1.normalized_bundle.is_some());
-    assert!(r2.normalized_bundle.is_some());
+    assert!(r1.projected_bundle.is_some());
+    assert!(r2.projected_bundle.is_some());
+    assert!(r1.normalized_bundle.is_none());
+    assert!(r2.normalized_bundle.is_none());
 }
 
 struct RecordingBreakerHook {
@@ -989,6 +999,8 @@ fn sync_and_async_circuit_breaker_rollback_and_hook_parity_across_navigate_cdp_a
         include_set_of_mark: false,
         viewport_width: 800,
         viewport_height: 600,
+        channel_selection: None,
+        include_full_bundle: false,
     };
     for _ in 0..2 {
         assert!(sync_ground.ground(req.clone()).is_ok());

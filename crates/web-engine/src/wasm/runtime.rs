@@ -2,11 +2,8 @@ use crate::backend::EngineError;
 use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
 
 #[cfg(feature = "wasmi")]
-use super::binary::is_unsupported_wasi_preview2_import;
-use super::binary::{
-    component_model_diagnostic, detect_wasm_binary_kind, scan_core_wasi_preview2_imports,
-    wasi_preview2_diagnostic,
-};
+use super::binary::ScannedWasiImports;
+use super::binary::{component_model_diagnostic, detect_wasm_binary_kind, scan_core_wasi_imports};
 use super::{
     WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime, WasmRuntimeKind,
 };
@@ -18,9 +15,10 @@ use super::{
 /// `wasmi::ResourceLimiter`) so untrusted Core WebAssembly modules cannot infinite-loop or
 /// exhaust host memory via multi-memory or oversized tables.
 ///
-/// WASI Preview 2 Component Model binaries and Core modules importing `wasi:*` namespaces are
-/// detected cleanly and degrade gracefully by emitting structured [`CompatibilityDiagnostic`]
-/// entries (`WebFeatureCategory::WebAssembly`, `CompatibilitySeverity::Unsupported`).
+/// WASI Preview 2 Component Model binaries and Core modules importing WASI Preview 1
+/// (`wasi_snapshot_preview1`, `wasi_unstable`) or Preview 2 (`wasi:*`) namespaces are detected
+/// cleanly and degrade gracefully by emitting structured [`CompatibilityDiagnostic`] entries
+/// (`WebFeatureCategory::WebAssembly`, `CompatibilitySeverity::Unsupported`).
 #[cfg(feature = "wasmi")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasmiRuntime;
@@ -244,8 +242,9 @@ impl WasmRuntime for WasmiRuntime {
             });
         }
 
-        // Fast-path pre-scan for `wasi:*` imports before compilation.
-        let scanned_wasi_imports = scan_core_wasi_preview2_imports(wasm_bytes);
+        // Fast-path pre-scan for WASI Preview 1 (`wasi_snapshot_preview1`, `wasi_unstable`) and
+        // Preview 2 (`wasi:*`) imports before compilation.
+        let scanned_wasi_imports = scan_core_wasi_imports(wasm_bytes);
         if !scanned_wasi_imports.is_empty() {
             return Ok(WasmExecutionReport {
                 kind,
@@ -253,7 +252,7 @@ impl WasmRuntime for WasmiRuntime {
                 module_bytes: wasm_bytes.len(),
                 fuel_consumed: 0,
                 output: None,
-                diagnostics: vec![wasi_preview2_diagnostic(&scanned_wasi_imports)],
+                diagnostics: scanned_wasi_imports.into_diagnostics(),
             });
         }
 
@@ -266,16 +265,9 @@ impl WasmRuntime for WasmiRuntime {
 
         // Secondary check via `wasmi`'s parsed module imports in case custom sections preceded
         // the import section or exceeded the lightweight scanner cap.
-        let mut parsed_wasi_imports = Vec::new();
+        let mut parsed_wasi_imports = ScannedWasiImports::default();
         for import in module.imports() {
-            let module_name = import.module();
-            if is_unsupported_wasi_preview2_import(module_name)
-                && !parsed_wasi_imports
-                    .iter()
-                    .any(|existing| existing == module_name)
-            {
-                parsed_wasi_imports.push(module_name.to_owned());
-            }
+            parsed_wasi_imports.push_if_unsupported(import.module());
         }
         if !parsed_wasi_imports.is_empty() {
             return Ok(WasmExecutionReport {
@@ -284,7 +276,7 @@ impl WasmRuntime for WasmiRuntime {
                 module_bytes: wasm_bytes.len(),
                 fuel_consumed: 0,
                 output: None,
-                diagnostics: vec![wasi_preview2_diagnostic(&parsed_wasi_imports)],
+                diagnostics: parsed_wasi_imports.into_diagnostics(),
             });
         }
 
@@ -370,9 +362,10 @@ fn format_wasm_vals(vals: &[wasmi::Val]) -> Option<String> {
 ///
 /// Enforces [`WasmExecutionLimits::max_module_bytes`], validates the 8-byte WebAssembly preamble,
 /// distinguishes Core WebAssembly modules from WASI Preview 2 Component Model binaries, scans
-/// Core WebAssembly import sections for unsupported `wasi:cli/*`, `wasi:http/*`, and
-/// `wasi:filesystem/*` imports, and emits structured [`CompatibilityDiagnostic`] entries so
-/// callers degrade gracefully until a `wasmi` interpreter is wired in.
+/// Core WebAssembly import sections for unsupported WASI Preview 1 (`wasi_snapshot_preview1`,
+/// `wasi_unstable`) and Preview 2 (`wasi:cli/*`, `wasi:http/*`, `wasi:filesystem/*`) imports, and
+/// emits structured [`CompatibilityDiagnostic`] entries so callers degrade gracefully until a
+/// `wasmi` interpreter is wired in.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ValidatingWasmRuntime;
 
@@ -410,10 +403,7 @@ impl WasmRuntime for ValidatingWasmRuntime {
                 diagnostics.push(component_model_diagnostic());
             }
             WasmBinaryKind::CoreModule => {
-                let wasi_imports = scan_core_wasi_preview2_imports(wasm_bytes);
-                if !wasi_imports.is_empty() {
-                    diagnostics.push(wasi_preview2_diagnostic(&wasi_imports));
-                }
+                diagnostics.extend(scan_core_wasi_imports(wasm_bytes).into_diagnostics());
                 diagnostics.push(CompatibilityDiagnostic {
                     category: WebFeatureCategory::WebAssembly,
                     severity: CompatibilitySeverity::Unsupported,

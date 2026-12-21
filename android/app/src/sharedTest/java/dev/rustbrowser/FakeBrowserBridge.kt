@@ -84,8 +84,22 @@ internal class FakeBrowserBridge : BrowserBridge {
         val value: String?
     )
 
+    data class ViewportGeometryCall(
+        val width: Int,
+        val height: Int,
+        val devicePixelRatio: Float,
+        val orientation: Int
+    )
+
+    data class ScrollCall(
+        val deltaX: Float,
+        val deltaY: Float
+    )
+
     val recordedTaps = CopyOnWriteArrayList<TapEvent>()
     val recordedZoomRequests = CopyOnWriteArrayList<Float>()
+    val recordedViewportGeometries = CopyOnWriteArrayList<ViewportGeometryCall>()
+    val recordedScrolls = CopyOnWriteArrayList<ScrollCall>()
     val setMediaPreferencesCalls = CopyOnWriteArrayList<MediaPreferencesCall>()
     val setFontScaleCalls = CopyOnWriteArrayList<Float>()
     val dispatchedAccessibilityActions = CopyOnWriteArrayList<AccessibilityActionCall>()
@@ -96,6 +110,8 @@ internal class FakeBrowserBridge : BrowserBridge {
     var currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
         private set
     var emergencyStopCallCount: Int = 0
+        private set
+    var destroyCallCount: Int = 0
         private set
 
     override val isInitialized: Boolean
@@ -153,6 +169,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     }
 
     override fun destroy(): Int = synchronized(lock) {
+        destroyCallCount++
         initialized = false
         tabs.clear()
         activeTabId = -1L
@@ -222,6 +239,14 @@ internal class FakeBrowserBridge : BrowserBridge {
         safeLeft: Int,
         orientation: Int
     ): String {
+        recordedViewportGeometries.add(
+            ViewportGeometryCall(
+                width = width,
+                height = height,
+                devicePixelRatio = devicePixelRatio,
+                orientation = orientation
+            )
+        )
         val layoutMode = when {
             width >= 1024 -> "desktop_multi_pane"
             width >= 600 -> "tablet_split_view"
@@ -626,6 +651,7 @@ internal class FakeBrowserBridge : BrowserBridge {
 
     override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(lock) {
         val active = activeTabLocked() ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
+        recordedScrolls.add(ScrollCall(deltaX = deltaX, deltaY = deltaY))
         active.scrollX = (active.scrollX + deltaX).coerceAtLeast(0f)
         active.scrollY = (active.scrollY + deltaY).coerceAtLeast(0f)
         BrowserFfiBridge.FFI_OK

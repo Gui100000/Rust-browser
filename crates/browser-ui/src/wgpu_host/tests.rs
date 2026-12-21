@@ -2894,3 +2894,523 @@ fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_c
         "Settings drawer must render Detach Window to Background button"
     );
 }
+
+#[test]
+fn wgpu_host_handle_scale_factor_changed_syncs_host_shell_and_emits_scale_event() {
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .attach_surface(ViewportSize::new(1280, 800, 1.0))
+        .expect("attach should succeed");
+    let _ = host.drain_events();
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    let mut observed = None;
+    let updated = host.handle_scale_factor_changed(2560, 1600, 2.0, |viewport| {
+        observed = Some(viewport);
+        shell.update_viewport(viewport, crate::layout::SafeAreaInsets::default());
+    });
+
+    assert_eq!(updated, ViewportSize::new(1280, 800, 2.0));
+    assert_eq!(observed, Some(ViewportSize::new(1280, 800, 2.0)));
+    assert_eq!(
+        host.attachment_state(),
+        SurfaceAttachmentState::Attached {
+            viewport: ViewportSize::new(1280, 800, 2.0),
+            scale_factor: 2.0,
+            stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+        }
+    );
+    let events = host.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, UiHostEvent::ScaleFactorChanged { scale_factor } if (*scale_factor - 2.0).abs() < f32::EPSILON)),
+        "expected ScaleFactorChanged(2.0), got {events:?}"
+    );
+    assert!((shell.layout().scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+        shell.layout().scale_metrics.min_touch_target_physical_px,
+        64
+    );
+
+    // Transition back to 1.0x display.
+    let back = host.handle_scale_factor_changed(1280, 800, 1.0, |viewport| {
+        shell.update_viewport(viewport, crate::layout::SafeAreaInsets::default());
+    });
+    assert_eq!(back, ViewportSize::new(1280, 800, 1.0));
+    let back_events = host.drain_events();
+    assert!(
+        back_events
+            .iter()
+            .any(|e| matches!(e, UiHostEvent::ScaleFactorChanged { scale_factor } if (*scale_factor - 1.0).abs() < f32::EPSILON)),
+        "expected ScaleFactorChanged(1.0), got {back_events:?}"
+    );
+    assert!((shell.layout().scale_metrics.scale_factor - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn responsive_min_target_px_scales_by_form_factor_without_double_scaling() {
+    for (width, height, expected_target) in [
+        (1280_u32, 800_u32, 32.0_f32),
+        (768_u32, 1024_u32, 44.0_f32),
+        (375_u32, 667_u32, 48.0_f32),
+    ] {
+        for font_scale in [1.0_f32, 2.0_f32] {
+            let mut shell = HeadlessUiShell::new(
+                ViewportSize::new(width, height, 1.0),
+                HandoffState::Active {
+                    mode: ControlMode::HumanGui,
+                },
+            );
+            let mut settings = shell.settings().clone();
+            settings.font_scale = font_scale;
+            shell.update_settings(settings);
+
+            let derived = super::chrome::responsive_min_target_px(&shell);
+            assert!(
+                (derived - expected_target).abs() < 1e-2,
+                "expected {expected_target}pt at {width}x{height} @ {font_scale}x without double-scaling, got {derived}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responsive_chrome_zero_overflow_across_phone_tablet_desktop_at_100_and_200_zoom() {
+    use crate::accessibility::AccessKitBridge;
+    use crate::layout::ChromePlacement;
+
+    let tracked = [
+        ("BACK_BUTTON", AccessKitBridge::BACK_BUTTON_NODE_ID),
+        ("FORWARD_BUTTON", AccessKitBridge::FORWARD_BUTTON_NODE_ID),
+        (
+            "RELOAD_STOP_BUTTON",
+            AccessKitBridge::RELOAD_STOP_BUTTON_NODE_ID,
+        ),
+        ("URL_BAR", AccessKitBridge::URL_BAR_NODE_ID),
+        ("EMERGENCY_STOP", AccessKitBridge::EMERGENCY_STOP_NODE_ID),
+        ("HANDOFF_SWITCH", AccessKitBridge::HANDOFF_SWITCH_NODE_ID),
+        ("NEW_TAB_BUTTON", AccessKitBridge::NEW_TAB_BUTTON_NODE_ID),
+    ];
+
+    for (width, height, expected_placement) in [
+        (375_u32, 667_u32, ChromePlacement::BottomReachableBar),
+        (768_u32, 1024_u32, ChromePlacement::TopAddressBar),
+        (1280_u32, 800_u32, ChromePlacement::TopAddressBar),
+    ] {
+        for font_scale in [1.0_f32, 2.0_f32] {
+            let mut host = WgpuEguiUiHost::default();
+            let mut shell = HeadlessUiShell::new(
+                ViewportSize::new(width, height, 1.0),
+                HandoffState::Active {
+                    mode: ControlMode::HumanGui,
+                },
+            );
+            shell.attach_accessibility_adapter();
+            let mut settings = shell.settings().clone();
+            settings.font_scale = font_scale;
+            shell.update_settings(settings);
+            assert_eq!(shell.layout().chrome_placement, expected_placement);
+
+            let mut result = super::ChromeRenderResult::default();
+            for _ in 0..3 {
+                let ppp = host.egui_ctx().pixels_per_point();
+                let (mut out, res) = host.render_chrome_frame(
+                    &mut shell,
+                    desktop_raw_input(width as f32 / ppp, height as f32 / ppp),
+                );
+                out.textures_delta.clear();
+                result = res;
+            }
+
+            let wf = width as f32;
+            let hf = height as f32;
+            for (name, node_id) in tracked {
+                let bounds = result
+                    .chrome_bounds
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        panic!("missing {name} bounds at {width}x{height} @ {font_scale}x")
+                    });
+                assert!(
+                    bounds.width > 0.0 && bounds.height > 0.0,
+                    "{name} must have positive bounds at {width}x{height} @ {font_scale}x: {bounds:?}"
+                );
+                assert!(
+                    bounds.x >= -0.5 && bounds.x + bounds.width <= wf + 0.5,
+                    "{name} overflowed horizontally at {width}x{height} @ {font_scale}x: x=[{:.1}, {:.1}] vs {wf}",
+                    bounds.x,
+                    bounds.x + bounds.width
+                );
+                assert!(
+                    bounds.y >= -0.5 && bounds.y + bounds.height <= hf + 0.5,
+                    "{name} overflowed vertically at {width}x{height} @ {font_scale}x: y=[{:.1}, {:.1}] vs {hf}",
+                    bounds.y,
+                    bounds.y + bounds.height
+                );
+            }
+
+            let viewport = result
+                .chrome_bounds
+                .get(&AccessKitBridge::WEB_VIEWPORT_NODE_ID)
+                .copied()
+                .expect("web viewport bounds should be recorded");
+            let url_bounds = result.chrome_bounds[&AccessKitBridge::URL_BAR_NODE_ID];
+            match expected_placement {
+                ChromePlacement::BottomReachableBar => {
+                    assert!(
+                        url_bounds.y >= viewport.y + viewport.height - 1.0,
+                        "BottomReachableBar URL_BAR ({url_bounds:?}) must sit below WEB_VIEWPORT ({viewport:?}) at {width}x{height} @ {font_scale}x"
+                    );
+                }
+                ChromePlacement::TopAddressBar => {
+                    assert!(
+                        url_bounds.y + url_bounds.height <= viewport.y + 1.0,
+                        "TopAddressBar URL_BAR ({url_bounds:?}) must sit above WEB_VIEWPORT ({viewport:?}) at {width}x{height} @ {font_scale}x"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn responsive_chrome_respects_safe_area_insets_on_top_and_bottom_bars() {
+    use crate::accessibility::AccessKitBridge;
+    use crate::layout::SafeAreaInsets;
+
+    let insets = SafeAreaInsets {
+        top: 44,
+        bottom: 34,
+        left: 16,
+        right: 16,
+    };
+
+    // TopAddressBar with safe-area insets.
+    let mut top_host = WgpuEguiUiHost::default();
+    let mut top_shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    top_shell.attach_accessibility_adapter();
+    top_shell.update_viewport(ViewportSize::new(1280, 800, 1.0), insets);
+    let (mut top_out, top_res) =
+        top_host.render_chrome_frame(&mut top_shell, desktop_raw_input(1280.0, 800.0));
+    top_out.textures_delta.clear();
+    let top_url = top_res.chrome_bounds[&AccessKitBridge::URL_BAR_NODE_ID];
+    assert!(
+        top_url.y >= 44.0,
+        "TopAddressBar URL bar ({top_url:?}) must respect top safe area 44px"
+    );
+    let top_back = top_res.chrome_bounds[&AccessKitBridge::BACK_BUTTON_NODE_ID];
+    assert!(
+        top_back.x >= 16.0,
+        "TopAddressBar back button ({top_back:?}) must respect left safe area 16px"
+    );
+
+    // BottomReachableBar with safe-area insets (2 frames so Panel::bottom settles height).
+    let mut bot_host = WgpuEguiUiHost::default();
+    let mut bot_shell = HeadlessUiShell::new(
+        ViewportSize::new(375, 667, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    bot_shell.attach_accessibility_adapter();
+    bot_shell.update_viewport(ViewportSize::new(375, 667, 1.0), insets);
+    let mut bot_res = super::ChromeRenderResult::default();
+    for _ in 0..2 {
+        let (mut bot_out, res) =
+            bot_host.render_chrome_frame(&mut bot_shell, desktop_raw_input(375.0, 667.0));
+        bot_out.textures_delta.clear();
+        bot_res = res;
+    }
+    let bot_stop = bot_res.chrome_bounds[&AccessKitBridge::EMERGENCY_STOP_NODE_ID];
+    assert!(
+        bot_stop.y + bot_stop.height <= 667.0 - 34.0 + 1.0,
+        "BottomReachableBar Emergency Stop ({bot_stop:?}) must respect bottom safe area 34px"
+    );
+    assert!(
+        bot_stop.x >= 16.0 && bot_stop.x + bot_stop.width <= 375.0 - 16.0 + 1.0,
+        "BottomReachableBar Emergency Stop ({bot_stop:?}) must respect horizontal safe area 16px"
+    );
+}
+
+#[test]
+fn compact_phone_chrome_exposes_tab_drawer_toggle_new_tab_and_dismissible_overlay() {
+    use crate::accessibility::AccessKitBridge;
+
+    fn click_point(
+        host: &mut WgpuEguiUiHost,
+        shell: &mut HeadlessUiShell,
+        width: f32,
+        height: f32,
+        pos: egui::Pos2,
+    ) -> super::ChromeRenderResult {
+        let mut down = desktop_raw_input(width, height);
+        down.events.push(egui::Event::PointerMoved(pos));
+        down.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let (mut down_out, _) = host.render_chrome_frame(shell, down);
+        down_out.textures_delta.clear();
+
+        let mut up = desktop_raw_input(width, height);
+        up.events.push(egui::Event::PointerMoved(pos));
+        up.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let (mut up_out, res) = host.render_chrome_frame(shell, up);
+        up_out.textures_delta.clear();
+        res
+    }
+
+    let mut host = WgpuEguiUiHost::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(375, 667, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut tabs = InMemoryTabManager::new("compact-phone-session");
+    let _ = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("initial tab should be created");
+    shell.sync_tabs(&tabs.list_tabs());
+    shell.attach_accessibility_adapter();
+    assert!(!shell.layout().show_tab_sidebar);
+    assert!(!shell.is_tab_drawer_open());
+
+    // Run two frames so Panel::bottom settles its measured height before hit-testing.
+    let (mut warm_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(375.0, 667.0));
+    warm_out.textures_delta.clear();
+    let (mut init_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(375.0, 667.0));
+    init_out.textures_delta.clear();
+    let new_tab_pos = find_text_center_in_shapes(&init_out.shapes, "+ New Tab")
+        .expect("compact bottom bar must render + New Tab button");
+    let more_pos = find_text_center_in_shapes(&init_out.shapes, "More")
+        .expect("compact bottom bar must render More menu button");
+    assert!(more_pos.x < 375.0 && more_pos.y < 667.0);
+    let tabs_pos = find_text_center_in_shapes(&init_out.shapes, "Tabs (1)")
+        .expect("compact bottom bar must render Tabs (1) toggle");
+
+    // Click + New Tab -> queues BrowserControlCommand::NewTab on the shell.
+    let _ = shell.drain_shell_commands();
+    let _ = click_point(&mut host, &mut shell, 375.0, 667.0, new_tab_pos);
+    let queued = shell.drain_shell_commands();
+    assert!(
+        queued.iter().any(|cmd| matches!(
+            cmd,
+            crate::input::ShellActionCommand::BrowserControl(
+                crate::browsing::BrowserControlCommand::NewTab
+            )
+        )),
+        "clicking + New Tab must queue BrowserControlCommand::NewTab, got {queued:?}"
+    );
+
+    // Click Tabs toggle -> opens dismissible tab drawer overlay.
+    let _ = click_point(&mut host, &mut shell, 375.0, 667.0, tabs_pos);
+    assert!(
+        shell.is_tab_drawer_open(),
+        "clicking Tabs toggle must open the compact tab drawer overlay"
+    );
+
+    let (mut open_out, open_res) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(375.0, 667.0));
+    open_out.textures_delta.clear();
+    let overlay_bounds = open_res
+        .chrome_bounds
+        .get(&AccessKitBridge::TAB_TREE_NODE_ID)
+        .copied()
+        .expect("open compact tab drawer overlay must record TAB_TREE_NODE_ID bounds");
+    assert!(
+        overlay_bounds.x >= 0.0 && overlay_bounds.x + overlay_bounds.width <= 375.0,
+        "tab drawer overlay must fit within 375px width: {overlay_bounds:?}"
+    );
+
+    // Clicking outside the overlay dismisses it.
+    let outside_pos = egui::pos2(360.0, 80.0);
+    let _ = click_point(&mut host, &mut shell, 375.0, 667.0, outside_pos);
+    assert!(
+        !shell.is_tab_drawer_open(),
+        "clicking outside the tab drawer overlay must dismiss it"
+    );
+
+    // Reopen and dismiss with Escape.
+    shell.set_tab_drawer_open(true);
+    let (mut reopen_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(375.0, 667.0));
+    reopen_out.textures_delta.clear();
+    let mut esc_input = desktop_raw_input(375.0, 667.0);
+    esc_input.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: Some(egui::Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut esc_out, _) = host.render_chrome_frame(&mut shell, esc_input);
+    esc_out.textures_delta.clear();
+    assert!(
+        !shell.is_tab_drawer_open(),
+        "pressing Escape must dismiss the compact tab drawer overlay"
+    );
+
+    // Desktop with collapsed sidebar also exposes Tabs + New Tab in the top bar and restores sidebar.
+    let mut desktop_host = WgpuEguiUiHost::default();
+    let mut desktop_shell = sample_desktop_shell();
+    desktop_shell.toggle_tab_sidebar_collapsed();
+    assert!(desktop_shell.is_tab_sidebar_collapsed());
+    let (mut desk_out, _) =
+        desktop_host.render_chrome_frame(&mut desktop_shell, desktop_raw_input(1280.0, 800.0));
+    desk_out.textures_delta.clear();
+    let desk_tabs_pos = find_text_center_in_shapes(&desk_out.shapes, "Tabs (3)")
+        .expect("collapsed desktop sidebar must expose Tabs toggle in top bar");
+    assert!(
+        find_text_center_in_shapes(&desk_out.shapes, "+ New Tab").is_some(),
+        "collapsed desktop sidebar must expose + New Tab in top bar"
+    );
+    let _ = click_point(
+        &mut desktop_host,
+        &mut desktop_shell,
+        1280.0,
+        800.0,
+        desk_tabs_pos,
+    );
+    assert!(
+        !desktop_shell.is_tab_sidebar_collapsed(),
+        "clicking Tabs toggle on desktop must expand the collapsed sidebar"
+    );
+}
+
+#[test]
+fn narrow_viewport_clamps_bottom_sheet_drawer_right_drawer_and_safety_modal() {
+    use crate::accessibility::AccessKitBridge;
+    use crate::safety_prompt::SafetyPromptModel;
+
+    // 1. Phone bottom sheet drawer at 375x667 stays strictly inside 375x667.
+    let mut phone_host = WgpuEguiUiHost::default();
+    let mut phone_shell = HeadlessUiShell::new(
+        ViewportSize::new(375, 667, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    phone_shell.attach_accessibility_adapter();
+    phone_host.drawer_state_mut().settings_open = true;
+    let (mut phone_out, phone_res) =
+        phone_host.render_chrome_frame(&mut phone_shell, desktop_raw_input(375.0, 667.0));
+    phone_out.textures_delta.clear();
+    assert!(phone_res.right_drawer_visible);
+    let sheet_bounds = phone_res.chrome_bounds[&AccessKitBridge::SETTINGS_PANEL_NODE_ID];
+    assert!(
+        sheet_bounds.x >= -0.5 && sheet_bounds.x + sheet_bounds.width <= 375.5,
+        "phone bottom sheet must fit within 375px width: {sheet_bounds:?}"
+    );
+    assert!(
+        sheet_bounds.y >= -0.5 && sheet_bounds.y + sheet_bounds.height <= 667.5,
+        "phone bottom sheet must fit within 667px height: {sheet_bounds:?}"
+    );
+
+    // 2. Tablet right drawer at 768x1024 @ 2.0x zoom stays clamped within 768px with positive viewport.
+    let mut tablet_host = WgpuEguiUiHost::default();
+    let mut tablet_shell = HeadlessUiShell::new(
+        ViewportSize::new(768, 1024, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    tablet_shell.attach_accessibility_adapter();
+    let mut settings = tablet_shell.settings().clone();
+    settings.font_scale = 2.0;
+    tablet_shell.update_settings(settings);
+    tablet_host.drawer_state_mut().settings_open = true;
+    let mut tablet_res = super::ChromeRenderResult::default();
+    for _ in 0..3 {
+        let ppp = tablet_host.egui_ctx().pixels_per_point();
+        let (mut out, res) = tablet_host.render_chrome_frame(
+            &mut tablet_shell,
+            desktop_raw_input(768.0 / ppp, 1024.0 / ppp),
+        );
+        out.textures_delta.clear();
+        tablet_res = res;
+    }
+    let drawer_bounds = tablet_res.chrome_bounds[&AccessKitBridge::SETTINGS_PANEL_NODE_ID];
+    let vp_bounds = tablet_res.chrome_bounds[&AccessKitBridge::WEB_VIEWPORT_NODE_ID];
+    assert!(
+        drawer_bounds.x >= 0.0 && drawer_bounds.x + drawer_bounds.width <= 768.5,
+        "tablet right drawer must fit within 768px at 200% zoom: {drawer_bounds:?}"
+    );
+    assert!(
+        vp_bounds.width > 100.0,
+        "tablet viewport must keep usable width alongside clamped sidebar and drawer: {vp_bounds:?}"
+    );
+
+    // 3. SafetyPromptModel at 375x667 (1.0x and 2.0x) never clips its modal, input, or actions.
+    for font_scale in [1.0_f32, 2.0_f32] {
+        let mut modal_host = WgpuEguiUiHost::default();
+        let mut modal_shell = HeadlessUiShell::new(
+            ViewportSize::new(375, 667, 1.0),
+            HandoffState::Active {
+                mode: ControlMode::HumanGui,
+            },
+        );
+        modal_shell.attach_accessibility_adapter();
+        let mut s = modal_shell.settings().clone();
+        s.font_scale = font_scale;
+        modal_shell.update_settings(s);
+        let prompt = SafetyPromptModel::from_taint_decision(
+            &browser_core::TaintDecision::RequireHumanApproval {
+                reason: "Untrusted web content attempted a privileged form submission".to_owned(),
+            },
+            "web_dom",
+        )
+        .expect("taint prompt should construct");
+        modal_shell.open_safety_prompt(prompt);
+
+        let mut modal_res = super::ChromeRenderResult::default();
+        for _ in 0..3 {
+            let ppp = modal_host.egui_ctx().pixels_per_point();
+            let (mut out, res) = modal_host.render_chrome_frame(
+                &mut modal_shell,
+                desktop_raw_input(375.0 / ppp, 667.0 / ppp),
+            );
+            out.textures_delta.clear();
+            modal_res = res;
+        }
+        assert!(modal_res.safety_prompt_visible);
+        let modal_bounds = modal_res.chrome_bounds[&AccessKitBridge::SAFETY_PROMPT_NODE_ID];
+        let msg_bounds =
+            modal_res.chrome_bounds[&AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID];
+        assert!(
+            modal_bounds.x >= -0.5 && modal_bounds.x + modal_bounds.width <= 375.5,
+            "safety modal clipped horizontally at 375x667 @ {font_scale}x: {modal_bounds:?}"
+        );
+        assert!(
+            msg_bounds.x >= -0.5 && msg_bounds.x + msg_bounds.width <= 375.5,
+            "safety modal message input clipped at 375x667 @ {font_scale}x: {msg_bounds:?}"
+        );
+        for action_idx in 0..2 {
+            let btn_bounds =
+                modal_res.chrome_bounds[&AccessKitBridge::safety_prompt_action_node_id(action_idx)];
+            assert!(
+                btn_bounds.x >= -0.5 && btn_bounds.x + btn_bounds.width <= 375.5,
+                "safety modal action[{action_idx}] clipped at 375x667 @ {font_scale}x: {btn_bounds:?}"
+            );
+        }
+    }
+}

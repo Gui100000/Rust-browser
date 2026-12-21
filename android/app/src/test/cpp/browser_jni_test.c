@@ -65,6 +65,13 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderV
 JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
     JNIEnv *env, jobject thiz, jlong handle, jfloat delta_x, jfloat delta_y,
     jfloatArray out_scroll_offsets);
+JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+    JNIEnv *env, jobject thiz, jlong handle, jint channel, jbyteArray current_version_utf8,
+    jintArray out_status);
+JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+    JNIEnv *env, jobject thiz, jlong handle, jbyteArray artifact_url_utf8,
+    jbyteArray expected_sha256_utf8, jlong expected_size_bytes, jbyteArray dest_path_utf8,
+    jintArray out_status);
 
 /* ---- Mock FFI state ---- */
 
@@ -423,6 +430,8 @@ static void JNICALL mock_set_int_array_region(
     if (len >= 2) {
         g_copied_dims[0] = buf[0];
         g_copied_dims[1] = buf[1];
+    } else if (len == 1) {
+        g_copied_dims[0] = buf[0];
     }
 }
 
@@ -1320,6 +1329,148 @@ static void test_scroll_viewport_clamped_offsets(JNIEnv *env, jlong handle) {
 
 #include "browser_jni_oversight_test.h"
 
+static int32_t g_check_update_status = BROWSER_APP_FFI_OK;
+static int g_check_update_calls = 0;
+static uint32_t g_last_check_update_channel = 0;
+static char g_last_check_update_version[128];
+
+static int32_t g_download_apk_status = BROWSER_APP_FFI_OK;
+static int g_download_apk_calls = 0;
+static uint64_t g_last_download_apk_size = 0;
+static char g_last_download_apk_url[256];
+static char g_last_download_apk_sha[128];
+static char g_last_download_apk_dest[256];
+
+int32_t browser_app_check_update_json(
+    const BrowserAppHandle *handle,
+    uint32_t channel,
+    const char *current_version_utf8,
+    char **out_json
+) {
+    if (handle == NULL || current_version_utf8 == NULL || out_json == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    g_check_update_calls++;
+    g_last_check_update_channel = channel;
+    snprintf(g_last_check_update_version, sizeof(g_last_check_update_version), "%s", current_version_utf8);
+    if (g_check_update_status != BROWSER_APP_FFI_OK) {
+        *out_json = NULL;
+        return g_check_update_status;
+    }
+    const char *payload = "{\"status\":\"update_available\",\"version\":\"0.2.0\"}";
+    size_t len = strlen(payload);
+    char *copy = (char *)malloc(len + 1u);
+    assert(copy != NULL);
+    memcpy(copy, payload, len + 1u);
+    *out_json = copy;
+    return BROWSER_APP_FFI_OK;
+}
+
+int32_t browser_app_download_verified_update_apk(
+    const BrowserAppHandle *handle,
+    const char *artifact_url_utf8,
+    const char *expected_sha256_utf8,
+    uint64_t expected_size_bytes,
+    const char *dest_path_utf8,
+    char **out_result_json
+) {
+    if (handle == NULL || artifact_url_utf8 == NULL || expected_sha256_utf8 == NULL ||
+        dest_path_utf8 == NULL || out_result_json == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    g_download_apk_calls++;
+    g_last_download_apk_size = expected_size_bytes;
+    snprintf(g_last_download_apk_url, sizeof(g_last_download_apk_url), "%s", artifact_url_utf8);
+    snprintf(g_last_download_apk_sha, sizeof(g_last_download_apk_sha), "%s", expected_sha256_utf8);
+    snprintf(g_last_download_apk_dest, sizeof(g_last_download_apk_dest), "%s", dest_path_utf8);
+    if (g_download_apk_status != BROWSER_APP_FFI_OK) {
+        *out_result_json = NULL;
+        return g_download_apk_status;
+    }
+    const char *payload = "{\"status\":\"verified\",\"size_bytes\":4096}";
+    size_t len = strlen(payload);
+    char *copy = (char *)malloc(len + 1u);
+    assert(copy != NULL);
+    memcpy(copy, payload, len + 1u);
+    *out_result_json = copy;
+    return BROWSER_APP_FFI_OK;
+}
+
+static void test_updater_jni_marshalling(JNIEnv *env, jlong handle) {
+    jbyteArray input_arr = (jbyteArray)&g_fake_input_byte_array_token;
+    jintArray status_arr = (jintArray)&g_fake_int_array_token;
+    const char *ver_str = "0.1.0";
+    const char *apk_str = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk";
+
+    /* 1. Null handle fails closed with ERR_NULL_POINTER. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, 0, BROWSER_APP_UPDATE_CHANNEL_STABLE, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_NULL_POINTER);
+
+    /* 2. Negative channel fails closed with ERR_INVALID_ARGUMENT. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, -1, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+
+    /* 3. Happy path check update marshals channel, version, status, and JSON. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_status = BROWSER_APP_FFI_OK;
+    g_check_update_calls = 0;
+    g_last_check_update_version[0] = '\0';
+    jbyteArray check_out = Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, BROWSER_APP_UPDATE_CHANNEL_STABLE, input_arr, status_arr);
+    assert(check_out != NULL);
+    assert(g_check_update_calls == 1);
+    assert(g_last_check_update_channel == BROWSER_APP_UPDATE_CHANNEL_STABLE);
+    assert(strcmp(g_last_check_update_version, "0.1.0") == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_OK);
+    assert(g_copied_bytes_len > 0);
+    assert(memcmp(g_copied_bytes, "{\"status\":\"update_available\"", 28) == 0);
+
+    /* 4. Unsupported status propagates cleanly with NULL JSON. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_status = BROWSER_APP_FFI_ERR_UNSUPPORTED;
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, BROWSER_APP_UPDATE_CHANNEL_PRERELEASE, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 1);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_UNSUPPORTED);
+
+    /* 5. Download verified APK: invalid size <= 0 fails closed before FFI call. */
+    reset_mocks();
+    set_mock_input_bytes(apk_str, strlen(apk_str));
+    g_download_apk_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+        env, NULL, handle, input_arr, input_arr, 0, input_arr, status_arr) == NULL);
+    assert(g_download_apk_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+
+    /* 6. Download verified APK happy path. */
+    reset_mocks();
+    set_mock_input_bytes(apk_str, strlen(apk_str));
+    g_download_apk_status = BROWSER_APP_FFI_OK;
+    g_download_apk_calls = 0;
+    jbyteArray dl_out = Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+        env, NULL, handle, input_arr, input_arr, 4096, input_arr, status_arr);
+    assert(dl_out != NULL);
+    assert(g_download_apk_calls == 1);
+    assert(g_last_download_apk_size == 4096u);
+    assert(strcmp(g_last_download_apk_url, apk_str) == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_OK);
+    assert(g_copied_bytes_len > 0);
+    assert(memcmp(g_copied_bytes, "{\"status\":\"verified\"", 20) == 0);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1351,6 +1502,7 @@ int main(void) {
     test_set_font_scale(env, handle);
     test_scroll_viewport_clamped_offsets(env, handle);
     test_oversight_action_log_and_browsing_jni(env, handle);
+    test_updater_jni_marshalling(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

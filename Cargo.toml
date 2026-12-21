@@ -79,6 +79,7 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "
 
 # Opt-in Pure-Rust persistence & desktop keyring dependencies (browser-core)
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
+# Scoped to macOS/Windows targets in browser-core (`keyring 4.2.0` requires `v1` or `cli` to compile; Linux uses `oo7` exclusively).
 keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = { version = "2.6", default-features = false, features = ["std"] }

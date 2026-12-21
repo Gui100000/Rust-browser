@@ -1339,3 +1339,185 @@ fn reusable_workflow_permission_parity_checks_callee_read_all_shorthand() {
         report.errors
     );
 }
+
+#[test]
+fn extract_pr_number_from_commit_subject_handles_squash_and_merge_commits() {
+    assert_eq!(
+        extract_pr_number_from_commit_subject("feat(net): enforce redirect parity (#560)"),
+        Some(560)
+    );
+    assert_eq!(
+        extract_pr_number_from_commit_subject(
+            "Merge pull request #561 from Gui100000/stitch/branch"
+        ),
+        Some(561)
+    );
+    assert_eq!(
+        extract_pr_number_from_commit_subject("fix: backport (#12) for Wave 28 (#562)"),
+        Some(562)
+    );
+    assert_eq!(
+        extract_pr_number_from_commit_subject("chore: local wip commit without pr"),
+        None
+    );
+    assert_eq!(
+        extract_pr_number_from_commit_subject("chore: invalid (#0)"),
+        None
+    );
+}
+
+#[test]
+fn watermark_verification_handles_shallow_clone_non_ancestor_and_latest_pr_hint() {
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_watermark_shallow_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _cleanup = TempDirCleanup(base.clone());
+    let origin = base.join("origin");
+    let shallow = base.join("shallow");
+    fs::create_dir_all(&origin).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&origin, &["init", "-b", "main"]);
+    run_git(&origin, &["config", "user.email", "test@example.com"]);
+    run_git(&origin, &["config", "user.name", "Test User"]);
+
+    fs::write(origin.join("a.txt"), "1\n").unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "feat: first (#200)"]);
+    let sha_200 = run_git(&origin, &["rev-parse", "--short=8", "HEAD"]);
+
+    // Create a side branch commit that is NOT an ancestor of main.
+    run_git(&origin, &["checkout", "-q", "-b", "side"]);
+    fs::write(origin.join("side.txt"), "side\n").unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "feat: side branch (#205)"]);
+    let sha_side = run_git(&origin, &["rev-parse", "--short=8", "HEAD"]);
+    run_git(&origin, &["checkout", "-q", "main"]);
+
+    fs::write(origin.join("a.txt"), "2\n").unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "fix: second (#201)"]);
+
+    fs::write(origin.join("a.txt"), "3\n").unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "docs: third (#202)"]);
+
+    // 1. Within lag tolerance (lag=2 <= 2): passes cleanly.
+    let mut pass_errs = Vec::new();
+    verify_git_watermark(
+        &origin,
+        "repo-state.json",
+        "200",
+        &sha_200,
+        2,
+        true,
+        &mut pass_errs,
+    );
+    assert!(
+        pass_errs.is_empty(),
+        "expected lag=2 with max_commit_lag=2 to pass, got: {pass_errs:?}"
+    );
+
+    // 2. Exceeding lag tolerance (lag=2 > 1): fails with latest merged PR #202 hint.
+    let mut lag_errs = Vec::new();
+    verify_git_watermark(
+        &origin,
+        "repo-state.json",
+        "200",
+        &sha_200,
+        1,
+        true,
+        &mut lag_errs,
+    );
+    assert!(
+        lag_errs.iter().any(|e| {
+            e.contains("lags HEAD by 2 commits") && e.contains("latest merged PR on HEAD is #202")
+        }),
+        "expected lag error mentioning latest merged PR #202, got: {lag_errs:?}"
+    );
+
+    // 3. Non-ancestor commit on side branch is rejected.
+    let mut non_anc_errs = Vec::new();
+    verify_git_watermark(
+        &origin,
+        "repo-state.json",
+        "205",
+        &sha_side,
+        5,
+        true,
+        &mut non_anc_errs,
+    );
+    assert!(
+        non_anc_errs
+            .iter()
+            .any(|e| e.contains("not an ancestor of HEAD") && e.contains(&sha_side)),
+        "expected non-ancestor error, got: {non_anc_errs:?}"
+    );
+
+    // 4. Shallow clone (depth 1): skips gracefully without require_git_history,
+    //    and reports shallow-clone guidance with require_git_history=true.
+    let origin_url = format!("file://{}", origin.display());
+    run_git(
+        &base,
+        &[
+            "clone",
+            "--depth",
+            "1",
+            &origin_url,
+            &shallow.to_string_lossy(),
+        ],
+    );
+
+    let mut shallow_skip_errs = Vec::new();
+    verify_git_watermark(
+        &shallow,
+        "repo-state.json",
+        "200",
+        &sha_200,
+        1,
+        false,
+        &mut shallow_skip_errs,
+    );
+    assert!(
+        shallow_skip_errs.is_empty(),
+        "expected shallow clone without require_git_history to skip gracefully, got: {shallow_skip_errs:?}"
+    );
+
+    let mut shallow_req_errs = Vec::new();
+    verify_git_watermark(
+        &shallow,
+        "repo-state.json",
+        "200",
+        &sha_200,
+        1,
+        true,
+        &mut shallow_req_errs,
+    );
+    assert!(
+        shallow_req_errs
+            .iter()
+            .any(|e| e.contains("shallow git clone") && e.contains("fetch-depth: 0")),
+        "expected shallow clone diagnostic with require_git_history=true, got: {shallow_req_errs:?}"
+    );
+}

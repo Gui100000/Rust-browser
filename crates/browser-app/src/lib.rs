@@ -81,6 +81,7 @@ mod live_session;
 mod live_transports;
 mod mcp_stdio;
 mod media_and_metadata;
+mod media_describer_host;
 mod media_editor;
 mod metadata_inspector;
 mod navigation;
@@ -117,7 +118,7 @@ use browser_migrator::JsonPortableMigrator;
 use browser_ui::{HeadlessUiShell, HostBridgeState, LayoutMode};
 use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor};
-use media_describer::MetadataFallbackDescriber;
+use media_describer::MediaDescriber;
 use pre_auth::PendingPreAuthRequest;
 use sandbox_terminal::PendingTerminalApproval;
 use serde::{Deserialize, Serialize};
@@ -224,6 +225,13 @@ pub struct AppStatusSummary {
 }
 
 /// Unified hybrid browser application supporting Headless <-> GUI hot-swap and cross-device embedding.
+///
+/// # Custom Media Describers
+///
+/// By default, `BrowserApp` uses [`media_describer::MetadataFallbackDescriber`]. Downstream hosts
+/// can enable `media-describer/ocr` (`OcrsMediaDescriber`) or `media-describer/candle`
+/// (`CandleCaptioningSeam`) in their own `Cargo.toml` and inject any `Arc<dyn MediaDescriber>`
+/// via [`Self::with_media_describer`] or [`Self::set_media_describer`].
 pub struct BrowserApp {
     host_target: AppHostTarget,
     config: BrowserConfig,
@@ -244,7 +252,7 @@ pub struct BrowserApp {
     tls_provider_profile: TlsProviderProfile,
     tls_build_channel: TlsBuildChannel,
     migrator: JsonPortableMigrator,
-    media_describer: MetadataFallbackDescriber,
+    media_describer: Arc<dyn MediaDescriber>,
     oauth_cookie_vault: ZeroizingOAuthCookieVault,
     cookie_jar: Arc<CookieJar>,
     privacy_signals: SharedPrivacySignals,

@@ -15,9 +15,7 @@ use std::path::Path;
 
 use crate::toml_parser::{TomlValue, parse_toml};
 
-use super::{
-    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0004_REL_PATH, REQUIRED_BANNED_CRATES,
-};
+use super::{ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0004_REL_PATH, REQUIRED_BANNED_CRATES};
 
 /// Collects all numbered ADR markdown files (`docs/adr/00*.md`) sorted lexicographically.
 pub fn collect_adr_files(repo_root: &Path) -> Vec<String> {
@@ -44,10 +42,7 @@ pub fn collect_adr_files(repo_root: &Path) -> Vec<String> {
 
 /// Verifies every `docs/adr/00*.md` file is registered in `repo-state.json`,
 /// `README.md`, and `docs/architecture.md`.
-pub fn check_adr_index_registration(
-    repo_root: &Path,
-    governance_files: &[String],
-) -> Vec<String> {
+pub fn check_adr_index_registration(repo_root: &Path, governance_files: &[String]) -> Vec<String> {
     let mut errors = Vec::new();
     let adr_files = collect_adr_files(repo_root);
     if adr_files.is_empty() {
@@ -96,6 +91,45 @@ pub fn check_adr_index_registration(
         Err(err) => errors.push(format!(
             "ADR index drift: failed to read `docs/architecture.md` while checking ADR links: {err}"
         )),
+    }
+
+    errors
+}
+
+/// Verifies ADR 0001's documented internal crate dependency DAG directly against
+/// `cargo metadata` internal workspace dependencies (detecting missing crates,
+/// extra documented crates, and dependency edge mismatches).
+pub fn check_adr_0001_deps_against_metadata(
+    repo_root: &Path,
+    metadata_deps: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let adr_path = repo_root.join(ADR_0001_REL_PATH);
+    let Ok(adr_text) = fs::read_to_string(&adr_path) else {
+        errors.push(format!(
+            "ADR 0001 sync drift: required file `{ADR_0001_REL_PATH}` not found."
+        ));
+        return errors;
+    };
+
+    let documented = parse_adr_0001_crate_deps(&adr_text);
+    for (crate_name, expected) in metadata_deps {
+        match documented.get(crate_name) {
+            None => errors.push(format!(
+                "ADR 0001 dependency drift in `{ADR_0001_REL_PATH}`: workspace crate `crates/{crate_name}` from `cargo metadata` is missing a crate bullet `- `crates/{crate_name}``."
+            )),
+            Some(found) if found != expected => errors.push(format!(
+                "ADR 0001 dependency drift in `{ADR_0001_REL_PATH}`: `crates/{crate_name}` documents internal deps {found:?}, but `cargo metadata` reports {expected:?}."
+            )),
+            _ => {}
+        }
+    }
+    for crate_name in documented.keys() {
+        if !metadata_deps.contains_key(crate_name) {
+            errors.push(format!(
+                "ADR 0001 dependency drift in `{ADR_0001_REL_PATH}`: documents `crates/{crate_name}`, which is not a workspace member in `cargo metadata`."
+            ));
+        }
     }
 
     errors
@@ -170,6 +204,8 @@ pub fn check_adr_0003_integrity(
     let mut active_ids = BTreeSet::new();
     let mut adr_license_pairs = BTreeSet::new();
     let mut adr_wrapper_pairs = BTreeSet::new();
+    let mut adr_license_ids: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut adr_wrapper_ids: BTreeMap<(String, String), String> = BTreeMap::new();
 
     for raw_line in text.lines() {
         let stripped = raw_line.trim();
@@ -195,37 +231,47 @@ pub fn check_adr_0003_integrity(
         if !cells[5].to_lowercase().starts_with("active") {
             continue;
         }
-        active_ids.insert(exc_id);
+        active_ids.insert(exc_id.clone());
 
         let crates = extract_backtick_identifiers(cells[1]);
         if let Some(banned) = extract_ban_wrapper_target(cells[2]) {
             for wrapper in crates {
-                adr_wrapper_pairs.insert((banned.clone(), wrapper));
+                let pair = (banned.clone(), wrapper);
+                adr_wrapper_ids.insert(pair.clone(), exc_id.clone());
+                adr_wrapper_pairs.insert(pair);
             }
         } else if let Some(spdx) = extract_scoped_license(cells[2]) {
             for crate_name in crates {
-                adr_license_pairs.insert((spdx.clone(), crate_name));
+                let pair = (spdx.clone(), crate_name);
+                adr_license_ids.insert(pair.clone(), exc_id.clone());
+                adr_license_pairs.insert(pair);
             }
         }
     }
 
     let stale_lic: Vec<String> = adr_license_pairs
         .difference(deny_license_pairs)
-        .map(|(lic, c)| format!("{c} ({lic})"))
+        .map(|pair @ (lic, c)| match adr_license_ids.get(pair) {
+            Some(exc_id) => format!("{exc_id}: {c} ({lic})"),
+            None => format!("{c} ({lic})"),
+        })
         .collect();
     if !stale_lic.is_empty() {
         errors.push(format!(
-            "ADR 0003 drift in `{ADR_0003_REL_PATH}`: active license exception(s) {stale_lic:?} are not present in `deny.toml` [licenses].exceptions."
+            "ADR 0003 drift in `{ADR_0003_REL_PATH}`: stale active license exception(s) {stale_lic:?} are not present in `deny.toml` [licenses].exceptions."
         ));
     }
 
     let stale_wrap: Vec<String> = adr_wrapper_pairs
         .difference(deny_wrapper_pairs)
-        .map(|(banned, w)| format!("{w} (wrapper on {banned})"))
+        .map(|pair @ (banned, w)| match adr_wrapper_ids.get(pair) {
+            Some(exc_id) => format!("{exc_id}: {w} (wrapper on {banned})"),
+            None => format!("{w} (wrapper on {banned})"),
+        })
         .collect();
     if !stale_wrap.is_empty() {
         errors.push(format!(
-            "ADR 0003 drift in `{ADR_0003_REL_PATH}`: active ban wrapper(s) {stale_wrap:?} are not present in `deny.toml` [bans].deny."
+            "ADR 0003 drift in `{ADR_0003_REL_PATH}`: stale active ban wrapper(s) {stale_wrap:?} are not present in `deny.toml` [bans].deny."
         ));
     }
 
@@ -290,7 +336,9 @@ pub fn check_adr_0004_msrv_sync(repo_root: &Path) -> Vec<String> {
     errors
 }
 
-fn parse_workspace_internal_deps(repo_root: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
+fn parse_workspace_internal_deps(
+    repo_root: &Path,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
     let cargo_raw = fs::read_to_string(repo_root.join("Cargo.toml"))
         .map_err(|e| format!("failed to read root Cargo.toml: {e}"))?;
     let cargo_data = parse_toml(&cargo_raw).map_err(|e| e.to_string())?;

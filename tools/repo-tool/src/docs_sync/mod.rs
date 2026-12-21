@@ -289,6 +289,12 @@ pub fn run_check_docs_sync(
     // -----------------------------------------------------------------------
     let expected_crate_count = actual_internal_deps.len();
     let expected_crate_names: Vec<String> = actual_internal_deps.keys().cloned().collect();
+    errors.extend(
+        crate::audit::adr_sync::check_adr_0001_deps_against_metadata(
+            repo_root,
+            &actual_internal_deps,
+        ),
+    );
     check_compliance_docs(repo_root, &expected_crate_names, &mut errors);
     check_repo_state_and_doc_counts(
         repo_root,

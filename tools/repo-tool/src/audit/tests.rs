@@ -1129,3 +1129,88 @@ fn watermark_accuracy_verifies_git_subject_and_lag_across_core_docs() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn adr_0003_bidirectional_check_reports_stale_active_row_with_exc_id_and_crate() {
+    use super::adr_sync::check_adr_0003_integrity;
+
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_adr0003_stale_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _cleanup = TempDirCleanup(base.clone());
+    fs::create_dir_all(base.join("docs/adr")).unwrap();
+    fs::write(
+        base.join(ADR_0003_REL_PATH),
+        r#"# ADR 0003
+
+## Section 2
+Active exceptions: `EXC-0001`, `EXC-0009`.
+
+### 3. Formal ADR Exception Registry
+
+| ID | Crate(s) | Scope | Justification | Owner | Status |
+| --- | --- | --- | --- | --- | --- |
+| `EXC-0001` | `adblock` | Crate-scoped `MPL-2.0` | Optional adblock | Maintainers | Active |
+| `EXC-0009` | `retired-crate` | Crate-scoped `MPL-2.0` | Removed from deny.toml | Maintainers | Active |
+"#,
+    )
+    .unwrap();
+
+    let mut deny_lic = BTreeSet::new();
+    deny_lic.insert(("MPL-2.0".to_string(), "adblock".to_string()));
+    let deny_wrap = BTreeSet::new();
+
+    let errors = check_adr_0003_integrity(&base, &deny_lic, &deny_wrap);
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("stale active license exception")
+                && e.contains("EXC-0009")
+                && e.contains("retired-crate")
+        }),
+        "expected stale ADR 0003 error with EXC-0009 and retired-crate, got: {errors:?}"
+    );
+}
+
+#[test]
+fn docs_workflow_parity_rejects_inline_python_and_missing_gate_steps() {
+    let bad_docs = r#"name: Docs CI
+permissions:
+  contents: read
+jobs:
+  docs-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          python3 - <<'PY'
+          print("hello")
+          PY
+      - run: cargo doc --workspace --no-deps
+"#;
+    let mut errors = Vec::new();
+    check_docs_workflow_parity(".github/workflows/docs.yml", bad_docs, &[], &mut errors);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("inline Python is disallowed")),
+        "expected inline Python error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("check-docs-gate")),
+        "expected missing check-docs-gate error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("tools/repo-tool/Cargo.toml")),
+        "expected missing repo-tool rustdoc error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("setup-rust")),
+        "expected missing setup-rust error, got: {errors:?}"
+    );
+}

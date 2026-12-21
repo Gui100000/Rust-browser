@@ -9,6 +9,7 @@ use std::process::Command;
 use crate::audit::adr_sync::{
     check_adr_0001_sync, check_adr_0004_msrv_sync, check_adr_index_registration,
 };
+use crate::audit::watermarks::{validate_latest_merged_pr_field, verify_git_watermark};
 use crate::audit::{
     ADR_0001_REL_PATH, check_issue_template_sync, extract_crate_count_mentions,
     extract_doc_crate_table_names, extract_milestone_pr_commit,
@@ -144,10 +145,6 @@ pub(super) fn check_repo_state_and_doc_counts(
         {
             Err(e) => errors.push(format!("Invalid JSON in `repo-state.json`: {e}")),
             Ok(repo_state) => {
-                repo_state_pr = repo_state
-                    .get("latest_merged_pr")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|v| u64::try_from(v).ok());
                 let manifest_crates: Option<Vec<String>> = repo_state
                     .get("workspace_crates")
                     .and_then(JsonValue::as_array)
@@ -176,22 +173,19 @@ pub(super) fn check_repo_state_and_doc_counts(
                             .into(),
                     ),
                     Some((pr_num, commit_sha)) => {
-                        if let Some(latest_pr) = repo_state_pr
-                            && latest_pr.to_string() != pr_num
-                        {
-                            errors.push(format!(
-                                "`repo-state.json` `latest_merged_pr` is `{latest_pr}`, but `milestone_phase` references PR #{pr_num} (`{commit_sha}`)."
-                            ));
-                        }
-                        if repo_state_pr.is_none() {
-                            repo_state_pr = pr_num.parse::<u64>().ok();
-                        }
-                        check_git_milestone_lag(
-                            repo_root,
-                            "`repo-state.json`",
+                        repo_state_pr = validate_latest_merged_pr_field(
+                            &repo_state,
                             &pr_num,
                             &commit_sha,
-                            opts,
+                            errors,
+                        );
+                        verify_git_watermark(
+                            repo_root,
+                            "repo-state.json",
+                            &pr_num,
+                            &commit_sha,
+                            opts.max_commit_lag,
+                            opts.require_git_history,
                             errors,
                         );
                     }

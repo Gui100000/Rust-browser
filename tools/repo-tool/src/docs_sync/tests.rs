@@ -945,3 +945,131 @@ fn capability_truth_invariants_catch_default_fonts_net_gui_and_third_party_count
         "expected CHANGELOG.md third-party count error, got: {errors:?}"
     );
 }
+
+#[test]
+fn invalid_milestone_phase_sha_fails_in_non_shallow_repo_even_without_require_git_history() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_nonshallow_bad_sha_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&base).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&base)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(base.join("a.txt"), "1\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    let mut errors = Vec::new();
+    check_git_milestone_lag(
+        &base,
+        "`repo-state.json`",
+        "540",
+        "deadbeef",
+        DocsSyncOptions {
+            max_commit_lag: 15,
+            require_git_history: false,
+        },
+        &mut errors,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("deadbeef") && e.contains("not found in git history")),
+        "expected invalid SHA in full clone to fail even when require_git_history=false, got: {errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adr_0001_dependency_drift_against_cargo_metadata_fails() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_adr0001_meta_drift_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(base.join("docs/adr")).unwrap();
+    fs::write(
+        base.join("docs/adr/0001-pure-rust-workspace-boundaries.md"),
+        r#"# ADR 0001
+
+- `crates/browser-core` — Leaf crate.
+- `crates/web-engine` (depends on `browser-core`) — Drifted dep edge!
+"#,
+    )
+    .unwrap();
+
+    let mut metadata_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    metadata_deps.insert("browser-core".to_string(), Vec::new());
+    metadata_deps.insert("web-engine".to_string(), Vec::new());
+
+    let errors =
+        crate::audit::adr_sync::check_adr_0001_deps_against_metadata(&base, &metadata_deps);
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("ADR 0001 dependency drift")
+                && e.contains("crates/web-engine")
+                && e.contains("cargo metadata")
+        }),
+        "expected ADR 0001 dependency drift error, got: {errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn changelog_headings_validator_catches_missing_and_nonstandard_headings() {
+    let valid =
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Feature.\n\n### Fixed\n\n- Bug.\n";
+    let mut ok_errors = Vec::new();
+    validate_changelog_headings(valid, &mut ok_errors);
+    assert!(
+        ok_errors.is_empty(),
+        "expected valid headings to pass, got: {ok_errors:?}"
+    );
+
+    let invalid = "# Notes\n\n## Release 1\n\n### Miscellaneous\n\n- Stuff.\n";
+    let mut bad_errors = Vec::new();
+    validate_changelog_headings(invalid, &mut bad_errors);
+    assert!(
+        bad_errors
+            .iter()
+            .any(|e| e.contains("missing top-level `# Changelog`")),
+        "expected missing title error, got: {bad_errors:?}"
+    );
+    assert!(
+        bad_errors
+            .iter()
+            .any(|e| e.contains("missing required `## [Unreleased]`")),
+        "expected missing Unreleased error, got: {bad_errors:?}"
+    );
+    assert!(
+        bad_errors
+            .iter()
+            .any(|e| e.contains("non-standard Keep-a-Changelog subsection `### Miscellaneous`")),
+        "expected non-standard subsection error, got: {bad_errors:?}"
+    );
+}

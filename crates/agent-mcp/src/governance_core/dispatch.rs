@@ -210,6 +210,7 @@ impl GovernanceCore {
                     self.wasi_sandbox.as_ref(),
                     self.sandbox_policy,
                     self.device_form_factor,
+                    &self.wasi_limits,
                     tab_id,
                     call,
                     actor,
@@ -356,6 +357,10 @@ impl GovernanceCore {
                                 actor: Some(actor.clone()),
                                 correlation_id: correlation_id.map(str::to_owned),
                                 agent_message,
+                                pending_terminal: Some(Box::new(super::PendingTerminalHandoff {
+                                    request,
+                                    actor: actor.clone(),
+                                })),
                             }),
                         }
                     }

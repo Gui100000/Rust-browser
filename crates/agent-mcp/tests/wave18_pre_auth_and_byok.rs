@@ -372,7 +372,7 @@ fn run_terminal_command_preserves_finite_grants_and_avoids_contradictory_allowed
     );
     orchestrator
         .resolve_handoff(
-            HandoffResolution::Approved,
+            HandoffResolution::Cancelled,
             Some(ControlMode::AutonomousAgent),
         )
         .expect("resolve handoff");

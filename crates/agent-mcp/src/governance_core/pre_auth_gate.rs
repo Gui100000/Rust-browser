@@ -2,7 +2,7 @@ use browser_core::{
     ActionSensitivity, ActorIdentity, AuditEventKind, AuditOutcome, ByokProviderRef, CoreError,
     DeviceFormFactor, HandoffReason, LlmProviderId, PreAuthorizationDecision, SandboxDecision,
     SandboxExecutionPolicy, TabId, TaintDecision, TrustLevel, ValidatedUrl, VaultAccessOutcome,
-    WasiSandbox, redact_sensitive_text,
+    WasiResourceLimits, WasiSandbox, redact_sensitive_text,
 };
 use serde_json::json;
 
@@ -10,7 +10,7 @@ use crate::protocol::{AgentError, McpToolCall, McpToolResponse};
 
 use super::{
     GateOutcome, GovernanceCore, GovernanceServices, HandoffTriggerRequest, SansIoToolOutcome,
-    extract_origin, parse_wasi_tool_arguments,
+    clamp_wasi_limits_to_host, extract_origin, parse_wasi_tool_arguments,
 };
 
 impl GovernanceCore {
@@ -167,6 +167,7 @@ impl GovernanceCore {
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
                         agent_message: None,
+                        pending_terminal: None,
                     }),
                 }
             }
@@ -328,6 +329,7 @@ impl GovernanceCore {
                             actor: Some(actor.clone()),
                             correlation_id: correlation_id.map(str::to_owned),
                             agent_message: None,
+                            pending_terminal: None,
                         }),
                     };
                 }
@@ -426,6 +428,7 @@ impl GovernanceCore {
                     actor: Some(actor.clone()),
                     correlation_id: correlation_id.map(str::to_owned),
                     agent_message: None,
+                    pending_terminal: None,
                 }),
             },
             Err(CoreError::TaintBlocked(reason)) => GateOutcome::Reject {
@@ -549,14 +552,37 @@ impl GovernanceCore {
         wasi_sandbox: &dyn WasiSandbox,
         sandbox_policy: SandboxExecutionPolicy,
         device_form_factor: DeviceFormFactor,
+        host_wasi_limits: &WasiResourceLimits,
         tab_id: TabId,
         call: &McpToolCall,
         actor: &ActorIdentity,
         correlation_id: Option<&str>,
         agent_message: Option<String>,
     ) -> SansIoToolOutcome {
-        let (request, limits) = match parse_wasi_tool_arguments(&call.arguments, call.trust) {
-            Ok(v) => v,
+        let (request, requested_limits) =
+            match parse_wasi_tool_arguments(&call.arguments, call.trust) {
+                Ok(v) => v,
+                Err(error) => {
+                    return SansIoToolOutcome::Reject {
+                        error,
+                        trigger_handoff: None,
+                    };
+                }
+            };
+        let redacted_module_id = redact_sensitive_text(&request.module_id);
+        let requested_virtual_dirs = !requested_limits.allowed_virtual_dirs.is_empty();
+        let decision =
+            match sandbox_policy.evaluate_wasi(device_form_factor, &request, &requested_limits) {
+                Ok(d) => d,
+                Err(err) => {
+                    return SansIoToolOutcome::Reject {
+                        error: AgentError::Core(err),
+                        trigger_handoff: None,
+                    };
+                }
+            };
+        let limits = match clamp_wasi_limits_to_host(requested_limits, host_wasi_limits) {
+            Ok(clamped) => clamped,
             Err(error) => {
                 return SansIoToolOutcome::Reject {
                     error,
@@ -564,16 +590,15 @@ impl GovernanceCore {
                 };
             }
         };
-        let redacted_module_id = redact_sensitive_text(&request.module_id);
-        let decision = match sandbox_policy.evaluate_wasi(device_form_factor, &request, &limits) {
-            Ok(d) => d,
-            Err(err) => {
-                return SansIoToolOutcome::Reject {
-                    error: AgentError::Core(err),
-                    trigger_handoff: None,
-                };
-            }
-        };
+        if let Err(err) = crate::wasi_sha256::verify_optional_module_sha256(
+            &request.module_bytes,
+            request.module_sha256.as_deref(),
+        ) {
+            return SansIoToolOutcome::Reject {
+                error: AgentError::Core(err),
+                trigger_handoff: None,
+            };
+        }
 
         let check_pre_auth_for_wasi = || -> GateOutcome<()> {
             if call.trust == TrustLevel::UntrustedWebContent {
@@ -661,6 +686,7 @@ impl GovernanceCore {
                             actor: Some(actor.clone()),
                             correlation_id: correlation_id.map(str::to_owned),
                             agent_message: agent_message.clone(),
+                            pending_terminal: None,
                         }),
                     }
                 }
@@ -718,7 +744,7 @@ impl GovernanceCore {
 
         match decision {
             SandboxDecision::Allow => {
-                if !limits.allowed_virtual_dirs.is_empty()
+                if requested_virtual_dirs
                     && call.trust == TrustLevel::ExternalToolOutput
                     && let GateOutcome::Reject {
                         error,
@@ -778,6 +804,7 @@ impl GovernanceCore {
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
                         agent_message,
+                        pending_terminal: None,
                     }),
                 }
             }

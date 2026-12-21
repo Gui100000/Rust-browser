@@ -269,7 +269,9 @@ impl ResponsiveLayout {
             desired_two_row.min(max_bar_h).min(safe_area_rect.height)
         } else {
             let desired_bar_h = min_touch_target_px.saturating_add(bar_padding);
-            desired_bar_h.min(safe_area_rect.height)
+            let max_bar_h = (safe_area_rect.height / 2)
+                .max(WCAG_MIN_TOUCH_TARGET_PX.min(safe_area_rect.height));
+            desired_bar_h.min(max_bar_h).min(safe_area_rect.height)
         };
 
         let (chrome_bar_rect, tab_sidebar_rect, drawer_panel_rect, web_viewport_rect) =

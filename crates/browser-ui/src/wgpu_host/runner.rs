@@ -460,6 +460,31 @@ impl WgpuEguiUiHost {
         viewport
     }
 
+    /// Processes a display DPI / scale-factor change (`WindowEvent::ScaleFactorChanged`) by
+    /// recomputing the sanitized logical [`ViewportSize`] at the new `scale_factor`, reconfiguring
+    /// the attached `wgpu` surface, requesting an `egui` repaint, invoking `on_viewport_resized`
+    /// so the application coordinator synchronizes `HeadlessUiShell` and
+    /// `PureRustWebEngine::viewport_metrics()`, and flushing pending AccessKit updates.
+    pub fn handle_scale_factor_changed<R>(
+        &mut self,
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+        on_viewport_resized: R,
+    ) -> ViewportSize
+    where
+        R: FnMut(ViewportSize),
+    {
+        let viewport = self.handle_window_resized(
+            physical_width,
+            physical_height,
+            scale_factor,
+            on_viewport_resized,
+        );
+        self.egui_ctx.request_repaint();
+        viewport
+    }
+
     /// Processes a host operating system theme change (`WindowEvent::ThemeChanged` or initial
     /// `window.theme()`), updating `shell`'s OS dark-mode hint and invoking `on_theme_changed`
     /// so the application coordinator can synchronize `prefers-color-scheme` and refresh the
@@ -773,6 +798,34 @@ where
                     );
                     let _ = self.host.accesskit_adapter.flush_pending();
                     self.flush_host_events();
+                }
+            }
+            winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(inner_size) = self
+                    .host
+                    .gpu_surface
+                    .as_ref()
+                    .map(|gpu| gpu.window.inner_size())
+                {
+                    let shell = &mut *self.shell;
+                    let host_proxy = &self.host_proxy;
+                    let on_event = &mut *self.on_event;
+                    let _ = self.host.handle_scale_factor_changed(
+                        inner_size.width,
+                        inner_size.height,
+                        scale_factor as f32,
+                        |viewport| {
+                            on_event(
+                                shell,
+                                DesktopLoopCallbackEvent::ViewportResized(viewport),
+                                host_proxy,
+                            );
+                        },
+                    );
+                    self.flush_host_events();
+                    if let Some(gpu) = &self.host.gpu_surface {
+                        gpu.window.request_redraw();
+                    }
                 }
             }
             winit::event::WindowEvent::ThemeChanged(theme) => {

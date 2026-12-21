@@ -402,6 +402,9 @@ jobs:
       - name: Verify workflow hygiene and least-privilege policy
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 
+      - name: Enforce <1,000-line production module size ratchet
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size
+
       - name: Verify THIRD_PARTY_LICENSES.md freshness
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 

@@ -572,3 +572,130 @@ fn orientation_detection_tablet_sidebar_collapse_and_phone_200_zoom_ergonomics()
     );
     assert!(tablet_collapsed.web_viewport_rect.width > tablet_open.web_viewport_rect.width);
 }
+
+#[test]
+fn landscape_phone_tablet_and_zoomed_chrome_guardrails() {
+    // 1. Landscape phone (844x390) without form_factor_override stays Phone with bottom chrome.
+    let phone_landscape = ResponsiveLayout::from_viewport(
+        ViewportSize::new(844, 390, 3.0),
+        SafeAreaInsets {
+            top: 0,
+            bottom: 21,
+            left: 44,
+            right: 44,
+        },
+    );
+    assert_eq!(phone_landscape.form_factor, DeviceFormFactor::Phone);
+    assert_eq!(phone_landscape.orientation, ViewportOrientation::Landscape);
+    assert_eq!(phone_landscape.mode, LayoutMode::PhoneCompactSinglePane);
+    assert_eq!(
+        phone_landscape.chrome_placement,
+        ChromePlacement::BottomReachableBar
+    );
+    assert!(!phone_landscape.show_tab_sidebar);
+    assert!(phone_landscape.min_touch_target_px >= 48);
+    assert!(phone_landscape.chrome_bar_rect.height <= phone_landscape.safe_area_rect.height / 2);
+    assert!(phone_landscape.web_viewport_rect.height > 0);
+
+    // 2. Landscape tablet (1180x820) stays Tablet with >= 44px base touch targets.
+    let tablet_landscape = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1180, 820, 2.0),
+        SafeAreaInsets::default(),
+    );
+    assert_eq!(tablet_landscape.form_factor, DeviceFormFactor::Tablet);
+    assert_eq!(tablet_landscape.orientation, ViewportOrientation::Landscape);
+    assert_eq!(tablet_landscape.mode, LayoutMode::TabletSplitView);
+    assert!(tablet_landscape.min_touch_target_px >= 44);
+
+    // 3. Standard desktop (1440x900) remains Desktop.
+    let desktop = ResponsiveLayout::from_viewport(
+        ViewportSize::new(1440, 900, 1.0),
+        SafeAreaInsets::default(),
+    );
+    assert_eq!(desktop.form_factor, DeviceFormFactor::Desktop);
+    assert_eq!(desktop.mode, LayoutMode::DesktopMultiPane);
+
+    // 4. Landscape phone (844x390) at 200% and 300% font_scale keeps chrome_bar_rect.height
+    //    <= safe_area_rect.height / 2, web_viewport_rect.height > 0, and all 9 controls
+    //    non-overlapping and >= 24px.
+    for font_scale in [2.0_f32, 3.0_f32] {
+        for safe_area in [
+            SafeAreaInsets::default(),
+            SafeAreaInsets {
+                top: 0,
+                bottom: 21,
+                left: 44,
+                right: 44,
+            },
+        ] {
+            let zoomed = ResponsiveLayout::from_viewport_and_font_scale(
+                ViewportSize::new(844, 390, 3.0),
+                safe_area,
+                None,
+                font_scale,
+            );
+            assert_eq!(zoomed.form_factor, DeviceFormFactor::Phone);
+            assert_eq!(zoomed.mode, LayoutMode::PhoneCompactSinglePane);
+            assert!(
+                zoomed.chrome_bar_rect.height <= zoomed.safe_area_rect.height / 2,
+                "chrome_bar_rect.height ({}) must be <= safe_area_rect.height / 2 ({}) at font_scale={font_scale}",
+                zoomed.chrome_bar_rect.height,
+                zoomed.safe_area_rect.height / 2
+            );
+            assert!(
+                zoomed.web_viewport_rect.height > 0,
+                "web_viewport_rect must retain positive height at font_scale={font_scale}"
+            );
+            assert!(zoomed.safe_area_rect.contains_rect(&zoomed.chrome_bar_rect));
+            assert!(
+                zoomed
+                    .safe_area_rect
+                    .contains_rect(&zoomed.web_viewport_rect)
+            );
+            assert!(!zoomed.chrome_bar_rect.intersects(&zoomed.web_viewport_rect));
+
+            let controls = [
+                zoomed.back_button_rect,
+                zoomed.forward_button_rect,
+                zoomed.reload_stop_button_rect,
+                zoomed.new_tab_button_rect,
+                zoomed.tab_drawer_toggle_rect,
+                zoomed.address_bar_rect,
+                zoomed.handoff_switch_rect,
+                zoomed.emergency_stop_rect,
+                zoomed.settings_button_rect,
+            ];
+            for (i, rect) in controls.iter().enumerate() {
+                assert!(
+                    zoomed.chrome_bar_rect.contains_rect(rect),
+                    "control {i} must stay inside chrome_bar_rect at font_scale={font_scale}: {rect:?}"
+                );
+                assert!(
+                    rect.width >= 24 && rect.height >= 24,
+                    "control {i} must be >= 24px at font_scale={font_scale}: {rect:?}"
+                );
+                for other in &controls[i + 1..] {
+                    assert!(
+                        !rect.intersects(other),
+                        "controls must not overlap at font_scale={font_scale}: {rect:?} vs {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Single-row chrome bar height is also capped at half of safe_area_rect.height on short viewports.
+    let short_single_row = ResponsiveLayout::from_viewport_and_font_scale(
+        ViewportSize::new(1440, 120, 1.0),
+        SafeAreaInsets::default(),
+        None,
+        2.0,
+    );
+    assert!(
+        short_single_row.chrome_bar_rect.height <= short_single_row.safe_area_rect.height / 2,
+        "single-row bar_h ({}) must be capped at safe_area_rect.height / 2 ({})",
+        short_single_row.chrome_bar_rect.height,
+        short_single_row.safe_area_rect.height / 2
+    );
+    assert!(short_single_row.web_viewport_rect.height > 0);
+}

@@ -807,7 +807,7 @@ fn viewport_subtree_reclamps_scroll_offsets_on_viewport_resize() {
     use crate::SafeAreaInsets;
 
     let small_layout = ResponsiveLayout::from_viewport(
-        ViewportSize::new(1280, 500, 1.0),
+        ViewportSize::new(1280, 900, 1.0),
         SafeAreaInsets::default(),
     );
     let mut btn = ViewportAccessibilityNode::new(42, ViewportNodeRole::Button, "Submit");
@@ -837,7 +837,7 @@ fn viewport_subtree_reclamps_scroll_offsets_on_viewport_resize() {
     // Grow viewport height by 300px: max_scroll_y shrinks from 400 to 100, so scroll_y clamps from
     // 300 to 100 and viewport_bounds.y shifts by +(300 - 100) = +200 (to 500).
     let tall_layout = ResponsiveLayout::from_viewport(
-        ViewportSize::new(1280, 800, 1.0),
+        ViewportSize::new(1280, 1200, 1.0),
         SafeAreaInsets::default(),
     );
     subtree.translate_bounds(&tall_layout);
@@ -914,4 +914,223 @@ fn accesskit_bridge_scales_viewport_child_bounds_to_physical_pixels_at_hidpi() {
             "scale={scale}: got {rect:?}, expected ({expected_x0}..{expected_x1}, {expected_y0}..{expected_y1})"
         );
     }
+}
+
+#[test]
+fn programmatic_focus_node_supports_focus_action_and_tab_continuation() {
+    let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Docs");
+    doc.children = vec![10, 2, 3, 20];
+
+    let mut start_target = ViewportAccessibilityNode::new(10, ViewportNodeRole::Region, "Start");
+    start_target.focusable = false;
+    start_target.programmatically_focusable = true;
+
+    let nav_link = ViewportAccessibilityNode::new(2, ViewportNodeRole::Link, "Navigation");
+
+    let mut main_target = ViewportAccessibilityNode::new(3, ViewportNodeRole::Main, "Main Content");
+    main_target.focusable = false;
+    main_target.programmatically_focusable = true;
+    main_target.children = vec![4, 5];
+
+    let first_btn = ViewportAccessibilityNode::new(4, ViewportNodeRole::Button, "First Action");
+
+    let mut disabled_target =
+        ViewportAccessibilityNode::new(5, ViewportNodeRole::Region, "Disabled Region");
+    disabled_target.focusable = false;
+    disabled_target.programmatically_focusable = true;
+    disabled_target.disabled = true;
+
+    let mut end_target = ViewportAccessibilityNode::new(20, ViewportNodeRole::Region, "End");
+    end_target.focusable = false;
+    end_target.programmatically_focusable = true;
+
+    assert!(main_target.can_receive_focus());
+    assert!(!main_target.can_receive_sequential_focus());
+    assert!(!disabled_target.can_receive_focus());
+    assert!(!disabled_target.can_receive_sequential_focus());
+    assert!(first_btn.can_receive_focus());
+    assert!(first_btn.can_receive_sequential_focus());
+
+    let mut nodes = std::collections::BTreeMap::new();
+    for node in [
+        doc,
+        start_target,
+        nav_link,
+        main_target,
+        first_btn,
+        disabled_target,
+        end_target,
+    ] {
+        nodes.insert(node.id, node);
+    }
+
+    let subtree = ViewportAccessibilitySubtree {
+        url: "https://a11y.example/skip".to_owned(),
+        title: "Docs".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        focus_order: vec![2, 4],
+        ..Default::default()
+    };
+
+    // Sequential boundaries skip tabindex="-1" nodes.
+    assert_eq!(subtree.first_focusable(), Some(2));
+    assert_eq!(subtree.last_focusable(), Some(4));
+    assert!(subtree.is_focusable(3));
+    assert!(!subtree.is_focusable(5));
+
+    // Tab / Shift+Tab from a focused tabindex="-1" node continues to adjacent sequential focusables.
+    assert_eq!(subtree.next_focusable(3), Some(4));
+    assert_eq!(subtree.previous_focusable(3), Some(2));
+    assert_eq!(subtree.previous_focusable(10), None);
+    assert_eq!(subtree.next_focusable(10), Some(2));
+    assert_eq!(subtree.next_focusable(20), None);
+    assert_eq!(subtree.previous_focusable(20), Some(4));
+
+    // Shell Focus action succeeds on tabindex="-1" and Tab/Shift+Tab continues cleanly.
+    let mut shell = crate::HeadlessUiShell::new(
+        browser_core::ViewportSize::new(1280, 800, 1.0),
+        browser_core::HandoffState::Active {
+            mode: browser_core::ControlMode::HumanGui,
+        },
+    );
+    shell.mount_viewport_accessibility(subtree);
+
+    let focus_outcome = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 3,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    assert_eq!(
+        focus_outcome,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(3),
+        }
+    );
+
+    let disabled_outcome = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 5,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    assert_eq!(disabled_outcome, crate::InputOutcome::Unhandled);
+
+    let tab_forward = shell.handle_input_command(crate::InputEvent::FocusNext);
+    assert_eq!(
+        tab_forward,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(4),
+        }
+    );
+
+    // Re-focus tabindex="-1" and verify Shift+Tab goes backward to node 2.
+    let _ = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 3,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    let tab_backward = shell.handle_input_command(crate::InputEvent::FocusPrevious);
+    assert_eq!(
+        tab_backward,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(2),
+        }
+    );
+
+    #[cfg(feature = "accesskit")]
+    {
+        let snapshot = shell.accessibility_snapshot();
+        let update = AccessKitBridge::build_tree_update(&snapshot);
+        let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let ak_main = by_id[&AccessKitBridge::viewport_node_id(3)];
+        assert!(
+            ak_main.supports_action(accesskit::Action::Focus),
+            "enabled visible tabindex=-1 node must expose AccessKit Action::Focus"
+        );
+        let ak_disabled = by_id[&AccessKitBridge::viewport_node_id(5)];
+        assert!(
+            !ak_disabled.supports_action(accesskit::Action::Focus),
+            "disabled tabindex=-1 node must not expose AccessKit Action::Focus"
+        );
+    }
+}
+
+#[test]
+fn tabindex_minus_one_traversal_skips_non_hidden_descendants_of_hidden_containers() {
+    let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Docs");
+    doc.children = vec![2, 3, 4, 6, 7];
+
+    let before_link = ViewportAccessibilityNode::new(2, ViewportNodeRole::Link, "Before");
+
+    let mut before_target =
+        ViewportAccessibilityNode::new(3, ViewportNodeRole::Main, "Before Hidden");
+    before_target.focusable = false;
+    before_target.programmatically_focusable = true;
+
+    let mut hidden_container =
+        ViewportAccessibilityNode::new(4, ViewportNodeRole::Region, "Hidden Container");
+    hidden_container.hidden = true;
+    hidden_container.children = vec![5];
+
+    let mut hidden_child_btn =
+        ViewportAccessibilityNode::new(5, ViewportNodeRole::Button, "Hidden Child Button");
+    hidden_child_btn.children = vec![51];
+
+    let hidden_grandchild_link =
+        ViewportAccessibilityNode::new(51, ViewportNodeRole::Link, "Hidden Grandchild Link");
+
+    let mut after_target =
+        ViewportAccessibilityNode::new(6, ViewportNodeRole::Region, "After Hidden");
+    after_target.focusable = false;
+    after_target.programmatically_focusable = true;
+
+    let after_btn = ViewportAccessibilityNode::new(7, ViewportNodeRole::Button, "After");
+
+    // Unreferenced orphan hidden container whose non-hidden child has a smaller ID (50 < 200).
+    let mut orphan_hidden_parent =
+        ViewportAccessibilityNode::new(200, ViewportNodeRole::Region, "Orphan Hidden Parent");
+    orphan_hidden_parent.hidden = true;
+    orphan_hidden_parent.children = vec![50];
+
+    let orphan_hidden_child =
+        ViewportAccessibilityNode::new(50, ViewportNodeRole::Button, "Orphan Hidden Child");
+
+    let mut nodes = std::collections::BTreeMap::new();
+    for node in [
+        doc,
+        before_link,
+        before_target,
+        hidden_container,
+        hidden_child_btn,
+        hidden_grandchild_link,
+        after_target,
+        after_btn,
+        orphan_hidden_parent,
+        orphan_hidden_child,
+    ] {
+        nodes.insert(node.id, node);
+    }
+
+    let mut subtree = ViewportAccessibilitySubtree {
+        url: "https://a11y.example/hidden-subtree".to_owned(),
+        title: "Hidden Subtree".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        focus_order: vec![2, 7],
+        ..Default::default()
+    };
+
+    // Tab forward from node 3 must skip non-hidden descendants (5, 51) inside hidden container 4.
+    assert_eq!(subtree.next_focusable(3), Some(7));
+    assert_eq!(subtree.previous_focusable(3), Some(2));
+
+    // Shift+Tab backward from node 6 must skip non-hidden descendants (5, 51) inside hidden container 4.
+    assert_eq!(subtree.previous_focusable(6), Some(2));
+    // Tab forward from node 6 must land on node 7 and never leak orphan hidden child 50.
+    assert_eq!(subtree.next_focusable(6), Some(7));
+
+    // Even when no visible sequential focusable follows node 6, hidden descendants (5, 51, 50)
+    // must never be leaked at the end of document order.
+    if let Some(after) = subtree.nodes.get_mut(&7) {
+        after.disabled = true;
+    }
+    assert_eq!(subtree.next_focusable(3), None);
+    assert_eq!(subtree.next_focusable(6), None);
 }

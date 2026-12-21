@@ -936,9 +936,9 @@ fn priority3_mobile_ffi_viewport_taps_do_not_trigger_phantom_emergency_stop_or_s
         unsafe {
             browser_app_update_viewport_geometry_json(
                 app.as_mut_ptr(),
-                390,
-                844,
-                3.0,
+                820,
+                1180,
+                2.0,
                 0,
                 24,
                 0,

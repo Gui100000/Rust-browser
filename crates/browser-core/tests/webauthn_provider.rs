@@ -1,0 +1,267 @@
+//! Integration tests for `WebAuthnProvider`, sanitized DTOs, and `DisabledWebAuthnProvider`.
+
+use std::sync::Mutex;
+
+use browser_core::{
+    ActionSensitivity, DisabledWebAuthnProvider, MAX_WEBAUTHN_ALLOW_CREDENTIALS,
+    MIN_WEBAUTHN_CHALLENGE_BYTES, TaintDecision, TaintFirewall, TrustLevel,
+    WebAuthnAssertionRequest, WebAuthnAssertionResponse, WebAuthnCreationRequest,
+    WebAuthnCreationResponse, WebAuthnError, WebAuthnProvider, WebAuthnUserVerification,
+};
+
+struct RecordingAllowFirewall {
+    recorded: Mutex<Vec<(TrustLevel, ActionSensitivity)>>,
+}
+
+impl RecordingAllowFirewall {
+    fn new() -> Self {
+        Self {
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(TrustLevel, ActionSensitivity)> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl TaintFirewall for RecordingAllowFirewall {
+    fn evaluate(&self, trust: TrustLevel, sensitivity: ActionSensitivity) -> TaintDecision {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((trust, sensitivity));
+        TaintDecision::Allow
+    }
+}
+
+fn sample_creation_request() -> WebAuthnCreationRequest {
+    WebAuthnCreationRequest::new(
+        "Example.COM",
+        "https://auth.example.com",
+        b"SECRET_CHALLENGE_BYTES_0123456789".to_vec(),
+        b"SECRET_USER_HANDLE_9876".to_vec(),
+        "alice@example.com",
+        "Alice Example",
+        WebAuthnUserVerification::Required,
+    )
+    .expect("valid creation request")
+}
+
+fn sample_assertion_request() -> WebAuthnAssertionRequest {
+    WebAuthnAssertionRequest::new(
+        "example.com",
+        "https://auth.example.com",
+        b"SECRET_ASSERTION_CHALLENGE_012345".to_vec(),
+        vec![b"SECRET_CRED_ID_ALPHA".to_vec()],
+        WebAuthnUserVerification::Preferred,
+    )
+    .expect("valid assertion request")
+}
+
+#[test]
+fn disabled_provider_rejects_untrusted_and_requires_human_approval_for_external_tool() {
+    let provider = DisabledWebAuthnProvider::new();
+    assert!(!provider.is_available());
+
+    let create_req = sample_creation_request();
+    let assert_req = sample_assertion_request();
+
+    assert!(matches!(
+        provider.create_credential(TrustLevel::UntrustedWebContent, &create_req),
+        Err(WebAuthnError::TaintDenied { .. })
+    ));
+    assert!(matches!(
+        provider.get_assertion(TrustLevel::UntrustedWebContent, &assert_req),
+        Err(WebAuthnError::TaintDenied { .. })
+    ));
+
+    assert!(matches!(
+        provider.create_credential(TrustLevel::ExternalToolOutput, &create_req),
+        Err(WebAuthnError::HumanApprovalRequired { .. })
+    ));
+    assert!(matches!(
+        provider.get_assertion(TrustLevel::ExternalToolOutput, &assert_req),
+        Err(WebAuthnError::HumanApprovalRequired { .. })
+    ));
+}
+
+#[test]
+fn disabled_provider_returns_plain_language_unsupported_for_authorized_trust_levels() {
+    let provider: Box<dyn WebAuthnProvider> = Box::new(DisabledWebAuthnProvider::default());
+    let create_req = sample_creation_request();
+    let assert_req = sample_assertion_request();
+
+    for trust in [TrustLevel::UserDirect, TrustLevel::TrustedSystem] {
+        let create_err = provider
+            .create_credential(trust, &create_req)
+            .expect_err("disabled provider must return Unsupported");
+        assert!(matches!(create_err, WebAuthnError::Unsupported { .. }));
+        let create_msg = create_err.to_string();
+        assert!(create_msg.contains("not yet enabled"));
+        assert!(create_msg.contains("hand off"));
+        assert!(!create_msg.contains("WebAuthnError"));
+
+        let assert_err = provider
+            .get_assertion(trust, &assert_req)
+            .expect_err("disabled provider must return Unsupported");
+        assert!(matches!(assert_err, WebAuthnError::Unsupported { .. }));
+        let assert_msg = assert_err.to_string();
+        assert!(assert_msg.contains("not yet enabled"));
+        assert!(assert_msg.contains("hand off"));
+        assert!(!assert_msg.contains("WebAuthnError"));
+    }
+}
+
+#[test]
+fn disabled_provider_enforces_credential_access_and_unconditionally_denies_untrusted() {
+    let provider = DisabledWebAuthnProvider::with_firewall(RecordingAllowFirewall::new());
+    let create_req = sample_creation_request();
+    let assert_req = sample_assertion_request();
+
+    // Even with an unconditionally allowing custom firewall, UntrustedWebContent is fail-closed.
+    assert!(matches!(
+        provider.create_credential(TrustLevel::UntrustedWebContent, &create_req),
+        Err(WebAuthnError::TaintDenied { .. })
+    ));
+    assert!(
+        provider.firewall().calls().is_empty(),
+        "UntrustedWebContent must be denied before consulting a custom firewall"
+    );
+
+    // Authorized requests evaluate ActionSensitivity::CredentialAccess on the firewall.
+    assert!(matches!(
+        provider.create_credential(TrustLevel::UserDirect, &create_req),
+        Err(WebAuthnError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        provider.get_assertion(TrustLevel::TrustedSystem, &assert_req),
+        Err(WebAuthnError::Unsupported { .. })
+    ));
+    assert_eq!(
+        provider.firewall().calls(),
+        vec![
+            (TrustLevel::UserDirect, ActionSensitivity::CredentialAccess),
+            (
+                TrustLevel::TrustedSystem,
+                ActionSensitivity::CredentialAccess
+            ),
+        ]
+    );
+}
+
+#[test]
+fn request_and_response_dtos_redact_all_sensitive_bytes_in_debug_output() {
+    let create_req = sample_creation_request();
+    let create_dbg = format!("{create_req:?}");
+    assert!(create_dbg.contains("example.com"));
+    assert!(create_dbg.contains("[REDACTED]"));
+    assert!(!create_dbg.contains("SECRET_CHALLENGE"));
+    assert!(!create_dbg.contains("SECRET_USER_HANDLE"));
+    assert!(!create_dbg.contains("alice@example.com"));
+    assert!(!create_dbg.contains("Alice Example"));
+
+    let assert_req = sample_assertion_request();
+    let assert_dbg = format!("{assert_req:?}");
+    assert!(assert_dbg.contains("example.com"));
+    assert!(assert_dbg.contains("[REDACTED]"));
+    assert!(!assert_dbg.contains("SECRET_ASSERTION_CHALLENGE"));
+    assert!(!assert_dbg.contains("SECRET_CRED_ID_ALPHA"));
+
+    let create_resp = WebAuthnCreationResponse::new(
+        b"RAW_CRED_ID_XYZ".to_vec(),
+        b"{\"challenge\":\"RAW_CLIENT_DATA\"}".to_vec(),
+        b"RAW_ATTESTATION_OBJECT".to_vec(),
+    )
+    .expect("valid creation response");
+    let create_resp_dbg = format!("{create_resp:?}");
+    assert!(create_resp_dbg.contains("[REDACTED]"));
+    assert!(!create_resp_dbg.contains("RAW_CRED_ID"));
+    assert!(!create_resp_dbg.contains("RAW_CLIENT_DATA"));
+    assert!(!create_resp_dbg.contains("RAW_ATTESTATION"));
+
+    let assert_resp = WebAuthnAssertionResponse::new(
+        b"RAW_ASSERT_CRED_ID".to_vec(),
+        b"{\"type\":\"webauthn.get\"}".to_vec(),
+        b"RAW_AUTH_DATA_BYTES".to_vec(),
+        b"RAW_SIGNATURE_BYTES".to_vec(),
+        Some(b"RAW_USER_HANDLE_BYTES".to_vec()),
+    )
+    .expect("valid assertion response");
+    let assert_resp_dbg = format!("{assert_resp:?}");
+    assert!(assert_resp_dbg.contains("[REDACTED]"));
+    assert!(!assert_resp_dbg.contains("RAW_ASSERT_CRED_ID"));
+    assert!(!assert_resp_dbg.contains("webauthn.get"));
+    assert!(!assert_resp_dbg.contains("RAW_AUTH_DATA"));
+    assert!(!assert_resp_dbg.contains("RAW_SIGNATURE"));
+    assert!(!assert_resp_dbg.contains("RAW_USER_HANDLE"));
+}
+
+#[test]
+fn dto_constructors_validate_origins_rp_id_bounds_and_sanitize_display_fields() {
+    // Reject HTTP (non-HTTPS) origin.
+    assert!(matches!(
+        WebAuthnAssertionRequest::new(
+            "example.com",
+            "http://example.com",
+            vec![0xAA; MIN_WEBAUTHN_CHALLENGE_BYTES],
+            vec![],
+            WebAuthnUserVerification::Preferred,
+        ),
+        Err(WebAuthnError::InvalidRequest { .. })
+    ));
+
+    // Reject SSRF loopback/private origin.
+    assert!(matches!(
+        WebAuthnAssertionRequest::new(
+            "localhost",
+            "https://127.0.0.1",
+            vec![0xAA; MIN_WEBAUTHN_CHALLENGE_BYTES],
+            vec![],
+            WebAuthnUserVerification::Preferred,
+        ),
+        Err(WebAuthnError::InvalidRequest { .. })
+    ));
+
+    // Reject short challenge.
+    assert!(matches!(
+        WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://example.com",
+            vec![0xAA; MIN_WEBAUTHN_CHALLENGE_BYTES - 1],
+            vec![],
+            WebAuthnUserVerification::Preferred,
+        ),
+        Err(WebAuthnError::InvalidRequest { .. })
+    ));
+
+    // Reject oversized allow_credential_ids.
+    assert!(matches!(
+        WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://example.com",
+            vec![0xAA; MIN_WEBAUTHN_CHALLENGE_BYTES],
+            vec![vec![1, 2, 3]; MAX_WEBAUTHN_ALLOW_CREDENTIALS + 1],
+            WebAuthnUserVerification::Preferred,
+        ),
+        Err(WebAuthnError::InvalidRequest { .. })
+    ));
+
+    // Sanitize bidi override and control chars in user display fields.
+    let req = WebAuthnCreationRequest::new(
+        "Auth.Example.COM",
+        "https://auth.example.com",
+        vec![0xBB; MIN_WEBAUTHN_CHALLENGE_BYTES],
+        vec![1, 2, 3, 4],
+        " \u{202E}alice\u{200B}@example.com\n ",
+        "\u{202E}Alice\u{0007} User",
+        WebAuthnUserVerification::Discouraged,
+    )
+    .expect("valid request after sanitization");
+    assert_eq!(req.rp_id(), "auth.example.com");
+    assert_eq!(req.user_name(), "alice@example.com");
+    assert_eq!(req.user_display_name(), "Alice User");
+}

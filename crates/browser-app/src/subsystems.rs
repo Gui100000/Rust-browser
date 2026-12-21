@@ -591,8 +591,8 @@ impl BrowserApp {
         match self.host_target {
             AppHostTarget::Desktop => layout_class,
             AppHostTarget::Android | AppHostTarget::Ios => match layout_class {
-                DeviceClass::Tablet => DeviceClass::Tablet,
-                DeviceClass::Desktop | DeviceClass::Phone => DeviceClass::Phone,
+                DeviceClass::Phone => DeviceClass::Phone,
+                DeviceClass::Tablet | DeviceClass::Desktop => DeviceClass::Tablet,
             },
         }
     }

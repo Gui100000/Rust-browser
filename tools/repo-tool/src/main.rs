@@ -15,6 +15,7 @@ mod hot_surfaces;
 mod io_cancel_lint;
 mod json;
 mod licenses;
+mod module_size;
 mod toml_parser;
 mod wiki;
 
@@ -27,6 +28,7 @@ use compliance_bundle::{ComplianceBundleOptions, ManifestSpec, run_generate_comp
 use docs_sync::{DocsSyncOptions, run_check_docs_sync};
 use hot_surfaces::{CheckHotSurfaceOptions, run_check_hotsurface};
 use licenses::run_generate_licenses;
+use module_size::{ModuleSizeOptions, run_check_module_size};
 use wiki::{StageWikiOptions, run_stage_wiki};
 
 fn default_repo_root() -> PathBuf {
@@ -50,6 +52,7 @@ fn print_usage() {
            check-hotsurface [--repo-root PATH] [--registry PATH] [--header PATH]\n\
                             [--changed-file PATH]... [--changed-files-from PATH]\n\
                             [--pr-number N] [--loop-id ID] [--check-labeler] [--json]\n\
+           check-module-size [--repo-root PATH]\n\
            generate-compliance-bundle [--repo-root PATH] [--target TRIPLE]\n\
                                       (--manifest PATH [--features CSV] [--no-default-features]\n\
                                        [--describe binaries|crate|all-cargo-targets])...\n\
@@ -80,6 +83,7 @@ fn main() -> ExitCode {
         "audit-workflows" => parse_and_run_audit_workflows(rest),
         "check-docs-sync" => parse_and_run_docs_sync(rest),
         "check-hotsurface" => parse_and_run_check_hotsurface(rest),
+        "check-module-size" => parse_and_run_check_module_size(rest),
         "generate-compliance-bundle" => parse_and_run_generate_compliance_bundle(rest),
         "generate-licenses" => parse_and_run_licenses(rest),
         "stage-wiki" => parse_and_run_stage_wiki(rest),
@@ -328,6 +332,37 @@ fn parse_and_run_check_hotsurface(args: &[String]) -> i32 {
     }
 
     run_check_hotsurface(opts)
+}
+
+fn parse_and_run_check_module_size(args: &[String]) -> i32 {
+    let mut opts = ModuleSizeOptions {
+        repo_root: default_repo_root(),
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            "--repo-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("ERROR: --repo-root requires a path argument");
+                    return 2;
+                };
+                opts.repo_root = PathBuf::from(val);
+            }
+            other => {
+                eprintln!("ERROR: unknown argument for check-module-size: `{other}`");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    run_check_module_size(opts)
 }
 
 fn parse_and_run_licenses(args: &[String]) -> i32 {

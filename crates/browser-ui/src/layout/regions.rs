@@ -169,9 +169,7 @@ impl ResponsiveLayout {
         }
         match (form_factor, orientation) {
             (DeviceFormFactor::Phone, ViewportOrientation::Portrait) => true,
-            (DeviceFormFactor::Phone, ViewportOrientation::Landscape) => {
-                avail_w < TOUCH_PREFERRED_TARGET_PX.saturating_mul(9)
-            }
+            (DeviceFormFactor::Phone, ViewportOrientation::Landscape) => avail_w < single_row_min_w,
             _ => avail_w < single_row_min_w,
         }
     }
@@ -247,7 +245,7 @@ impl ResponsiveLayout {
             DeviceFormFactor::Tablet => scale_w(44),
             DeviceFormFactor::Phone => {
                 if orientation == ViewportOrientation::Landscape {
-                    TOUCH_PREFERRED_TARGET_PX.max(WCAG_MIN_TOUCH_TARGET_PX)
+                    scale_w(TOUCH_PREFERRED_TARGET_PX)
                 } else {
                     min_target
                 }

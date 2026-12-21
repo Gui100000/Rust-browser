@@ -1,7 +1,8 @@
 //! Cross-device form-factor, viewport, and ergonomic capability abstractions.
 //!
-//! Classifies logical CSS viewport widths into [`DeviceFormFactor::Phone`] (`< 600px`),
-//! [`DeviceFormFactor::Tablet`] (`600..1024px`), and [`DeviceFormFactor::Desktop`] (`>= 1024px`)
+//! Classifies viewports by shortest logical side into [`DeviceFormFactor::Phone`] (`< 600px`),
+//! [`DeviceFormFactor::Tablet`] (`600..900px`), and [`DeviceFormFactor::Desktop`] (`>= 900px`),
+//! while retaining [`DeviceFormFactor::from_logical_width`] for width-only callers,
 //! without depending on platform-specific GUI toolkits.
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,25 @@ impl DeviceFormFactor {
         if width < 600 {
             Self::Phone
         } else if width < 1024 {
+            Self::Tablet
+        } else {
+            Self::Desktop
+        }
+    }
+
+    /// Classifies a logical viewport into a form factor using its shortest logical side
+    /// (`min(width, height)`): `< 600px` -> [`Self::Phone`], `600..900px` -> [`Self::Tablet`],
+    /// and `>= 900px` -> [`Self::Desktop`].
+    #[must_use]
+    pub const fn from_viewport(viewport: ViewportSize) -> Self {
+        let shortest = if viewport.width < viewport.height {
+            viewport.width
+        } else {
+            viewport.height
+        };
+        if shortest < 600 {
+            Self::Phone
+        } else if shortest < 900 {
             Self::Tablet
         } else {
             Self::Desktop
@@ -89,7 +109,7 @@ impl DeviceProfile {
     /// Builds a default device profile inferred from viewport dimensions.
     #[must_use]
     pub fn from_viewport(viewport: ViewportSize) -> Self {
-        let form_factor = DeviceFormFactor::from_logical_width(viewport.width);
+        let form_factor = DeviceFormFactor::from_viewport(viewport);
         let capabilities = match form_factor {
             DeviceFormFactor::Desktop => DeviceCapabilities {
                 has_touch: false,
@@ -157,8 +177,62 @@ mod tests {
         assert!(!phone.capabilities.supports_multi_window);
 
         let desktop = DeviceProfile::from_viewport(ViewportSize::new(1440, 900, 2.0));
+        assert_eq!(desktop.form_factor, DeviceFormFactor::Desktop);
         assert!(desktop.capabilities.has_pointer);
         assert!(desktop.capabilities.has_hardware_keyboard);
+    }
+
+    #[test]
+    fn classifies_viewports_by_shortest_logical_side_across_orientations() {
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(390, 844, 3.0)),
+            DeviceFormFactor::Phone
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(844, 390, 3.0)),
+            DeviceFormFactor::Phone
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(1200, 599, 2.0)),
+            DeviceFormFactor::Phone
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(600, 1200, 2.0)),
+            DeviceFormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(820, 1180, 2.0)),
+            DeviceFormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(1180, 820, 2.0)),
+            DeviceFormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(1440, 899, 1.0)),
+            DeviceFormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(1440, 900, 1.0)),
+            DeviceFormFactor::Desktop
+        );
+        assert_eq!(
+            DeviceFormFactor::from_viewport(ViewportSize::new(1920, 1080, 1.0)),
+            DeviceFormFactor::Desktop
+        );
+
+        let landscape_phone = DeviceProfile::from_viewport(ViewportSize::new(844, 390, 3.0));
+        assert_eq!(landscape_phone.form_factor, DeviceFormFactor::Phone);
+        assert!(landscape_phone.capabilities.has_touch);
+        assert!(!landscape_phone.capabilities.supports_multi_window);
+
+        let landscape_tablet = DeviceProfile::from_viewport(ViewportSize::new(1180, 820, 2.0));
+        assert_eq!(landscape_tablet.form_factor, DeviceFormFactor::Tablet);
+        assert!(landscape_tablet.capabilities.has_touch);
+        assert!(!landscape_tablet.capabilities.has_hardware_keyboard);
+
+        let desktop = DeviceProfile::from_viewport(ViewportSize::new(1440, 900, 1.0));
+        assert_eq!(desktop.form_factor, DeviceFormFactor::Desktop);
     }
 
     #[test]

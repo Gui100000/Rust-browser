@@ -975,7 +975,7 @@ fn numeric_geometry_and_enum_discriminant_fuzzing_across_device_profiles() {
             820u32,
             2.0f32,
             BROWSER_APP_ORIENTATION_LANDSCAPE,
-            "desktop_multi_pane",
+            "tablet_split_view",
         ),
         (
             "phone_portrait",
@@ -993,7 +993,7 @@ fn numeric_geometry_and_enum_discriminant_fuzzing_across_device_profiles() {
             844u32,
             2.75f32,
             BROWSER_APP_ORIENTATION_LANDSCAPE,
-            "tablet_split_view",
+            "phone_compact_single_pane",
         ),
     ];
 

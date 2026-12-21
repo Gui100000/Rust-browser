@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, LifecycleEvent, StoragePartitionId, TabId,
-    redact_sensitive_text,
+    ActorIdentity, AuditEventKind, AuditOutcome, StoragePartitionId, TabId, redact_sensitive_text,
 };
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
@@ -149,20 +148,18 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             saved_url
         };
 
-        let prepared = {
-            let core = self.read_core();
-            core.prepare_cdp(
-                &self.services,
-                target_tab,
-                mode,
-                true,
-                &current_tab_url,
-                &tab_history,
-                &command,
-                actor,
-                correlation_id,
-            )
-        };
+        let core_snapshot = self.read_core().snapshot_for_sans_io();
+        let prepared = core_snapshot.prepare_cdp(
+            &self.services,
+            target_tab,
+            mode,
+            true,
+            &current_tab_url,
+            &tab_history,
+            &command,
+            actor,
+            correlation_id,
+        );
         let prepared = match prepared {
             GateOutcome::Proceed(p) => p,
             GateOutcome::Reject {
@@ -465,27 +462,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         correlation_id: Option<&str>,
     ) -> Result<(TabId, CdpResponse), AgentError> {
         let target_tab = session.tab_id;
-        if let GateOutcome::Reject {
-            error,
-            trigger_handoff,
-        } = self.dispatch_hook_unlocked(
-            true,
-            LifecycleEvent::OnNavigate {
-                tab_id: target_tab,
-                url: target_url.to_owned(),
-                trust,
-            },
-            target_tab,
-            actor,
-            trust,
-            correlation_id,
-        ) {
-            if let Some(trigger) = trigger_handoff {
-                self.apply_handoff_trigger(session, trigger);
-            }
-            return Err(error);
-        }
-
         let engine = session.engine();
         engine.navigate(target_url).await?;
         let current_url = engine
@@ -493,32 +469,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .await
             .unwrap_or_else(|| target_url.to_owned());
         let current = engine.extract_semantic_graph().await;
-
-        let can_emit = session.lock_state().handoff.can_emit_agent_updates();
-        if let GateOutcome::Reject {
-            error,
-            trigger_handoff,
-        } = self.dispatch_hook_unlocked(
-            can_emit,
-            LifecycleEvent::OnDomReady {
-                tab_id: target_tab,
-                url: current_url.clone(),
-                root_hash: current.merkle_root_hash(),
-            },
-            target_tab,
-            actor,
-            trust,
-            correlation_id,
-        ) {
-            if let Some(trigger) = trigger_handoff {
-                self.apply_handoff_trigger(session, trigger);
-            }
-            return Err(error);
-        }
         let stability_hash = current.stability_root_hash();
 
+        let core_snapshot = self.read_core().snapshot_for_sans_io();
         let commit_res = {
-            let core = self.read_core();
             let mut state = session.lock_state();
             let can_emit = state.handoff.can_emit_agent_updates();
             let TabSessionState {
@@ -526,7 +480,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 rollback_journal,
                 ..
             } = &mut *state;
-            core.commit_cdp_navigation(
+            core_snapshot.commit_cdp_navigation(
                 &self.services,
                 command_id,
                 method_label,
@@ -555,20 +509,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 error,
                 trigger_handoff,
             } => {
-                if matches!(error, AgentError::CircuitBreakerTripped) {
-                    let _ = self.dispatch_hook_unlocked(
-                        true,
-                        LifecycleEvent::OnCircuitBreakerTrip {
-                            tab_id: target_tab,
-                            consecutive_repeats: self.services.config.circuit_breaker_max_repeats,
-                            root_hash: stability_hash,
-                        },
-                        target_tab,
-                        actor,
-                        trust,
-                        correlation_id,
-                    );
-                }
                 if let Some(trigger) = trigger_handoff {
                     self.apply_handoff_trigger(session, trigger);
                 }
@@ -587,19 +527,17 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let target_tab = session.tab_id;
         let mode = Self::check_tab_active_and_mode(&session)?;
 
-        let (prepared, normalizer) = {
-            let core = self.read_core();
-            let prepared = core.prepare_ground(
-                &self.services,
-                target_tab,
-                mode,
-                true,
-                &request,
-                actor,
-                correlation_id,
-            );
-            (prepared, Arc::clone(&core.normalizer))
-        };
+        let core_snapshot = self.read_core().snapshot_for_sans_io();
+        let normalizer = Arc::clone(&core_snapshot.normalizer);
+        let prepared = core_snapshot.prepare_ground(
+            &self.services,
+            target_tab,
+            mode,
+            true,
+            &request,
+            actor,
+            correlation_id,
+        );
         let prepared = match prepared {
             GateOutcome::Proceed(p) => p,
             GateOutcome::Reject {
@@ -613,27 +551,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         };
 
-        if let GateOutcome::Reject {
-            error,
-            trigger_handoff,
-        } = self.dispatch_hook_unlocked(
-            true,
-            LifecycleEvent::OnNavigate {
-                tab_id: target_tab,
-                url: prepared.validated_url.as_str().to_owned(),
-                trust: request.trust,
-            },
-            target_tab,
-            actor,
-            request.trust,
-            correlation_id,
-        ) {
-            if let Some(trigger) = trigger_handoff {
-                self.apply_handoff_trigger(&session, trigger);
-            }
-            return Err(error);
-        }
-
         let engine = session.engine();
         engine.navigate(prepared.validated_url.as_str()).await?;
         let current_url = engine
@@ -645,32 +562,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         // Run document normalization outside both `read_core()` and `session.lock_state()`.
         let normalized_bundle =
             GovernanceCore::normalize_graph_for_ground(&*normalizer, &current_url, &current);
-
-        let can_emit = session.lock_state().handoff.can_emit_agent_updates();
-        if let GateOutcome::Reject {
-            error,
-            trigger_handoff,
-        } = self.dispatch_hook_unlocked(
-            can_emit,
-            LifecycleEvent::OnDomReady {
-                tab_id: target_tab,
-                url: current_url.clone(),
-                root_hash: current.merkle_root_hash(),
-            },
-            target_tab,
-            actor,
-            request.trust,
-            correlation_id,
-        ) {
-            if let Some(trigger) = trigger_handoff {
-                self.apply_handoff_trigger(&session, trigger);
-            }
-            return Err(error);
-        }
         let stability_hash = current.stability_root_hash();
 
+        let core_snapshot = self.read_core().snapshot_for_sans_io();
         let committed = {
-            let core = self.read_core();
             let mut state = session.lock_state();
             let can_emit = state.handoff.can_emit_agent_updates();
             let TabSessionState {
@@ -678,7 +573,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 rollback_journal,
                 ..
             } = &mut *state;
-            core.commit_ground_navigation(
+            core_snapshot.commit_ground_navigation(
                 &self.services,
                 &prepared,
                 target_tab,
@@ -700,20 +595,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 error,
                 trigger_handoff,
             } => {
-                if matches!(error, AgentError::CircuitBreakerTripped) {
-                    let _ = self.dispatch_hook_unlocked(
-                        true,
-                        LifecycleEvent::OnCircuitBreakerTrip {
-                            tab_id: target_tab,
-                            consecutive_repeats: self.services.config.circuit_breaker_max_repeats,
-                            root_hash: stability_hash,
-                        },
-                        target_tab,
-                        actor,
-                        request.trust,
-                        correlation_id,
-                    );
-                }
                 if let Some(trigger) = trigger_handoff {
                     self.apply_handoff_trigger(&session, trigger);
                 }

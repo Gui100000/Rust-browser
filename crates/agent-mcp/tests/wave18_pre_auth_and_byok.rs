@@ -739,11 +739,7 @@ fn mutating_cdp_methods_enforce_pre_auth_across_sync_and_async_orchestrators() {
                 "async CDP {method} expected HumanApprovalRequired, got {err:?}"
             );
             async_orch
-                .resolve_handoff(
-                    tab_id,
-                    HandoffResolution::Approved,
-                    Some("reset".to_owned()),
-                )
+                .resolve_handoff(tab_id, HandoffResolution::Approved, None)
                 .expect("resolve async handoff");
         }
 

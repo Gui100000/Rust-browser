@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, LifecycleEvent, TabId, TrustLevel,
+    ActorIdentity, AuditEventKind, AuditOutcome, HandoffState, TabId, TrustLevel,
 };
 use serde_json::json;
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
@@ -495,20 +493,18 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         match call.tool_name.as_str() {
             "navigate" => {
-                let prepared = {
-                    let core = self.read_core();
-                    core.prepare_navigate(
-                        &self.services,
-                        target_tab,
-                        mode,
-                        true,
-                        validated_nav_url,
-                        &call.arguments,
-                        call.trust,
-                        actor,
-                        correlation_id,
-                    )
-                };
+                let core_snapshot = self.read_core().snapshot_for_sans_io();
+                let prepared = core_snapshot.prepare_navigate(
+                    &self.services,
+                    target_tab,
+                    mode,
+                    true,
+                    validated_nav_url,
+                    &call.arguments,
+                    call.trust,
+                    actor,
+                    correlation_id,
+                );
                 let prepared = match prepared {
                     GateOutcome::Proceed(p) => p,
                     GateOutcome::Reject {
@@ -525,30 +521,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     }
                 };
 
-                if let GateOutcome::Reject {
-                    error,
-                    trigger_handoff,
-                } = self.dispatch_hook_unlocked(
-                    true,
-                    LifecycleEvent::OnNavigate {
-                        tab_id: target_tab,
-                        url: prepared.validated_url.as_str().to_owned(),
-                        trust: call.trust,
-                    },
-                    target_tab,
-                    actor,
-                    call.trust,
-                    correlation_id,
-                ) {
-                    if let Some(mut trigger) = trigger_handoff {
-                        if trigger.agent_message.is_none() {
-                            trigger.agent_message = validated_agent_message.clone();
-                        }
-                        self.apply_handoff_trigger(&session, trigger);
-                    }
-                    return Err(error);
-                }
-
                 // Strictly zero locks held across all engine `.await` calls.
                 let engine = session.engine();
                 engine.navigate(prepared.validated_url.as_str()).await?;
@@ -558,35 +530,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
                 let current = engine.extract_semantic_graph().await;
                 let compatibility_diagnostics = engine.diagnostics().await;
-
-                let can_emit = session.lock_state().handoff.can_emit_agent_updates();
-                if let GateOutcome::Reject {
-                    error,
-                    trigger_handoff,
-                } = self.dispatch_hook_unlocked(
-                    can_emit,
-                    LifecycleEvent::OnDomReady {
-                        tab_id: target_tab,
-                        url: current_url.clone(),
-                        root_hash: current.merkle_root_hash(),
-                    },
-                    target_tab,
-                    actor,
-                    call.trust,
-                    correlation_id,
-                ) {
-                    if let Some(mut trigger) = trigger_handoff {
-                        if trigger.agent_message.is_none() {
-                            trigger.agent_message = validated_agent_message.clone();
-                        }
-                        self.apply_handoff_trigger(&session, trigger);
-                    }
-                    return Err(error);
-                }
                 let stability_hash = current.stability_root_hash();
 
+                let core_snapshot = self.read_core().snapshot_for_sans_io();
                 let commit_res = {
-                    let core = self.read_core();
                     let mut state = session.lock_state();
                     let can_emit = state.handoff.can_emit_agent_updates();
                     let TabSessionState {
@@ -594,7 +541,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         rollback_journal,
                         ..
                     } = &mut *state;
-                    core.commit_navigate(
+                    core_snapshot.commit_navigate(
                         &self.services,
                         &prepared,
                         target_tab,
@@ -621,23 +568,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         error,
                         trigger_handoff,
                     } => {
-                        if matches!(error, AgentError::CircuitBreakerTripped) {
-                            let _ = self.dispatch_hook_unlocked(
-                                true,
-                                LifecycleEvent::OnCircuitBreakerTrip {
-                                    tab_id: target_tab,
-                                    consecutive_repeats: self
-                                        .services
-                                        .config
-                                        .circuit_breaker_max_repeats,
-                                    root_hash: stability_hash,
-                                },
-                                target_tab,
-                                actor,
-                                call.trust,
-                                correlation_id,
-                            );
-                        }
                         if let Some(trigger) = trigger_handoff {
                             self.apply_handoff_trigger(&session, trigger);
                         }
@@ -766,10 +696,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 let root_hash = current.merkle_root_hash();
                 let stability_hash = current.stability_root_hash();
 
+                let core_snapshot = self.read_core().snapshot_for_sans_io();
                 let cb_res = {
-                    let core = self.read_core();
                     let mut state = session.lock_state();
-                    core.record_circuit_breaker(
+                    core_snapshot.record_circuit_breaker(
                         &self.services,
                         target_tab,
                         &mut state.gov,
@@ -784,23 +714,6 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     trigger_handoff,
                 } = cb_res
                 {
-                    if matches!(error, AgentError::CircuitBreakerTripped) {
-                        let _ = self.dispatch_hook_unlocked(
-                            true,
-                            LifecycleEvent::OnCircuitBreakerTrip {
-                                tab_id: target_tab,
-                                consecutive_repeats: self
-                                    .services
-                                    .config
-                                    .circuit_breaker_max_repeats,
-                                root_hash: stability_hash,
-                            },
-                            target_tab,
-                            actor,
-                            call.trust,
-                            correlation_id,
-                        );
-                    }
                     if let Some(trigger) = trigger_handoff {
                         self.apply_handoff_trigger(&session, trigger);
                     }
@@ -838,126 +751,21 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     },
                 ))
             }
-            "download" => {
-                let Some(validated) = validated_nav_url else {
-                    return Err(AgentError::Protocol(
-                        "download requires string argument `url`".to_owned(),
-                    ));
-                };
-                if let GateOutcome::Reject {
-                    error,
-                    trigger_handoff,
-                } = self.read_core().evaluate_download_gate(
-                    &self.services,
-                    &validated,
-                    call.trust,
-                    target_tab,
-                    actor,
-                    correlation_id,
-                ) {
-                    if let Some(mut trigger) = trigger_handoff {
-                        if trigger.agent_message.is_none() {
-                            trigger.agent_message = validated_agent_message.clone();
-                        }
-                        self.apply_handoff_trigger(&session, trigger);
-                    }
-                    return Err(error);
-                }
-                let filename = call
-                    .arguments
-                    .get("filename")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
+            _ => {
                 let can_emit = session.lock_state().handoff.can_emit_agent_updates();
-                if let GateOutcome::Reject {
-                    error,
-                    trigger_handoff,
-                } = self.dispatch_hook_unlocked(
-                    can_emit,
-                    LifecycleEvent::OnDownload {
-                        tab_id: target_tab,
-                        url: validated.as_str().to_owned(),
-                        filename: filename.clone(),
-                        trust: call.trust,
-                    },
-                    target_tab,
-                    actor,
-                    call.trust,
-                    correlation_id,
-                ) {
-                    if let Some(mut trigger) = trigger_handoff {
-                        if trigger.agent_message.is_none() {
-                            trigger.agent_message = validated_agent_message.clone();
-                        }
-                        self.apply_handoff_trigger(&session, trigger);
-                    }
-                    return Err(error);
-                }
-                Ok((
-                    target_tab,
-                    McpToolResponse {
-                        success: true,
-                        payload: json!({
-                            "tab_id": target_tab,
-                            "url": validated.as_str(),
-                            "filename": filename,
-                            "status": "accepted",
-                        }),
-                    },
-                ))
-            }
-            "run_wasi_tool" => {
-                let (wasi_sandbox, sandbox_policy, device_form_factor) = {
-                    let core = self.read_core();
-                    (
-                        Arc::clone(&core.wasi_sandbox),
-                        core.sandbox_policy,
-                        core.device_form_factor,
-                    )
-                };
-                match GovernanceCore::execute_wasi_tool_unlocked(
+                // Acquire a short core snapshot and drop `read_core()` before executing
+                // sans-I/O tools (including WASI sandboxes and lifecycle hooks) so no
+                // GovernanceCore lock is held during external callbacks.
+                let core_snapshot = self.read_core().snapshot_for_sans_io();
+                let outcome = core_snapshot.execute_sans_io_mcp_tool(
                     &self.services,
-                    wasi_sandbox.as_ref(),
-                    sandbox_policy,
-                    device_form_factor,
                     target_tab,
+                    can_emit,
+                    validated_nav_url,
                     &call,
                     actor,
                     correlation_id,
-                    validated_agent_message.clone(),
-                ) {
-                    SansIoToolOutcome::Response(resp) => Ok((target_tab, resp)),
-                    SansIoToolOutcome::Reject {
-                        error,
-                        trigger_handoff,
-                    } => {
-                        if let Some(mut trigger) = trigger_handoff {
-                            if trigger.agent_message.is_none() {
-                                trigger.agent_message = validated_agent_message;
-                            }
-                            self.apply_handoff_trigger(&session, trigger);
-                        }
-                        Err(error)
-                    }
-                    SansIoToolOutcome::NeedsEngineOrTab => {
-                        Err(AgentError::Protocol("unhandled WASI tool".to_owned()))
-                    }
-                }
-            }
-            _ => {
-                let can_emit = session.lock_state().handoff.can_emit_agent_updates();
-                let outcome = {
-                    let core = self.read_core();
-                    core.execute_sans_io_mcp_tool(
-                        &self.services,
-                        target_tab,
-                        can_emit,
-                        validated_nav_url,
-                        &call,
-                        actor,
-                        correlation_id,
-                    )
-                };
+                );
                 match outcome {
                     SansIoToolOutcome::Response(resp) => Ok((target_tab, resp)),
                     SansIoToolOutcome::Reject {

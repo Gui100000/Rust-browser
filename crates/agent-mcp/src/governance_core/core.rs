@@ -4,7 +4,7 @@ use std::sync::Arc;
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
     AuditEventKind, AuditOutcome, ByokProviderRef, CircuitBreakerStatus, ControlMode, CoreError,
-    DefaultTaintFirewall, DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState,
+    DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState,
     HookDecision, HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry,
     LifecycleEvent, LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
     RightsMetadata, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision,
@@ -61,12 +61,31 @@ impl GovernanceCore {
         }
     }
 
-    pub(crate) fn with_default_policies(config: &AgentConfig) -> Self {
-        Self::new(
-            DefaultTaintFirewall::new(true),
-            NavigationPolicy::default(),
-            config,
-        )
+    /// Returns a lightweight sans-I/O execution snapshot sharing `Arc`-backed policy, sandbox,
+    /// and [`InMemoryHookBus`] handles so [`crate::AsyncSharedStateOrchestrator`] can drop its
+    /// `GovernanceCore` read lock before invoking [`Self::execute_sans_io_mcp_tool`] (which may
+    /// execute WASI sandboxes or [`browser_core::LifecycleHook::on_event`] callbacks).
+    pub(crate) fn snapshot_for_sans_io(&self) -> Self {
+        Self {
+            taint_firewall: Arc::clone(&self.taint_firewall),
+            navigation_policy: self.navigation_policy.clone(),
+            rights_evaluator: Arc::clone(&self.rights_evaluator),
+            normalizer: Arc::clone(&self.normalizer),
+            hook_bus: self.hook_bus.clone(),
+            skill_registry: self.skill_registry.clone(),
+            skills_enabled: self.skills_enabled,
+            vault_config: self.vault_config.clone(),
+            device_form_factor: self.device_form_factor,
+            sandbox_policy: self.sandbox_policy,
+            wasi_sandbox: Arc::clone(&self.wasi_sandbox),
+            custom_wasi_sandbox: self.custom_wasi_sandbox,
+            terminal_backend: Arc::clone(&self.terminal_backend),
+            client_capabilities: self.client_capabilities,
+            active_handoff_tickets: BTreeMap::new(),
+            completed_handoffs: BTreeMap::new(),
+            completed_handoff_order: VecDeque::new(),
+            next_handoff_id: self.next_handoff_id,
+        }
     }
 
     pub(crate) fn set_device_form_factor(&mut self, form_factor: DeviceFormFactor) {

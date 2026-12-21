@@ -62,6 +62,9 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnaps
     jlong last_a11y_revision);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jintArray out_dimensions);
+JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+    JNIEnv *env, jobject thiz, jlong handle, jfloat delta_x, jfloat delta_y,
+    jfloatArray out_scroll_offsets);
 
 /* ---- Mock FFI state ---- */
 
@@ -117,6 +120,11 @@ static int32_t g_set_font_scale_status = BROWSER_APP_FFI_OK;
 static int g_set_font_scale_calls = 0;
 static float g_last_font_scale = 0.0f;
 
+static int32_t g_scroll_viewport_status = BROWSER_APP_FFI_OK;
+static int g_scroll_viewport_calls = 0;
+static float g_scroll_out_x = 0.0f;
+static float g_scroll_out_y = 0.0f;
+
 static int g_string_free_calls = 0;
 static char *g_last_freed_string = NULL;
 
@@ -137,6 +145,7 @@ static int g_fake_output_byte_array_token = 1;
 static int g_fake_int_array_token = 2;
 static int g_fake_input_byte_array_token = 3;
 static int g_fake_long_array_token = 4;
+static int g_fake_float_array_token = 5;
 static jlong g_input_longs[8] = { 10, 20, 30, 0, 0, 0, 0, 0 };
 static jsize g_input_longs_len = 2;
 
@@ -152,13 +161,16 @@ static int g_set_byte_array_region_throw = 0;
 static int g_get_array_length_throw = 0;
 static int g_get_byte_array_region_throw = 0;
 static int g_set_int_array_region_throw = 0;
+static int g_set_float_array_region_throw = 0;
 static jsize g_out_dims_len = 2;
+static jsize g_out_scroll_len = 2;
 
 static int g_new_byte_array_calls = 0;
 static int g_set_byte_array_region_calls = 0;
 static int g_get_byte_array_region_calls = 0;
 static int g_get_array_length_calls = 0;
 static int g_set_int_array_region_calls = 0;
+static int g_set_float_array_region_calls = 0;
 static int g_delete_local_ref_calls = 0;
 static int g_exception_check_calls = 0;
 static int g_jni_called_with_pending_exception = 0;
@@ -166,6 +178,7 @@ static int g_jni_called_with_pending_exception = 0;
 static jbyte g_copied_bytes[256];
 static jsize g_copied_bytes_len = 0;
 static jint g_copied_dims[2] = {0, 0};
+static jfloat g_copied_scroll[2] = {0.0f, 0.0f};
 
 static void set_mock_input_bytes(const void *data, size_t len) {
     g_input_bytes_ptr = (const uint8_t *)data;
@@ -231,6 +244,11 @@ static void reset_mocks(void) {
     g_set_font_scale_calls = 0;
     g_last_font_scale = 0.0f;
 
+    g_scroll_viewport_status = BROWSER_APP_FFI_OK;
+    g_scroll_viewport_calls = 0;
+    g_scroll_out_x = 0.0f;
+    g_scroll_out_y = 0.0f;
+
     g_string_free_calls = 0;
     g_last_freed_string = NULL;
 
@@ -254,13 +272,16 @@ static void reset_mocks(void) {
     g_get_array_length_throw = 0;
     g_get_byte_array_region_throw = 0;
     g_set_int_array_region_throw = 0;
+    g_set_float_array_region_throw = 0;
     g_out_dims_len = 2;
+    g_out_scroll_len = 2;
 
     g_new_byte_array_calls = 0;
     g_set_byte_array_region_calls = 0;
     g_get_byte_array_region_calls = 0;
     g_get_array_length_calls = 0;
     g_set_int_array_region_calls = 0;
+    g_set_float_array_region_calls = 0;
     g_delete_local_ref_calls = 0;
     g_exception_check_calls = 0;
     g_jni_called_with_pending_exception = 0;
@@ -269,6 +290,8 @@ static void reset_mocks(void) {
     g_copied_bytes_len = 0;
     g_copied_dims[0] = 0;
     g_copied_dims[1] = 0;
+    g_copied_scroll[0] = 0.0f;
+    g_copied_scroll[1] = 0.0f;
 }
 
 /* ---- Mock JNIEnv functions ---- */
@@ -357,7 +380,30 @@ static jsize JNICALL mock_get_array_length(JNIEnv *env, jarray array) {
     if (array == (jarray)&g_fake_long_array_token) {
         return g_input_longs_len;
     }
+    if (array == (jarray)&g_fake_float_array_token) {
+        return g_out_scroll_len;
+    }
     return g_out_dims_len;
+}
+
+static void JNICALL mock_set_float_array_region(
+    JNIEnv *env, jfloatArray array, jsize start, jsize len, const jfloat *buf
+) {
+    (void)env;
+    (void)array;
+    (void)start;
+    if (g_jni_exception_pending) {
+        g_jni_called_with_pending_exception = 1;
+    }
+    g_set_float_array_region_calls++;
+    if (g_set_float_array_region_throw) {
+        g_jni_exception_pending = JNI_TRUE;
+        return;
+    }
+    if (len >= 2) {
+        g_copied_scroll[0] = buf[0];
+        g_copied_scroll[1] = buf[1];
+    }
 }
 
 static void JNICALL mock_set_int_array_region(
@@ -612,8 +658,15 @@ int32_t browser_app_scroll_viewport(
     BrowserAppHandle *handle, float delta_x, float delta_y,
     float *out_scroll_x, float *out_scroll_y
 ) {
-    (void)handle; (void)delta_x; (void)delta_y; (void)out_scroll_x; (void)out_scroll_y;
-    return BROWSER_APP_FFI_OK;
+    (void)handle; (void)delta_x; (void)delta_y;
+    g_scroll_viewport_calls++;
+    if (out_scroll_x != NULL) {
+        *out_scroll_x = g_scroll_out_x;
+    }
+    if (out_scroll_y != NULL) {
+        *out_scroll_y = g_scroll_out_y;
+    }
+    return g_scroll_viewport_status;
 }
 int32_t browser_app_set_viewport_zoom(
     BrowserAppHandle *handle, float zoom_factor, float *out_zoom_factor
@@ -1218,6 +1271,53 @@ static void test_set_font_scale(JNIEnv *env, jlong handle) {
     assert(g_set_font_scale_calls == 1);
 }
 
+static void test_scroll_viewport_clamped_offsets(JNIEnv *env, jlong handle) {
+    jfloatArray out_arr = (jfloatArray)&g_fake_float_array_token;
+
+    /* Null handle fails closed without invoking FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, 0, 10.0f, 20.0f, out_arr) == BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_scroll_viewport_calls == 0);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Happy path writes clamped out_scroll_x and out_scroll_y into out_scroll_offsets. */
+    reset_mocks();
+    g_scroll_out_x = 12.5f;
+    g_scroll_out_y = 240.0f;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 15.0f, 300.0f, out_arr) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 1);
+    assert(g_copied_scroll[0] == 12.5f);
+    assert(g_copied_scroll[1] == 240.0f);
+    assert(g_jni_called_with_pending_exception == 0);
+
+    /* NULL out_scroll_offsets succeeds without touching JNI array functions. */
+    reset_mocks();
+    g_scroll_out_x = 5.0f;
+    g_scroll_out_y = 10.0f;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, NULL) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Short out_scroll_offsets (< 2 elements) skips SetFloatArrayRegion safely. */
+    reset_mocks();
+    g_out_scroll_len = 1;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, out_arr) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Pending JNI exception during SetFloatArrayRegion fails closed with INTERNAL. */
+    reset_mocks();
+    g_set_float_array_region_throw = 1;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, out_arr) == BROWSER_APP_FFI_ERR_INTERNAL);
+    assert(g_set_float_array_region_calls == 1);
+}
+
 #include "browser_jni_oversight_test.h"
 
 int main(void) {
@@ -1231,6 +1331,7 @@ int main(void) {
     table.GetLongArrayRegion = mock_get_long_array_region;
     table.GetArrayLength = mock_get_array_length;
     table.SetIntArrayRegion = mock_set_int_array_region;
+    table.SetFloatArrayRegion = mock_set_float_array_region;
 
     JNIEnv env_val = &table;
     JNIEnv *env = &env_val;
@@ -1248,6 +1349,7 @@ int main(void) {
     test_set_adblock_enabled(env, handle);
     test_create_with_profile(env);
     test_set_font_scale(env, handle);
+    test_scroll_viewport_clamped_offsets(env, handle);
     test_oversight_action_log_and_browsing_jni(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");

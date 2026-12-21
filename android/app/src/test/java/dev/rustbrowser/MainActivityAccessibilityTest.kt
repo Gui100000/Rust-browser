@@ -308,4 +308,126 @@ class MainActivityAccessibilityTest {
             }
         }
     }
+
+    @Test
+    @Config(sdk = [35])
+    fun modeBadgeMeets48dpMinWidthAndLargeFontScaleWrapsBottomBarWithoutClipping() {
+        AndroidBrowserE2EHarness.launch(
+            profile = AndroidBrowserE2EHarness.DeviceProfile.PHONE_PORTRAIT
+        ).use { harness ->
+            val activity = harness.activity
+            val minTouchPx = (48 * harness.profile.density).roundToInt()
+
+            assertTrue(
+                "modeBadge minWidth (${activity.modeBadge.minimumWidth}) must be >= ${minTouchPx}px (48dp)",
+                activity.modeBadge.minimumWidth >= minTouchPx
+            )
+            assertTrue(
+                "topBar minimumHeight (${activity.topBar.minimumHeight}) must be >= ${minTouchPx}px (48dp)",
+                activity.topBar.minimumHeight >= minTouchPx
+            )
+            assertTrue(
+                "bottomBar minimumHeight (${activity.bottomBar.minimumHeight}) must be >= ${minTouchPx}px (48dp)",
+                activity.bottomBar.minimumHeight >= minTouchPx
+            )
+            assertNull(
+                "At default fontScale 1.0f, bottomBar should not be wrapped in HorizontalScrollView",
+                activity.bottomBarScrollContainer
+            )
+            assertEquals(activity.rootLayout, activity.bottomBar.parent)
+
+            // Switch to 200% font scale (WCAG 1.4.4 Resize Text).
+            val largeFontConfig = Configuration(activity.resources.configuration).apply {
+                fontScale = 2.0f
+            }
+            activity.onConfigurationChanged(largeFontConfig)
+            harness.settleAndLayout()
+
+            val scrollContainer = activity.bottomBarScrollContainer
+            assertNotNull(
+                "At 200% fontScale, bottomBar must be wrapped in HorizontalScrollView",
+                scrollContainer
+            )
+            assertEquals(scrollContainer, activity.bottomBar.parent)
+            assertEquals(activity.rootLayout, scrollContainer!!.parent)
+
+            for ((name, view) in listOf(
+                "modeBadge" to activity.modeBadge,
+                "urlInput" to activity.urlInput,
+                "goReloadButton" to activity.goReloadButton,
+                "agentRefreshButton" to activity.agentRefreshButton,
+                "agentTakeControlButton" to activity.agentTakeControlButton,
+                "agentInspectButton" to activity.agentInspectButton,
+                "backButton" to activity.backButton,
+                "forwardButton" to activity.forwardButton,
+                "tabSwitcherButton" to activity.tabSwitcherButton,
+                "newTabButton" to activity.newTabButton,
+                "emergencyStopButton" to activity.emergencyStopButton
+            )) {
+                assertEquals(
+                    "$name must use WRAP_CONTENT height at 200% fontScale to avoid text clipping",
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    view.layoutParams.height
+                )
+            }
+            for ((name, btn) in listOf(
+                "backButton" to activity.backButton,
+                "forwardButton" to activity.forwardButton,
+                "tabSwitcherButton" to activity.tabSwitcherButton,
+                "newTabButton" to activity.newTabButton,
+                "emergencyStopButton" to activity.emergencyStopButton
+            )) {
+                assertEquals(
+                    "$name must use WRAP_CONTENT width inside HorizontalScrollView at 200% fontScale",
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    btn.layoutParams.width
+                )
+            }
+
+            // Revert to 1.0f font scale -> bottomBar returns directly to rootLayout.
+            val normalFontConfig = Configuration(activity.resources.configuration).apply {
+                fontScale = 1.0f
+            }
+            activity.onConfigurationChanged(normalFontConfig)
+            harness.settleAndLayout()
+            assertNull(activity.bottomBarScrollContainer)
+            assertEquals(activity.rootLayout, activity.bottomBar.parent)
+        }
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun highContrastSystemSettingActivatesHighContrastChromePalette() {
+        val app = RuntimeEnvironment.getApplication()
+        Settings.Secure.putInt(app.contentResolver, "high_text_contrast_enabled", 1)
+
+        AndroidBrowserE2EHarness.launch(
+            profile = AndroidBrowserE2EHarness.DeviceProfile.PHONE_PORTRAIT
+        ).use { harness ->
+            val activity = harness.activity
+            assertTrue("isHighContrastActive must be true when system high contrast is enabled", activity.isHighContrastActive)
+            val topBg = (activity.topBar.background as? android.graphics.drawable.ColorDrawable)?.color
+            assertEquals(
+                "Top bar must use LIGHT_HIGH_CONTRAST.humanTopBg when high contrast is active",
+                AndroidChromePalette.LIGHT_HIGH_CONTRAST.humanTopBg,
+                topBg
+            )
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun manifestDisablesBackupAndResolvesSecurityAndExtractionRuleXmls() {
+        val app = RuntimeEnvironment.getApplication()
+        val appInfo = app.applicationInfo
+        assertEquals(
+            "AndroidManifest must set android:allowBackup=\"false\"",
+            0,
+            appInfo.flags and android.content.pm.ApplicationInfo.FLAG_ALLOW_BACKUP
+        )
+        val extractionResId = app.resources.getIdentifier("data_extraction_rules", "xml", app.packageName)
+        val netSecResId = app.resources.getIdentifier("network_security_config", "xml", app.packageName)
+        assertTrue("R.xml.data_extraction_rules must be packaged", extractionResId != 0)
+        assertTrue("R.xml.network_security_config must be packaged", netSecResId != 0)
+    }
 }

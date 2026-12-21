@@ -16,6 +16,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityEvent
@@ -25,6 +26,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -155,6 +158,10 @@ class MainActivity : Activity() {
     internal var isAiModeActive: Boolean = false
         private set
     private var isNightModeActive: Boolean = false
+    internal var isHighContrastActive: Boolean = false
+        private set
+    internal var bottomBarScrollContainer: HorizontalScrollView? = null
+        private set
     private var lastStatusBannerIsError: Boolean = false
 
     @Volatile
@@ -201,6 +208,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isNightModeActive = isNightModeUiMode(resources.configuration.uiMode)
+        isHighContrastActive = resolveSystemContrastPreference() == BrowserFfiBridge.CONTRAST_MORE
 
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val initialWindowBoundsPx = resolveWindowBoundsPx(this, rootLayout = null)
@@ -273,7 +281,8 @@ class MainActivity : Activity() {
                 scheduleViewportRefresh(eventMessage = null, showBanner = false)
             }
         } else {
-            loadInitialStartupTab(DEFAULT_HOME_URL)
+            val defaultUrl = if (isOfflineStartEnabled(this)) "about:blank" else DEFAULT_HOME_URL
+            loadInitialStartupTab(defaultUrl)
         }
     }
 
@@ -285,6 +294,7 @@ class MainActivity : Activity() {
             applyModeChromeStyling(isAiMode = isAiModeActive)
         }
         syncSystemMediaPreferences(newConfig)
+        applyBottomBarFontScaleLayout(newConfig.fontScale)
         reportViewportGeometry()
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             "Landscape"
@@ -466,7 +476,7 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
 
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -477,6 +487,7 @@ class MainActivity : Activity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = touchMinPx
             elevation = dpToPx(4).toFloat()
             setBackgroundColor(palette.humanTopBg)
             setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
@@ -489,6 +500,8 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
             minHeight = touchMinPx
+            minWidth = touchMinPx
+            minimumWidth = touchMinPx
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             isClickable = true
             isFocusable = true
@@ -554,14 +567,14 @@ class MainActivity : Activity() {
             modeBadge,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                touchMinPx
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 marginEnd = dpToPx(8)
             }
         )
         topBar.addView(
             urlInput,
-            LinearLayout.LayoutParams(0, touchMinPx, 1f).apply {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dpToPx(8)
             }
         )
@@ -569,7 +582,7 @@ class MainActivity : Activity() {
             goReloadButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                touchMinPx
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
         rootLayout.addView(
@@ -662,7 +675,7 @@ class MainActivity : Activity() {
             agentRefreshButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                touchMinPx
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 marginEnd = dpToPx(6)
             }
@@ -671,7 +684,7 @@ class MainActivity : Activity() {
             agentTakeControlButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                touchMinPx
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
         agentModePanel.addView(
@@ -718,7 +731,7 @@ class MainActivity : Activity() {
             agentInspectButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                touchMinPx
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
         agentModePanel.addView(
@@ -824,6 +837,7 @@ class MainActivity : Activity() {
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = touchMinPx
             elevation = dpToPx(8).toFloat()
             setBackgroundColor(palette.bottomBarBg)
             val barPadPx = dpToPx(BOTTOM_BAR_HORIZONTAL_PADDING_DP)
@@ -861,25 +875,138 @@ class MainActivity : Activity() {
             background = makePillDrawable(palette.crimsonStopBg, Color.TRANSPARENT, dpToPx(14))
         }
 
-        val itemGapPx = dpToPx(BOTTOM_BAR_ITEM_GAP_DP)
-        val navItems = listOf(
-            backButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
-            forwardButton to LinearLayout.LayoutParams(touchMinPx, touchMinPx),
-            tabSwitcherButton to LinearLayout.LayoutParams(0, touchMinPx, 1.25f),
-            newTabButton to LinearLayout.LayoutParams(0, touchMinPx, 0.85f),
-            emergencyStopButton to LinearLayout.LayoutParams(0, touchMinPx, 0.90f)
-        )
-        navItems.forEachIndexed { idx, (btn, params) ->
-            params.marginStart = if (idx == 0) 0 else itemGapPx
-            bottomBar.addView(btn, params)
-        }
-        rootLayout.addView(
-            bottomBar,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        listOf(
+            backButton,
+            forwardButton,
+            tabSwitcherButton,
+            newTabButton,
+            emergencyStopButton
+        ).forEach { btn ->
+            bottomBar.addView(
+                btn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             )
-        )
+        }
+        applyBottomBarFontScaleLayout(resources.configuration.fontScale)
+    }
+
+    internal fun applyBottomBarFontScaleLayout(fontScale: Float) {
+        if (!::rootLayout.isInitialized || !::bottomBar.isInitialized) return
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+        val itemGapPx = dpToPx(BOTTOM_BAR_ITEM_GAP_DP)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
+        val useHorizontalScroll = fontScale.isFinite() && fontScale >= LARGE_FONT_SCALE_THRESHOLD
+
+        if (useHorizontalScroll) {
+            if (::agentRefreshButton.isInitialized) {
+                (agentRefreshButton.layoutParams as? LinearLayout.LayoutParams)?.height =
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                (agentTakeControlButton.layoutParams as? LinearLayout.LayoutParams)?.height =
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                (agentInspectButton.layoutParams as? LinearLayout.LayoutParams)?.height =
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            }
+            val scrollView = bottomBarScrollContainer ?: HorizontalScrollView(this).apply {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = false
+                setBackgroundColor(palette.bottomBarBg)
+            }.also { bottomBarScrollContainer = it }
+
+            if (bottomBar.parent !== scrollView) {
+                (bottomBar.parent as? ViewGroup)?.removeView(bottomBar)
+                scrollView.removeAllViews()
+                scrollView.addView(
+                    bottomBar,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            if (scrollView.parent !== rootLayout) {
+                (scrollView.parent as? ViewGroup)?.removeView(scrollView)
+                rootLayout.addView(
+                    scrollView,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            scrollView.setBackgroundColor(palette.bottomBarBg)
+
+            listOf(
+                backButton,
+                forwardButton,
+                tabSwitcherButton,
+                newTabButton,
+                emergencyStopButton
+            ).forEachIndexed { idx, btn ->
+                btn.minWidth = touchMinPx
+                btn.minHeight = touchMinPx
+                btn.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = if (idx == 0) 0 else itemGapPx
+                }
+            }
+        } else {
+            if (::agentRefreshButton.isInitialized) {
+                (agentRefreshButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
+                (agentTakeControlButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
+                (agentInspectButton.layoutParams as? LinearLayout.LayoutParams)?.height = touchMinPx
+            }
+            bottomBarScrollContainer?.let { scrollView ->
+                scrollView.removeView(bottomBar)
+                (scrollView.parent as? ViewGroup)?.removeView(scrollView)
+            }
+            bottomBarScrollContainer = null
+
+            if (bottomBar.parent !== rootLayout) {
+                (bottomBar.parent as? ViewGroup)?.removeView(bottomBar)
+                rootLayout.addView(
+                    bottomBar,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+
+            val navItems = listOf(
+                backButton to LinearLayout.LayoutParams(
+                    touchMinPx,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ),
+                forwardButton to LinearLayout.LayoutParams(
+                    touchMinPx,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ),
+                tabSwitcherButton to LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1.25f
+                ),
+                newTabButton to LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    0.85f
+                ),
+                emergencyStopButton to LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    0.90f
+                )
+            )
+            navItems.forEachIndexed { idx, (btn, params) ->
+                params.marginStart = if (idx == 0) 0 else itemGapPx
+                btn.layoutParams = params
+            }
+        }
     }
 
     private fun makeNavButton(
@@ -888,7 +1015,7 @@ class MainActivity : Activity() {
         minTouchPx: Int,
         onClick: () -> Unit
     ): Button {
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
         return Button(this).apply {
             text = label
             contentDescription = description
@@ -919,11 +1046,12 @@ class MainActivity : Activity() {
 
     private fun applyModeChromeStyling(isAiMode: Boolean) {
         isAiModeActive = isAiMode
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
 
         rootLayout.setBackgroundColor(palette.rootSurface)
         bottomDivider.setBackgroundColor(palette.bottomDivider)
         bottomBar.setBackgroundColor(palette.bottomBarBg)
+        bottomBarScrollContainer?.setBackgroundColor(palette.bottomBarBg)
         listOf(backButton, forwardButton, tabSwitcherButton, newTabButton).forEach { btn ->
             btn.setTextColor(palette.inkPrimary)
             btn.background = makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14))
@@ -990,7 +1118,7 @@ class MainActivity : Activity() {
         if (statusBanner.visibility == View.VISIBLE) {
             applyStatusBannerColors(palette, lastStatusBannerIsError)
         }
-        viewportSurface.applyNightMode(isNightModeActive)
+        viewportSurface.applyTheme(isNightModeActive, isHighContrastActive)
         viewportSurface.setAiAgentMode(isAiMode)
         applySystemBarAppearance(palette, isAiMode)
     }
@@ -1059,7 +1187,10 @@ class MainActivity : Activity() {
         }
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
-        applyStatusBannerColors(AndroidChromePalette.forNightMode(isNightModeActive), isError)
+        applyStatusBannerColors(
+            AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive),
+            isError
+        )
     }
 
     private fun hideStatusBanner() {
@@ -1233,6 +1364,13 @@ class MainActivity : Activity() {
             else -> BrowserFfiBridge.COLOR_SCHEME_NO_PREFERENCE
         }
         val contrast = resolveSystemContrastPreference()
+        val highContrastNow = contrast == BrowserFfiBridge.CONTRAST_MORE
+        if (highContrastNow != isHighContrastActive) {
+            isHighContrastActive = highContrastNow
+            if (::rootLayout.isInitialized) {
+                applyModeChromeStyling(isAiMode = isAiModeActive)
+            }
+        }
         val animScale = try {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         } catch (_: Throwable) {
@@ -1633,6 +1771,9 @@ class MainActivity : Activity() {
 
     private fun resetViewportZoomState() {
         syncViewportZoomState(1.0f)
+        if (::viewportSurface.isInitialized) {
+            viewportSurface.updateScrollOffsets(0f, 0f)
+        }
         if (bridge.isInitialized) {
             runOnFfiThread {
                 if (bridge.isInitialized) {
@@ -1735,9 +1876,14 @@ class MainActivity : Activity() {
                 }
             }
 
+            var syncedScrollX: Float? = null
+            var syncedScrollY: Float? = null
             if ((dx != 0f || dy != 0f) && dx.isFinite() && dy.isFinite()) {
-                if (bridge.scrollViewport(deltaY = dy, deltaX = dx) == BrowserFfiBridge.FFI_OK) {
+                val scrollResult = bridge.scrollViewport(deltaY = dy, deltaX = dx)
+                if (scrollResult.status == BrowserFfiBridge.FFI_OK) {
                     updated = true
+                    syncedScrollX = scrollResult.scrollX
+                    syncedScrollY = scrollResult.scrollY
                 }
             }
 
@@ -1782,6 +1928,9 @@ class MainActivity : Activity() {
                         return@postToUi
                     }
                     viewportSurface.setViewportZoom(syncedZoom)
+                    if (syncedScrollX != null && syncedScrollY != null) {
+                        viewportSurface.updateScrollOffsets(syncedScrollX, syncedScrollY)
+                    }
                     viewportSurface.updateBitmapFrame(frame)
                     if (isA11yActive) {
                         viewportSurface.refreshParsedAccessibilitySnapshot(
@@ -1914,7 +2063,7 @@ class MainActivity : Activity() {
             }
 
             postToUi {
-                val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+                val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
                 createAndShowTabSwitcherDialog(
                     context = this,
                     items = tabItems,
@@ -1938,11 +2087,24 @@ class MainActivity : Activity() {
     private var cachedAdblockStatus: AdblockStatus = AdblockStatus(available = false, enabled = false)
 
     internal fun showPrivacySettingsDialog(): AlertDialog {
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
         val controller = createAndShowPrivacySettingsDialog(
             context = this,
             palette = palette,
-            initialStatus = cachedAdblockStatus
+            initialStatus = cachedAdblockStatus,
+            initialOfflineStartEnabled = isOfflineStartEnabled(this),
+            onToggleOfflineStart = { enabled ->
+                setOfflineStartEnabled(this, enabled)
+                showStatusBanner(
+                    if (enabled) {
+                        "Offline Start enabled: launches on about:blank"
+                    } else {
+                        "Offline Start disabled: launches on default home page"
+                    },
+                    isError = false
+                )
+            },
+            onOpenLicenses = { showOpenSourceLicensesDialog() }
         ) { requestedEnabled, dialogController ->
             runOnFfiThread {
                 val statusCode = bridge.setAdblockEnabled(requestedEnabled)
@@ -1974,7 +2136,7 @@ class MainActivity : Activity() {
     internal fun showOpenSourceLicensesDialog(
         initialDocument: LegalDocument = LegalDocument.PROJECT_LICENSE
     ): AlertDialog {
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
         val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
 
         val container = LinearLayout(this).apply {
@@ -2113,7 +2275,7 @@ class MainActivity : Activity() {
     }
 
     internal fun showAgentSemanticSnapshotDialog(): AlertDialog {
-        val palette = AndroidChromePalette.forNightMode(isNightModeActive)
+        val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
         val activeUrl = activeTabUrl.ifBlank { urlInput.text.toString().trim().ifBlank { "about:blank" } }
         val modeDesc = if (currentExecutionMode == BrowserFfiBridge.MODE_HEADLESS || isAiModeActive) {
             "AI Agent (Headless + Set-of-Mark)"
@@ -2602,6 +2764,7 @@ class MainActivity : Activity() {
 
     companion object {
         internal const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL
+        internal const val LARGE_FONT_SCALE_THRESHOLD = 1.3f
         internal const val EXTRA_STARTUP_URL = "dev.rustbrowser.EXTRA_STARTUP_URL"
         internal const val LEGAL_DOCUMENT_SCROLL_TAG = "legal_document_scroll"
         internal const val LEGAL_DOCUMENT_BODY_TAG = "legal_document_body"
@@ -2679,7 +2842,15 @@ internal data class AndroidChromePalette(
 ) {
     companion object {
         fun forNightMode(isNightMode: Boolean): AndroidChromePalette =
-            if (isNightMode) DARK else LIGHT
+            forTheme(isNightMode = isNightMode, isHighContrast = false)
+
+        fun forTheme(isNightMode: Boolean, isHighContrast: Boolean): AndroidChromePalette =
+            when {
+                isNightMode && isHighContrast -> DARK_HIGH_CONTRAST
+                isNightMode -> DARK
+                isHighContrast -> LIGHT_HIGH_CONTRAST
+                else -> LIGHT
+            }
 
         val LIGHT = AndroidChromePalette(
             isDark = false,
@@ -2735,6 +2906,64 @@ internal data class AndroidChromePalette(
             statusInfoText = 0xFFC7D2FE.toInt(),
             statusErrorBg = 0xFF3B1318.toInt(),
             statusErrorText = 0xFFFCA5A5.toInt(),
+            useLightStatusBarIcons = false,
+            useLightNavBarIcons = false
+        )
+
+        val LIGHT_HIGH_CONTRAST = AndroidChromePalette(
+            isDark = false,
+            rootSurface = 0xFFFFFFFF.toInt(),
+            humanTopBg = 0xFFFFFFFF.toInt(),
+            humanBorder = 0xFF1E1B4B.toInt(),
+            humanOmniboxBg = 0xFFFFFFFF.toInt(),
+            humanAccent = 0xFF1D148A.toInt(),
+            humanOnAccent = 0xFFFFFFFF.toInt(),
+            aiTopBg = 0xFF0A0826.toInt(),
+            aiAccent = 0xFF5B21B6.toInt(),
+            aiOnAccent = 0xFFFFFFFF.toInt(),
+            aiOmniboxBg = 0xFF141142.toInt(),
+            aiOmniboxBorder = 0xFFFFFFFF.toInt(),
+            aiHintText = 0xFFFFFFFF.toInt(),
+            inkPrimary = 0xFF000000.toInt(),
+            inkMuted = 0xFF1F2937.toInt(),
+            bottomBarBg = 0xFFFFFFFF.toInt(),
+            bottomDivider = 0xFF111827.toInt(),
+            navPillBg = 0xFFFFFFFF.toInt(),
+            navPillBorder = 0xFF111827.toInt(),
+            crimsonStopBg = 0xFF991B1B.toInt(),
+            statusInfoBg = 0xFFEFF2FF.toInt(),
+            statusInfoText = 0xFF1D148A.toInt(),
+            statusErrorBg = 0xFFFFF1F2.toInt(),
+            statusErrorText = 0xFF881337.toInt(),
+            useLightStatusBarIcons = true,
+            useLightNavBarIcons = true
+        )
+
+        val DARK_HIGH_CONTRAST = AndroidChromePalette(
+            isDark = true,
+            rootSurface = 0xFF000000.toInt(),
+            humanTopBg = 0xFF000000.toInt(),
+            humanBorder = 0xFFFFFFFF.toInt(),
+            humanOmniboxBg = 0xFF0A0D14.toInt(),
+            humanAccent = 0xFFC7D2FE.toInt(),
+            humanOnAccent = 0xFF000000.toInt(),
+            aiTopBg = 0xFF000000.toInt(),
+            aiAccent = 0xFF5B21B6.toInt(),
+            aiOnAccent = 0xFFFFFFFF.toInt(),
+            aiOmniboxBg = 0xFF120F38.toInt(),
+            aiOmniboxBorder = 0xFFFFFFFF.toInt(),
+            aiHintText = 0xFFFFFFFF.toInt(),
+            inkPrimary = 0xFFFFFFFF.toInt(),
+            inkMuted = 0xFFE5E7EB.toInt(),
+            bottomBarBg = 0xFF000000.toInt(),
+            bottomDivider = 0xFFD1D5DB.toInt(),
+            navPillBg = 0xFF0A0D14.toInt(),
+            navPillBorder = 0xFFFFFFFF.toInt(),
+            crimsonStopBg = 0xFFB91C1C.toInt(),
+            statusInfoBg = 0xFF0A1024.toInt(),
+            statusInfoText = 0xFFFFFFFF.toInt(),
+            statusErrorBg = 0xFF2B060B.toInt(),
+            statusErrorText = 0xFFFFFFFF.toInt(),
             useLightStatusBarIcons = false,
             useLightNavBarIcons = false
         )

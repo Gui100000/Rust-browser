@@ -1311,4 +1311,208 @@ class AccessibleViewportViewTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    @Config(sdk = [35])
+    fun scrollOffsetsSubtractFromVirtualNodeBoundsAndClipOffscreenNodes() {
+        val (view, executor) = createViewportView()
+        try {
+            // Lay out viewport at 720x400px (360x200dp at 2x density).
+            view.resources.displayMetrics.density = 2.0f
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY)
+            )
+            view.layout(0, 0, 720, 400)
+
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Scrollable Page",
+                    "root_ids": [1, 2],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "button",
+                        "name": "Top Action",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": 20.0, "width": 180.0, "height": 40.0 }
+                      },
+                      "2": {
+                        "id": 2,
+                        "role": "button",
+                        "name": "Lower Action",
+                        "focusable": true,
+                        "clickable": true,
+                        "viewport_bounds": { "x": 10.0, "y": 260.0, "width": 180.0, "height": 40.0 }
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/scroll", "")
+
+            val topNode = findVirtualNodeByLabel(parsed, "Top Action")
+            val lowerNode = findVirtualNodeByLabel(parsed, "Lower Action")
+            val provider = view.accessibilityNodeProvider
+
+            // At scrollY = 0: Top Action is visible, Lower Action (y=260dp -> 520px > 400px) is offscreen.
+            val topInfoBefore = requireNotNull(provider.createAccessibilityNodeInfo(topNode.virtualId))
+            val lowerInfoBefore = requireNotNull(provider.createAccessibilityNodeInfo(lowerNode.virtualId))
+            assertTrue("Top Action must be visible before scrolling", topInfoBefore.isVisibleToUser)
+            assertFalse("Lower Action must be invisible before scrolling", lowerInfoBefore.isVisibleToUser)
+
+            // Scroll down by 200dp -> Top Action (20 - 200 = -180dp) goes offscreen,
+            // Lower Action (260 - 200 = 60dp -> 120px..200px) moves into viewport.
+            view.updateScrollOffsets(0f, 200f)
+            assertEquals(200f, view.currentScrollYForTesting, 0.001f)
+
+            val topInfoAfter = requireNotNull(provider.createAccessibilityNodeInfo(topNode.virtualId))
+            val lowerInfoAfter = requireNotNull(provider.createAccessibilityNodeInfo(lowerNode.virtualId))
+            assertFalse("Top Action must be marked invisible after scrolling past it", topInfoAfter.isVisibleToUser)
+            assertTrue("Lower Action must become visible after scrolling into viewport", lowerInfoAfter.isVisibleToUser)
+
+            val lowerBounds = android.graphics.Rect()
+            lowerInfoAfter.getBoundsInScreen(lowerBounds)
+            assertEquals(120, lowerBounds.top)
+            assertEquals(200, lowerBounds.bottom)
+
+            // Hit-testing at scrolled coordinates (x=40px, y=150px) must resolve Lower Action.
+            val hitId = AccessibleViewportView.hitTestVirtualNodes(
+                virtualNodes = parsed.virtualNodes,
+                screenX = 40,
+                screenY = 150,
+                viewScreenX = 0,
+                viewScreenY = 0,
+                viewWidth = 720,
+                viewHeight = 400,
+                paddingLeft = 0,
+                paddingTop = 0,
+                paddingRight = 0,
+                density = 2.0f,
+                scrollX = 0f,
+                scrollY = 200f
+            )
+            assertEquals(lowerNode.virtualId, hitId)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun nonEditableNodeWithValueExposesTextAndStateDescriptionWithoutContentDescription() {
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "Progress Page",
+                    "root_ids": [1],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "progressbar",
+                        "name": "Download progress",
+                        "value": "65%",
+                        "editable": false,
+                        "focusable": true
+                      }
+                    }
+                  }
+                }
+            """.trimIndent()
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/progress", "")
+            val node = findVirtualNodeByLabel(parsed, "Download progress")
+            val info = requireNotNull(view.accessibilityNodeProvider.createAccessibilityNodeInfo(node.virtualId))
+
+            assertNull(
+                "Non-editable node with value must clear contentDescription so TalkBack reads text + stateDescription",
+                info.contentDescription
+            )
+            assertTrue(
+                "text must contain label",
+                info.text?.toString()?.contains("Download progress") == true
+            )
+            assertTrue(
+                "text must contain value",
+                info.text?.toString()?.contains("65%") == true
+            )
+            assertTrue(
+                "stateDescription on API 30+ must contain value",
+                info.stateDescription?.toString()?.contains("65%") == true
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun overlayLoadingAndErrorStatesExposeVirtualNodesAndTalkBackAnnouncements() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadowManager = shadowOf(manager)
+        shadowManager.setEnabled(true)
+
+        val (view, executor) = createViewportView()
+        try {
+            val provider = view.accessibilityNodeProvider
+
+            // Loading overlay -> virtual status node + polite announcement.
+            val eventsBeforeLoading = shadowManager.sentAccessibilityEvents.size
+            view.setOverlayState(loading = true, errorMessage = null)
+
+            val loadingInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID)
+            )
+            assertEquals("loading", loadingInfo.stateDescription?.toString())
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, loadingInfo.liveRegion)
+            assertTrue(loadingInfo.text?.toString()?.contains("Loading", ignoreCase = true) == true)
+
+            val loadingEvents = shadowManager.sentAccessibilityEvents.drop(eventsBeforeLoading)
+            @Suppress("DEPRECATION")
+            assertTrue(loadingEvents.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT })
+            assertTrue(
+                "Loading overlay must emit TYPE_WINDOW_CONTENT_CHANGED with TEXT",
+                loadingEvents.any {
+                    it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                        (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT) != 0 &&
+                        it.text.any { txt -> txt.toString().contains("Loading", ignoreCase = true) }
+                }
+            )
+
+            // Error overlay -> virtual alert node + assertive announcement.
+            val eventsBeforeError = shadowManager.sentAccessibilityEvents.size
+            view.setOverlayState(loading = false, errorMessage = "Unable to reach host")
+
+            assertNull(
+                "Loading virtual node must be absent when loading is false",
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_LOADING_VIRTUAL_ID)
+            )
+            val errorInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibleViewportView.OVERLAY_ERROR_VIRTUAL_ID)
+            )
+            assertEquals("alert", errorInfo.stateDescription?.toString())
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE, errorInfo.liveRegion)
+            assertTrue(errorInfo.text?.toString()?.contains("Unable to reach host") == true)
+
+            val errorEvents = shadowManager.sentAccessibilityEvents.drop(eventsBeforeError)
+            @Suppress("DEPRECATION")
+            assertTrue(errorEvents.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT })
+            assertTrue(
+                "Error overlay must emit TYPE_WINDOW_CONTENT_CHANGED with TEXT",
+                errorEvents.any {
+                    it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                        (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT) != 0 &&
+                        it.text.any { txt -> txt.toString().contains("Unable to reach host") }
+                }
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
 }

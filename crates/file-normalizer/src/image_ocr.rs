@@ -96,7 +96,9 @@ pub(crate) fn normalize_image_bytes_with_provenance(
     let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), img_fmt);
     dim_reader.limits(build_decode_limits());
     let (header_w, header_h) = dim_reader.into_dimensions().map_err(|err| {
-        NormalizerError::ConversionFailed(format!("failed to read {clean_mime} image header: {err}"))
+        NormalizerError::ConversionFailed(format!(
+            "failed to read {clean_mime} image header: {err}"
+        ))
     })?;
     let _ = checked_rgb8_len(header_w, header_h)?;
 
@@ -214,7 +216,11 @@ mod tests {
         let cases = [
             ("image/png", ImageFormat::Png, "https://example.org/a.png"),
             ("image/jpeg", ImageFormat::Jpeg, "https://example.org/a.jpg"),
-            ("image/webp", ImageFormat::WebP, "https://example.org/a.webp"),
+            (
+                "image/webp",
+                ImageFormat::WebP,
+                "https://example.org/a.webp",
+            ),
             ("image/gif", ImageFormat::Gif, "https://example.org/a.gif"),
             (
                 "image/x-portable-anymap",

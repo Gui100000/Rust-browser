@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #559 (`0b0abc22`, covering PRs #284–#560, 250 PRs merged); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #569 (`bbb50703`, covering PRs #284–#569, 258 PRs merged); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Adopted Pure-Rust `hyper`, `h2`, `url`, and `cookie_store` behind `web-engine/net` with SSRF-pinned `rustls` connection pooling (`net/{hyper_pool,hyper_transport,cookies,url_util}.rs`; PR #456).
   - Wrapped inline `<style media>` elements with shared `@media` queries (`dom/resources.rs`; PR #481) and added bounded HTML `<meta charset>` prescanning with duplicate `Content-Type` header unfolding (`net/{charset,mod}.rs`; PR #486).
   - Wired viewport sizing, region crop, and full-page capture (`web-engine`, `browser-app`, `agent-mcp`; PR #487) and added Pure-Rust `ruzstd` RFC 8878 Zstandard decoding under `web-engine/net` (PR #497).
-  - Enabled modern `boa_engine`/`wasmi` features and WASI Preview 1 diagnostics in `web-engine` (PR #502), and added WebAuthn diagnostics and the `WebAuthnProvider` seam across `web-engine` and `browser-core` (PR #532).
+  - Enabled modern `boa_engine`/`wasmi` features and WASI Preview 1 diagnostics in `web-engine` (PR #502), added WebAuthn diagnostics and the `WebAuthnProvider` seam across `web-engine` and `browser-core` (PR #532), and adopted Pure-Rust `color 0.3.3` with CSS specificity, pseudo-class, and attribute matcher fixes in `web-engine` (PR #566).
 - **4-Channel Document Normalization & Media Converter (`file-normalizer`, `media-describer`):**
   - Implemented two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` `Bm25ChunkIndex`) preserving 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors.
   - Added `exact_copy.rs` in `file-normalizer` for exact copy/selection extraction with 100% indentation preservation, explicit non-rendering character markers (`annotate_non_rendering_chars`), and automatic untruncated artifact export above 10,000 characters (`MAX_INLINE_AGENT_COPY_CHARS`, `AgentCopyPayload`; PR #163).
@@ -108,7 +108,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added an authorized PR Check Control workflow (`.github/workflows/pr-check-control.yml`) for Stitch and operators with `docs/github-automation.md` and `llms.txt` parity (PR #447).
   - Added hot-surface lease registry (`hot-surfaces.json`) and PR serialization gate in `.github/workflows/pr-automation.yml` (PR #490), and shipped dual `-offline` and `-preview-net` FFI/APK release lanes with a refined offline notice (`release`, `audit`, `web-engine`; PR #500).
   - Added the `check-module-size` ratchet gate in `tools/repo-tool` (wired into `ci.yml` and `alignment-audit.yml`) and split oversized `repo-tool` modules (`audit/`, `audit_spec/`, `docs_sync/`, `wiki/`; PR #528), reconciled ADRs 0001–0005, authored ADRs 0007–0009, and added `repo-tool` ADR sync checks (PR #539).
-  - Added automated core-doc drift guards (`tools/repo-tool`; PR #542), unified Docs CI checks into the Pure-Rust `repo-tool` `check-docs-gate` and `build-docs-pages` commands (`.github/workflows/docs.yml`; PR #549), and added `UNKNOWN` mergeability backoff retries, health-aware hot-surface arbitration, and a re-evaluation sweep to `.github/workflows/pr-automation.yml` (PR #555).
+  - Added automated core-doc drift guards (`tools/repo-tool`; PR #542), unified Docs CI checks into the Pure-Rust `repo-tool` `check-docs-gate` and `build-docs-pages` commands (`.github/workflows/docs.yml`; PR #549), added `UNKNOWN` mergeability backoff retries and health-aware hot-surface arbitration to `.github/workflows/pr-automation.yml` (PR #555), and added workflow-doc parity, `llms.txt` automation, and `latest_merged_pr` drift gates in `tools/repo-tool` (PR #562).
 
 ### Changed
 
@@ -136,7 +136,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 - Expanded auto-labeler path rules with an Android release category (PR #425), refreshed `repo-state.json`/`CHANGELOG.md` to PR #428 (PR #430), expanded label validator and post-merge orchestrator watched paths in CI workflows (PR #429), and hardened `repo-metadata-sync` with a URL reachability guard and drift summary (PR #435).
-- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` (PR #438), `main@6eb722da` (PR #443), `main@b1a9db81` (PR #446), `main@8592e883` (PR #454), `main@a04ea67f` (PR #461), `main@56fcbede` (PR #464), `main@6389d5e0` (PR #468), `main@4a639555` (PR #491), `main@442338dd` (PR #505), `main@8c50a934` (PR #523), `main@81d117b3` (PR #537), `main@5157397e` (PR #542), and `main@15b93d9c` (PR #558).
+- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` (PR #438), `main@6eb722da` (PR #443), `main@b1a9db81` (PR #446), `main@8592e883` (PR #454), `main@a04ea67f` (PR #461), `main@56fcbede` (PR #464), `main@6389d5e0` (PR #468), `main@4a639555` (PR #491), `main@442338dd` (PR #505), `main@8c50a934` (PR #523), `main@81d117b3` (PR #537), `main@5157397e` (PR #542), `main@15b93d9c` (PR #558), and `main@0b0abc22` (PR #564).
 - Refactored core docs readability (`docs/{architecture,cross-device,github-automation,pure-rust-web-compatibility,security}.md`), expanded `tools/repo-tool` `docs_sync` guards, and synced GitHub automation parity (`.github/release.yml`, `.github/workflows/pr-automation.yml`; PR #448).
 - Optimized UI, transport, and engine hot paths: modularized and virtualized `browser-ui` utility drawers with borrowed lists and `BTreeSet` selection (PR #449), wired `AsyncOrchestratorHost`, single-pass JSON-RPC parsing (`protocol/jsonrpc_parse.rs`), and blocking accept loops across `agent-mcp` and `browser-app` (PR #452), and implemented single-parse page load (`backend/page_load.rs`), concurrent subresource loading, and batched JS IPC across `web-engine` and `browser-app` (PR #453).
 - Fingerprint-gated accessibility sync and implemented single-pass live session reconciliation in `browser-app` (`crates/browser-app/src/{accessibility_bridge,live_session}.rs`; PR #455).
@@ -150,6 +150,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Upgraded Android shell, accessibility views/tests, and CI/release workflows to Android API 36 with JDK 21 Robolectric (`android/`, `.github/workflows/{ci,build-artifacts,prerelease-windows-android,release}.yml`; PR #548).
 - Split 4 remaining legacy monolith modules (`browser-app/src/updater.rs`, `web-engine/src/net/{client,codec}.rs`, `file-normalizer/src/audio.rs`) into `<1,000`-LOC submodules and cleared `LEGACY_MODULE_CEILINGS` in `tools/repo-tool` (Wave 27E; PR #557).
 - Extracted the `POST /mcp` handler into `crates/agent-mcp/src/http_transport/post_mcp.rs` and parked `handoff_status` waits on `HandoffWaitGate` with hardened `streamable_http_mcp` tests (PR #556).
+- Deduplicated sync/async orchestrator wrappers (`shared_wrappers.rs`), verified async handoff parity, and added runtime `MediaDescriber` injection across `agent-mcp` and `browser-app` (PR #563).
+- Consolidated hand-rolled SHA-256 and CRC-32 implementations onto Pure-Rust `sha2` and `crc32fast` across `browser-core` and `file-normalizer` (Wave 26C PR 1; PR #551), and bumped `zip` from `9.9.0` to `9.10.0` (PR #544).
+- Split `web-engine` `dom/css` and `net/cookies` into `<1,000`-LOC submodules and cleared `LEGACY_MODULE_CEILINGS` in `tools/repo-tool` (PR #569).
 
 ### Fixed
 
@@ -193,6 +196,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Eliminated Android tab-switch double-load and added tap feedback, per-tab close, and 48dp AI targets (`android/`; PR #529), and replaced remaining CLI/UI debug labels while simplifying GitHub issue forms (`browser-app`, `browser-ui`, `.github/ISSUE_TEMPLATE/`; PR #550).
 - Restored post-merge orchestrator permission parity and added a reusable-workflow guard in `tools/repo-tool` (`.github/workflows/post-merge-orchestrator.yml`, `tools/repo-tool/src/audit/`; PR #554).
 - Added `main` branch and `push` event guards to `workflow_run` triggers across CI workflows (`.github/workflows/{codeql,labels-and-milestones,prerelease-windows-android,wiki-sync}.yml`; PR #559).
+- Fixed `windows-latest` 30-minute cache-save timeouts in `.github/workflows/ci.yml` and regenerated `THIRD_PARTY_LICENSES.md` for `zip 9.10.0` (PR #567).
 
 ### Security
 

@@ -93,6 +93,8 @@ cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-gate
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- stage-wiki
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

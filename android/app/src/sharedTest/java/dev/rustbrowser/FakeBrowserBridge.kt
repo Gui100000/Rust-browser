@@ -714,13 +714,19 @@ internal class FakeBrowserBridge : BrowserBridge {
             BrowserFfiBridge.ViewportRgbaFrame(outW, outH, bytes)
         }
 
-    override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(lock) {
-        val active = activeTabLocked() ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
-        recordedScrolls.add(ScrollCall(deltaX = deltaX, deltaY = deltaY))
-        active.scrollX = (active.scrollX + deltaX).coerceAtLeast(0f)
-        active.scrollY = (active.scrollY + deltaY).coerceAtLeast(0f)
-        BrowserFfiBridge.FFI_OK
-    }
+    override fun scrollViewport(deltaY: Float, deltaX: Float): BrowserFfiBridge.ViewportScrollResult =
+        synchronized(lock) {
+            val active = activeTabLocked()
+                ?: return BrowserFfiBridge.ViewportScrollResult(BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND, 0f, 0f)
+            recordedScrolls.add(ScrollCall(deltaX = deltaX, deltaY = deltaY))
+            active.scrollX = (active.scrollX + deltaX).coerceAtLeast(0f)
+            active.scrollY = (active.scrollY + deltaY).coerceAtLeast(0f)
+            BrowserFfiBridge.ViewportScrollResult(
+                status = BrowserFfiBridge.FFI_OK,
+                scrollX = active.scrollX,
+                scrollY = active.scrollY
+            )
+        }
 
     override fun setViewportZoom(zoomFactor: Float): Float? = synchronized(lock) {
         if (!initialized || !zoomFactor.isFinite() || zoomFactor <= 0f) return null

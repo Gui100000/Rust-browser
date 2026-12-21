@@ -1073,3 +1073,195 @@ fn changelog_headings_validator_catches_missing_and_nonstandard_headings() {
         "expected non-standard subsection error, got: {bad_errors:?}"
     );
 }
+
+#[test]
+fn workflow_doc_parity_passes_when_all_workflows_are_documented() {
+    let automation_doc = "\
+# GitHub Automation
+
+### 1. `ci.yml` — Workspace CI
+### 2. `devcontainer-ci.yml` — DevContainer CI
+### 3. `pr-check-control.yml` — PR Check Control
+";
+    let workflows = vec![
+        "ci.yml".to_string(),
+        "devcontainer-ci.yml".to_string(),
+        "pr-check-control.yml".to_string(),
+    ];
+    let mut errors = Vec::new();
+    validate_workflow_doc_parity(automation_doc, &workflows, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn workflow_doc_parity_flags_missing_workflows_with_token_boundaries() {
+    let automation_doc = "\
+# GitHub Automation
+
+### 1. `devcontainer-ci.yml` — DevContainer CI
+";
+    let workflows = vec![
+        "ci.yml".to_string(),
+        "devcontainer-ci.yml".to_string(),
+        "pr-check-control.yml".to_string(),
+    ];
+    let mut errors = Vec::new();
+    validate_workflow_doc_parity(automation_doc, &workflows, &mut errors);
+    assert_eq!(errors.len(), 2, "expected 2 errors, got: {errors:?}");
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("docs/github-automation.md")
+                && e.contains("`ci.yml`")
+                && e.contains("does not document")
+        }),
+        "expected missing ci.yml error (must not match devcontainer-ci.yml), got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("docs/github-automation.md") && e.contains("`pr-check-control.yml`")
+        }),
+        "expected missing pr-check-control.yml error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn llms_txt_automation_parity_catches_missing_doc_link_and_stale_workflow_counts() {
+    let llms_bad = "\
+# Rust-browser
+
+Strict 2-crate workspace with 18 workflows, 15 GitHub Actions workflows, and a 19-workflow suite.
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- Workflows: `ci.yml`, `devcontainer-ci.yml`, `docs.yml`.
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+    let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+    let adrs = vec!["docs/adr/0001-pure-rust-workspace-boundaries.md".to_string()];
+    let workflows = vec![
+        "ci.yml".to_string(),
+        "devcontainer-ci.yml".to_string(),
+        "docs.yml".to_string(),
+    ];
+    let mut errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_bad,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &mut errors,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/github-automation.md")
+                && e.contains("missing a Markdown link")),
+        "expected missing docs/github-automation.md link error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("stale workflow count") && e.contains("18 workflows")),
+        "expected stale `18 workflows` error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("stale workflow count") && e.contains("15 GitHub Actions workflows")
+        }),
+        "expected stale `15 GitHub Actions workflows` error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("stale workflow count") && e.contains("19-workflow")),
+        "expected stale `19-workflow` error, got: {errors:?}"
+    );
+
+    // Exact workflow count and fenced-code counts should pass cleanly.
+    let llms_ok = "\
+# Rust-browser
+
+Strict 2-crate workspace with 3 active workflows.
+
+```text
+example 99 workflows inside fence ignored
+```
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`, `devcontainer-ci.yml`, `docs.yml`.
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+    let mut ok_errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_ok,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &mut ok_errors,
+    );
+    assert!(
+        ok_errors.is_empty(),
+        "expected exact workflow count and fenced counts to pass, got: {ok_errors:?}"
+    );
+}
+
+#[test]
+fn latest_merged_pr_field_validator_enforces_positive_integer_matching_milestone() {
+    use crate::audit::watermarks::validate_latest_merged_pr_field;
+
+    let ok_manifest = parse_json(r#"{"latest_merged_pr": 560}"#).unwrap();
+    let mut ok_errors = Vec::new();
+    let ok_val = validate_latest_merged_pr_field(&ok_manifest, "560", "62c034ae", &mut ok_errors);
+    assert_eq!(ok_val, Some(560));
+    assert!(
+        ok_errors.is_empty(),
+        "expected no errors, got: {ok_errors:?}"
+    );
+
+    let missing_manifest = parse_json(r#"{}"#).unwrap();
+    let mut missing_errors = Vec::new();
+    let missing_val =
+        validate_latest_merged_pr_field(&missing_manifest, "560", "62c034ae", &mut missing_errors);
+    assert_eq!(missing_val, None);
+    assert!(
+        missing_errors
+            .iter()
+            .any(|e| e.contains("latest_merged_pr") && e.contains("positive integer")),
+        "expected missing latest_merged_pr error, got: {missing_errors:?}"
+    );
+
+    let zero_manifest = parse_json(r#"{"latest_merged_pr": 0}"#).unwrap();
+    let mut zero_errors = Vec::new();
+    let zero_val =
+        validate_latest_merged_pr_field(&zero_manifest, "560", "62c034ae", &mut zero_errors);
+    assert_eq!(zero_val, None);
+    assert!(
+        zero_errors
+            .iter()
+            .any(|e| e.contains("latest_merged_pr") && e.contains("positive integer")),
+        "expected zero latest_merged_pr error, got: {zero_errors:?}"
+    );
+
+    let mismatch_manifest = parse_json(r#"{"latest_merged_pr": 548}"#).unwrap();
+    let mut mismatch_errors = Vec::new();
+    let mismatch_val = validate_latest_merged_pr_field(
+        &mismatch_manifest,
+        "560",
+        "62c034ae",
+        &mut mismatch_errors,
+    );
+    assert_eq!(mismatch_val, Some(548));
+    assert!(
+        mismatch_errors
+            .iter()
+            .any(|e| e.contains("548") && e.contains("PR #560")),
+        "expected mismatch error, got: {mismatch_errors:?}"
+    );
+}

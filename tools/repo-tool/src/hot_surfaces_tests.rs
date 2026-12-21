@@ -183,17 +183,107 @@ int32_t browser_app_destroy(BrowserAppHandle *handle);
 }
 
 #[test]
-fn labeler_parity_detects_missing_surface_label() {
+fn labeler_parity_detects_missing_surface_label_and_glob_drift() {
     let reg =
         parse_registry(&sample_registry_json("available", "null", "null")).expect("valid registry");
-    let aligned =
-        "hot-surface:updater:\n  - changed-files:\nhot-surface:persistence:\n  - changed-files:\n";
+    let aligned = r#"
+hot-surface:updater:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-core/src/updater.rs"
+          - 'crates/browser-app/src/updater.rs'
+hot-surface:persistence:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/browser-core/src/persistence/tab_store/** # inline comment
+"#;
     assert!(check_labeler_parity(&reg, aligned).is_empty());
 
-    let missing = "hot-surface:updater:\n  - changed-files:\n";
-    let errs = check_labeler_parity(&reg, missing);
+    let missing_label = r#"
+hot-surface:updater:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app/src/updater.rs"
+          - "crates/browser-core/src/updater.rs"
+"#;
+    let errs = check_labeler_parity(&reg, missing_label);
     assert_eq!(errs.len(), 1);
     assert!(errs[0].contains("hot-surface:persistence"));
+
+    let drifted = r#"
+hot-surface:updater:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-app/src/updater/**"
+          - "crates/browser-core/src/updater.rs"
+hot-surface:persistence:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/browser-core/src/persistence/tab_store/**"
+"#;
+    let drift_errs = check_labeler_parity(&reg, drifted);
+    assert_eq!(drift_errs.len(), 2);
+    assert!(
+        drift_errs
+            .iter()
+            .any(|e| e.contains("crates/browser-app/src/updater.rs")
+                && e.contains("hot-surfaces.json")
+                && e.contains(".github/labeler.yml"))
+    );
+    assert!(
+        drift_errs
+            .iter()
+            .any(|e| e.contains("crates/browser-app/src/updater/**")
+                && e.contains("hot-surfaces.json")
+                && e.contains(".github/labeler.yml"))
+    );
+
+    let orphan = format!(
+        "{aligned}\nhot-surface:stale:\n  - changed-files:\n      - any-glob-to-any-file:\n          - \"crates/stale.rs\"\n"
+    );
+    let orphan_errs = check_labeler_parity(&reg, &orphan);
+    assert_eq!(orphan_errs.len(), 1);
+    assert!(orphan_errs[0].contains("hot-surface:stale"));
+}
+
+#[test]
+fn glob_existence_accepts_valid_globs_and_rejects_stale_or_ignored_dirs() {
+    let unique = format!("repo-tool-hot-surfaces-test-{}", std::process::id());
+    let temp_root = std::env::temp_dir().join(unique);
+    let _ = fs::remove_dir_all(&temp_root);
+
+    let valid_files = [
+        "crates/browser-app/src/updater/mod.rs",
+        "crates/browser-core/src/updater.rs",
+        "crates/browser-core/src/persistence/tab_store/mod.rs",
+        ".git/crates/browser-app/src/updater.rs",
+        "target/crates/browser-app/src/updater.rs",
+    ];
+    for rel in valid_files {
+        let full = temp_root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent dir")).expect("mkdir");
+        fs::write(&full, "// fixture\n").expect("write fixture");
+    }
+
+    let valid_json = sample_registry_json("available", "null", "null").replace(
+        "crates/browser-app/src/updater.rs",
+        "crates/browser-app/src/updater/**",
+    );
+    let valid_reg = parse_registry(&valid_json).expect("valid registry");
+    assert!(
+        check_glob_existence(&valid_reg, &temp_root).is_empty(),
+        "valid globs should match fixture files"
+    );
+
+    // The stale `updater.rs` glob must fail even though `.git/` and `target/` contain it.
+    let stale_reg =
+        parse_registry(&sample_registry_json("available", "null", "null")).expect("stale registry");
+    let errs = check_glob_existence(&stale_reg, &temp_root);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].contains("crates/browser-app/src/updater.rs"));
+    assert!(errs[0].contains("hot-surfaces.json"));
+
+    let _ = fs::remove_dir_all(&temp_root);
 }
 
 #[test]
@@ -218,11 +308,18 @@ fn live_repository_hot_surfaces_labeler_and_ffi_header_pass() {
         );
     }
 
+    let glob_errs = check_glob_existence(&reg, repo_root);
+    assert!(
+        glob_errs.is_empty(),
+        "live hot-surfaces.json globs must match files on disk: {glob_errs:?}"
+    );
+
     let labeler_text =
         fs::read_to_string(repo_root.join(DEFAULT_LABELER_REL)).expect(".github/labeler.yml");
+    let labeler_errs = check_labeler_parity(&reg, &labeler_text);
     assert!(
-        check_labeler_parity(&reg, &labeler_text).is_empty(),
-        "live .github/labeler.yml must match hot-surfaces.json"
+        labeler_errs.is_empty(),
+        "live .github/labeler.yml must match hot-surfaces.json: {labeler_errs:?}"
     );
 
     let header_text =

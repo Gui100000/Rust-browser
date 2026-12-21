@@ -644,6 +644,144 @@ fn contains_filename_token(haystack: &str, filename: &str) -> bool {
     false
 }
 
+pub(super) fn check_workflow_doc_parity(repo_root: &Path, errors: &mut Vec<String>) {
+    let automation_path = repo_root.join("docs/github-automation.md");
+    let automation_doc = match fs::read_to_string(&automation_path) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!(
+                "Workflow documentation drift: missing or unreadable `docs/github-automation.md`: {e}"
+            ));
+            return;
+        }
+    };
+
+    let expected_workflows = collect_workflow_filenames(repo_root);
+    if expected_workflows.is_empty() {
+        errors.push(
+            "Workflow documentation drift: no active workflow files found under `.github/workflows/`."
+                .into(),
+        );
+        return;
+    }
+
+    validate_workflow_doc_parity(&automation_doc, &expected_workflows, errors);
+}
+
+pub(super) fn validate_workflow_doc_parity(
+    automation_doc: &str,
+    expected_workflows: &[String],
+    errors: &mut Vec<String>,
+) {
+    for workflow in expected_workflows {
+        if !contains_filename_token(automation_doc, workflow) {
+            errors.push(format!(
+                "Workflow documentation drift: `docs/github-automation.md` does not document active workflow `{workflow}` from `.github/workflows/`."
+            ));
+        }
+    }
+}
+
+pub(super) fn extract_workflow_count_mentions(text: &str) -> Vec<(String, usize)> {
+    const ALLOWED_MODIFIERS: &[&str] = &[
+        "active",
+        "github",
+        "actions",
+        "ci",
+        "ci/cd",
+        "automation",
+        "repository",
+        "repo",
+        "workflow",
+    ];
+
+    let mut out = Vec::new();
+    let mut in_code_fence = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+
+        let lower = raw_line.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let prev_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b'#' | b'-' | b'.'));
+                let num_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if !prev_ok {
+                    continue;
+                }
+                let Ok(count) = lower[num_start..i].parse::<usize>() else {
+                    continue;
+                };
+
+                // Pattern 1: `<N>-workflow\b`
+                if lower[i..].starts_with("-workflow") {
+                    let end = i + "-workflow".len();
+                    let next_ok = end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                    if next_ok {
+                        out.push((raw_line[num_start..end].to_string(), count));
+                        continue;
+                    }
+                }
+
+                // Pattern 2: `<N> [0..=3 modifier words] workflow(s)\b`
+                let mut cursor = i;
+                let mut modifiers_seen = 0usize;
+                loop {
+                    let ws_start = cursor;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor == ws_start || cursor >= bytes.len() {
+                        break;
+                    }
+                    let word_start = cursor;
+                    while cursor < bytes.len()
+                        && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'/')
+                    {
+                        cursor += 1;
+                    }
+                    if cursor == word_start {
+                        break;
+                    }
+                    let word = &lower[word_start..cursor];
+                    if word == "workflow" || word == "workflows" {
+                        let next_ok = cursor == bytes.len()
+                            || !(bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_');
+                        if next_ok {
+                            out.push((raw_line[num_start..cursor].to_string(), count));
+                        }
+                        break;
+                    }
+                    if modifiers_seen < 3 && ALLOWED_MODIFIERS.contains(&word) {
+                        modifiers_seen += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
 pub(super) fn validate_llms_txt_sync(
     llms_text: &str,
     expected_crate_count: usize,
@@ -660,6 +798,15 @@ pub(super) fn validate_llms_txt_sync(
         }
     }
 
+    for (matched_text, count) in extract_workflow_count_mentions(llms_text) {
+        if count != expected_workflows.len() {
+            errors.push(format!(
+                "`llms.txt` references stale workflow count `{matched_text}` (`.github/workflows/` has {} active workflow(s)).",
+                expected_workflows.len()
+            ));
+        }
+    }
+
     for crate_name in expected_crate_names {
         let rel_path = format!("crates/{crate_name}/README.md");
         if !has_markdown_link_to(llms_text, &rel_path) {
@@ -671,6 +818,7 @@ pub(super) fn validate_llms_txt_sync(
 
     for required_doc in [
         "docs/pure-rust-web-compatibility.md",
+        "docs/github-automation.md",
         ".devcontainer/devcontainer.json",
     ] {
         if !has_markdown_link_to(llms_text, required_doc) {

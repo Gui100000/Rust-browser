@@ -39,6 +39,120 @@ pub fn commit_subject_matches_pr(subject: &str, pr_num: &str) -> bool {
     false
 }
 
+/// Extracts a PR number from a git commit subject such as `feat: thing (#560)`
+/// or `Merge pull request #560 from owner/branch`.
+pub(crate) fn extract_pr_number_from_commit_subject(subject: &str) -> Option<u64> {
+    // 1. Prefer the last `(#<digits>)` token (standard GitHub squash-merge suffix).
+    let bytes = subject.as_bytes();
+    let mut last_parens_pr: Option<u64> = None;
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'(' && bytes[i + 1] == b'#' {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && end < bytes.len()
+                && bytes[end] == b')'
+                && let Ok(num) = subject[start..end].parse::<u64>()
+                && num > 0
+            {
+                last_parens_pr = Some(num);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if last_parens_pr.is_some() {
+        return last_parens_pr;
+    }
+
+    // 2. Fallback: classic GitHub merge commit `Merge pull request #<digits> ...`.
+    let lower = subject.to_ascii_lowercase();
+    let needle = "merge pull request #";
+    if let Some(pos) = lower.find(needle) {
+        let start = pos + needle.len();
+        let mut end = start;
+        let lbytes = lower.as_bytes();
+        while end < lbytes.len() && lbytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > start
+            && (end == lbytes.len() || !lbytes[end].is_ascii_alphanumeric())
+            && let Ok(num) = subject[start..end].parse::<u64>()
+            && num > 0
+        {
+            return Some(num);
+        }
+    }
+
+    None
+}
+
+/// Scans up to `max_scan` commits reachable from `HEAD` and returns the most recent
+/// commit whose subject carries a merged PR number: `(pr_number, short_sha, subject)`.
+pub(crate) fn find_latest_merged_pr_in_git_history(
+    repo_root: &Path,
+    max_scan: usize,
+) -> Option<(u64, String, String)> {
+    let repo_str = repo_root.to_string_lossy().to_string();
+    let limit = max_scan.max(1).to_string();
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "log",
+            "-n",
+            &limit,
+            "--format=%h\t%s",
+            "HEAD",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let Some((sha, subject)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(pr_num) = extract_pr_number_from_commit_subject(subject) {
+            return Some((pr_num, sha.trim().to_string(), subject.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// Validates that `repo-state.json`'s `latest_merged_pr` is a positive integer matching
+/// the PR number embedded in `milestone_phase`.
+pub(crate) fn validate_latest_merged_pr_field(
+    manifest: &JsonValue,
+    manifest_pr: &str,
+    manifest_sha: &str,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
+    match manifest.get("latest_merged_pr").and_then(JsonValue::as_i64) {
+        Some(latest_pr) if latest_pr > 0 => {
+            if latest_pr.to_string() != manifest_pr {
+                errors.push(format!(
+                    "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` is {latest_pr}, but `milestone_phase` references PR #{manifest_pr} (`{manifest_sha}`)."
+                ));
+            }
+            u64::try_from(latest_pr).ok()
+        }
+        other => {
+            errors.push(format!(
+                "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` must be a positive integer matching `milestone_phase` PR #{manifest_pr}, found `{other:?}`."
+            ));
+            None
+        }
+    }
+}
+
 fn extract_changelog_header(changelog_text: &str) -> &str {
     for (idx, line) in changelog_text.lines().enumerate() {
         if line.trim() == "## [Unreleased]" {
@@ -74,20 +188,7 @@ pub(super) fn check_watermark_accuracy(
         return errors;
     };
 
-    match manifest.get("latest_merged_pr").and_then(JsonValue::as_i64) {
-        Some(latest_pr) if latest_pr > 0 => {
-            if latest_pr.to_string() != manifest_pr {
-                errors.push(format!(
-                    "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` is {latest_pr}, but `milestone_phase` references PR #{manifest_pr} (`{manifest_sha}`)."
-                ));
-            }
-        }
-        other => {
-            errors.push(format!(
-                "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` must be a positive integer matching `milestone_phase` PR #{manifest_pr}, found `{other:?}`."
-            ));
-        }
-    }
+    let _ = validate_latest_merged_pr_field(manifest, &manifest_pr, &manifest_sha, &mut errors);
 
     if !opts.check_milestone_lag {
         return errors;
@@ -154,7 +255,7 @@ pub(super) fn check_watermark_accuracy(
     errors
 }
 
-pub(super) fn verify_git_watermark(
+pub(crate) fn verify_git_watermark(
     repo_root: &Path,
     source_label: &str,
     pr_num: &str,
@@ -196,10 +297,33 @@ pub(super) fn verify_git_watermark(
         if is_shallow && !require_git_history {
             return;
         }
-        errors.push(format!(
-            "Milestone metadata drift: `{source_label}` references PR #{pr_num} commit `{commit_sha}`, which was not found in git history."
-        ));
+        if is_shallow {
+            errors.push(format!(
+                "Milestone metadata drift: `{source_label}` PR #{pr_num} (`{commit_sha}`) cannot be verified in a shallow git clone; fetch full git history (`fetch-depth: 0`) when running with `--require-git-history`."
+            ));
+        } else {
+            errors.push(format!(
+                "Milestone metadata drift: `{source_label}` references PR #{pr_num} commit `{commit_sha}`, which was not found in git history."
+            ));
+        }
         return;
+    }
+
+    if let Ok(ancestor_out) = Command::new("git")
+        .args([
+            "-C",
+            &repo_str,
+            "merge-base",
+            "--is-ancestor",
+            commit_sha,
+            "HEAD",
+        ])
+        .output()
+        && ancestor_out.status.code() == Some(1)
+    {
+        errors.push(format!(
+            "Milestone watermark drift in `{source_label}`: PR #{pr_num} commit `{commit_sha}` is not an ancestor of HEAD."
+        ));
     }
 
     if let Ok(show_out) = Command::new("git")
@@ -246,8 +370,16 @@ pub(super) fn verify_git_watermark(
         .parse::<usize>()
         .unwrap_or(0);
     if lag > max_commit_lag {
+        let latest_hint = find_latest_merged_pr_in_git_history(
+            repo_root,
+            max_commit_lag.saturating_add(10).max(20),
+        )
+        .map(|(latest_pr, latest_sha, _)| {
+            format!("; latest merged PR on HEAD is #{latest_pr} (`{latest_sha}`)")
+        })
+        .unwrap_or_default();
         errors.push(format!(
-            "Milestone metadata drift: `{source_label}` references PR #{pr_num} ({commit_sha}), which lags HEAD by {lag} commits (max allowed: {max_commit_lag}). Refresh repo-state.json and docs."
+            "Milestone metadata drift: `{source_label}` references PR #{pr_num} ({commit_sha}), which lags HEAD by {lag} commits (max allowed: {max_commit_lag}{latest_hint}). Refresh repo-state.json and docs."
         ));
     }
 }

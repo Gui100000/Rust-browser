@@ -99,7 +99,7 @@ internal interface BrowserBridge : Closeable {
 
     fun renderViewportRgba(width: Int, height: Int): BrowserFfiBridge.ViewportRgbaFrame?
 
-    fun scrollViewport(deltaY: Float, deltaX: Float = 0f): Int
+    fun scrollViewport(deltaY: Float, deltaX: Float = 0f): BrowserFfiBridge.ViewportScrollResult
 
     fun setViewportZoom(zoomFactor: Float): Float?
 

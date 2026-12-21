@@ -114,6 +114,8 @@ internal class AccessibleViewportView(
     private var displayHandoff: String = ""
     private var viewportScrollX: Float = 0f
     private var viewportScrollY: Float = 0f
+    private var snapshotScrollX: Float = 0f
+    private var snapshotScrollY: Float = 0f
     private var viewportMaxScrollX: Float = 0f
     private var viewportMaxScrollY: Float = 0f
 
@@ -278,10 +280,10 @@ internal class AccessibleViewportView(
 
     /**
      * Updates viewport surface, empty/loading/error card, and accessibility focus outline paints
-     * to match the active Android light or dark system theme.
+     * to match the active Android light/dark and high-contrast system theme.
      */
-    fun applyNightMode(isNightMode: Boolean) {
-        val palette = ViewportOverlayPalette.forNightMode(isNightMode)
+    fun applyTheme(isNightMode: Boolean, isHighContrast: Boolean) {
+        val palette = ViewportOverlayPalette.forTheme(isNightMode, isHighContrast)
         bgPaint.color = palette.canvasBg
         emptyBgPaint.color = palette.emptyBg
         cardPaint.color = palette.cardBg
@@ -292,6 +294,14 @@ internal class AccessibleViewportView(
         bodyPaint.color = palette.bodyText
         focusOutlinePaint.color = palette.focusOutline
         invalidate()
+    }
+
+    /**
+     * Updates viewport surface, empty/loading/error card, and accessibility focus outline paints
+     * to match the active Android light or dark system theme.
+     */
+    fun applyNightMode(isNightMode: Boolean) {
+        applyTheme(isNightMode = isNightMode, isHighContrast = false)
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = nodeProvider
@@ -328,6 +338,8 @@ internal class AccessibleViewportView(
         viewportLang = parsed.viewportLang
         viewportScrollX = parsed.viewportScrollX
         viewportScrollY = parsed.viewportScrollY
+        snapshotScrollX = parsed.viewportScrollX
+        snapshotScrollY = parsed.viewportScrollY
         viewportMaxScrollX = parsed.viewportMaxScrollX
         viewportMaxScrollY = parsed.viewportMaxScrollY
 
@@ -345,6 +357,8 @@ internal class AccessibleViewportView(
     fun clearAccessibilityTree() {
         a11yTreeState.clear()
         viewportLang = null
+        snapshotScrollX = 0f
+        snapshotScrollY = 0f
         invalidate()
     }
 
@@ -425,21 +439,58 @@ internal class AccessibleViewportView(
         }
     }
 
-    private fun computeNodeBoundsInScreen(node: VirtualA11yNode): Rect {
+    /**
+     * Updates the cached viewport scroll offsets with the clamped values returned by
+     * `browser_app_scroll_viewport` so TalkBack focus bounds and touch exploration stay aligned
+     * with scrolled content.
+     */
+    fun updateScrollOffsets(scrollX: Float, scrollY: Float) {
+        val clampedX = sanitizeNonNegativeFloat(scrollX)
+        val clampedY = sanitizeNonNegativeFloat(scrollY)
+        if (viewportScrollX == clampedX && viewportScrollY == clampedY) {
+            return
+        }
+        viewportScrollX = clampedX
+        viewportScrollY = clampedY
+        notifySubtreeChanged()
+        sendHostScrollEvent()
+        invalidate()
+    }
+
+    internal val currentScrollXForTesting: Float
+        get() = viewportScrollX
+
+    internal val currentScrollYForTesting: Float
+        get() = viewportScrollY
+
+    private fun computeNodeBoundsInScreen(node: VirtualA11yNode): ClippedNodeBounds {
         val screenLoc = IntArray(2)
         getLocationOnScreen(screenLoc)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val px = computeNodeScreenBoundsPx(
+        return computeClippedNodeBoundsPx(
             node = node,
             viewScreenX = screenLoc[0],
             viewScreenY = screenLoc[1],
             viewWidth = width,
+            viewHeight = height,
             paddingLeft = paddingLeft,
             paddingTop = paddingTop,
             paddingRight = paddingRight,
-            density = density
+            paddingBottom = paddingBottom,
+            density = density,
+            scrollX = viewportScrollX - snapshotScrollX,
+            scrollY = viewportScrollY - snapshotScrollY
         )
-        return Rect(px[0], px[1], px[2], px[3])
+    }
+
+    private fun computeOverlayBoundsInScreen(): Rect {
+        val screenLoc = IntArray(2)
+        getLocationOnScreen(screenLoc)
+        val left = screenLoc[0] + paddingLeft
+        val top = screenLoc[1] + paddingTop
+        val right = (screenLoc[0] + width - paddingRight).coerceAtLeast(left + 1)
+        val bottom = (screenLoc[1] + height - paddingBottom).coerceAtLeast(top + 1)
+        return Rect(left, top, right, bottom)
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
@@ -497,17 +548,76 @@ internal class AccessibleViewportView(
             renderedBitmap = replacement
             existing?.recycle()
         }
+        val hadErrorOverlay = overlayErrorMessage != null
         overlayErrorMessage = null
+        if (hadErrorOverlay) {
+            clearDismissedOverlayFocus()
+            notifySubtreeChanged()
+        }
         invalidate()
     }
 
     /**
-     * Updates loading/error overlay state displayed only while a page is loading or failed.
+     * Updates loading/error overlay state displayed only while a page is loading or failed,
+     * projecting the active state as a virtual `status` or `alert` accessibility node and
+     * announcing transitions to TalkBack.
      */
     fun setOverlayState(loading: Boolean, errorMessage: String? = null) {
+        val normalizedError = errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+        val changed = isLoadingPage != loading || overlayErrorMessage != normalizedError
         isLoadingPage = loading
-        overlayErrorMessage = errorMessage
+        overlayErrorMessage = normalizedError
+        clearDismissedOverlayFocus()
+        if (changed) {
+            notifySubtreeChanged()
+            when {
+                normalizedError != null -> announceOverlayTransition(
+                    message = "Unable to load page. $normalizedError",
+                    assertive = true
+                )
+                loading -> announceOverlayTransition(
+                    message = "Loading page",
+                    assertive = false
+                )
+            }
+        }
         invalidate()
+    }
+
+    private fun clearDismissedOverlayFocus() {
+        val focusedId = a11yTreeState.accessibilityFocusedVirtualId
+        val errorDismissed = focusedId == OVERLAY_ERROR_VIRTUAL_ID && overlayErrorMessage == null
+        val loadingDismissed =
+            focusedId == OVERLAY_LOADING_VIRTUAL_ID && (!isLoadingPage || overlayErrorMessage != null)
+        if (errorDismissed || loadingDismissed) {
+            a11yTreeState.accessibilityFocusedVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+            sendVirtualEvent(focusedId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
+        }
+        val hoveredId = a11yTreeState.hoveredVirtualId
+        if ((hoveredId == OVERLAY_ERROR_VIRTUAL_ID && overlayErrorMessage == null) ||
+            (hoveredId == OVERLAY_LOADING_VIRTUAL_ID && (!isLoadingPage || overlayErrorMessage != null))
+        ) {
+            a11yTreeState.hoveredVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+        }
+    }
+
+    private fun announceOverlayTransition(message: String, assertive: Boolean) {
+        accessibilityLiveRegion = if (assertive) {
+            ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+        } else {
+            ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val manager = accessibilityManager
+        if (manager != null && manager.isEnabled) {
+            val event = obtainAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+                contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
+                packageName = context.packageName
+                className = this@AccessibleViewportView.javaClass.name
+                setSource(this@AccessibleViewportView)
+                text.add(message)
+            }
+            manager.sendAccessibilityEvent(event)
+        }
     }
 
     /**
@@ -779,14 +889,16 @@ internal class AccessibleViewportView(
             if (focusedNode != null) {
                 val screenLoc = IntArray(2)
                 getLocationOnScreen(screenLoc)
-                val rect = computeNodeBoundsInScreen(focusedNode)
-                canvas.drawRect(
-                    (rect.left - screenLoc[0]).toFloat(),
-                    (rect.top - screenLoc[1]).toFloat(),
-                    (rect.right - screenLoc[0]).toFloat(),
-                    (rect.bottom - screenLoc[1]).toFloat(),
-                    focusOutlinePaint
-                )
+                val clipped = computeNodeBoundsInScreen(focusedNode)
+                if (clipped.isVisibleToUser) {
+                    canvas.drawRect(
+                        (clipped.left - screenLoc[0]).toFloat(),
+                        (clipped.top - screenLoc[1]).toFloat(),
+                        (clipped.right - screenLoc[0]).toFloat(),
+                        (clipped.bottom - screenLoc[1]).toFloat(),
+                        focusOutlinePaint
+                    )
+                }
             }
             return
         }
@@ -834,7 +946,13 @@ internal class AccessibleViewportView(
         }
     }
 
-    private fun hitTestVirtualNode(localX: Float, localY: Float): Int {
+    internal fun hitTestVirtualNode(localX: Float, localY: Float): Int {
+        if (overlayErrorMessage != null) {
+            return OVERLAY_ERROR_VIRTUAL_ID
+        }
+        if (isLoadingPage && (renderedBitmap == null || renderedBitmap?.isRecycled == true)) {
+            return OVERLAY_LOADING_VIRTUAL_ID
+        }
         val screenLoc = IntArray(2)
         getLocationOnScreen(screenLoc)
         val screenX = screenLoc[0] + localX.roundToInt()
@@ -850,7 +968,11 @@ internal class AccessibleViewportView(
             paddingLeft = paddingLeft,
             paddingTop = paddingTop,
             paddingRight = paddingRight,
-            density = density
+            density = density,
+            scrollX = viewportScrollX - snapshotScrollX,
+            scrollY = viewportScrollY - snapshotScrollY,
+            viewHeight = height,
+            paddingBottom = paddingBottom
         )
     }
 
@@ -926,13 +1048,28 @@ internal class AccessibleViewportView(
     private fun sendVirtualEvent(virtualViewId: Int, eventType: Int) {
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
-        val node = a11yTreeState.virtualNodes[virtualViewId]
         val event = obtainAccessibilityEvent(eventType).apply {
             packageName = context.packageName
-            className = mapRoleToAndroidClassName(node?.role ?: "generic")
             setSource(this@AccessibleViewportView, virtualViewId)
-            if (node != null) {
-                contentDescription = node.label
+            when (virtualViewId) {
+                OVERLAY_ERROR_VIRTUAL_ID -> {
+                    className = mapRoleToAndroidClassName("alert")
+                    overlayErrorMessage?.let { err ->
+                        text.add("Unable to load page. $err")
+                    }
+                }
+                OVERLAY_LOADING_VIRTUAL_ID -> {
+                    className = mapRoleToAndroidClassName("status")
+                    val loadingDetail = displayUrl.ifBlank { "Loading page..." }
+                    text.add("Loading page: $loadingDetail")
+                }
+                else -> {
+                    val node = a11yTreeState.virtualNodes[virtualViewId]
+                    className = mapRoleToAndroidClassName(node?.role ?: "generic")
+                    if (node != null) {
+                        contentDescription = node.label
+                    }
+                }
             }
         }
         parent?.requestSendAccessibilityEvent(this, event)
@@ -992,8 +1129,68 @@ internal class AccessibleViewportView(
                 if (scrollCaps.canScrollBackward) {
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
                 }
+                if (overlayErrorMessage != null) {
+                    info.addChild(this@AccessibleViewportView, OVERLAY_ERROR_VIRTUAL_ID)
+                } else if (isLoadingPage) {
+                    info.addChild(this@AccessibleViewportView, OVERLAY_LOADING_VIRTUAL_ID)
+                }
                 for (childId in a11yTreeState.rootVirtualIds) {
                     info.addChild(this@AccessibleViewportView, childId)
+                }
+                return info
+            }
+
+            if (virtualViewId == OVERLAY_ERROR_VIRTUAL_ID) {
+                val err = overlayErrorMessage ?: return null
+                val info = obtainAccessibilityNodeInfo(this@AccessibleViewportView, virtualViewId)
+                info.packageName = context.packageName
+                info.className = mapRoleToAndroidClassName("alert")
+                info.setSource(this@AccessibleViewportView, virtualViewId)
+                info.setParent(this@AccessibleViewportView)
+                info.text = "Unable to load page. $err"
+                info.contentDescription = null
+                info.isEnabled = true
+                info.isFocusable = true
+                info.isVisibleToUser = true
+                info.liveRegion = ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    info.stateDescription = "alert"
+                }
+                val isFocused = a11yTreeState.accessibilityFocusedVirtualId == virtualViewId
+                info.isAccessibilityFocused = isFocused
+                info.setBoundsInScreen(computeOverlayBoundsInScreen())
+                if (isFocused) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
+                } else {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
+                }
+                return info
+            }
+
+            if (virtualViewId == OVERLAY_LOADING_VIRTUAL_ID) {
+                if (!isLoadingPage || overlayErrorMessage != null) return null
+                val info = obtainAccessibilityNodeInfo(this@AccessibleViewportView, virtualViewId)
+                info.packageName = context.packageName
+                info.className = mapRoleToAndroidClassName("status")
+                info.setSource(this@AccessibleViewportView, virtualViewId)
+                info.setParent(this@AccessibleViewportView)
+                val loadingDetail = displayUrl.ifBlank { "Loading page..." }
+                info.text = "Loading page: $loadingDetail"
+                info.contentDescription = null
+                info.isEnabled = true
+                info.isFocusable = true
+                info.isVisibleToUser = true
+                info.liveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    info.stateDescription = "loading"
+                }
+                val isFocused = a11yTreeState.accessibilityFocusedVirtualId == virtualViewId
+                info.isAccessibilityFocused = isFocused
+                info.setBoundsInScreen(computeOverlayBoundsInScreen())
+                if (isFocused) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
+                } else {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
                 }
                 return info
             }
@@ -1009,31 +1206,55 @@ internal class AccessibleViewportView(
                 info.setParent(this@AccessibleViewportView, node.parentVirtualId)
             }
 
-            val rawText = if (node.editable) {
-                node.value ?: ""
-            } else {
-                node.value?.takeIf { it.isNotEmpty() } ?: node.label
-            }
             val stateSummary = buildStateSummary(node)
-            val rawContentDescription = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && stateSummary.isNotEmpty()) {
-                if (node.label.isNotEmpty()) "${node.label}, $stateSummary" else stateSummary
-            } else {
-                node.label
-            }
             val effectiveLocale = ViewportAriaMetadata.resolveEffectiveLocale(node.lang, viewportLang)
-            info.text = ViewportAriaMetadata.wrapWithLocaleSpan(rawText, effectiveLocale)
-            info.contentDescription = ViewportAriaMetadata.wrapWithLocaleSpan(rawContentDescription, effectiveLocale)
+            val nonEditableValue = if (!node.editable) node.value?.takeIf { it.isNotEmpty() } else null
+            if (nonEditableValue != null) {
+                // Non-editable node with an explicit value: clear contentDescription so TalkBack
+                // announces label via text and (on API 30+) value via stateDescription without
+                // duplicating the value, while falling back to "label: value" in text on API 26-29.
+                val rawText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    node.label.ifEmpty { nonEditableValue }
+                } else {
+                    val labelWithValue = if (node.label.isNotEmpty() && node.label != nonEditableValue) {
+                        "${node.label}: $nonEditableValue"
+                    } else {
+                        nonEditableValue
+                    }
+                    if (stateSummary.isNotEmpty()) {
+                        "$labelWithValue, $stateSummary"
+                    } else {
+                        labelWithValue
+                    }
+                }
+                info.text = ViewportAriaMetadata.wrapWithLocaleSpan(rawText, effectiveLocale)
+                info.contentDescription = null
+            } else {
+                val rawText = if (node.editable) {
+                    node.value ?: ""
+                } else {
+                    node.label
+                }
+                val rawContentDescription = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && stateSummary.isNotEmpty()) {
+                    if (node.label.isNotEmpty()) "${node.label}, $stateSummary" else stateSummary
+                } else {
+                    node.label
+                }
+                info.text = ViewportAriaMetadata.wrapWithLocaleSpan(rawText, effectiveLocale)
+                info.contentDescription = ViewportAriaMetadata.wrapWithLocaleSpan(rawContentDescription, effectiveLocale)
+            }
 
             node.description?.trim()?.takeIf { it.isNotEmpty() }?.let { desc ->
                 info.hintText = desc
             }
 
+            val clippedBounds = computeNodeBoundsInScreen(node)
             val canReceiveFocus = (node.focusable || node.programmaticallyFocusable) && !node.disabled
             info.isEnabled = !node.disabled
             info.isFocusable = canReceiveFocus
             info.isClickable = node.clickable && !node.disabled
             info.isEditable = node.editable && !node.disabled
-            info.isVisibleToUser = true
+            info.isVisibleToUser = clippedBounds.isVisibleToUser
             info.isAccessibilityFocused = (virtualViewId == a11yTreeState.accessibilityFocusedVirtualId)
             info.isFocused = (virtualViewId == a11yTreeState.inputFocusedVirtualId)
 
@@ -1069,11 +1290,19 @@ internal class AccessibleViewportView(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.isHeading = node.heading
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && stateSummary.isNotEmpty()) {
-                info.stateDescription = stateSummary
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val combinedState = when {
+                    nonEditableValue != null && stateSummary.isNotEmpty() -> "$nonEditableValue, $stateSummary"
+                    nonEditableValue != null -> nonEditableValue
+                    stateSummary.isNotEmpty() -> stateSummary
+                    else -> null
+                }
+                if (combinedState != null) {
+                    info.stateDescription = ViewportAriaMetadata.wrapWithLocaleSpan(combinedState, effectiveLocale)
+                }
             }
 
-            info.setBoundsInScreen(computeNodeBoundsInScreen(node))
+            info.setBoundsInScreen(Rect(clippedBounds.left, clippedBounds.top, clippedBounds.right, clippedBounds.bottom))
 
             if (a11yTreeState.accessibilityFocusedVirtualId == virtualViewId) {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
@@ -1135,6 +1364,36 @@ internal class AccessibleViewportView(
                         }
                     }
                     else -> performAccessibilityAction(action, arguments)
+                }
+            }
+            if (virtualViewId == OVERLAY_ERROR_VIRTUAL_ID || virtualViewId == OVERLAY_LOADING_VIRTUAL_ID) {
+                val isActiveOverlay = when (virtualViewId) {
+                    OVERLAY_ERROR_VIRTUAL_ID -> overlayErrorMessage != null
+                    OVERLAY_LOADING_VIRTUAL_ID -> isLoadingPage && overlayErrorMessage == null
+                    else -> false
+                }
+                if (!isActiveOverlay) return false
+                return when (action) {
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
+                        a11yTreeState.accessibilityFocusedVirtualId = virtualViewId
+                        sendVirtualEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+                        invalidate()
+                        true
+                    }
+                    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
+                        if (a11yTreeState.accessibilityFocusedVirtualId == virtualViewId) {
+                            a11yTreeState.accessibilityFocusedVirtualId = HOST_VIEW_ID
+                            sendVirtualEvent(
+                                virtualViewId,
+                                AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
+                            )
+                            invalidate()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
                 }
             }
             val node = a11yTreeState.virtualNodes[virtualViewId] ?: return false
@@ -1251,6 +1510,9 @@ internal class AccessibleViewportView(
         private const val SAFETY_PROMPT_ACTION_BASE = 1_000L
         private const val TAB_NODE_BASE = 1_000_000L
         private const val VIEWPORT_NODE_ID_BASE = 1L shl 32
+
+        internal const val OVERLAY_LOADING_VIRTUAL_ID = Int.MAX_VALUE - 1
+        internal const val OVERLAY_ERROR_VIRTUAL_ID = Int.MAX_VALUE - 2
 
         internal const val MIN_VIEWPORT_ZOOM = 0.5f
         internal const val MAX_VIEWPORT_ZOOM = 4.0f
@@ -1946,6 +2208,59 @@ internal class AccessibleViewportView(
             windowBounds: FloatArray?
         ): FloatArray? = viewportBounds ?: windowBounds
 
+        internal data class ClippedNodeBounds(
+            val left: Int,
+            val top: Int,
+            val right: Int,
+            val bottom: Int,
+            val isVisibleToUser: Boolean
+        )
+
+        internal fun computeClippedNodeBoundsPx(
+            node: VirtualA11yNode,
+            viewScreenX: Int,
+            viewScreenY: Int,
+            viewWidth: Int,
+            viewHeight: Int,
+            paddingLeft: Int,
+            paddingTop: Int,
+            paddingRight: Int,
+            paddingBottom: Int,
+            density: Float,
+            scrollX: Float = 0f,
+            scrollY: Float = 0f
+        ): ClippedNodeBounds {
+            val raw = computeNodeScreenBoundsPx(
+                node = node,
+                viewScreenX = viewScreenX,
+                viewScreenY = viewScreenY,
+                viewWidth = viewWidth,
+                paddingLeft = paddingLeft,
+                paddingTop = paddingTop,
+                paddingRight = paddingRight,
+                density = density,
+                scrollX = scrollX,
+                scrollY = scrollY
+            )
+            if (viewWidth <= 0 || viewHeight <= 0) {
+                return ClippedNodeBounds(raw[0], raw[1], raw[2], raw[3], isVisibleToUser = true)
+            }
+            val vpLeft = viewScreenX + paddingLeft
+            val vpTop = viewScreenY + paddingTop
+            val vpRight = (viewScreenX + viewWidth - paddingRight).coerceAtLeast(vpLeft)
+            val vpBottom = (viewScreenY + viewHeight - paddingBottom).coerceAtLeast(vpTop)
+            val clippedLeft = maxOf(raw[0], vpLeft)
+            val clippedTop = maxOf(raw[1], vpTop)
+            val clippedRight = minOf(raw[2], vpRight)
+            val clippedBottom = minOf(raw[3], vpBottom)
+            val visible = clippedLeft < clippedRight && clippedTop < clippedBottom
+            return if (visible) {
+                ClippedNodeBounds(clippedLeft, clippedTop, clippedRight, clippedBottom, isVisibleToUser = true)
+            } else {
+                ClippedNodeBounds(clippedLeft, clippedTop, clippedLeft, clippedTop, isVisibleToUser = false)
+            }
+        }
+
         internal fun computeNodeScreenBoundsPx(
             node: VirtualA11yNode,
             viewScreenX: Int,
@@ -1954,17 +2269,21 @@ internal class AccessibleViewportView(
             paddingLeft: Int,
             paddingTop: Int,
             paddingRight: Int,
-            density: Float
+            density: Float,
+            scrollX: Float = 0f,
+            scrollY: Float = 0f
         ): IntArray {
             val safeDensity = if (density.isFinite() && density >= 1f) density else 1f
+            val safeScrollX = if (scrollX.isFinite()) scrollX else 0f
+            val safeScrollY = if (scrollY.isFinite()) scrollY else 0f
             val bounds = node.logicalBounds
             if (bounds != null && (bounds.width > 0f || bounds.height > 0f)) {
                 return computeScreenBoundsPx(
                     viewScreenX,
                     viewScreenY,
                     safeDensity,
-                    bounds.x,
-                    bounds.y,
+                    bounds.x - safeScrollX,
+                    bounds.y - safeScrollY,
                     bounds.width,
                     bounds.height
                 )
@@ -1991,24 +2310,33 @@ internal class AccessibleViewportView(
             paddingLeft: Int,
             paddingTop: Int,
             paddingRight: Int,
-            density: Float
+            density: Float,
+            scrollX: Float = 0f,
+            scrollY: Float = 0f,
+            viewHeight: Int = 0,
+            paddingBottom: Int = 0
         ): Int {
             var bestExplicitId = AccessibilityNodeProvider.HOST_VIEW_ID
             var bestFallbackId = AccessibilityNodeProvider.HOST_VIEW_ID
             for (node in virtualNodes.values) {
-                val px = computeNodeScreenBoundsPx(
+                val clipped = computeClippedNodeBoundsPx(
                     node = node,
                     viewScreenX = viewScreenX,
                     viewScreenY = viewScreenY,
                     viewWidth = viewWidth,
+                    viewHeight = viewHeight,
                     paddingLeft = paddingLeft,
                     paddingTop = paddingTop,
                     paddingRight = paddingRight,
-                    density = density
+                    paddingBottom = paddingBottom,
+                    density = density,
+                    scrollX = scrollX,
+                    scrollY = scrollY
                 )
-                if (px[0] < px[2] && px[1] < px[3] &&
-                    screenX >= px[0] && screenX < px[2] &&
-                    screenY >= px[1] && screenY < px[3]
+                if (clipped.isVisibleToUser &&
+                    clipped.left < clipped.right && clipped.top < clipped.bottom &&
+                    screenX >= clipped.left && screenX < clipped.right &&
+                    screenY >= clipped.top && screenY < clipped.bottom
                 ) {
                     val hasExplicitBounds = node.logicalBounds != null &&
                         (node.logicalBounds.width > 0f || node.logicalBounds.height > 0f)
@@ -2172,7 +2500,15 @@ internal data class ViewportOverlayPalette(
 ) {
     companion object {
         fun forNightMode(isNightMode: Boolean): ViewportOverlayPalette =
-            if (isNightMode) DARK else LIGHT
+            forTheme(isNightMode = isNightMode, isHighContrast = false)
+
+        fun forTheme(isNightMode: Boolean, isHighContrast: Boolean): ViewportOverlayPalette =
+            when {
+                isNightMode && isHighContrast -> DARK_HIGH_CONTRAST
+                !isNightMode && isHighContrast -> LIGHT_HIGH_CONTRAST
+                isNightMode -> DARK
+                else -> LIGHT
+            }
 
         val LIGHT = ViewportOverlayPalette(
             canvasBg = 0xFFFFFFFF.toInt(),
@@ -2196,6 +2532,30 @@ internal data class ViewportOverlayPalette(
             errorHeaderText = 0xFFFCA5A5.toInt(),
             bodyText = 0xFFA3ACC2.toInt(),
             focusOutline = 0xFF818CF8.toInt()
+        )
+
+        val LIGHT_HIGH_CONTRAST = ViewportOverlayPalette(
+            canvasBg = 0xFFFFFFFF.toInt(),
+            emptyBg = 0xFFFFFFFF.toInt(),
+            cardBg = 0xFFFFFFFF.toInt(),
+            cardBorder = 0xFF000000.toInt(),
+            loadingBar = 0xFF0000B3.toInt(),
+            headerText = 0xFF000000.toInt(),
+            errorHeaderText = 0xFF990000.toInt(),
+            bodyText = 0xFF111111.toInt(),
+            focusOutline = 0xFF0000B3.toInt()
+        )
+
+        val DARK_HIGH_CONTRAST = ViewportOverlayPalette(
+            canvasBg = 0xFF000000.toInt(),
+            emptyBg = 0xFF000000.toInt(),
+            cardBg = 0xFF0A0A0A.toInt(),
+            cardBorder = 0xFFFFFFFF.toInt(),
+            loadingBar = 0xFF99CCFF.toInt(),
+            headerText = 0xFFFFFFFF.toInt(),
+            errorHeaderText = 0xFFFFB3B3.toInt(),
+            bodyText = 0xFFF5F5F5.toInt(),
+            focusOutline = 0xFFFFFF00.toInt()
         )
     }
 }

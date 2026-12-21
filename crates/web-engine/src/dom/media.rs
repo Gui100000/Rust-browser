@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 //! Pure-Rust CSS `@media` query parsing, bounded block extraction, and
 //! responsive / WCAG 2.2 accessibility media-feature evaluation backed by

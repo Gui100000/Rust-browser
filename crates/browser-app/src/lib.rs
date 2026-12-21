@@ -157,6 +157,10 @@ pub use media_and_metadata::{
     CapturedMediaRecord, MAX_CACHED_CAPTURE_TOTAL_BYTES, MAX_CACHED_CAPTURES,
     project_metadata_report_to_ui_summary,
 };
+#[cfg(feature = "candle")]
+pub use media_describer::CandleCaptioningSeam;
+#[cfg(feature = "ocr")]
+pub use media_describer::OcrsMediaDescriber;
 pub use media_editor::{MAX_STORED_MEDIA_CAPTURES, MediaEditorCommandOutcome};
 pub use metadata_inspector::{MAX_INSPECTABLE_FILES, MetadataInspectorCommandOutcome};
 pub use navigation::build_navigation_error_html;
@@ -228,9 +232,9 @@ pub struct AppStatusSummary {
 ///
 /// # Custom Media Describers
 ///
-/// By default, `BrowserApp` uses [`media_describer::MetadataFallbackDescriber`]. Downstream hosts
-/// can enable `media-describer/ocr` (`OcrsMediaDescriber`) or `media-describer/candle`
-/// (`CandleCaptioningSeam`) in their own `Cargo.toml` and inject any `Arc<dyn MediaDescriber>`
+/// By default, `BrowserApp` uses [`media_describer::MetadataFallbackDescriber`]. Hosts can
+/// enable `browser-app`'s `ocr` (`OcrsMediaDescriber`) or `candle` (`CandleCaptioningSeam`)
+/// features and install them via the feature-gated helpers or inject any `Arc<dyn MediaDescriber>`
 /// via [`Self::with_media_describer`] or [`Self::set_media_describer`].
 pub struct BrowserApp {
     host_target: AppHostTarget,

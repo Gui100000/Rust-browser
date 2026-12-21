@@ -26,8 +26,13 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use browser_core::{
@@ -39,6 +44,10 @@ use serde::{Deserialize, Serialize};
 
 /// Poll interval used when waiting for a child process with a wall-clock timeout.
 const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Maximum time to wait for stdout/stderr reader threads to drain after killing a timed-out
+/// process group before detaching them cleanly.
+const READER_CLEANUP_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Fixed chunk size used by bounded stdout/stderr reader threads.
 const STREAM_READ_CHUNK_BYTES: usize = 4096;
@@ -374,6 +383,7 @@ impl TerminalBackend for DesktopOsTerminalRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
         self.configure_scrubbed_env(&mut cmd, request)?;
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -396,10 +406,14 @@ impl TerminalBackend for DesktopOsTerminalRunner {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let stdout_handle =
-            std::thread::spawn(move || read_bounded_stream(stdout_pipe, stdout_cap));
-        let stderr_handle =
-            std::thread::spawn(move || read_bounded_stream(stderr_pipe, stderr_cap));
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        let stdout_handle = std::thread::spawn(move || {
+            let _ = stdout_tx.send(read_bounded_stream(stdout_pipe, stdout_cap));
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let _ = stderr_tx.send(read_bounded_stream(stderr_pipe, stderr_cap));
+        });
 
         let effective_timeout_ms = request
             .timeout_ms
@@ -413,10 +427,9 @@ impl TerminalBackend for DesktopOsTerminalRunner {
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
+                        terminate_process_tree(&mut child);
+                        let _ = stdout_rx.recv_timeout(READER_CLEANUP_TIMEOUT);
+                        let _ = stderr_rx.recv_timeout(READER_CLEANUP_TIMEOUT);
                         return Err(CoreError::TaintBlocked(format!(
                             "terminal command `{program}` exceeded timeout of {effective_timeout_ms}ms and was terminated"
                         )));
@@ -425,10 +438,9 @@ impl TerminalBackend for DesktopOsTerminalRunner {
                     std::thread::sleep(remaining.min(TIMEOUT_POLL_INTERVAL));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    terminate_process_tree(&mut child);
+                    let _ = stdout_rx.recv_timeout(READER_CLEANUP_TIMEOUT);
+                    let _ = stderr_rx.recv_timeout(READER_CLEANUP_TIMEOUT);
                     return Err(CoreError::ConfigError(format!(
                         "failed while waiting for terminal command `{program}`: {err}"
                     )));
@@ -436,12 +448,14 @@ impl TerminalBackend for DesktopOsTerminalRunner {
             }
         };
 
-        let (stdout_bytes, stdout_truncated) = stdout_handle
-            .join()
-            .map_err(|_| CoreError::ConfigError("stdout reader thread panicked".to_owned()))?;
-        let (stderr_bytes, stderr_truncated) = stderr_handle
-            .join()
-            .map_err(|_| CoreError::ConfigError("stderr reader thread panicked".to_owned()))?;
+        let (stdout_bytes, stdout_truncated) = stdout_rx.recv().map_err(|_| {
+            CoreError::ConfigError("stdout reader thread terminated unexpectedly".to_owned())
+        })?;
+        let (stderr_bytes, stderr_truncated) = stderr_rx.recv().map_err(|_| {
+            CoreError::ConfigError("stderr reader thread terminated unexpectedly".to_owned())
+        })?;
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
 
         let (stdout, stdout_decode_truncated) =
             decode_bounded_utf8(stdout_bytes, stdout_cap, stdout_truncated);
@@ -458,6 +472,46 @@ impl TerminalBackend for DesktopOsTerminalRunner {
         result.truncated = result.truncated || stdout_decode_truncated || stderr_decode_truncated;
         Ok(result)
     }
+}
+
+/// Isolates spawned commands into a dedicated OS process group so timeout cleanup can
+/// terminate the entire process tree without affecting the browser host process.
+fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Terminates the entire spawned process tree on timeout using safe `std` APIs (zero `unsafe`)
+/// and reaps the direct child process.
+fn terminate_process_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Drains `pipe` into a buffer capped at `max_bytes` while discarding any excess bytes in fixed

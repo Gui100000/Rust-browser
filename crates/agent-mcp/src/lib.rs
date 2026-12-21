@@ -80,6 +80,8 @@ pub(crate) mod stdio_framing;
 pub mod stdio_transport;
 /// Pure-Rust WebAssembly/WASI sandbox adapters and bounded base64 decoding.
 pub mod wasi_runtime;
+/// Zero-dependency Pure-Rust FIPS 180-4 SHA-256 verification for WASI modules.
+pub(crate) mod wasi_sha256;
 
 pub use async_orchestrator::{AsyncSharedStateOrchestrator, AsyncTabSession};
 pub use cdp_server::{

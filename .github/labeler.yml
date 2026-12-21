@@ -118,7 +118,7 @@ architecture:
 hot-surface:updater:
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/browser-app/src/updater.rs"
+          - "crates/browser-app/src/updater/**"
           - "crates/browser-core/src/updater.rs"
 
 hot-surface:persistence:

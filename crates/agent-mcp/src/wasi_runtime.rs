@@ -11,8 +11,8 @@ use browser_core::{
 };
 #[cfg(feature = "wasmi")]
 use web_engine::{
-    CompatibilityDiagnostic, CompatibilitySeverity, WasmBinaryKind, WasmExecutionLimits,
-    WasmRuntime, WasmiRuntime,
+    CompatibilityDiagnostic, CompatibilitySeverity, WasiHostConfig, WasmBinaryKind,
+    WasmExecutionLimits, WasmiRuntime,
 };
 
 /// Default maximum accepted WebAssembly binary size (`4 MiB`).
@@ -214,6 +214,10 @@ impl WasiSandbox for UnavailableWasiSandbox {
     ) -> Result<WasiExecutionResult, CoreError> {
         limits.validate()?;
         request.validate()?;
+        crate::wasi_sha256::verify_optional_module_sha256(
+            &request.module_bytes,
+            request.module_sha256.as_deref(),
+        )?;
         Err(CoreError::ConfigError(
             "WASI sandbox execution is unavailable because the `wasmi` feature is disabled in `agent-mcp`"
                 .to_owned(),
@@ -309,14 +313,27 @@ impl WasiSandbox for WasmiWasiSandbox {
             )));
         }
 
+        crate::wasi_sha256::verify_optional_module_sha256(
+            &request.module_bytes,
+            request.module_sha256.as_deref(),
+        )?;
+
         let wasm_limits = WasmExecutionLimits::new(
             self.max_module_bytes,
             limits.fuel_budget,
             limits.max_memory_bytes,
-        );
+        )
+        .with_timeout_ms(limits.timeout_ms);
+
+        let host_config = WasiHostConfig {
+            args: request.args.clone(),
+            env: request.env.clone(),
+            allowed_virtual_dirs: limits.allowed_virtual_dirs.clone(),
+            max_output_bytes: self.max_output_bytes,
+        };
 
         let report = WasmiRuntime::new()
-            .execute_module(&request.module_bytes, &wasm_limits)
+            .execute_wasi_module(&request.module_bytes, &wasm_limits, &host_config)
             .map_err(|err| CoreError::ConfigError(format!("WASI execution failed: {err}")))?;
 
         let degraded = report.kind == WasmBinaryKind::ComponentModel
@@ -337,24 +354,30 @@ impl WasiSandbox for WasmiWasiSandbox {
             });
         }
 
-        let raw_stdout = report.output.unwrap_or_default();
+        let raw_stdout = if report.stdout.is_empty() {
+            report.output.unwrap_or_default()
+        } else {
+            report.stdout
+        };
         let (stdout, stdout_truncated) = truncate_utf8_bytes(raw_stdout, self.max_output_bytes);
         let remaining_budget = self.max_output_bytes.saturating_sub(stdout.len());
-        let (stderr, stderr_truncated) = if report.diagnostics.is_empty() {
+        let raw_stderr = if report.stderr.is_empty() && !report.diagnostics.is_empty() {
+            format_diagnostics_stderr(&report.diagnostics)
+        } else {
+            report.stderr
+        };
+        let (stderr, stderr_truncated) = if raw_stderr.is_empty() {
             (String::new(), false)
         } else {
-            truncate_utf8_bytes(
-                format_diagnostics_stderr(&report.diagnostics),
-                remaining_budget,
-            )
+            truncate_utf8_bytes(raw_stderr, remaining_budget)
         };
 
         Ok(WasiExecutionResult {
             stdout,
             stderr,
-            exit_code: 0,
+            exit_code: report.exit_code,
             fuel_consumed: report.fuel_consumed,
-            truncated: stdout_truncated || stderr_truncated,
+            truncated: report.truncated || stdout_truncated || stderr_truncated,
         })
     }
 }

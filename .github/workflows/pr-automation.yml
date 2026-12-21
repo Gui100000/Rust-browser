@@ -10,18 +10,20 @@ on:
       - labeled
       - ready_for_review
       - closed
+  schedule:
+    - cron: "7,37 * * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'auto-merge-sweep' || github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
   label:
     name: Auto-Label PR
-    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -37,7 +39,7 @@ jobs:
 
   milestone:
     name: Auto-Assign Active Milestone
-    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -208,7 +210,7 @@ jobs:
 
   hygiene:
     name: PR Hygiene & Pure-Rust Check
-    if: github.event.action != 'closed'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -332,6 +334,7 @@ jobs:
     name: Auto-Merge Readiness
     needs: [label]
     if: >-
+      github.event_name == 'pull_request' &&
       github.event.action != 'closed' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
@@ -372,6 +375,18 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const marker = "<!-- hot-surface-serialization-gate -->";
+            const STALE_BLOCKED_MINUTES = 30;
+            const NON_BLOCKING_CHECKS = new Set([
+              "Auto-Merge Readiness",
+              "Workspace Check & Test (macos-latest)",
+              "Mobile & ARM64 Cross-Check (aarch64-apple-ios)",
+            ]);
+            const FAILING_CONCLUSIONS = new Set([
+              "failure",
+              "timed_out",
+              "action_required",
+              "startup_failure",
+            ]);
 
             const escapeRegex = (s) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
             const globToRegex = (glob) => {
@@ -380,6 +395,102 @@ jobs:
                 return escapeRegex(seg).replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]");
               });
               return new RegExp(`^${parts.join("/").replace(/\/\(\?:\.\*\)/g, "(?:/.*)?")}$`);
+            };
+
+            const prStateCache = new Map();
+            const fetchPrState = async (pullNumber) => {
+              if (prStateCache.has(pullNumber)) {
+                return prStateCache.get(pullNumber);
+              }
+              const result = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      id
+                      number
+                      state
+                      merged
+                      isDraft
+                      mergeStateStatus
+                      createdAt
+                      updatedAt
+                      headRefOid
+                      autoMergeRequest {
+                        enabledAt
+                      }
+                      commits(last: 1) {
+                        nodes {
+                          commit {
+                            committedDate
+                          }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, number: pullNumber }
+              );
+              const node = result?.repository?.pullRequest || null;
+              prStateCache.set(pullNumber, node);
+              return node;
+            };
+
+            const checkRunsCache = new Map();
+            const fetchLatestCheckRuns = async (sha) => {
+              if (!sha) return [];
+              if (checkRunsCache.has(sha)) {
+                return checkRunsCache.get(sha);
+              }
+              const runs = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: sha,
+                per_page: 100,
+              });
+              const byName = new Map();
+              for (const run of runs) {
+                const prev = byName.get(run.name);
+                if (!prev || run.id > prev.id) {
+                  byName.set(run.name, run);
+                }
+              }
+              const latest = [...byName.values()];
+              checkRunsCache.set(sha, latest);
+              return latest;
+            };
+
+            const findFailingRequiredChecks = (latestRuns) => {
+              const failing = [];
+              for (const run of latestRuns) {
+                if (NON_BLOCKING_CHECKS.has(run.name)) continue;
+                if (run.status === "completed" && FAILING_CONCLUSIONS.has(run.conclusion)) {
+                  failing.push(run.name);
+                }
+              }
+              return failing;
+            };
+
+            const hasPassingRequiredChecks = (latestRuns) => {
+              const gate = latestRuns.find((r) => r.name === "CI Required Gate");
+              if (!gate || gate.status !== "completed" || gate.conclusion !== "success") {
+                return false;
+              }
+              return findFailingRequiredChecks(latestRuns).length === 0;
+            };
+
+            const computeActivityAgeMinutes = (prNode, fallbackUpdatedAt) => {
+              const commitDate = prNode?.commits?.nodes?.[0]?.commit?.committedDate || null;
+              const timestamps = [
+                Date.parse(prNode?.createdAt || ""),
+                Date.parse(commitDate || ""),
+              ].filter((t) => Number.isFinite(t));
+              const latestActivity = timestamps.length > 0
+                ? Math.max(...timestamps)
+                : Date.parse(prNode?.updatedAt || fallbackUpdatedAt || "");
+              if (!Number.isFinite(latestActivity)) {
+                return 0;
+              }
+              return (Date.now() - latestActivity) / 60000;
             };
 
             const upsertGateComment = async (body) => {
@@ -477,40 +588,158 @@ jobs:
               state: "open",
               per_page: 100,
             });
+            const openPrNumbers = new Set(openPrs.map((p) => p.number));
+
+            const evaluatedPrNode = await fetchPrState(pr.number);
+            const evaluatedChecks = await fetchLatestCheckRuns(
+              evaluatedPrNode?.headRefOid || pr.head?.sha
+            );
+            const evaluatedPrIsHealthy =
+              evaluatedPrNode?.mergeStateStatus === "CLEAN" ||
+              hasPassingRequiredChecks(evaluatedChecks);
 
             const conflicts = [];
+            const skippedSummary = [];
             for (const [label, { surface, matchedFiles }] of touched.entries()) {
               const lease = surface.lease || {};
               const leaseActive = lease.status === "active";
               const leasePr = Number.isInteger(lease.pr_number) ? lease.pr_number : null;
               const leaseOwner = typeof lease.owner_loop === "string" ? lease.owner_loop : null;
 
-              if (leaseActive && leasePr !== pr.number) {
+              let effectiveLeaseActive = leaseActive;
+              if (leaseActive && leasePr !== null && leasePr !== pr.number && !openPrNumbers.has(leasePr)) {
+                try {
+                  const { data: leasePrData } = await github.rest.pulls.get({
+                    owner,
+                    repo,
+                    pull_number: leasePr,
+                  });
+                  if (leasePrData.state === "closed" || leasePrData.merged === true) {
+                    effectiveLeaseActive = false;
+                    const leaseStateLabel = leasePrData.merged ? "merged" : "closed";
+                    core.info(
+                      `Ignoring stale active lease in hot-surfaces.json for ${surface.id}: referenced PR #${leasePr} is already ${leaseStateLabel}.`
+                    );
+                    skippedSummary.push(
+                      `- **${surface.id}** (\`${label}\`): ignored stale \`hot-surfaces.json\` lease for PR #${leasePr} (already ${leaseStateLabel})`
+                    );
+                  }
+                } catch (err) {
+                  core.warning(
+                    `Failed to verify lease PR #${leasePr} for ${surface.id} (${err.message}); keeping active lease fail-closed.`
+                  );
+                }
+              }
+
+              if (effectiveLeaseActive && leasePr !== pr.number) {
                 const holder = leasePr
                   ? `PR #${leasePr}${leaseOwner ? ` (loop \`${leaseOwner}\`)` : ""}`
                   : leaseOwner
                     ? `loop \`${leaseOwner}\``
                     : "an active registered lease holder";
-                conflicts.push({ id: surface.id, label, holder, matchedFiles });
-                continue;
-              }
-
-              if (leaseActive && leasePr === pr.number) {
-                continue;
-              }
-
-              const overlapping = openPrs
-                .filter((other) => other.number !== pr.number)
-                .filter((other) => (other.labels || []).some((l) => l.name === label))
-                .sort((a, b) => a.number - b.number);
-
-              if (overlapping.length > 0 && overlapping[0].number < pr.number) {
                 conflicts.push({
                   id: surface.id,
                   label,
-                  holder: `PR #${overlapping[0].number}`,
+                  holder,
+                  reason: "active lease registered in `hot-surfaces.json`",
+                  skipped: [],
                   matchedFiles,
                 });
+                continue;
+              }
+
+              if (effectiveLeaseActive && leasePr === pr.number) {
+                continue;
+              }
+
+              const lowerOverlapping = openPrs
+                .filter((other) => other.number < pr.number)
+                .filter((other) => (other.labels || []).some((l) => l.name === label))
+                .sort((a, b) => a.number - b.number);
+
+              const skippedOnSurface = [];
+              let winningBlocker = null;
+
+              for (const other of lowerOverlapping) {
+                if (other.draft === true) {
+                  skippedOnSurface.push(`#${other.number} (draft PR)`);
+                  continue;
+                }
+
+                let otherNode = null;
+                try {
+                  otherNode = await fetchPrState(other.number);
+                } catch (err) {
+                  core.warning(
+                    `Could not fetch GraphQL merge state for PR #${other.number} (${err.message}); treating as active blocker fail-closed.`
+                  );
+                }
+
+                if (otherNode?.isDraft === true) {
+                  skippedOnSurface.push(`#${other.number} (draft PR)`);
+                  continue;
+                }
+
+                const otherMergeState = String(otherNode?.mergeStateStatus || "UNKNOWN");
+                if (otherMergeState === "DIRTY") {
+                  skippedOnSurface.push(`#${other.number} (\`mergeStateStatus=DIRTY\`)`);
+                  continue;
+                }
+
+                const otherHeadSha = otherNode?.headRefOid || other.head?.sha;
+                let failingChecks = [];
+                try {
+                  const otherChecks = await fetchLatestCheckRuns(otherHeadSha);
+                  failingChecks = findFailingRequiredChecks(otherChecks);
+                } catch (err) {
+                  core.warning(
+                    `Could not fetch check runs for PR #${other.number} (${err.message}); keeping as active blocker.`
+                  );
+                }
+
+                if (failingChecks.length > 0) {
+                  const shown = failingChecks.slice(0, 3).join(", ");
+                  const extra = failingChecks.length > 3 ? ` +${failingChecks.length - 3} more` : "";
+                  skippedOnSurface.push(`#${other.number} (failing required check(s): ${shown}${extra})`);
+                  continue;
+                }
+
+                const hasAutoMerge = Boolean(otherNode?.autoMergeRequest);
+                const ageMinutes = computeActivityAgeMinutes(otherNode, other.updated_at);
+                if (
+                  otherMergeState === "BLOCKED" &&
+                  !hasAutoMerge &&
+                  ageMinutes >= STALE_BLOCKED_MINUTES &&
+                  evaluatedPrIsHealthy
+                ) {
+                  skippedOnSurface.push(
+                    `#${other.number} (stale \`BLOCKED\` without \`autoMergeRequest\` for ${Math.round(ageMinutes)}m while PR #${pr.number} is healthy)`
+                  );
+                  continue;
+                }
+
+                winningBlocker = {
+                  number: other.number,
+                  mergeState: otherMergeState,
+                  hasAutoMerge,
+                };
+                break;
+              }
+
+              if (winningBlocker) {
+                const autoMergeDesc = winningBlocker.hasAutoMerge ? "auto-merge enabled" : "no auto-merge yet";
+                conflicts.push({
+                  id: surface.id,
+                  label,
+                  holder: `PR #${winningBlocker.number}`,
+                  reason: `lowest-numbered healthy runnable PR (\`mergeStateStatus=${winningBlocker.mergeState}\`, ${autoMergeDesc})`,
+                  skipped: skippedOnSurface,
+                  matchedFiles,
+                });
+              } else if (skippedOnSurface.length > 0) {
+                skippedSummary.push(
+                  `- **${surface.id}** (\`${label}\`): PR #${pr.number} won after skipping unhealthy lower-numbered PR(s): ${skippedOnSurface.join("; ")}`
+                );
               }
             }
 
@@ -520,17 +749,20 @@ jobs:
                 const paths = c.matchedFiles.length > 0
                   ? c.matchedFiles.map((p) => `\`${p}\``).join(", ")
                   : "matched via PR label";
-                return `- **${c.id}** (\`${c.label}\`): active slot held by ${c.holder}; conflicting paths: ${paths}`;
+                const skippedClause = c.skipped.length > 0
+                  ? `; skipped unhealthy lower-numbered PR(s): ${c.skipped.join("; ")}`
+                  : "";
+                return `- **${c.id}** (\`${c.label}\`): active slot held by ${c.holder} (${c.reason})${skippedClause}; conflicting paths: ${paths}`;
               });
               const body = [
                 marker,
                 "### Auto-Merge Deferred: Hot-Surface Serialization Gate",
                 "",
-                `Auto-merge is temporarily deferred for PR #${pr.number} because another pull request or active lease currently owns one or more overlapping hot surfaces:`,
+                `Auto-merge is temporarily deferred for PR #${pr.number} because another healthy pull request or active lease currently owns one or more overlapping hot surfaces:`,
                 "",
                 ...lines,
                 "",
-                "**Next steps:** Wait for the active pull request to merge, rebase this branch onto `main`, or have Meta-Governance (`vZa1u10O19Q`) or Human-Centric Oversight (`7HFVeBF7sVM`) update `hot-surfaces.json`.",
+                "**Next steps:** Wait for the active pull request to merge or close (the re-evaluation sweep will automatically unblock this PR), rebase this branch onto `main`, or have Meta-Governance (`vZa1u10O19Q`) or Human-Centric Oversight (`7HFVeBF7sVM`) update `hot-surfaces.json`.",
               ].join("\n");
               await upsertGateComment(body);
               core.notice(`Deferred auto-merge for PR #${pr.number} due to ${conflicts.length} hot-surface conflict(s).`);
@@ -547,13 +779,31 @@ jobs:
             const existing = comments.find(
               (c) => typeof c.body === "string" && c.body.includes(marker)
             );
-            if (existing) {
-              const clearedBody = `${marker}\n### Hot-Surface Serialization Gate Cleared\n\nPR #${pr.number} is now the active slot holder for its hot surface(s); auto-merge may proceed once required CI checks pass.`;
-              if (existing.body !== clearedBody) {
-                await github.rest.issues.updateComment({
+            if (existing || skippedSummary.length > 0) {
+              const clearedLines = [
+                marker,
+                "### Hot-Surface Serialization Gate Cleared",
+                "",
+                `PR #${pr.number} is now the active slot holder for its hot surface(s); auto-merge may proceed once required CI checks pass.`,
+              ];
+              if (skippedSummary.length > 0) {
+                clearedLines.push("", "**Arbitration notes:**", ...skippedSummary);
+              }
+              const clearedBody = clearedLines.join("\n");
+              if (existing) {
+                if (existing.body !== clearedBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: clearedBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
                   owner,
                   repo,
-                  comment_id: existing.id,
+                  issue_number: pr.number,
                   body: clearedBody,
                 });
               }
@@ -572,6 +822,21 @@ jobs:
 
           merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
           echo "PR #$PR_NUMBER mergeStateStatus: $merge_state"
+
+          retry_delays=(2 4 8 10 10 11)
+          attempt=0
+          while [ -z "$merge_state" ] || [ "$merge_state" = "UNKNOWN" ]; do
+            if [ "$attempt" -ge "${#retry_delays[@]}" ]; then
+              echo "::notice::PR #$PR_NUMBER remained mergeStateStatus=${merge_state:-UNKNOWN} after ${#retry_delays[@]} backoff retries (~45s); skipping auto-merge for now (will be re-evaluated by the sweep job)."
+              exit 0
+            fi
+            delay="${retry_delays[$attempt]}"
+            attempt=$((attempt + 1))
+            echo "PR #$PR_NUMBER mergeStateStatus is ${merge_state:-UNKNOWN} (retry $attempt/${#retry_delays[@]}); waiting ${delay}s for GitHub mergeability calculation..."
+            sleep "$delay"
+            merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+            echo "PR #$PR_NUMBER mergeStateStatus (after retry $attempt): $merge_state"
+          done
 
           case "$merge_state" in
             BLOCKED|UNSTABLE|BEHIND)
@@ -629,6 +894,7 @@ jobs:
   cleanup-merged-branch:
     name: Cleanup Merged PR Branch
     if: >-
+      github.event_name == 'pull_request' &&
       github.event.action == 'closed' &&
       github.event.pull_request.merged == true &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -741,7 +1007,7 @@ jobs:
 
   issue-linkage:
     name: Issue Linkage & Triage Transitions
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -962,3 +1228,512 @@ jobs:
                 core.info(`Created linked-PR status comment on issue #${issueNumber}.`);
               }
             }
+
+  auto-merge-sweep:
+    name: Auto-Merge Re-Evaluation Sweep
+    if: >-
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.action == 'closed' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          github.event.pull_request.merged == true ||
+          contains(join(github.event.pull_request.labels.*.name, ','), 'hot-surface:')
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ${{ github.workflow }}-auto-merge-sweep
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      checks: read
+    steps:
+      - name: Checkout hot-surfaces.json from main
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Re-evaluate stalled or unblocked same-repo PRs
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require("fs");
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const repoFullName = `${owner}/${repo}`;
+            const marker = "<!-- hot-surface-serialization-gate -->";
+            const MAX_SWEEP_PRS = 25;
+            const STALE_BLOCKED_MINUTES = 30;
+            const UNKNOWN_RETRY_DELAYS_MS = [2000, 4000, 6000];
+            const TRUSTED_AUTHORS = new Set([
+              "Gui100000",
+              "google-labs-stitch[bot]",
+              "dependabot[bot]",
+              "renovate[bot]",
+              "github-actions[bot]",
+            ]);
+            const NON_BLOCKING_CHECKS = new Set([
+              "Auto-Merge Readiness",
+              "Workspace Check & Test (macos-latest)",
+              "Mobile & ARM64 Cross-Check (aarch64-apple-ios)",
+            ]);
+            const FAILING_CONCLUSIONS = new Set([
+              "failure",
+              "timed_out",
+              "action_required",
+              "startup_failure",
+            ]);
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const escapeRegex = (s) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+            const globToRegex = (glob) => {
+              const parts = glob.split("/").map((seg) => {
+                if (seg === "**") return "(?:.*)";
+                return escapeRegex(seg).replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]");
+              });
+              return new RegExp(`^${parts.join("/").replace(/\/\(\?:\.\*\)/g, "(?:/.*)?")}$`);
+            };
+
+            let surfaces = [];
+            if (fs.existsSync("hot-surfaces.json")) {
+              try {
+                const parsed = JSON.parse(fs.readFileSync("hot-surfaces.json", "utf8"));
+                if (!parsed || !Array.isArray(parsed.surfaces)) {
+                  throw new Error("missing surfaces array");
+                }
+                surfaces = parsed.surfaces;
+              } catch (err) {
+                core.notice(`Could not parse hot-surfaces.json on main: ${err.message}. Skipping sweep fail-closed.`);
+                return;
+              }
+            }
+
+            const openPrs = (
+              await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: "open",
+                per_page: 100,
+              })
+            ).sort((a, b) => a.number - b.number);
+            const openPrNumbers = new Set(openPrs.map((p) => p.number));
+
+            const prStateCache = new Map();
+            const fetchPrState = async (pullNumber, forceRefresh = false) => {
+              if (!forceRefresh && prStateCache.has(pullNumber)) {
+                return prStateCache.get(pullNumber);
+              }
+              const result = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      id
+                      number
+                      state
+                      merged
+                      isDraft
+                      mergeStateStatus
+                      createdAt
+                      updatedAt
+                      headRefOid
+                      autoMergeRequest {
+                        enabledAt
+                      }
+                      commits(last: 1) {
+                        nodes {
+                          commit {
+                            committedDate
+                          }
+                        }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, number: pullNumber }
+              );
+              const node = result?.repository?.pullRequest || null;
+              prStateCache.set(pullNumber, node);
+              return node;
+            };
+
+            const checkRunsCache = new Map();
+            const fetchLatestCheckRuns = async (sha) => {
+              if (!sha) return [];
+              if (checkRunsCache.has(sha)) {
+                return checkRunsCache.get(sha);
+              }
+              const runs = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: sha,
+                per_page: 100,
+              });
+              const byName = new Map();
+              for (const run of runs) {
+                const prev = byName.get(run.name);
+                if (!prev || run.id > prev.id) {
+                  byName.set(run.name, run);
+                }
+              }
+              const latest = [...byName.values()];
+              checkRunsCache.set(sha, latest);
+              return latest;
+            };
+
+            const findFailingRequiredChecks = (latestRuns) => {
+              const failing = [];
+              for (const run of latestRuns) {
+                if (NON_BLOCKING_CHECKS.has(run.name)) continue;
+                if (run.status === "completed" && FAILING_CONCLUSIONS.has(run.conclusion)) {
+                  failing.push(run.name);
+                }
+              }
+              return failing;
+            };
+
+            const isAllCiGreen = (latestRuns) => {
+              const gate = latestRuns.find((r) => r.name === "CI Required Gate");
+              if (!gate || gate.status !== "completed" || gate.conclusion !== "success") {
+                return false;
+              }
+              for (const run of latestRuns) {
+                if (NON_BLOCKING_CHECKS.has(run.name)) continue;
+                const okConclusion =
+                  run.conclusion === "success" ||
+                  run.conclusion === "skipped" ||
+                  run.conclusion === "neutral";
+                if (run.status !== "completed" || !okConclusion) {
+                  return false;
+                }
+              }
+              return true;
+            };
+
+            const computeActivityAgeMinutes = (prNode, fallbackUpdatedAt) => {
+              const commitDate = prNode?.commits?.nodes?.[0]?.commit?.committedDate || null;
+              const timestamps = [
+                Date.parse(prNode?.createdAt || ""),
+                Date.parse(commitDate || ""),
+              ].filter((t) => Number.isFinite(t));
+              const latestActivity = timestamps.length > 0
+                ? Math.max(...timestamps)
+                : Date.parse(prNode?.updatedAt || fallbackUpdatedAt || "");
+              if (!Number.isFinite(latestActivity)) {
+                return 0;
+              }
+              return (Date.now() - latestActivity) / 60000;
+            };
+
+            const closedLeaseCache = new Map();
+            const isLeasePrClosedOrMerged = async (leasePr) => {
+              if (openPrNumbers.has(leasePr)) return { closed: false, label: "open" };
+              if (closedLeaseCache.has(leasePr)) return closedLeaseCache.get(leasePr);
+              try {
+                const { data } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: leasePr,
+                });
+                const closed = data.state === "closed" || data.merged === true;
+                const res = { closed, label: data.merged ? "merged" : data.state };
+                closedLeaseCache.set(leasePr, res);
+                return res;
+              } catch (err) {
+                core.warning(`Failed to verify lease PR #${leasePr} (${err.message}); treating as active fail-closed.`);
+                const res = { closed: false, label: "unknown" };
+                closedLeaseCache.set(leasePr, res);
+                return res;
+              }
+            };
+
+            const eligiblePrs = openPrs
+              .filter((pr) => pr.head?.repo?.full_name === repoFullName)
+              .filter((pr) => pr.draft !== true)
+              .filter((pr) => {
+                const labels = (pr.labels || []).map((l) => String(l.name || ""));
+                const author = String(pr.user?.login || "");
+                return labels.includes("auto-merge") || TRUSTED_AUTHORS.has(author);
+              })
+              .slice(0, MAX_SWEEP_PRS);
+
+            core.info(
+              `Auto-merge sweep inspecting ${eligiblePrs.length} eligible open same-repo PR(s) (cap ${MAX_SWEEP_PRS}).`
+            );
+
+            let enabledCount = 0;
+            let deferredCount = 0;
+            let skippedCount = 0;
+
+            for (const pr of eligiblePrs) {
+              let prNode = await fetchPrState(pr.number);
+              if (!prNode || prNode.state !== "OPEN" || prNode.isDraft) {
+                skippedCount += 1;
+                continue;
+              }
+              if (prNode.autoMergeRequest) {
+                skippedCount += 1;
+                continue;
+              }
+
+              const prLabels = new Set((pr.labels || []).map((l) => String(l.name || "")));
+              const prFiles = (
+                await github.paginate(github.rest.pulls.listFiles, {
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                  per_page: 100,
+                })
+              ).map((f) => String(f.filename || ""));
+
+              const touched = new Map();
+              for (const surface of surfaces) {
+                const regexes = (surface.globs || []).map(globToRegex);
+                const matchedFiles = prFiles.filter((file) => regexes.some((rx) => rx.test(file)));
+                if (matchedFiles.length > 0 || prLabels.has(surface.label)) {
+                  touched.set(surface.label, { surface, matchedFiles });
+                }
+              }
+              for (const label of prLabels) {
+                if (label.startsWith("hot-surface:") && !touched.has(label)) {
+                  touched.set(label, {
+                    surface: { id: label.slice("hot-surface:".length), label, lease: { status: "available" } },
+                    matchedFiles: [],
+                  });
+                }
+              }
+
+              const evaluatedChecks = await fetchLatestCheckRuns(prNode.headRefOid || pr.head?.sha);
+              const evaluatedPrIsHealthy =
+                prNode.mergeStateStatus === "CLEAN" ||
+                (Boolean(
+                  evaluatedChecks.find(
+                    (r) =>
+                      r.name === "CI Required Gate" &&
+                      r.status === "completed" &&
+                      r.conclusion === "success"
+                  )
+                ) &&
+                  findFailingRequiredChecks(evaluatedChecks).length === 0);
+
+              const conflicts = [];
+              const skippedSummary = [];
+              for (const [label, { surface, matchedFiles }] of touched.entries()) {
+                const lease = surface.lease || {};
+                const leaseActive = lease.status === "active";
+                const leasePr = Number.isInteger(lease.pr_number) ? lease.pr_number : null;
+                const leaseOwner = typeof lease.owner_loop === "string" ? lease.owner_loop : null;
+
+                let effectiveLeaseActive = leaseActive;
+                if (leaseActive && leasePr !== null && leasePr !== pr.number) {
+                  const status = await isLeasePrClosedOrMerged(leasePr);
+                  if (status.closed) {
+                    effectiveLeaseActive = false;
+                    skippedSummary.push(
+                      `- **${surface.id}** (\`${label}\`): ignored stale \`hot-surfaces.json\` lease for PR #${leasePr} (already ${status.label})`
+                    );
+                  }
+                }
+
+                if (effectiveLeaseActive && leasePr !== pr.number) {
+                  const holder = leasePr
+                    ? `PR #${leasePr}${leaseOwner ? ` (loop \`${leaseOwner}\`)` : ""}`
+                    : leaseOwner
+                      ? `loop \`${leaseOwner}\``
+                      : "an active registered lease holder";
+                  conflicts.push({
+                    id: surface.id,
+                    label,
+                    holder,
+                    reason: "active lease registered in `hot-surfaces.json`",
+                    skipped: [],
+                    matchedFiles,
+                  });
+                  continue;
+                }
+
+                if (effectiveLeaseActive && leasePr === pr.number) {
+                  continue;
+                }
+
+                const lowerOverlapping = openPrs
+                  .filter((other) => other.number < pr.number)
+                  .filter((other) => (other.labels || []).some((l) => l.name === label))
+                  .sort((a, b) => a.number - b.number);
+
+                const skippedOnSurface = [];
+                let winningBlocker = null;
+
+                for (const other of lowerOverlapping) {
+                  if (other.draft === true) {
+                    skippedOnSurface.push(`#${other.number} (draft PR)`);
+                    continue;
+                  }
+                  let otherNode = null;
+                  try {
+                    otherNode = await fetchPrState(other.number);
+                  } catch (err) {
+                    core.warning(`Could not fetch GraphQL state for PR #${other.number}: ${err.message}`);
+                  }
+                  if (otherNode?.isDraft === true) {
+                    skippedOnSurface.push(`#${other.number} (draft PR)`);
+                    continue;
+                  }
+                  const otherMergeState = String(otherNode?.mergeStateStatus || "UNKNOWN");
+                  if (otherMergeState === "DIRTY") {
+                    skippedOnSurface.push(`#${other.number} (\`mergeStateStatus=DIRTY\`)`);
+                    continue;
+                  }
+                  let failingChecks = [];
+                  try {
+                    const otherChecks = await fetchLatestCheckRuns(otherNode?.headRefOid || other.head?.sha);
+                    failingChecks = findFailingRequiredChecks(otherChecks);
+                  } catch (err) {
+                    core.warning(`Could not fetch checks for PR #${other.number}: ${err.message}`);
+                  }
+                  if (failingChecks.length > 0) {
+                    const shown = failingChecks.slice(0, 3).join(", ");
+                    const extra = failingChecks.length > 3 ? ` +${failingChecks.length - 3} more` : "";
+                    skippedOnSurface.push(`#${other.number} (failing required check(s): ${shown}${extra})`);
+                    continue;
+                  }
+                  const hasAutoMerge = Boolean(otherNode?.autoMergeRequest);
+                  const ageMinutes = computeActivityAgeMinutes(otherNode, other.updated_at);
+                  if (
+                    otherMergeState === "BLOCKED" &&
+                    !hasAutoMerge &&
+                    ageMinutes >= STALE_BLOCKED_MINUTES &&
+                    evaluatedPrIsHealthy
+                  ) {
+                    skippedOnSurface.push(
+                      `#${other.number} (stale \`BLOCKED\` without \`autoMergeRequest\` for ${Math.round(ageMinutes)}m while PR #${pr.number} is healthy)`
+                    );
+                    continue;
+                  }
+                  winningBlocker = {
+                    number: other.number,
+                    mergeState: otherMergeState,
+                    hasAutoMerge,
+                  };
+                  break;
+                }
+
+                if (winningBlocker) {
+                  const autoMergeDesc = winningBlocker.hasAutoMerge ? "auto-merge enabled" : "no auto-merge yet";
+                  conflicts.push({
+                    id: surface.id,
+                    label,
+                    holder: `PR #${winningBlocker.number}`,
+                    reason: `lowest-numbered healthy runnable PR (\`mergeStateStatus=${winningBlocker.mergeState}\`, ${autoMergeDesc})`,
+                    skipped: skippedOnSurface,
+                    matchedFiles,
+                  });
+                } else if (skippedOnSurface.length > 0) {
+                  skippedSummary.push(
+                    `- **${surface.id}** (\`${label}\`): PR #${pr.number} won after skipping unhealthy lower-numbered PR(s): ${skippedOnSurface.join("; ")}`
+                  );
+                }
+              }
+
+              if (conflicts.length > 0) {
+                deferredCount += 1;
+                core.info(`Sweep: PR #${pr.number} remains deferred by ${conflicts.length} hot-surface conflict(s).`);
+                continue;
+              }
+
+              // Clear stale deferral comment if present (or record arbitration notes if unhealthy PRs were skipped).
+              if (touched.size > 0) {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  per_page: 100,
+                });
+                const existing = comments.find(
+                  (c) => typeof c.body === "string" && c.body.includes(marker)
+                );
+                if (existing || skippedSummary.length > 0) {
+                  const clearedLines = [
+                    marker,
+                    "### Hot-Surface Serialization Gate Cleared",
+                    "",
+                    `PR #${pr.number} is now the active slot holder for its hot surface(s); auto-merge may proceed once required CI checks pass.`,
+                  ];
+                  if (skippedSummary.length > 0) {
+                    clearedLines.push("", "**Arbitration notes:**", ...skippedSummary);
+                  }
+                  const clearedBody = clearedLines.join("\n");
+                  if (existing) {
+                    if (existing.body !== clearedBody) {
+                      await github.rest.issues.updateComment({
+                        owner,
+                        repo,
+                        comment_id: existing.id,
+                        body: clearedBody,
+                      });
+                    }
+                  } else {
+                    await github.rest.issues.createComment({
+                      owner,
+                      repo,
+                      issue_number: pr.number,
+                      body: clearedBody,
+                    });
+                  }
+                }
+              }
+
+              let mergeState = String(prNode.mergeStateStatus || "UNKNOWN");
+              for (const delayMs of UNKNOWN_RETRY_DELAYS_MS) {
+                if (mergeState !== "UNKNOWN") break;
+                await sleep(delayMs);
+                prNode = await fetchPrState(pr.number, true);
+                mergeState = String(prNode?.mergeStateStatus || "UNKNOWN");
+              }
+
+              if (mergeState === "CLEAN") {
+                const latestRuns = await fetchLatestCheckRuns(prNode?.headRefOid || pr.head?.sha);
+                if (!isAllCiGreen(latestRuns)) {
+                  core.info(`Sweep: PR #${pr.number} is CLEAN but CI checks are not all green yet; skipping.`);
+                  skippedCount += 1;
+                  continue;
+                }
+              } else if (!["BLOCKED", "UNSTABLE", "BEHIND"].includes(mergeState)) {
+                core.info(`Sweep: PR #${pr.number} has mergeStateStatus=${mergeState}; skipping.`);
+                skippedCount += 1;
+                continue;
+              }
+
+              try {
+                await github.graphql(
+                  `mutation($pullRequestId: ID!) {
+                    enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH }) {
+                      pullRequest {
+                        number
+                        autoMergeRequest {
+                          enabledAt
+                        }
+                      }
+                    }
+                  }`,
+                  { pullRequestId: prNode.id }
+                );
+                prNode.autoMergeRequest = { enabledAt: new Date().toISOString() };
+                enabledCount += 1;
+                core.info(`Sweep: enabled squash auto-merge for PR #${pr.number} (mergeStateStatus=${mergeState}).`);
+              } catch (err) {
+                core.notice(
+                  `Sweep: could not enable auto-merge for PR #${pr.number} (${mergeState}): ${err.message}`
+                );
+                skippedCount += 1;
+              }
+            }
+
+            core.info(
+              `Auto-merge sweep finished: enabled=${enabledCount}, deferred=${deferredCount}, skipped=${skippedCount}.`
+            );

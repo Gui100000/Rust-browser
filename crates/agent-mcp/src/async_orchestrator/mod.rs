@@ -396,6 +396,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
                         agent_message: None,
+                        pending_terminal: None,
                     }),
                 }
             }

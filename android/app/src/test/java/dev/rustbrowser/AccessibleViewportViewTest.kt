@@ -9,6 +9,7 @@ import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1234,6 +1235,77 @@ class AccessibleViewportViewTest {
             assertFalse(
                 "legacy non-focusable node must not expose ACTION_FOCUS",
                 legacyInfo.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(sdk = [36])
+    fun api36VirtualTreeAndLiveRegionUseModernAccessibilityApis() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadowManager = shadowOf(manager)
+        shadowManager.setEnabled(true)
+
+        val (view, executor) = createViewportView()
+        try {
+            val snapshotJson = """
+                {
+                  "viewport_subtree": {
+                    "title": "API 36 Viewport",
+                    "root_ids": [1],
+                    "nodes": {
+                      "1": {
+                        "id": 1,
+                        "role": "button",
+                        "name": "Continue",
+                        "focusable": true,
+                        "clickable": true,
+                        "disabled": false,
+                        "hidden": false
+                      }
+                    }
+                  },
+                  "latest_announcement": {
+                    "sequence": 42,
+                    "message": "Ready on Android 16",
+                    "politeness": "polite"
+                  }
+                }
+            """.trimIndent()
+
+            val parsed = AccessibleViewportView.parseAccessibilitySnapshotJson(snapshotJson)
+            view.applyParsedSnapshot(parsed, "https://example.com/api36", "")
+            val provider = view.accessibilityNodeProvider
+
+            val hostInfo = requireNotNull(
+                provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
+            )
+            assertEquals("API 36 Viewport", hostInfo.contentDescription?.toString())
+
+            val buttonNode = findVirtualNodeByLabel(parsed, "Continue")
+            val buttonInfo = requireNotNull(provider.createAccessibilityNodeInfo(buttonNode.virtualId))
+            assertEquals("Continue", buttonInfo.contentDescription?.toString())
+            assertTrue(buttonInfo.isClickable)
+
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, view.accessibilityLiveRegion)
+            val events = shadowManager.sentAccessibilityEvents
+            @Suppress("DEPRECATION")
+            assertTrue(
+                "API 36 must not emit deprecated TYPE_ANNOUNCEMENT events",
+                events.none { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT }
+            )
+            val textContentEvents = events.filter {
+                it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                    (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT) != 0
+            }
+            assertTrue(
+                "API 36 live-region announcement must emit TYPE_WINDOW_CONTENT_CHANGED with TEXT",
+                textContentEvents.any { event ->
+                    event.text.any { it.toString() == "Ready on Android 16" }
+                }
             )
         } finally {
             executor.shutdownNow()

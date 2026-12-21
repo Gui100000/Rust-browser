@@ -182,6 +182,17 @@ class MainActivity : Activity() {
     internal val offlineStatusNoticeForTesting: String?
         get() = offlineStatusNotice
 
+    @Volatile
+    private var viewportOverlayLoading: Boolean = false
+
+    internal val isViewportLoadingForTesting: Boolean
+        get() = viewportOverlayLoading
+
+    private fun setViewportOverlayState(loading: Boolean, errorMessage: String? = null) {
+        viewportOverlayLoading = loading
+        viewportSurface.setOverlayState(loading = loading, errorMessage = errorMessage)
+    }
+
     internal fun triggerViewportRefreshForTesting(eventMessage: String? = null, showBanner: Boolean = false) {
         scheduleViewportRefresh(eventMessage, showBanner)
     }
@@ -369,7 +380,7 @@ class MainActivity : Activity() {
             HardwareBrowserShortcut.CLOSE_ACTIVE_TAB -> {
                 val closingId = activeTabId
                 if (closingId > 0L) {
-                    closeActiveTab(closingId)
+                    closeTab(closingId)
                 }
             }
             HardwareBrowserShortcut.RELOAD_ACTIVE_TAB -> {
@@ -1766,29 +1777,60 @@ class MainActivity : Activity() {
     private fun handleViewportTap(xDp: Float, yDp: Float) {
         if (!xDp.isFinite() || !yDp.isFinite()) return
         val previousUrl = activeTabUrl
-        runOnFfiThread {
+        setViewportOverlayState(loading = true, errorMessage = null)
+        val scheduled = runOnFfiThread {
             val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
+            val tapConsumed = parseTapConsumedFromOutcomeJson(outcomeJson)
             val announcement = AccessibleViewportView.parseLiveAnnouncementFromOutcomeJson(outcomeJson)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
-            val uiSnapshot = captureUiSnapshot()
+            val uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
             val urlChanged = uiSnapshot.activeTabUrl.isNotEmpty() &&
                 uiSnapshot.activeTabUrl != previousUrl
+            val isErrorNavigation = uiSnapshot.isErrorPage && (tapConsumed || urlChanged)
+            val didNavigate = urlChanged || isErrorNavigation
             postToUi {
-                if (urlChanged || urlInput.hasFocus()) {
+                if (didNavigate || urlInput.hasFocus()) {
                     hideSoftKeyboard()
                 }
-                viewportSurface.announceLiveRegion(announcement)
-                if (frame != null) {
-                    viewportSurface.updateBitmapFrame(frame)
+                if (didNavigate) {
+                    resetViewportZoomState()
                 }
-                applyUiSnapshot(
-                    uiSnapshot,
-                    eventMessage = null,
-                    showBanner = false,
-                    isError = false,
-                    syncUrlBar = urlChanged
-                )
+                viewportSurface.announceLiveRegion(announcement)
+                if (isErrorNavigation) {
+                    val errText = BrowserFfiBridge.userFacingMessage(
+                        BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+                    )
+                    if (frame != null) {
+                        setViewportOverlayState(loading = false, errorMessage = null)
+                        viewportSurface.updateBitmapFrame(frame)
+                    } else {
+                        setViewportOverlayState(loading = false, errorMessage = errText)
+                    }
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = errText,
+                        showBanner = true,
+                        isError = true,
+                        syncUrlBar = didNavigate
+                    )
+                } else {
+                    setViewportOverlayState(loading = false, errorMessage = null)
+                    if (frame != null) {
+                        viewportSurface.updateBitmapFrame(frame)
+                    }
+                    applyUiSnapshot(
+                        uiSnapshot,
+                        eventMessage = null,
+                        showBanner = false,
+                        isError = false,
+                        syncUrlBar = urlChanged,
+                        preserveExistingBanner = !urlChanged
+                    )
+                }
             }
+        }
+        if (!scheduled) {
+            setViewportOverlayState(loading = false, errorMessage = null)
         }
     }
 
@@ -1835,77 +1877,29 @@ class MainActivity : Activity() {
                 return@runOnFfiThread
             }
 
-            val labels = Array(tabsArray.length()) { idx ->
-                val tab = tabsArray.getJSONObject(idx)
-                formatTabSwitcherLabel(
-                    title = tab.optString("title", ""),
-                    url = tab.optString("url", ""),
-                    isActive = tab.optBoolean("active", false)
-                )
-            }
-            val tabIds = LongArray(tabsArray.length()) { idx ->
-                tabsArray.getJSONObject(idx).optLong("id", -1L)
+            val tabItems = parseTabSwitcherItems(tabsArray)
+            if (tabItems.isEmpty()) {
+                postToUi { openNewTab(DEFAULT_HOME_URL) }
+                return@runOnFfiThread
             }
 
             postToUi {
                 val palette = AndroidChromePalette.forNightMode(isNightModeActive)
-                val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
-                lateinit var tabDialog: AlertDialog
-
-                val actionsFooter = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(palette.rootSurface)
-                    setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8))
-                }
-                val privacyButton = Button(this).apply {
-                    tag = TAB_SWITCHER_PRIVACY_BUTTON_TAG
-                    text = PRIVACY_SETTINGS_DIALOG_TITLE
-                    contentDescription = "Open Privacy Settings and Ad & Tracker Blocker controls"
-                    textSize = 14f
-                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    isAllCaps = false
-                    minHeight = touchMinPx
-                    minWidth = touchMinPx
-                    setTextColor(palette.inkPrimary)
-                    background = makePillDrawable(
-                        palette.navPillBg,
-                        palette.navPillBorder,
-                        dpToPx(12)
-                    )
-                    stateListAnimator = null
-                    setOnClickListener {
-                        tabDialog.dismiss()
-                        showPrivacySettingsDialog()
-                    }
-                }
-                actionsFooter.addView(
-                    privacyButton,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
-                )
-
-                tabDialog = AlertDialog.Builder(this)
-                    .setTitle("Open Tabs (${labels.size})")
-                    .setItems(labels) { _, which ->
-                        val chosenId = tabIds[which]
-                        if (chosenId > 0L) {
-                            switchToTab(chosenId)
-                        }
-                    }
-                    .setView(actionsFooter)
-                    .setPositiveButton("Open Source Licenses") { _, _ ->
-                        showOpenSourceLicensesDialog()
-                    }
-                    .setNeutralButton("Close Active Tab") { _, _ ->
+                createAndShowTabSwitcherDialog(
+                    context = this,
+                    items = tabItems,
+                    palette = palette,
+                    onSelectTab = { chosenId -> switchToTab(chosenId) },
+                    onCloseTab = { closingId -> closeTab(closingId) },
+                    onCloseActiveTab = {
                         val closingId = activeTabId
                         if (closingId > 0L) {
-                            closeActiveTab(closingId)
+                            closeTab(closingId)
                         }
-                    }
-                    .setNegativeButton("Dismiss", null)
-                    .show()
+                    },
+                    onOpenPrivacySettings = { showPrivacySettingsDialog() },
+                    onOpenLicenses = { showOpenSourceLicensesDialog() }
+                )
             }
         }
     }
@@ -2155,59 +2149,75 @@ class MainActivity : Activity() {
 
     private fun switchToTab(tabId: Long) {
         resetViewportZoomState()
-        viewportSurface.setOverlayState(loading = true, errorMessage = null)
+        setViewportOverlayState(loading = true, errorMessage = null)
         hideStatusBanner()
-        runOnFfiThread {
-            val status = bridge.switchTab(tabId)
-            val reloadStatus = if (status == BrowserFfiBridge.FFI_OK) {
-                bridge.reloadActiveTab()
-            } else {
-                status
-            }
-            val shouldPaintFrame = status == BrowserFfiBridge.FFI_OK && (
-                reloadStatus == BrowserFfiBridge.FFI_OK ||
-                    reloadStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
-                )
-            val frame = if (shouldPaintFrame) {
-                bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
-            } else {
-                null
-            }
-            val uiSnapshot = captureUiSnapshot()
-            postToUi {
-                if (status != BrowserFfiBridge.FFI_OK) {
-                    val errText = BrowserFfiBridge.userFacingMessage(status)
-                    viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                    applyUiSnapshot(
-                        uiSnapshot,
-                        eventMessage = errText,
-                        showBanner = true,
-                        isError = true,
-                        syncUrlBar = false
-                    )
-                    return@postToUi
-                }
+        val scheduled = runOnFfiThread {
+            val switchStatus = bridge.switchTab(tabId)
+            var effectiveStatus = switchStatus
+            var frame: BrowserFfiBridge.ViewportRgbaFrame? = null
+            var uiSnapshot: UiSnapshot
 
-                activeTabId = tabId
-                when (reloadStatus) {
+            if (switchStatus == BrowserFfiBridge.FFI_OK) {
+                frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+                uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
+                val pageUnloaded = frame == null || uiSnapshot.activeTabUrl.isBlank()
+                if (pageUnloaded) {
+                    effectiveStatus = bridge.reloadActiveTab()
+                    val shouldPaintReloadFrame = effectiveStatus == BrowserFfiBridge.FFI_OK ||
+                        effectiveStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+                    if (shouldPaintReloadFrame) {
+                        frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+                    }
+                    uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
+                }
+            } else {
+                if (switchStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED) {
+                    frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+                }
+                uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
+            }
+
+            postToUi {
+                when (effectiveStatus) {
                     BrowserFfiBridge.FFI_OK -> {
-                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
-                        viewportSurface.updateBitmapFrame(frame)
-                        applyUiSnapshot(
-                            uiSnapshot,
-                            eventMessage = null,
-                            showBanner = false,
-                            isError = false,
-                            syncUrlBar = true
-                        )
+                        activeTabId = if (uiSnapshot.activeTabId > 0L) uiSnapshot.activeTabId else tabId
+                        if (uiSnapshot.isErrorPage) {
+                            val errText = BrowserFfiBridge.userFacingMessage(
+                                BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+                            )
+                            if (frame != null) {
+                                setViewportOverlayState(loading = false, errorMessage = null)
+                                viewportSurface.updateBitmapFrame(frame)
+                            } else {
+                                setViewportOverlayState(loading = false, errorMessage = errText)
+                            }
+                            applyUiSnapshot(
+                                uiSnapshot,
+                                eventMessage = errText,
+                                showBanner = true,
+                                isError = true,
+                                syncUrlBar = true
+                            )
+                        } else {
+                            setViewportOverlayState(loading = false, errorMessage = null)
+                            viewportSurface.updateBitmapFrame(frame)
+                            applyUiSnapshot(
+                                uiSnapshot,
+                                eventMessage = null,
+                                showBanner = false,
+                                isError = false,
+                                syncUrlBar = true
+                            )
+                        }
                     }
                     BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED -> {
-                        val errText = BrowserFfiBridge.userFacingMessage(reloadStatus)
+                        activeTabId = if (uiSnapshot.activeTabId > 0L) uiSnapshot.activeTabId else tabId
+                        val errText = BrowserFfiBridge.userFacingMessage(effectiveStatus)
                         if (frame != null) {
-                            viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                            setViewportOverlayState(loading = false, errorMessage = null)
                             viewportSurface.updateBitmapFrame(frame)
                         } else {
-                            viewportSurface.setOverlayState(loading = false, errorMessage = errText)
+                            setViewportOverlayState(loading = false, errorMessage = errText)
                         }
                         applyUiSnapshot(
                             uiSnapshot,
@@ -2217,42 +2227,67 @@ class MainActivity : Activity() {
                             syncUrlBar = true
                         )
                     }
-                    else -> {
-                        val errText = BrowserFfiBridge.userFacingMessage(reloadStatus)
-                        viewportSurface.setOverlayState(loading = false, errorMessage = null)
+                    BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(effectiveStatus)
+                        setViewportOverlayState(loading = false, errorMessage = null)
                         applyUiSnapshot(
                             uiSnapshot,
                             eventMessage = errText,
                             showBanner = true,
                             isError = true,
-                            syncUrlBar = true
+                            syncUrlBar = uiSnapshot.activeTabId == tabId
+                        )
+                    }
+                    else -> {
+                        val errText = BrowserFfiBridge.userFacingMessage(effectiveStatus)
+                        setViewportOverlayState(loading = false, errorMessage = null)
+                        applyUiSnapshot(
+                            uiSnapshot,
+                            eventMessage = errText,
+                            showBanner = true,
+                            isError = true,
+                            syncUrlBar = false
                         )
                     }
                 }
             }
         }
+        if (!scheduled) {
+            setViewportOverlayState(loading = false, errorMessage = null)
+        }
     }
 
-    private fun closeActiveTab(tabId: Long) {
+    private fun closeTab(tabId: Long) {
+        val previousActiveTabId = activeTabId
         runOnFfiThread {
             val status = bridge.closeTab(tabId)
-            val frame = if (status == BrowserFfiBridge.FFI_OK) {
+            val uiSnapshot = captureUiSnapshot()
+            val closedActiveTab = tabId == previousActiveTabId || uiSnapshot.activeTabId != previousActiveTabId
+            val frame = if (status == BrowserFfiBridge.FFI_OK && closedActiveTab && uiSnapshot.tabCount > 0L) {
                 bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             } else {
                 null
             }
-            val uiSnapshot = captureUiSnapshot()
             postToUi {
                 if (status == BrowserFfiBridge.FFI_OK) {
-                    syncViewportZoomState(uiSnapshot.activeTabZoom)
-                    viewportSurface.updateBitmapFrame(frame)
+                    if (uiSnapshot.tabCount == 0L) {
+                        syncViewportZoomState(1.0f)
+                        viewportSurface.updateBitmapFrame(null)
+                        urlInput.setText("")
+                    } else if (closedActiveTab) {
+                        syncViewportZoomState(uiSnapshot.activeTabZoom)
+                        viewportSurface.updateBitmapFrame(frame)
+                    }
+                    // When closing an inactive tab (!closedActiveTab), leave the active tab's
+                    // viewport zoom untouched because browser_core::TabSummary omits a `zoom`
+                    // field so uiSnapshot.activeTabZoom falls back to 1.0f in production.
                 }
                 applyUiSnapshot(
                     uiSnapshot,
                     eventMessage = null,
                     showBanner = false,
                     isError = false,
-                    syncUrlBar = status == BrowserFfiBridge.FFI_OK
+                    syncUrlBar = status == BrowserFfiBridge.FFI_OK && closedActiveTab
                 )
             }
         }
@@ -2262,6 +2297,7 @@ class MainActivity : Activity() {
         val tabCount: Long,
         val activeTabId: Long,
         val activeTabUrl: String,
+        val renderedViewportUrl: String,
         val activeTabZoom: Float,
         val canGoBack: Boolean,
         val canGoForward: Boolean,
@@ -2276,12 +2312,20 @@ class MainActivity : Activity() {
         val a11yUnchanged: Boolean,
         val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?,
         val pendingPreAuthPrompt: PreAuthModalController.PendingPreAuthPrompt? = null
-    )
+    ) {
+        val isErrorPage: Boolean
+            get() = activeTabUrl.equals("about:error", ignoreCase = true) ||
+                renderedViewportUrl.equals("about:error", ignoreCase = true)
+    }
 
-    private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
+    private fun captureUiSnapshot(
+        forceA11yRefresh: Boolean = false,
+        includeRenderedViewportUrl: Boolean = false
+    ): UiSnapshot {
         var count = 0L
         var resolvedActiveTabId = -1L
         var resolvedActiveUrl = ""
+        var resolvedRenderedViewportUrl = ""
         var resolvedActiveZoom = 1.0f
         var canGoBack = false
         var canGoForward = false
@@ -2302,11 +2346,17 @@ class MainActivity : Activity() {
             isAccessibilityActive = isA11yActive || needsAgentSemanticTree,
             forceA11yRefresh = forceA11yRefresh
         )
+        val requestIncludeA11y = request.includeA11y || includeRenderedViewportUrl
+        val requestLastA11yRevision = if (includeRenderedViewportUrl) {
+            0L
+        } else {
+            request.lastA11yRevision
+        }
 
         val snapshotJson = bridge.uiSnapshotJson(
             includeTabs = false,
-            includeA11y = request.includeA11y,
-            lastA11yRevision = request.lastA11yRevision
+            includeA11y = requestIncludeA11y,
+            lastA11yRevision = requestLastA11yRevision
         )
         if (!snapshotJson.isNullOrBlank()) {
             try {
@@ -2349,21 +2399,48 @@ class MainActivity : Activity() {
                 }
 
                 reportedA11yRevision = root.optLong("a11y_revision", 0L)
-                a11yUnchanged = root.optBoolean("a11y_unchanged", false)
-                if (request.includeA11y && !a11yUnchanged) {
-                    val a11yObj = root.optJSONObject("accessibility")
-                    if (a11yObj != null) {
+                val rawA11yUnchanged = root.optBoolean("a11y_unchanged", false)
+                val a11yObj = if (requestIncludeA11y && !rawA11yUnchanged) {
+                    root.optJSONObject("accessibility")
+                } else {
+                    null
+                }
+                if (a11yObj != null) {
+                    resolvedRenderedViewportUrl = a11yObj
+                        .optJSONObject("viewport_subtree")
+                        ?.optString("url", "")
+                        .orEmpty()
+                }
+                if (request.includeA11y) {
+                    a11yUnchanged = rawA11yUnchanged
+                    if (!rawA11yUnchanged && a11yObj != null) {
                         parsedA11ySnapshot = AccessibleViewportView.parseAccessibilitySnapshot(a11yObj)
                     }
+                    uiSnapshotRevisionTracker.recordSnapshotResult(
+                        includeA11y = request.includeA11y,
+                        reportedRevision = reportedA11yRevision,
+                        hasParsedA11y = parsedA11ySnapshot != null,
+                        a11yUnchanged = a11yUnchanged
+                    )
+                } else {
+                    a11yUnchanged = true
                 }
-                uiSnapshotRevisionTracker.recordSnapshotResult(
-                    includeA11y = request.includeA11y,
-                    reportedRevision = reportedA11yRevision,
-                    hasParsedA11y = parsedA11ySnapshot != null,
-                    a11yUnchanged = a11yUnchanged
-                )
             } catch (_: Throwable) {
                 // Keep fail-closed defaults when snapshot JSON is malformed.
+            }
+        }
+
+        if (includeRenderedViewportUrl && resolvedRenderedViewportUrl.isEmpty()) {
+            val a11yJson = bridge.accessibilitySnapshotJson()
+            if (!a11yJson.isNullOrBlank()) {
+                try {
+                    resolvedRenderedViewportUrl = JSONObject(a11yJson)
+                        .optJSONObject("viewport_subtree")
+                        ?.optString("url", "")
+                        .orEmpty()
+                } catch (_: Throwable) {
+                    // Keep empty fallback when accessibility snapshot JSON is malformed.
+                }
             }
         }
 
@@ -2375,6 +2452,7 @@ class MainActivity : Activity() {
             tabCount = count,
             activeTabId = resolvedActiveTabId,
             activeTabUrl = resolvedActiveUrl,
+            renderedViewportUrl = resolvedRenderedViewportUrl,
             activeTabZoom = resolvedActiveZoom,
             canGoBack = canGoBack,
             canGoForward = canGoForward,
@@ -2507,6 +2585,24 @@ class MainActivity : Activity() {
 
         @Volatile
         internal var testExecutorFactory: (() -> ExecutorService)? = null
+    }
+}
+
+/**
+ * Parses whether a `browser_app_dispatch_touch_tap` JSON outcome consumed the tap
+ * (real Rust FFI emits `"consumed": true|false`; fake test harnesses may also emit `"hit"`).
+ */
+internal fun parseTapConsumedFromOutcomeJson(outcomeJson: String?): Boolean {
+    if (outcomeJson.isNullOrBlank()) return false
+    return try {
+        val root = JSONObject(outcomeJson)
+        when {
+            root.has("consumed") -> root.optBoolean("consumed", false)
+            root.has("hit") -> root.optBoolean("hit", false)
+            else -> false
+        }
+    } catch (_: Throwable) {
+        false
     }
 }
 

@@ -12,12 +12,13 @@ on:
       - closed
   schedule:
     - cron: "7,37 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'auto-merge-sweep' || github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'sweep' || github.event.pull_request.number }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
@@ -810,7 +811,7 @@ jobs:
             }
             core.info(`PR #${pr.number} holds the active hot-surface slot; proceeding to auto-merge readiness.`);
 
-      - name: Enable GitHub auto-merge (squash)
+      - name: Enable GitHub auto-merge or directly squash-merge CLEAN PR
         if: steps.hot_surface_gate.outputs.deferred != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -819,6 +820,48 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+
+          is_ci_ready() {
+            local check_runs_json
+            check_runs_json="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
+            printf '%s' "$check_runs_json" | jq -r '
+              def required_checks: [
+                "CI Required Gate"
+              ];
+              def non_blocking_checks: [
+                "Auto-Merge Readiness",
+                "Workspace Check & Test (macos-latest)",
+                "Mobile & ARM64 Cross-Check (aarch64-apple-ios)"
+              ];
+              (group_by(.name) | map(max_by(.id))) as $latest |
+              ($latest | map({ (.name): . }) | add // {}) as $by_name |
+              (required_checks | all(. as $req | ($by_name[$req] != null) and ($by_name[$req].status == "completed") and ($by_name[$req].conclusion == "success"))) as $all_required_green |
+              ($latest | map(select((.name as $n | non_blocking_checks | index($n)) == null)) | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))) as $no_other_pending_or_failed |
+              if $all_required_green and $no_other_pending_or_failed then "true" else "false" end
+            '
+          }
+
+          direct_squash_merge() {
+            local merge_output merge_status
+            set +e
+            merge_output="$(gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA" 2>&1)"
+            merge_status=$?
+            set -e
+
+            if [ "$merge_status" -eq 0 ]; then
+              echo "Directly squash-merged PR #$PR_NUMBER (and deleted head branch)."
+              exit 0
+            fi
+
+            echo "$merge_output"
+            if printf '%s' "$merge_output" | grep -qiE 'already merged|is not open|was modified|not mergeable'; then
+              echo "::notice::Direct squash-merge for PR #$PR_NUMBER raced or was already handled (output logged above). Exiting cleanly."
+              exit 0
+            fi
+
+            echo "::notice::Direct squash-merge could not complete right now for PR #$PR_NUMBER (output logged above). Skipping without failing workflow."
+            exit 0
+          }
 
           merge_state="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
           echo "PR #$PR_NUMBER mergeStateStatus: $merge_state"
@@ -843,28 +886,13 @@ jobs:
               echo "Branch protection or status checks are gating PR #$PR_NUMBER ($merge_state); enabling GitHub auto-merge."
               ;;
             CLEAN)
-              check_runs_json="$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
-              ci_ready="$(printf '%s' "$check_runs_json" | jq -r '
-                def required_checks: [
-                  "CI Required Gate"
-                ];
-                def non_blocking_checks: [
-                  "Auto-Merge Readiness",
-                  "Workspace Check & Test (macos-latest)",
-                  "Mobile & ARM64 Cross-Check (aarch64-apple-ios)"
-                ];
-                (group_by(.name) | map(max_by(.id))) as $latest |
-                ($latest | map({ (.name): . }) | add // {}) as $by_name |
-                (required_checks | all(. as $req | ($by_name[$req] != null) and ($by_name[$req].status == "completed") and ($by_name[$req].conclusion == "success"))) as $all_required_green |
-                ($latest | map(select((.name as $n | non_blocking_checks | index($n)) == null)) | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral"))) as $no_other_pending_or_failed |
-                if $all_required_green and $no_other_pending_or_failed then "true" else "false" end
-              ')"
-
+              ci_ready="$(is_ci_ready)"
               if [ "$ci_ready" != "true" ]; then
-                echo "::notice::PR #$PR_NUMBER has mergeStateStatus=CLEAN, but CI check runs on $HEAD_SHA have not all completed with success. Skipping auto-merge to prevent merging before CI finishes. Configure branch protection required status checks on 'main' (see docs/github-automation.md) so auto-merge waits for green CI."
+                echo "::notice::PR #$PR_NUMBER has mergeStateStatus=CLEAN, but CI check runs on $HEAD_SHA have not all completed with success. Skipping direct merge to prevent merging before CI finishes. Configure branch protection required status checks on 'main' (see docs/github-automation.md) so auto-merge waits for green CI."
                 exit 0
               fi
-              echo "All CI check runs on $HEAD_SHA completed with success; proceeding to enable auto-merge."
+              echo "All CI check runs on $HEAD_SHA completed with success and PR #$PR_NUMBER is CLEAN; directly squash-merging."
+              direct_squash_merge
               ;;
             *)
               echo "::notice::PR #$PR_NUMBER has mergeStateStatus=$merge_state; skipping auto-merge."
@@ -883,7 +911,17 @@ jobs:
           fi
 
           echo "$output"
-          if printf '%s' "$output" | grep -qiE 'auto-merge is not allowed|Allow auto-merge|not enabled|clean status|branch protection'; then
+          if printf '%s' "$output" | grep -qiE 'clean status'; then
+            ci_ready="$(is_ci_ready)"
+            if [ "$ci_ready" = "true" ]; then
+              echo "Auto-merge reported clean status while all CI check runs on $HEAD_SHA are green; falling back to direct squash-merge."
+              direct_squash_merge
+            fi
+            echo "::notice::Auto-merge reported clean status for PR #$PR_NUMBER, but CI checks on $HEAD_SHA are not all green yet; skipping."
+            exit 0
+          fi
+
+          if printf '%s' "$output" | grep -qiE 'auto-merge is not allowed|Allow auto-merge|not enabled|branch protection'; then
             echo "::notice::Could not enable auto-merge for PR #$PR_NUMBER. Ensure 'Settings -> General -> Pull Requests -> Allow auto-merge' is enabled (and branch protection rules are configured if required). Skipping without failing workflow."
             exit 0
           fi
@@ -1139,6 +1177,9 @@ jobs:
 
               if (isCloseAction) {
                 await removeLabelIfPresent(issueNumber, "in-progress");
+                if (pr.merged === true) {
+                  await removeLabelIfPresent(issueNumber, "needs-triage");
+                }
 
                 const hasPriorityOrTerminal = [...existingLabels].some((name) =>
                   priorityOrTerminalLabels.has(name)
@@ -1165,10 +1206,10 @@ jobs:
                 const statusComment = existingComments.find(
                   (c) => typeof c.body === "string" && c.body.includes(marker)
                 );
+                const closedBody = pr.merged === true
+                  ? `${marker}\nLinked pull request #${pr.number} was merged.`
+                  : `${marker}\nLinked pull request #${pr.number} was closed without merging.`;
                 if (statusComment) {
-                  const closedBody = pr.merged === true
-                    ? `${marker}\nLinked pull request #${pr.number} was merged.`
-                    : `${marker}\nLinked pull request #${pr.number} was closed without merging.`;
                   if (statusComment.body !== closedBody) {
                     await github.rest.issues.updateComment({
                       owner,
@@ -1177,6 +1218,24 @@ jobs:
                       body: closedBody,
                     });
                   }
+                } else if (pr.merged === true) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    body: closedBody,
+                  });
+                }
+
+                if (pr.merged === true && targetIssue.state === "open") {
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    state: "closed",
+                    state_reason: "completed",
+                  });
+                  core.info(`Closed resolved issue #${issueNumber} after linked PR #${pr.number} merged.`);
                 }
                 continue;
               }
@@ -1233,6 +1292,7 @@ jobs:
     name: Auto-Merge Re-Evaluation Sweep
     if: >-
       github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
       (
         github.event_name == 'pull_request' &&
         github.event.action == 'closed' &&
@@ -1245,7 +1305,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: ${{ github.workflow }}-auto-merge-sweep
+      group: ${{ github.workflow }}-auto-merge-sweep-job
       cancel-in-progress: false
     permissions:
       contents: write
@@ -1253,13 +1313,13 @@ jobs:
       pull-requests: write
       checks: read
     steps:
-      - name: Checkout hot-surfaces.json from main
+      - name: Checkout main configs (hot-surfaces.json, .cargo/audit.toml)
         uses: actions/checkout@v7
         with:
           ref: refs/heads/main
           persist-credentials: false
 
-      - name: Re-evaluate stalled or unblocked same-repo PRs
+      - name: Re-evaluate PRs, cleanup obsolete bot PRs, assist Dependabot & reconcile issues
         uses: actions/github-script@v9
         with:
           script: |
@@ -1268,8 +1328,15 @@ jobs:
             const repo = context.repo.repo;
             const repoFullName = `${owner}/${repo}`;
             const marker = "<!-- hot-surface-serialization-gate -->";
+            const OBSOLETE_PR_MARKER = "<!-- obsolete-pr-cleanup -->";
+            const RESOLVED_ISSUE_MARKER = "<!-- resolved-issue-cleanup -->";
+            const LINKED_PR_MARKER = "<!-- linked-pr-status -->";
+            const DEPENDABOT_REBASE_MARKER = "<!-- dependabot-autonomy-rebase -->";
             const MAX_SWEEP_PRS = 25;
+            const MAX_SWEEP_ISSUES = 50;
             const STALE_BLOCKED_MINUTES = 30;
+            const EMPTY_DIFF_MIN_AGE_MINUTES = 5;
+            const DEPENDABOT_REBASE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
             const UNKNOWN_RETRY_DELAYS_MS = [2000, 4000, 6000];
             const TRUSTED_AUTHORS = new Set([
               "Gui100000",
@@ -1277,6 +1344,22 @@ jobs:
               "dependabot[bot]",
               "renovate[bot]",
               "github-actions[bot]",
+            ]);
+            const OBSOLETE_BOT_AUTHORS = new Set([
+              "google-labs-stitch[bot]",
+              "github-actions[bot]",
+            ]);
+            const PROTECTED_PR_LABELS = new Set([
+              "do-not-close",
+              "keep-open",
+            ]);
+            const KEEP_OPEN_ISSUE_LABELS = new Set([
+              "keep-open",
+            ]);
+            const REGENERATED_SYNC_ARTIFACTS = new Set([
+              "THIRD_PARTY_LICENSES.md",
+              ".github/repo-state.json",
+              "CHANGELOG.md",
             ]);
             const NON_BLOCKING_CHECKS = new Set([
               "Auto-Merge Readiness",
@@ -1298,6 +1381,71 @@ jobs:
                 return escapeRegex(seg).replace(/\\\*/g, "[^/]*").replace(/\\\?/g, "[^/]");
               });
               return new RegExp(`^${parts.join("/").replace(/\/\(\?:\.\*\)/g, "(?:/.*)?")}$`);
+            };
+            const hasAnyLabel = (labelObjs, targetSet) =>
+              (labelObjs || []).some((l) => targetSet.has(String(l.name || "").toLowerCase()));
+            const extractProdFiles = (files) =>
+              [...new Set(files.filter((f) => !/(^|\/)tests\//.test(f)))].sort();
+            const sameSortedArray = (a, b) =>
+              a.length === b.length && a.every((v, i) => v === b[i]);
+
+            const removeLabelIfPresent = async (issueNumber, labelName) => {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  name: labelName,
+                });
+                core.info(`Sweep: removed label '${labelName}' from issue #${issueNumber}.`);
+              } catch (err) {
+                if (err.status === 404) {
+                  return;
+                }
+                throw err;
+              }
+            };
+
+            const parseIgnoredRustsecIds = (auditTomlPath) => {
+              const ids = new Set();
+              if (!fs.existsSync(auditTomlPath)) {
+                return ids;
+              }
+              const raw = fs.readFileSync(auditTomlPath, "utf8");
+              const lines = raw.split(/\r?\n/);
+              let inAdvisories = false;
+              let inIgnoreArray = false;
+              for (const line of lines) {
+                const stripped = line.replace(/#.*$/, "").trim();
+                if (!stripped) continue;
+                const sectionMatch = stripped.match(/^\[([^\]]+)\]$/);
+                if (sectionMatch) {
+                  inAdvisories = sectionMatch[1].trim() === "advisories";
+                  inIgnoreArray = false;
+                  continue;
+                }
+                if (!inAdvisories) continue;
+                if (!inIgnoreArray) {
+                  const ignoreStart = stripped.match(/^ignore\s*=\s*\[(.*)$/);
+                  if (!ignoreStart) continue;
+                  inIgnoreArray = true;
+                  const rest = ignoreStart[1];
+                  for (const m of rest.matchAll(/"(RUSTSEC-\d{4}-\d+)"/gi)) {
+                    ids.add(m[1].toUpperCase());
+                  }
+                  if (rest.includes("]")) {
+                    inIgnoreArray = false;
+                  }
+                  continue;
+                }
+                for (const m of stripped.matchAll(/"(RUSTSEC-\d{4}-\d+)"/gi)) {
+                  ids.add(m[1].toUpperCase());
+                }
+                if (stripped.includes("]")) {
+                  inIgnoreArray = false;
+                }
+              }
+              return ids;
             };
 
             let surfaces = [];
@@ -1360,6 +1508,23 @@ jobs:
               const node = result?.repository?.pullRequest || null;
               prStateCache.set(pullNumber, node);
               return node;
+            };
+
+            const prFilesCache = new Map();
+            const fetchPrFiles = async (pullNumber) => {
+              if (prFilesCache.has(pullNumber)) {
+                return prFilesCache.get(pullNumber);
+              }
+              const files = (
+                await github.paginate(github.rest.pulls.listFiles, {
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  per_page: 100,
+                })
+              ).map((f) => String(f.filename || ""));
+              prFilesCache.set(pullNumber, files);
+              return files;
             };
 
             const checkRunsCache = new Map();
@@ -1452,7 +1617,150 @@ jobs:
               }
             };
 
-            const eligiblePrs = openPrs
+            // =========================================================================
+            // Pass 1: Autonomous closure of obsolete / superseded bot PRs
+            // =========================================================================
+            const closedPrNumbers = new Set();
+            let closedObsoletePrCount = 0;
+
+            const botSameRepoPrs = openPrs
+              .filter((pr) => pr.head?.repo?.full_name === repoFullName)
+              .filter((pr) => OBSOLETE_BOT_AUTHORS.has(String(pr.user?.login || "")))
+              .slice(0, MAX_SWEEP_PRS);
+
+            const closeObsoleteBotPr = async (prNumber, commentBody, logReason) => {
+              try {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  per_page: 100,
+                });
+                const alreadyCommented = comments.some(
+                  (c) => typeof c.body === "string" && c.body.includes(OBSOLETE_PR_MARKER)
+                );
+                if (!alreadyCommented) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNumber,
+                    body: commentBody,
+                  });
+                }
+                await github.rest.pulls.update({
+                  owner,
+                  repo,
+                  pull_number: prNumber,
+                  state: "closed",
+                });
+                closedPrNumbers.add(prNumber);
+                openPrNumbers.delete(prNumber);
+                closedObsoletePrCount += 1;
+                core.info(`Sweep: closed obsolete bot PR #${prNumber} (${logReason}).`);
+              } catch (err) {
+                core.warning(`Sweep: failed to close obsolete bot PR #${prNumber}: ${err.message}`);
+              }
+            };
+
+            for (const pr of botSameRepoPrs) {
+              if (pr.draft === true) {
+                continue;
+              }
+              if (hasAnyLabel(pr.labels, PROTECTED_PR_LABELS)) {
+                continue;
+              }
+              const prNode = await fetchPrState(pr.number);
+              if (!prNode || prNode.state !== "OPEN" || prNode.isDraft === true) {
+                continue;
+              }
+              const mergeState = String(prNode.mergeStateStatus || "UNKNOWN");
+              const prFiles = await fetchPrFiles(pr.number);
+              const createdAtMs = Date.parse(pr.created_at || prNode.createdAt || "");
+              const ageMinutes = Number.isFinite(createdAtMs)
+                ? (Date.now() - createdAtMs) / 60000
+                : 0;
+
+              // Rule B: Obsolete bot PR with 0 changed files (>= 5m old) or conflicted regenerated sync artifacts
+              if (prFiles.length === 0 && ageMinutes >= EMPTY_DIFF_MIN_AGE_MINUTES) {
+                const body = [
+                  OBSOLETE_PR_MARKER,
+                  "Closing this bot PR because it has 0 changed files against the base branch (`main`) — its changes have already been superseded/absorbed into `main`.",
+                ].join("\n");
+                await closeObsoleteBotPr(
+                  pr.number,
+                  body,
+                  `Rule B: 0 changed files (age ${Math.round(ageMinutes)}m, superseded by main)`
+                );
+                continue;
+              }
+              if (
+                mergeState === "DIRTY" &&
+                prFiles.length > 0 &&
+                prFiles.every((file) => REGENERATED_SYNC_ARTIFACTS.has(file))
+              ) {
+                const fileList = prFiles.map((f) => `\`${f}\``).join(", ");
+                const body = [
+                  OBSOLETE_PR_MARKER,
+                  `Closing this bot sync PR because it has merge conflicts (\`mergeStateStatus=DIRTY\`) and only modifies regenerated sync artifact(s) (${fileList}) that have been superseded by newer \`main\` commits.`,
+                ].join("\n");
+                await closeObsoleteBotPr(pr.number, body, "Rule B: conflicted generated sync artifact PR");
+                continue;
+              }
+
+              // Rule A: Superseded duplicate bot PR on same production files
+              if (mergeState === "BLOCKED" || mergeState === "DIRTY") {
+                const latestRuns = await fetchLatestCheckRuns(prNode.headRefOid || pr.head?.sha);
+                const failingChecks = findFailingRequiredChecks(latestRuns);
+                if (failingChecks.length === 0) {
+                  continue;
+                }
+                const prodFiles = extractProdFiles(prFiles);
+                if (prodFiles.length === 0) {
+                  continue;
+                }
+                const author = String(pr.user?.login || "");
+                let supersedingPrNumber = null;
+
+                for (const other of botSameRepoPrs) {
+                  if (other.number <= pr.number) continue;
+                  if (closedPrNumbers.has(other.number)) continue;
+                  if (other.draft === true) continue;
+                  if (String(other.user?.login || "") !== author) continue;
+
+                  const otherNode = await fetchPrState(other.number);
+                  if (!otherNode || otherNode.state !== "OPEN" || otherNode.isDraft) continue;
+                  if (String(otherNode.mergeStateStatus || "") !== "CLEAN") continue;
+
+                  const otherRuns = await fetchLatestCheckRuns(otherNode.headRefOid || other.head?.sha);
+                  if (!isAllCiGreen(otherRuns)) continue;
+
+                  const otherProdFiles = extractProdFiles(await fetchPrFiles(other.number));
+                  if (sameSortedArray(prodFiles, otherProdFiles)) {
+                    supersedingPrNumber = other.number;
+                    break;
+                  }
+                }
+
+                if (supersedingPrNumber !== null) {
+                  const shownFailing = failingChecks.slice(0, 3).join(", ");
+                  const body = [
+                    OBSOLETE_PR_MARKER,
+                    `Closing this superseded bot PR (\`mergeStateStatus=${mergeState}\`, failing required check(s): ${shownFailing}) because PR #${supersedingPrNumber} by \`${author}\` modifies the exact same production file(s) and is \`CLEAN\` with all CI checks passing.`,
+                  ].join("\n");
+                  await closeObsoleteBotPr(
+                    pr.number,
+                    body,
+                    `Rule A: superseded by CLEAN PR #${supersedingPrNumber}`
+                  );
+                }
+              }
+            }
+
+            // =========================================================================
+            // Pass 2: Auto-merge, direct squash-merge & Dependabot autonomy
+            // =========================================================================
+            const activeOpenPrs = openPrs.filter((p) => !closedPrNumbers.has(p.number));
+            const eligiblePrs = activeOpenPrs
               .filter((pr) => pr.head?.repo?.full_name === repoFullName)
               .filter((pr) => pr.draft !== true)
               .filter((pr) => {
@@ -1466,9 +1774,80 @@ jobs:
               `Auto-merge sweep inspecting ${eligiblePrs.length} eligible open same-repo PR(s) (cap ${MAX_SWEEP_PRS}).`
             );
 
+            let mergedCount = 0;
             let enabledCount = 0;
             let deferredCount = 0;
             let skippedCount = 0;
+            let dependabotRebaseCount = 0;
+
+            const directSquashMerge = async (prNumber, headSha, reason) => {
+              try {
+                await github.rest.pulls.merge({
+                  owner,
+                  repo,
+                  pull_number: prNumber,
+                  merge_method: "squash",
+                  sha: headSha,
+                });
+                mergedCount += 1;
+                openPrNumbers.delete(prNumber);
+                core.info(`Sweep: directly squash-merged PR #${prNumber} (${reason}).`);
+                return true;
+              } catch (err) {
+                const msg = String(err.message || "");
+                if (
+                  err.status === 405 ||
+                  err.status === 409 ||
+                  /already merged|pull request is not mergeable|was modified|is not open/i.test(msg)
+                ) {
+                  core.notice(
+                    `Sweep: direct squash-merge for PR #${prNumber} skipped/raced (${err.status || "err"}: ${msg}).`
+                  );
+                  return false;
+                }
+                core.notice(`Sweep: direct squash-merge failed for PR #${prNumber}: ${msg}`);
+                return false;
+              }
+            };
+
+            const maybeRequestDependabotRebase = async (prNumber, headSha, mergeState) => {
+              try {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  per_page: 100,
+                });
+                const shaTag = `<!-- head-sha: ${headSha} -->`;
+                const nowMs = Date.now();
+                const recentlyRequested = comments.some((c) => {
+                  if (typeof c.body !== "string") return false;
+                  if (!c.body.includes(DEPENDABOT_REBASE_MARKER) || !c.body.includes(shaTag)) {
+                    return false;
+                  }
+                  const ts = Date.parse(c.created_at || c.updated_at || "");
+                  return Number.isFinite(ts) && (nowMs - ts) < DEPENDABOT_REBASE_COOLDOWN_MS;
+                });
+                if (recentlyRequested) {
+                  core.info(
+                    `Sweep: Dependabot rebase already requested within 6h for PR #${prNumber} (${headSha.slice(0, 8)}); skipping.`
+                  );
+                  return;
+                }
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body: `${DEPENDABOT_REBASE_MARKER}\n${shaTag}\n@dependabot rebase`,
+                });
+                dependabotRebaseCount += 1;
+                core.info(
+                  `Sweep: posted '@dependabot rebase' on PR #${prNumber} (mergeStateStatus=${mergeState}, head=${headSha.slice(0, 8)}).`
+                );
+              } catch (err) {
+                core.warning(`Sweep: failed to request Dependabot rebase on PR #${prNumber}: ${err.message}`);
+              }
+            };
 
             for (const pr of eligiblePrs) {
               let prNode = await fetchPrState(pr.number);
@@ -1476,20 +1855,19 @@ jobs:
                 skippedCount += 1;
                 continue;
               }
-              if (prNode.autoMergeRequest) {
+              const prAuthor = String(pr.user?.login || "");
+              const isDependabot = prAuthor === "dependabot[bot]";
+              const initialMergeState = String(prNode.mergeStateStatus || "UNKNOWN");
+              const needsDependabotRebaseCheck =
+                isDependabot && (initialMergeState === "DIRTY" || initialMergeState === "BEHIND" || initialMergeState === "UNKNOWN");
+
+              if (prNode.autoMergeRequest && !needsDependabotRebaseCheck) {
                 skippedCount += 1;
                 continue;
               }
 
               const prLabels = new Set((pr.labels || []).map((l) => String(l.name || "")));
-              const prFiles = (
-                await github.paginate(github.rest.pulls.listFiles, {
-                  owner,
-                  repo,
-                  pull_number: pr.number,
-                  per_page: 100,
-                })
-              ).map((f) => String(f.filename || ""));
+              const prFiles = await fetchPrFiles(pr.number);
 
               const touched = new Map();
               for (const surface of surfaces) {
@@ -1561,7 +1939,7 @@ jobs:
                   continue;
                 }
 
-                const lowerOverlapping = openPrs
+                const lowerOverlapping = activeOpenPrs
                   .filter((other) => other.number < pr.number)
                   .filter((other) => (other.labels || []).some((l) => l.name === label))
                   .sort((a, b) => a.number - b.number);
@@ -1582,6 +1960,9 @@ jobs:
                   }
                   if (otherNode?.isDraft === true) {
                     skippedOnSurface.push(`#${other.number} (draft PR)`);
+                    continue;
+                  }
+                  if (otherNode && (otherNode.state !== "OPEN" || otherNode.merged === true)) {
                     continue;
                   }
                   const otherMergeState = String(otherNode?.mergeStateStatus || "UNKNOWN");
@@ -1696,13 +2077,37 @@ jobs:
                 mergeState = String(prNode?.mergeStateStatus || "UNKNOWN");
               }
 
+              const headSha = prNode?.headRefOid || pr.head?.sha;
+
+              // Dependabot autonomy helper: request rebase when holding the active slot and DIRTY/BEHIND.
+              if (isDependabot && (mergeState === "DIRTY" || mergeState === "BEHIND") && headSha) {
+                await maybeRequestDependabotRebase(pr.number, headSha, mergeState);
+              }
+
+              if (prNode.autoMergeRequest) {
+                skippedCount += 1;
+                continue;
+              }
+
               if (mergeState === "CLEAN") {
-                const latestRuns = await fetchLatestCheckRuns(prNode?.headRefOid || pr.head?.sha);
+                const latestRuns = await fetchLatestCheckRuns(headSha);
                 if (!isAllCiGreen(latestRuns)) {
                   core.info(`Sweep: PR #${pr.number} is CLEAN but CI checks are not all green yet; skipping.`);
                   skippedCount += 1;
                   continue;
                 }
+                const merged = await directSquashMerge(
+                  pr.number,
+                  headSha,
+                  "mergeStateStatus=CLEAN, all CI green"
+                );
+                if (merged) {
+                  prNode.state = "CLOSED";
+                  prNode.merged = true;
+                } else {
+                  skippedCount += 1;
+                }
+                continue;
               } else if (!["BLOCKED", "UNSTABLE", "BEHIND"].includes(mergeState)) {
                 core.info(`Sweep: PR #${pr.number} has mergeStateStatus=${mergeState}; skipping.`);
                 skippedCount += 1;
@@ -1727,13 +2132,131 @@ jobs:
                 enabledCount += 1;
                 core.info(`Sweep: enabled squash auto-merge for PR #${pr.number} (mergeStateStatus=${mergeState}).`);
               } catch (err) {
+                const msg = String(err.message || "");
+                if (/clean status/i.test(msg)) {
+                  const latestRuns = await fetchLatestCheckRuns(headSha);
+                  if (isAllCiGreen(latestRuns)) {
+                    const merged = await directSquashMerge(
+                      pr.number,
+                      headSha,
+                      "fallback after clean-status auto-merge error"
+                    );
+                    if (merged) {
+                      prNode.state = "CLOSED";
+                      prNode.merged = true;
+                      continue;
+                    }
+                  }
+                }
                 core.notice(
-                  `Sweep: could not enable auto-merge for PR #${pr.number} (${mergeState}): ${err.message}`
+                  `Sweep: could not enable auto-merge for PR #${pr.number} (${mergeState}): ${msg}`
                 );
                 skippedCount += 1;
               }
             }
 
+            // =========================================================================
+            // Pass 3: Bounded open-issue reconciliation (ignored RUSTSEC + merged PRs)
+            // =========================================================================
+            const ignoredRustsecIds = parseIgnoredRustsecIds(".cargo/audit.toml");
+            const openIssuesResp = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+            const openIssues = (openIssuesResp.data || [])
+              .filter((item) => !item.pull_request)
+              .slice(0, MAX_SWEEP_ISSUES);
+
+            let closedIssueCount = 0;
+
+            for (const issue of openIssues) {
+              if (hasAnyLabel(issue.labels, KEEP_OPEN_ISSUE_LABELS)) {
+                continue;
+              }
+
+              // Check 1: Acknowledged RUSTSEC advisories ignored in .cargo/audit.toml
+              const titleRustsecIds = [...String(issue.title || "").matchAll(/RUSTSEC-\d{4}-\d+/gi)]
+                .map((m) => m[0].toUpperCase());
+              const matchedIgnored = [...new Set(titleRustsecIds.filter((id) => ignoredRustsecIds.has(id)))];
+
+              if (matchedIgnored.length > 0) {
+                try {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    per_page: 100,
+                  });
+                  const alreadyPosted = comments.some(
+                    (c) => typeof c.body === "string" && c.body.includes(RESOLVED_ISSUE_MARKER)
+                  );
+                  if (!alreadyPosted) {
+                    const idList = matchedIgnored.map((id) => `\`${id}\``).join(", ");
+                    await github.rest.issues.createComment({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      body: [
+                        RESOLVED_ISSUE_MARKER,
+                        `Closing this advisory issue because ${idList} is acknowledged and tracked in \`.cargo/audit.toml\` and \`deny.toml\` (\`[advisories].ignore\`). Refer to \`.cargo/audit.toml\` and \`deny.toml\` for the upstream exit criteria.`,
+                      ].join("\n"),
+                    });
+                  }
+                  await removeLabelIfPresent(issue.number, "needs-triage");
+                  await removeLabelIfPresent(issue.number, "in-progress");
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    state: "closed",
+                    state_reason: "completed",
+                  });
+                  closedIssueCount += 1;
+                  core.info(
+                    `Sweep: closed acknowledged RUSTSEC issue #${issue.number} (${matchedIgnored.join(", ")}).`
+                  );
+                } catch (err) {
+                  core.warning(`Sweep: failed to close RUSTSEC issue #${issue.number}: ${err.message}`);
+                }
+                continue;
+              }
+
+              // Check 2: Open issue carrying an already-merged linked-PR status comment
+              try {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                });
+                const mergedComment = comments.find(
+                  (c) =>
+                    typeof c.body === "string" &&
+                    c.body.includes(LINKED_PR_MARKER) &&
+                    /Linked pull request #\d+ was merged\./.test(c.body)
+                );
+                if (mergedComment) {
+                  await removeLabelIfPresent(issue.number, "in-progress");
+                  await removeLabelIfPresent(issue.number, "needs-triage");
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    state: "closed",
+                    state_reason: "completed",
+                  });
+                  closedIssueCount += 1;
+                  core.info(
+                    `Sweep: closed issue #${issue.number} with already-merged linked-PR status comment.`
+                  );
+                }
+              } catch (err) {
+                core.warning(`Sweep: failed to reconcile issue #${issue.number}: ${err.message}`);
+              }
+            }
+
             core.info(
-              `Auto-merge sweep finished: enabled=${enabledCount}, deferred=${deferredCount}, skipped=${skippedCount}.`
+              `Auto-merge sweep finished: merged=${mergedCount}, enabled=${enabledCount}, deferred=${deferredCount}, skipped=${skippedCount}, obsoletePrsClosed=${closedObsoletePrCount}, dependabotRebases=${dependabotRebaseCount}, issuesClosed=${closedIssueCount}.`
             );

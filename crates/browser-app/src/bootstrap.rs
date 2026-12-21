@@ -5,16 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_mcp::SharedStateOrchestrator;
-#[cfg(any(feature = "desktop-profiles", feature = "persistence"))]
-use browser_core::CoreError;
 use browser_core::authorization::ZeroizingOAuthCookieVault;
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, AuditSink, BookmarkStore,
-    BrowserConfig, BrowsingHistoryStore, ControlMode, DefaultTaintFirewall,
-    DisabledTerminalBackend, DownloadRegistry, ExecutionMode, InMemoryHookBus, InMemoryTabManager,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, TabManager, TaintFirewall, TaintGuardedVault,
-    TerminalBackend, TrustLevel, VaultConfig, ViewportSize, WasiResourceLimits, WasiSandbox,
-    ZeroizingMemoryVault, register_builtin_modern_web_guidance,
+    BrowserConfig, BrowsingHistoryStore, ControlMode, CoreError, DEFAULT_RIGHTS_USER_AGENT,
+    DefaultTaintFirewall, DisabledTerminalBackend, DownloadRegistry, ExecutionMode,
+    InMemoryHookBus, InMemoryTabManager, OfflineRightsFetcher, OriginRightsBundle,
+    RightsOriginFetcher, RightsPolicyEvaluator, SandboxExecutionPolicy, TabManager, TaintFirewall,
+    TaintGuardedVault, TerminalBackend, TrustLevel, VaultConfig, ViewportSize, WasiResourceLimits,
+    WasiSandbox, ZeroizingMemoryVault, register_builtin_modern_web_guidance,
 };
 #[cfg(feature = "desktop-profiles")]
 use browser_core::{
@@ -35,13 +34,56 @@ use web_engine::{
     PreferredContrast, PreferredReducedMotion, PureRustWebEngine,
 };
 
-/// Default startup homepage URL used for fresh online desktop launches when no explicit
-/// `default_homepage` is configured in `config.toml` and `--offline` is not set.
+/// Default startup homepage URL for fresh online desktop launches without `--offline`.
 pub const DEFAULT_DESKTOP_STARTUP_URL: &str = "https://www.google.com";
 
-/// Translates a [`browser_core::NavigationPolicy`] into the decoupled
-/// [`EngineNavigationPolicy`] enforced by [`PureRustWebEngine`] and
-/// [`web_engine::PureRustHttpFetcher`].
+/// Live [`RightsOriginFetcher`] over [`HttpFetcher`] (`200` -> `Some`, `404`/`410` -> `None`,
+/// `5xx`/other/transport errors -> `Err` fail-closed).
+pub(crate) struct HttpRightsOriginFetcher {
+    fetcher: Arc<dyn HttpFetcher>,
+}
+
+impl HttpRightsOriginFetcher {
+    #[must_use]
+    pub(crate) fn new(fetcher: Arc<dyn HttpFetcher>) -> Self {
+        Self { fetcher }
+    }
+
+    fn fetch_optional(&self, url: &str) -> Result<Option<String>, CoreError> {
+        let resp = match self.fetcher.get(url) {
+            Ok(resp) => resp,
+            Err(web_engine::HttpFetchError::Io { reason, .. })
+                if reason == "no canned in-memory response registered for URL" =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(CoreError::NavigationFailed(format!(
+                    "failed to fetch origin rights document: {err}"
+                )));
+            }
+        };
+        match resp.metadata.status_code {
+            200 => Ok(Some(resp.decode_body_text())),
+            404 | 410 => Ok(None),
+            status => Err(CoreError::NavigationFailed(format!(
+                "origin rights endpoint returned unexpected HTTP {status}"
+            ))),
+        }
+    }
+}
+
+impl RightsOriginFetcher for HttpRightsOriginFetcher {
+    fn fetch_origin_rights(&self, origin: &str) -> Result<OriginRightsBundle, CoreError> {
+        let base = origin.trim_end_matches('/');
+        Ok(OriginRightsBundle {
+            robots_txt: self.fetch_optional(&format!("{base}/robots.txt"))?,
+            tdmrep_json: self.fetch_optional(&format!("{base}/.well-known/tdmrep.json"))?,
+        })
+    }
+}
+
+/// Translates a [`browser_core::NavigationPolicy`] into the decoupled [`EngineNavigationPolicy`].
 #[must_use]
 pub(crate) fn to_engine_navigation_policy(
     policy: &browser_core::NavigationPolicy,
@@ -56,30 +98,15 @@ pub(crate) fn to_engine_navigation_policy(
     }
 }
 
-/// Resolves the default desktop JS worker executable from `std::env::current_exe()` when
-/// running as the `browser-app` binary, returning `None` inside non-worker library test harnesses
-/// so [`web_engine::SubprocessJsRuntime::new_or_fallback`] cleanly selects the hardened in-process
-/// fallback runtime.
+/// Resolves the default desktop JS worker executable when running as the `browser-app` binary.
 #[cfg(feature = "js")]
 fn resolve_default_desktop_js_worker_executable() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let stem = exe.file_stem()?.to_str()?;
-    if stem.eq_ignore_ascii_case("browser-app") && exe.is_file() {
-        Some(exe)
-    } else {
-        None
-    }
+    (stem.eq_ignore_ascii_case("browser-app") && exe.is_file()).then_some(exe)
 }
 
-/// Builds a configured [`PureRustWebEngine`] from the active [`AppHostTarget`], [`BrowserConfig`],
-/// responsive layout metrics, [`MediaQueryContext`] user preferences, optional [`HttpFetcher`],
-/// and optional desktop JS worker executable override.
-///
-/// Centralizing engine construction here keeps startup ([`BrowserApp::new`]), worker executable
-/// overrides ([`BrowserApp::with_js_worker_executable`]), and browsing-data erasure
-/// ([`BrowserApp::clear_browsing_data`]) aligned on adblock policy, [`EngineNavigationPolicy`],
-/// desktop process-isolated JavaScript execution, viewport/font metrics, WCAG 2.2 media
-/// preferences, and live network transport without emitting duplicate compliance audit records.
+/// Builds a configured [`PureRustWebEngine`] aligned across startup and browsing-data erasure.
 #[must_use]
 pub(crate) fn build_web_engine(
     host_target: AppHostTarget,
@@ -399,12 +426,8 @@ impl BrowserApp {
         self.config_path.as_deref()
     }
 
-    /// Configures an explicit `browser-app` worker executable path used for process-isolated
-    /// desktop JavaScript execution and rebuilds the active [`PureRustWebEngine`] on
-    /// [`AppHostTarget::Desktop`] when the `js` feature is enabled.
-    ///
-    /// On [`AppHostTarget::Android`], [`AppHostTarget::Ios`], or builds without the `js` feature,
-    /// subprocess workers are never spawned.
+    /// Configures an explicit `browser-app` worker executable path for desktop JS execution
+    /// (no-op on Android/iOS or when `feature = "js"` is disabled).
     #[must_use]
     pub fn with_js_worker_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.js_worker_executable = Some(path.into());
@@ -430,12 +453,17 @@ impl BrowserApp {
         self.js_worker_executable.as_deref()
     }
 
-    /// Re-attaches the stored [`HttpFetcher`] (if any) to the active [`PureRustWebEngine`]
-    /// without recording a duplicate compliance [`AuditRecord`].
+    /// Re-attaches the stored [`HttpFetcher`] (if any) to [`PureRustWebEngine`] and attaches a
+    /// live [`HttpRightsOriginFetcher`]-backed [`RightsPolicyEvaluator`] on the orchestrator.
     pub(crate) fn reattach_http_fetcher(&mut self) {
         if let Some(fetcher) = self.http_fetcher.as_ref() {
             let boxed: Box<dyn HttpFetcher> = Box::new(Arc::clone(fetcher));
             self.orchestrator.engine_mut().set_http_fetcher(Some(boxed));
+            self.orchestrator
+                .set_rights_evaluator(RightsPolicyEvaluator::new(
+                    DEFAULT_RIGHTS_USER_AGENT,
+                    Arc::new(HttpRightsOriginFetcher::new(Arc::clone(fetcher))),
+                ));
         }
     }
 
@@ -465,17 +493,12 @@ impl BrowserApp {
             .with_cookie_jar(Arc::clone(&self.cookie_jar))
     }
 
-    /// Attempts to activate experimental Pure-Rust TLS (`rustls-rustcrypto`) and attach
-    /// [`web_engine::PureRustHttpFetcher`] after enforcing the ADR 0005 fail-closed runtime guard.
-    ///
-    /// Always emits a structured compliance [`AuditRecord`] to [`AuditSink`] for both allowed and
-    /// denied activation requests. On denial, leaves [`Self::tls_provider_profile`] at
-    /// [`TlsProviderProfile::PureRustOfflineDefault`] and keeps [`Self::has_http_fetcher`] `false`.
+    /// Activates experimental Pure-Rust TLS (`rustls-rustcrypto`) and attaches
+    /// [`web_engine::PureRustHttpFetcher`] after enforcing the ADR 0005 fail-closed guard,
+    /// recording an [`AuditRecord`] for both allowed and denied attempts.
     ///
     /// # Errors
-    /// Returns [`TlsGuardError`] when the requested profile is offline, non-Pure-Rust, missing
-    /// explicit non-production opt-in, disallowed in production releases by
-    /// [`TlsProviderProfile::is_production_release_allowed`], or compiled without `feature = "net"`.
+    /// Returns [`TlsGuardError`] if the ADR 0005 guard rejects activation or `feature = "net"` is off.
     pub fn try_enable_experimental_pure_rust_tls(
         &mut self,
         opt_in: ExperimentalTlsOptIn,
@@ -550,13 +573,18 @@ impl BrowserApp {
         Ok(self)
     }
 
-    /// Detaches any configured [`HttpFetcher`] from [`PureRustWebEngine`], restoring offline
-    /// fallback behavior and [`TlsProviderProfile::PureRustOfflineDefault`], and emits a
-    /// compliance [`AuditRecord`].
+    /// Detaches any configured [`HttpFetcher`] from [`PureRustWebEngine`], restores
+    /// [`OfflineRightsFetcher`] and [`TlsProviderProfile::PureRustOfflineDefault`], and records an
+    /// [`AuditRecord`].
     pub fn clear_http_fetcher(&mut self) {
         self.orchestrator.engine_mut().set_http_fetcher(None);
         self.http_fetcher = None;
         self.tls_provider_profile = TlsProviderProfile::PureRustOfflineDefault;
+        self.orchestrator
+            .set_rights_evaluator(RightsPolicyEvaluator::new(
+                DEFAULT_RIGHTS_USER_AGENT,
+                Arc::new(OfflineRightsFetcher::new()),
+            ));
         self.orchestrator.audit_sink().record(AuditRecord::new(
             ActorIdentity::Human,
             TrustLevel::TrustedSystem,
@@ -593,11 +621,8 @@ impl BrowserApp {
         self
     }
 
-    /// Attaches an already-opened durable ACID [`browser_core::RedbTabManager`] to this
-    /// application with the active [`browser_core::NavigationPolicy`], registers restored tabs in
-    /// [`SharedStateOrchestrator`], closes any stale initial tabs (such as unpersisted `TabId(1)`)
-    /// absent from the restored tab set, synchronizes the web engine to the restored active tab
-    /// URL, and updates the UI shell.
+    /// Attaches an already-opened [`browser_core::RedbTabManager`], registers restored tabs,
+    /// closes stale initial tabs, and synchronizes the web engine and UI shell.
     #[cfg(feature = "persistence")]
     #[must_use]
     pub fn with_attached_redb_tab_manager(mut self, manager: browser_core::RedbTabManager) -> Self {
@@ -651,10 +676,7 @@ impl BrowserApp {
         self.with_attached_redb_tab_manager(manager)
     }
 
-    /// Opens or creates a durable ACID [`browser_core::RedbTabManager`] at `path`, attaches it
-    /// to this application with the active [`browser_core::NavigationPolicy`], registers any
-    /// restored tabs in [`SharedStateOrchestrator`], closes stale initial tabs, and synchronizes
-    /// the web engine and UI shell.
+    /// Opens or creates a [`browser_core::RedbTabManager`] at `path` and attaches it.
     ///
     /// # Errors
     /// Returns [`CoreError`] if opening or validating the `redb` database path fails.
@@ -750,12 +772,8 @@ impl BrowserApp {
     }
 
     /// Configures a custom [`TerminalBackend`] implementation (defaulting to
-    /// `PolicyCheckingTerminalBackend` on Desktop with `desktop-profiles` enabled, or
-    /// [`DisabledTerminalBackend`] on Android/iOS and `--no-default-features` builds).
-    ///
-    /// Note that [`Self::run_terminal_command`] and [`Self::request_terminal_approval`] still
-    /// unconditionally enforce host target, feature gate, form factor, taint, and human
-    /// approval invariants before delegating to the backend.
+    /// `PolicyCheckingTerminalBackend` on Desktop with `desktop-profiles`, or
+    /// [`DisabledTerminalBackend`] otherwise).
     #[must_use]
     pub fn with_terminal_backend(mut self, terminal_backend: Box<dyn TerminalBackend>) -> Self {
         self.orchestrator
@@ -763,18 +781,11 @@ impl BrowserApp {
         self
     }
 
-    /// Attaches a concrete [`DesktopOsTerminalRunner`] configured with `runner_config` as the
-    /// active [`TerminalBackend`] for a [`AppHostTarget::Desktop`] application.
-    ///
-    /// Existing headless/mock tests continue to use the zero-I/O desktop backend unless callers
-    /// explicitly opt into real OS process execution via this helper. Non-desktop host targets
-    /// ([`AppHostTarget::Android`] and [`AppHostTarget::Ios`]) fail closed with
-    /// [`CoreError::TaintBlocked`].
+    /// Attaches a [`DesktopOsTerminalRunner`] on [`AppHostTarget::Desktop`]; fails closed with
+    /// [`CoreError::TaintBlocked`] on mobile targets or [`CoreError::ConfigError`] on invalid config.
     ///
     /// # Errors
-    /// Returns [`CoreError::TaintBlocked`] if `self.host_target` is not
-    /// [`AppHostTarget::Desktop`], or [`CoreError::ConfigError`] if `runner_config` fails
-    /// validation.
+    /// Returns [`CoreError::TaintBlocked`] on non-desktop targets or [`CoreError::ConfigError`].
     #[cfg(feature = "desktop-profiles")]
     pub fn with_desktop_os_terminal_runner(
         mut self,

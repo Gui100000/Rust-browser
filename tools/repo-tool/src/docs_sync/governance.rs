@@ -6,6 +6,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use crate::audit::adr_sync::{
+    check_adr_0001_sync, check_adr_0004_msrv_sync, check_adr_index_registration,
+};
 use crate::audit::{
     ADR_0001_REL_PATH, check_issue_template_sync, extract_crate_count_mentions,
     extract_doc_crate_table_names, extract_milestone_pr_commit,
@@ -186,9 +189,24 @@ pub(super) fn check_repo_state_and_doc_counts(
                         );
                     }
                 }
+
+                let gov_files: Vec<String> = repo_state
+                    .get("governance_files")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                errors.extend(check_adr_index_registration(repo_root, &gov_files));
             }
         }
     }
+
+    errors.extend(check_adr_0001_sync(repo_root));
+    errors.extend(check_adr_0004_msrv_sync(repo_root));
 
     check_changelog_freshness(repo_root, repo_state_pr, opts, errors);
 

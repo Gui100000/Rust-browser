@@ -368,12 +368,32 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 let url_str = validated_url.as_str().to_owned();
                 if let Ok(new_session) = self.tab_session(next_id) {
                     if url_str != "about:blank" {
+                        let disclosure = GovernanceCore::agent_disclosure_for_state(
+                            new_session.lock_state().handoff.state(),
+                        )
+                        .map(|d| d.disclosure_header_value());
                         let engine = new_session.engine();
-                        engine.navigate(&url_str).await?;
+                        engine.set_outbound_disclosure_header(disclosure).await;
+                        let nav_res = engine.navigate(&url_str).await;
+                        engine.set_outbound_disclosure_header(None).await;
+                        nav_res?;
                         let loaded_url = engine
                             .current_url()
                             .await
                             .unwrap_or_else(|| url_str.clone());
+                        let loaded_document = engine.last_loaded_document().await;
+                        let core_snapshot = self.read_core().snapshot_for_sans_io();
+                        core_snapshot.enforce_page_rights_after_navigation(
+                            &self.services,
+                            next_id,
+                            mode,
+                            &url_str,
+                            &loaded_url,
+                            loaded_document.as_ref(),
+                            actor,
+                            command.trust,
+                            correlation_id,
+                        )?;
                         let graph = engine.extract_semantic_graph().await;
                         let origin = extract_origin(&loaded_url);
                         let mut st = new_session.lock_state();
@@ -462,16 +482,34 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         correlation_id: Option<&str>,
     ) -> Result<(TabId, CdpResponse), AgentError> {
         let target_tab = session.tab_id;
+        let disclosure =
+            GovernanceCore::agent_disclosure_for_state(session.lock_state().handoff.state())
+                .map(|d| d.disclosure_header_value());
         let engine = session.engine();
-        engine.navigate(target_url).await?;
+        engine.set_outbound_disclosure_header(disclosure).await;
+        let nav_res = engine.navigate(target_url).await;
+        engine.set_outbound_disclosure_header(None).await;
+        nav_res?;
         let current_url = engine
             .current_url()
             .await
             .unwrap_or_else(|| target_url.to_owned());
+        let loaded_document = engine.last_loaded_document().await;
         let current = engine.extract_semantic_graph().await;
         let stability_hash = current.stability_root_hash();
 
         let core_snapshot = self.read_core().snapshot_for_sans_io();
+        core_snapshot.enforce_page_rights_after_navigation(
+            &self.services,
+            target_tab,
+            mode,
+            target_url,
+            &current_url,
+            loaded_document.as_ref(),
+            actor,
+            trust,
+            correlation_id,
+        )?;
         let commit_res = {
             let mut state = session.lock_state();
             let can_emit = state.handoff.can_emit_agent_updates();
@@ -551,17 +589,28 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             }
         };
 
+        let disclosure =
+            GovernanceCore::agent_disclosure_for_state(session.lock_state().handoff.state())
+                .map(|d| d.disclosure_header_value());
         let engine = session.engine();
-        engine.navigate(prepared.validated_url.as_str()).await?;
+        engine.set_outbound_disclosure_header(disclosure).await;
+        let nav_res = engine.navigate(prepared.validated_url.as_str()).await;
+        engine.set_outbound_disclosure_header(None).await;
+        nav_res?;
         let current_url = engine
             .current_url()
             .await
             .unwrap_or_else(|| prepared.validated_url.as_str().to_owned());
+        let loaded_document = engine.last_loaded_document().await;
         let current = engine.extract_semantic_graph().await;
 
         // Run document normalization outside both `read_core()` and `session.lock_state()`.
-        let normalized_bundle =
-            GovernanceCore::normalize_graph_for_ground(&*normalizer, &current_url, &current);
+        let normalized_bundle = GovernanceCore::normalize_graph_for_ground(
+            &*normalizer,
+            &current_url,
+            &current,
+            loaded_document.as_ref(),
+        );
         let stability_hash = current.stability_root_hash();
 
         let core_snapshot = self.read_core().snapshot_for_sans_io();
@@ -583,6 +632,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 current_url,
                 current,
                 stability_hash,
+                loaded_document.as_ref(),
                 normalized_bundle,
                 actor,
                 request.trust,

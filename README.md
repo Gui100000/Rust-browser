@@ -74,6 +74,10 @@ Point any MCP stdio client at the compiled `browser-app` binary:
 - [**docs/adr/0003-pure-rust-policy-and-exception-registry.md**](./docs/adr/0003-pure-rust-policy-and-exception-registry.md) — ADR 0003: Single canonical Pure-Rust & `deny.toml` policy ownership and formal ADR Exception Registry.
 - [**docs/adr/0004-gui-gpu-stack-alignment.md**](./docs/adr/0004-gui-gpu-stack-alignment.md) — ADR 0004: GPU/GUI stack alignment (`wgpu 30`, `winit 0.30`, `egui 0.38`, `blitz-dom`) and main-thread `UiHost` boundary.
 - [**docs/adr/0005-tls-crypto-provider-policy.md**](./docs/adr/0005-tls-crypto-provider-policy.md) — ADR 0005: Pure-Rust TLS crypto provider policy (`TlsProviderProfile`, `rustls-no-provider` seam) and Post-Quantum (`X25519MLKEM768`) governance.
+- [**docs/adr/0006-live-transport-and-orchestrator-contract.md**](./docs/adr/0006-live-transport-and-orchestrator-contract.md) — ADR 0006: Live MCP/CDP transport and shared-session `AsyncSharedStateOrchestrator` contract.
+- [**docs/adr/0007-ed25519-updater-and-redb-persistence.md**](./docs/adr/0007-ed25519-updater-and-redb-persistence.md) — ADR 0007: Opt-in Pure-Rust Ed25519 self-updater and default `redb 5.0.1` persistence.
+- [**docs/adr/0008-standalone-pure-rust-repo-tool.md**](./docs/adr/0008-standalone-pure-rust-repo-tool.md) — ADR 0008: Standalone zero-dependency Pure-Rust `tools/repo-tool` governance workspace.
+- [**docs/adr/0009-isolated-js-worker-subprocess.md**](./docs/adr/0009-isolated-js-worker-subprocess.md) — ADR 0009: Process-isolated Pure-Rust `boa_engine` JavaScript worker subprocess (`SubprocessJsRuntime`).
 - [**repo-state.json**](./repo-state.json) & [**tools/repo-tool**](./tools/repo-tool/Cargo.toml) — Machine-readable workspace state manifest and standalone Pure-Rust governance CLI tool (refresh `repo-state.json` whenever a PR adds crates, updates workspace milestones, or changes `deny.toml` exceptions).
 
 ### Compliance, Community & Discoverability

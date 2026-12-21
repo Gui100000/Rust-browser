@@ -457,9 +457,13 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     validated_agent_message.as_deref(),
                 ))?;
 
-                self.engine.navigate(prepared.validated_url.as_str())?;
+                self.sync_outbound_disclosure_header();
+                let nav_res = self.engine.navigate(prepared.validated_url.as_str());
+                self.engine.set_outbound_disclosure_header(None);
+                nav_res?;
                 let current_url = self.engine.current_url().to_owned();
                 let current_graph = self.engine.extract_semantic_graph();
+                let loaded_document = self.engine.last_loaded_document();
                 let stability_hash = current_graph.stability_root_hash();
                 let compatibility_diagnostics = self.engine.diagnostics();
 
@@ -468,7 +472,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         .tabs
                         .get_mut(&target_tab)
                         .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
-                    self.core.commit_navigate(
+                    self.core.commit_navigate_with_document(
                         &self.services,
                         &prepared,
                         target_tab,
@@ -479,6 +483,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         current_graph,
                         stability_hash,
                         compatibility_diagnostics,
+                        loaded_document.as_ref(),
                         actor,
                         call.trust,
                         correlation_id,
@@ -686,14 +691,19 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         );
         let prepared = self.unwrap_gate(prep_outcome)?;
 
-        self.engine.navigate(prepared.validated_url.as_str())?;
+        self.sync_outbound_disclosure_header();
+        let nav_res = self.engine.navigate(prepared.validated_url.as_str());
+        self.engine.set_outbound_disclosure_header(None);
+        nav_res?;
         let current_url = self.engine.current_url().to_owned();
         let current_graph = self.engine.extract_semantic_graph();
+        let loaded_document = self.engine.last_loaded_document();
 
         let normalized_bundle = GovernanceCore::normalize_graph_for_ground(
             &*self.core.normalizer,
             &current_url,
             &current_graph,
+            loaded_document.as_ref(),
         );
         let stability_hash = current_graph.stability_root_hash();
 
@@ -712,6 +722,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 current_url,
                 current_graph,
                 stability_hash,
+                loaded_document.as_ref(),
                 normalized_bundle,
                 actor,
                 request.trust,

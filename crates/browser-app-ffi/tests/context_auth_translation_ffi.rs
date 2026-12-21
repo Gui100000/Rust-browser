@@ -9,6 +9,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
+use browser_app::{AgentTranslationOverride, BrowserApp, TranslationTargetLanguage};
 use browser_app_ffi::{
     BROWSER_APP_HANDOFF_HUMAN, BROWSER_APP_HANDOFF_WAITING_FOR_HUMAN, BROWSER_APP_HOST_ANDROID,
     BROWSER_APP_HOST_IOS, BROWSER_APP_MODE_GUI, BROWSER_APP_MODE_HEADLESS,
@@ -30,6 +31,8 @@ use browser_app_ffi::{
     browser_app_submit_preauth_decision_with_message, browser_app_switch_tab,
     browser_app_tab_context_summary_json,
 };
+use browser_core::TabId;
+use browser_ui::AgentTranslationOverrideMode;
 use serde_json::Value;
 
 struct HandleGuard(*mut BrowserAppHandle);
@@ -49,6 +52,11 @@ impl HandleGuard {
 
     fn as_ptr(&self) -> *const BrowserAppHandle {
         self.0.cast_const()
+    }
+
+    fn app(&self) -> &BrowserApp {
+        let handle_ref = unsafe { self.0.as_ref() }.expect("non-null BrowserAppHandle");
+        handle_ref.app_for_testing()
     }
 }
 
@@ -889,4 +897,125 @@ fn agent_translation_override_round_trips_and_bcp47_validation() {
         unsafe { browser_app_close_tab(handle.as_mut_ptr(), tab2) },
         FfiStatus::Ok as i32
     );
+}
+
+#[test]
+fn agent_translation_override_delegates_to_browser_app_and_clears_on_close_tab() {
+    let mut handle = HandleGuard::new(BROWSER_APP_HOST_ANDROID, BROWSER_APP_MODE_HEADLESS);
+    let url1 = CString::new("https://example.org/first").expect("valid C string");
+    let url2 = CString::new("https://example.org/second").expect("valid C string");
+    let mut tab1: u64 = 0;
+    let mut tab2: u64 = 0;
+
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle.as_mut_ptr(), url1.as_ptr(), &mut tab1) },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        unsafe { browser_app_open_tab(handle.as_mut_ptr(), url2.as_ptr(), &mut tab2) },
+        FfiStatus::Ok as i32
+    );
+
+    assert_eq!(
+        handle.app().active_agent_translation_override(),
+        AgentTranslationOverride::DefaultEnglish
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override_mode(),
+        AgentTranslationOverrideMode::DefaultEnglish
+    );
+
+    // Setting OriginalLanguage via C-ABI mutates live BrowserApp state directly.
+    assert_eq!(
+        unsafe {
+            browser_app_set_agent_translation_override(
+                handle.as_mut_ptr(),
+                BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
+                ptr::null(),
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override(),
+        AgentTranslationOverride::OriginalLanguage
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override_mode(),
+        AgentTranslationOverrideMode::OriginalLanguage
+    );
+
+    // Setting UserRequestedLanguage canonicalizes via BrowserApp + web_engine.
+    let raw_tag = CString::new("pt-br").expect("valid C string");
+    assert_eq!(
+        unsafe {
+            browser_app_set_agent_translation_override(
+                handle.as_mut_ptr(),
+                BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED,
+                raw_tag.as_ptr(),
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    let expected_override = AgentTranslationOverride::UserRequestedLanguage(
+        TranslationTargetLanguage::parse("pt-BR").expect("valid BCP-47 tag"),
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override(),
+        expected_override
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override_mode(),
+        AgentTranslationOverrideMode::UserRequestedLanguage("pt-BR".to_owned())
+    );
+    assert_eq!(
+        handle
+            .app()
+            .orchestrator()
+            .agent_translation_override(TabId(tab2))
+            .expect("tab2 override lookup")
+            .override_mode(),
+        &expected_override
+    );
+
+    // Closing tab2 tears down its orchestrator context/override and restores tab1's default.
+    assert_eq!(
+        unsafe { browser_app_close_tab(handle.as_mut_ptr(), tab2) },
+        FfiStatus::Ok as i32
+    );
+    assert!(
+        matches!(
+            handle
+                .app()
+                .orchestrator()
+                .agent_translation_override(TabId(tab2)),
+            Err(browser_app::AgentError::Core(
+                browser_core::CoreError::TabNotFound(id)
+            )) if id == TabId(tab2)
+        ),
+        "closed tab should no longer have an active orchestrator translation override"
+    );
+    assert_eq!(
+        handle.app().active_agent_translation_override(),
+        AgentTranslationOverride::DefaultEnglish
+    );
+
+    let mut mode: u32 = 99;
+    let mut json_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            browser_app_get_agent_translation_override_json(
+                handle.as_ptr(),
+                &mut mode,
+                &mut json_ptr,
+            )
+        },
+        FfiStatus::Ok as i32
+    );
+    assert_eq!(mode, BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH);
+    let parsed = take_json(json_ptr);
+    assert_ne!(parsed["tab_id"], tab2);
+    assert_eq!(parsed["mode"], "default_english");
+    assert_eq!(parsed["language"], "en");
+    assert_eq!(parsed["provenance"], "policy_default");
 }

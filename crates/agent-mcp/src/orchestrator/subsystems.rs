@@ -170,6 +170,15 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         GovernanceCore::agent_disclosure_for_state(self.handoff.state())
     }
 
+    /// Synchronizes the outbound `Agent-Disclosure` header on the active engine from
+    /// [`Self::active_agent_disclosure`], clearing it in [`ControlMode::HumanGui`].
+    pub(super) fn sync_outbound_disclosure_header(&mut self) {
+        let header = self
+            .active_agent_disclosure()
+            .map(|disclosure| disclosure.disclosure_header_value());
+        self.engine.set_outbound_disclosure_header(header);
+    }
+
     /// Registers an isolated per-tab runtime context if not already present.
     pub fn register_tab(&mut self, tab_id: TabId) {
         let max_repeats = self.services.config.circuit_breaker_max_repeats;

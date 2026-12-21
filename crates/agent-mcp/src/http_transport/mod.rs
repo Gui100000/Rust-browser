@@ -44,10 +44,10 @@ pub use async_host::AsyncOrchestratorHost;
 pub use host::OrchestratorHost;
 pub use http_codec::{
     HttpReadError, HttpRequest, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS, read_http_request,
-    read_http_request_with_deadline, read_http_request_with_timeout, validate_loopback_host_header,
-    validate_loopback_host_header_for_port, validate_loopback_origin,
-    validate_loopback_origin_for_port, write_http_response, write_sse_comment, write_sse_event,
-    write_sse_headers,
+    read_http_request_with_deadline, read_http_request_with_timeout, request_wants_keep_alive,
+    validate_loopback_host_header, validate_loopback_host_header_for_port,
+    validate_loopback_origin, validate_loopback_origin_for_port, write_http_response,
+    write_http_response_with_keep_alive, write_sse_comment, write_sse_event, write_sse_headers,
 };
 pub use session::{
     DEFAULT_HTTP_SESSION_TTL, DEFAULT_MAX_HTTP_SESSIONS, HARD_MAX_HTTP_SESSIONS, LaunchSecret,
@@ -59,6 +59,18 @@ pub const HARD_MAX_HTTP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default maximum concurrent worker connections served by [`StreamableHttpServer`].
 pub const DEFAULT_MAX_HTTP_CONCURRENT_CONNECTIONS: usize = 16;
+
+/// Default maximum sequential HTTP/1.1 requests served over a single keep-alive TCP connection.
+pub const DEFAULT_MAX_HTTP_REQUESTS_PER_CONNECTION: usize = 64;
+
+/// Hard upper bound on sequential HTTP/1.1 requests served over a single keep-alive connection.
+pub const HARD_MAX_HTTP_REQUESTS_PER_CONNECTION: usize = 1024;
+
+/// Default idle timeout between sequential HTTP/1.1 keep-alive requests on a reused connection.
+pub const DEFAULT_HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hard upper bound on the idle timeout between sequential HTTP/1.1 keep-alive requests.
+pub const HARD_MAX_HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default periodic `: keepalive` comment interval for `GET /mcp` SSE streams.
 pub const DEFAULT_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -72,6 +84,16 @@ pub enum HttpTransportError {
     /// Underlying socket or thread I/O error.
     #[error("Streamable-HTTP I/O error: {0}")]
     Io(#[from] io::Error),
+}
+
+const fn clamp_usize(val: usize, min: usize, max: usize) -> usize {
+    if val < min {
+        min
+    } else if val > max {
+        max
+    } else {
+        val
+    }
 }
 
 const fn clamp_wire_trust_ceiling(level: TrustLevel) -> TrustLevel {
@@ -102,6 +124,14 @@ pub struct StreamableHttpConfig {
     pub read_timeout: Duration,
     /// Per-connection socket write timeout.
     pub write_timeout: Duration,
+    /// Maximum sequential HTTP/1.1 requests served over a single persistent keep-alive TCP
+    /// connection (defaults to [`DEFAULT_MAX_HTTP_REQUESTS_PER_CONNECTION`], clamped to
+    /// `1..=HARD_MAX_HTTP_REQUESTS_PER_CONNECTION`).
+    pub max_requests_per_connection: usize,
+    /// Bounded idle read timeout while waiting for the next HTTP/1.1 request on a reused
+    /// keep-alive connection (defaults to [`DEFAULT_HTTP_KEEP_ALIVE_IDLE_TIMEOUT`], clamped to
+    /// `10ms..=HARD_MAX_HTTP_KEEP_ALIVE_IDLE_TIMEOUT`).
+    pub keep_alive_idle_timeout: Duration,
     /// Poll interval for `GET /mcp` SSE streams when waiting for subscription events.
     pub sse_poll_interval: Duration,
     /// Periodic `: keepalive` comment interval for `GET /mcp` SSE streams (defaults to
@@ -128,6 +158,8 @@ impl Default for StreamableHttpConfig {
             session_ttl: DEFAULT_HTTP_SESSION_TTL,
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
+            max_requests_per_connection: DEFAULT_MAX_HTTP_REQUESTS_PER_CONNECTION,
+            keep_alive_idle_timeout: DEFAULT_HTTP_KEEP_ALIVE_IDLE_TIMEOUT,
             sse_poll_interval: Duration::from_millis(25),
             sse_keepalive_interval: DEFAULT_SSE_KEEPALIVE_INTERVAL,
             server_info: McpServerInfo::default(),
@@ -176,13 +208,7 @@ impl StreamableHttpConfig {
     /// Returns the effective bounded maximum frame size.
     #[must_use]
     pub const fn effective_max_frame_bytes(&self) -> usize {
-        if self.max_frame_bytes == 0 {
-            1
-        } else if self.max_frame_bytes > HARD_MAX_HTTP_FRAME_BYTES {
-            HARD_MAX_HTTP_FRAME_BYTES
-        } else {
-            self.max_frame_bytes
-        }
+        clamp_usize(self.max_frame_bytes, 1, HARD_MAX_HTTP_FRAME_BYTES)
     }
 
     /// Returns the effective clamped maximum wire [`TrustLevel`].
@@ -194,13 +220,7 @@ impl StreamableHttpConfig {
     /// Returns the effective bounded concurrent connection cap.
     #[must_use]
     pub const fn effective_max_concurrent_connections(&self) -> usize {
-        if self.max_concurrent_connections == 0 {
-            1
-        } else if self.max_concurrent_connections > 64 {
-            64
-        } else {
-            self.max_concurrent_connections
-        }
+        clamp_usize(self.max_concurrent_connections, 1, 64)
     }
 
     /// Returns the effective bounded SSE poll interval (at least 5 ms to prevent busy polling).
@@ -213,6 +233,39 @@ impl StreamableHttpConfig {
     #[must_use]
     pub fn effective_sse_keepalive_interval(&self) -> Duration {
         self.sse_keepalive_interval.max(Duration::from_millis(50))
+    }
+
+    /// Sets the maximum sequential HTTP/1.1 requests served per persistent keep-alive connection.
+    #[must_use]
+    pub const fn with_max_requests_per_connection(mut self, max_requests: usize) -> Self {
+        self.max_requests_per_connection = max_requests;
+        self
+    }
+
+    /// Sets the idle timeout between sequential HTTP/1.1 requests on a keep-alive connection.
+    #[must_use]
+    pub const fn with_keep_alive_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.keep_alive_idle_timeout = timeout;
+        self
+    }
+
+    /// Returns the effective bounded maximum sequential requests per keep-alive connection.
+    #[must_use]
+    pub const fn effective_max_requests_per_connection(&self) -> usize {
+        clamp_usize(
+            self.max_requests_per_connection,
+            1,
+            HARD_MAX_HTTP_REQUESTS_PER_CONNECTION,
+        )
+    }
+
+    /// Returns the effective bounded idle timeout between keep-alive requests.
+    #[must_use]
+    pub fn effective_keep_alive_idle_timeout(&self) -> Duration {
+        self.keep_alive_idle_timeout.clamp(
+            Duration::from_millis(10),
+            HARD_MAX_HTTP_KEEP_ALIVE_IDLE_TIMEOUT,
+        )
     }
 
     /// Returns the effective bounded session idle TTL (at least 1 ms).
@@ -333,15 +386,12 @@ impl StreamableHttpServer {
                                 let _ = stream.set_write_timeout(Some(
                                     config.write_timeout.min(Duration::from_millis(200)),
                                 ));
-                                let _ = write_http_response(
+                                reject_and_close(
                                     &mut stream,
                                     503,
                                     "Service Unavailable",
-                                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                                    "application/json",
-                                    br#"{"error":"too many concurrent connections"}"#,
+                                    "too many concurrent connections",
                                 );
-                                close_http_gracefully(&mut stream);
                                 continue;
                             }
                             let orch = Arc::clone(&host);
@@ -386,6 +436,74 @@ impl Drop for ConnectionGuard {
     }
 }
 
+fn write_mcp_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
+    write_http_response_with_keep_alive(
+        stream,
+        status,
+        reason,
+        &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
+        "application/json",
+        body,
+        keep_alive,
+    )
+}
+
+fn reject_err(stream: &mut TcpStream, status: u16, reason: &str, msg: &str) -> bool {
+    let body = json!({ "error": msg }).to_string();
+    let _ = write_mcp_json(stream, status, reason, body.as_bytes(), false);
+    false
+}
+
+fn reject_and_close(stream: &mut TcpStream, status: u16, reason: &str, msg: &str) {
+    reject_err(stream, status, reason, msg);
+    close_http_gracefully(stream);
+}
+
+fn handle_read_error(stream: &mut TcpStream, err: HttpReadError) {
+    let (status, reason, msg, linger) = match err {
+        HttpReadError::Eof | HttpReadError::Io(_) => return,
+        HttpReadError::Timeout => (
+            408,
+            "Request Timeout",
+            "HTTP request exceeded cumulative read deadline".into(),
+            true,
+        ),
+        HttpReadError::BodyTooLarge { max_bytes } => (
+            413,
+            "Payload Too Large",
+            format!("request body exceeds maximum size of {max_bytes} bytes"),
+            true,
+        ),
+        HttpReadError::HeadersTooLarge => (
+            431,
+            "Request Header Fields Too Large",
+            "HTTP headers exceed maximum allowed size".into(),
+            true,
+        ),
+        HttpReadError::UnsupportedTransferEncoding => (
+            411,
+            "Length Required",
+            "unsupported Transfer-Encoding; send Content-Length or chunked".into(),
+            false,
+        ),
+        HttpReadError::MalformedRequest(m) => {
+            (400, "Bad Request", redact_sensitive_text(&m), false)
+        }
+    };
+    reject_err(stream, status, reason, &msg);
+    if linger {
+        http_codec::close_http_with_linger(stream, Duration::from_millis(100));
+    } else {
+        close_http_gracefully(stream);
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     local_addr: SocketAddr,
@@ -399,173 +517,136 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(config.write_timeout));
 
     let max_body_bytes = config.effective_max_frame_bytes();
-    let req = match read_http_request_with_timeout(&mut stream, max_body_bytes, config.read_timeout)
-    {
-        Ok(req) => req,
-        Err(HttpReadError::Eof) => return,
-        Err(HttpReadError::Timeout) => {
-            let _ = write_http_response(
-                &mut stream,
-                408,
-                "Request Timeout",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"HTTP request exceeded cumulative read deadline"}"#,
-            );
-            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
-            return;
-        }
-        Err(HttpReadError::BodyTooLarge { max_bytes }) => {
-            let body = json!({
-                "error": format!("request body exceeds maximum size of {max_bytes} bytes")
-            })
-            .to_string();
-            let _ = write_http_response(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                body.as_bytes(),
-            );
-            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
-            return;
-        }
-        Err(HttpReadError::HeadersTooLarge) => {
-            let _ = write_http_response(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"HTTP headers exceed maximum allowed size"}"#,
-            );
-            http_codec::close_http_with_linger(&mut stream, Duration::from_millis(100));
-            return;
-        }
-        Err(HttpReadError::UnsupportedTransferEncoding) => {
-            let _ = write_http_response(
-                &mut stream,
-                411,
-                "Length Required",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"unsupported Transfer-Encoding; send Content-Length or chunked"}"#,
-            );
-            close_http_gracefully(&mut stream);
-            return;
-        }
-        Err(HttpReadError::MalformedRequest(msg)) => {
-            let body = json!({ "error": redact_sensitive_text(&msg) }).to_string();
-            let _ = write_http_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                body.as_bytes(),
-            );
-            close_http_gracefully(&mut stream);
-            return;
-        }
-        Err(HttpReadError::Io(_)) => return,
-    };
+    let max_requests = config.effective_max_requests_per_connection();
+    let idle_timeout = config.effective_keep_alive_idle_timeout();
+    let mut read_carry = Vec::new();
+    let mut requests_served = 0usize;
 
-    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin and Host header
-    // strictly against loopback authorities pinned to the exact bound port.
-    let origins_valid = req
-        .header_values("origin")
-        .all(|origin| validate_loopback_origin_for_port(Some(origin), local_addr.port()));
-    if !origins_valid
-        || !validate_loopback_host_header_for_port(req.header("host"), local_addr.port())
-    {
-        let _ = write_http_response(
+    while requests_served < max_requests && !shutdown.load(Ordering::SeqCst) {
+        if requests_served > 0
+            && read_carry.is_empty()
+            && !http_codec::wait_for_next_keep_alive_bytes(
+                &mut stream,
+                &mut read_carry,
+                idle_timeout,
+                &shutdown,
+            )
+        {
+            return;
+        }
+
+        let req = match http_codec::read_http_request_with_timeout_buffered(
             &mut stream,
-            403,
-            "Forbidden",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"origin or host header rejected by loopback DNS-rebinding policy"}"#,
-        );
-        close_http_gracefully(&mut stream);
-        return;
-    }
+            &mut read_carry,
+            max_body_bytes,
+            config.read_timeout,
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                handle_read_error(&mut stream, err);
+                return;
+            }
+        };
 
-    if control::try_handle_control_request(
-        &mut stream,
-        local_addr,
-        &req,
-        host.as_ref(),
-        &shutdown,
-        config.operator_control_secret.as_ref(),
-        config.launch_secret.as_ref(),
-    ) {
-        close_http_gracefully(&mut stream);
-        return;
-    }
+        requests_served += 1;
+        let allow_keep_alive = requests_served < max_requests
+            && !shutdown.load(Ordering::SeqCst)
+            && request_wants_keep_alive(&req);
 
-    // Fail-closed LaunchSecret bearer authentication when configured.
-    if let Some(ref secret) = config.launch_secret
-        && !secret.verify_authorization_header(req.header("authorization"))
-    {
-        let _ = write_http_response(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &[
-                ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
-                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
-            ],
-            "application/json",
-            br#"{"error":"missing or invalid Authorization bearer token"}"#,
-        );
-        close_http_gracefully(&mut stream);
-        return;
-    }
-
-    if req.path != "/mcp" {
-        let _ = write_http_response(
-            &mut stream,
-            404,
-            "Not Found",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"not found; use /mcp"}"#,
-        );
-        close_http_gracefully(&mut stream);
-        return;
-    }
-
-    match req.method.as_str() {
-        "POST" => {
-            handle_post_mcp(&mut stream, &req, host.as_ref(), &sessions, &config);
-            close_http_gracefully(&mut stream);
+        // Fail-closed DNS-rebinding & cross-port defense: re-validate every Origin and Host
+        // header on every request (never cached across keep-alive requests).
+        let origins_valid = req
+            .header_values("origin")
+            .all(|origin| validate_loopback_origin_for_port(Some(origin), local_addr.port()));
+        if !origins_valid
+            || !validate_loopback_host_header_for_port(req.header("host"), local_addr.port())
+        {
+            reject_and_close(
+                &mut stream,
+                403,
+                "Forbidden",
+                "origin or host header rejected by loopback DNS-rebinding policy",
+            );
+            return;
         }
-        "GET" => handle_get_mcp_sse(
+
+        if control::try_handle_control_request(
             &mut stream,
+            local_addr,
             &req,
             host.as_ref(),
-            &sessions,
             &shutdown,
-            &config,
-        ),
-        "DELETE" => {
-            handle_delete_mcp(&mut stream, &req, &sessions);
+            config.operator_control_secret.as_ref(),
+            config.launch_secret.as_ref(),
+        ) {
             close_http_gracefully(&mut stream);
+            return;
         }
-        _ => {
+
+        // Fail-closed LaunchSecret bearer authentication re-validated on every request.
+        if let Some(ref secret) = config.launch_secret
+            && !secret.verify_authorization_header(req.header("authorization"))
+        {
             let _ = write_http_response(
                 &mut stream,
-                405,
-                "Method Not Allowed",
+                401,
+                "Unauthorized",
                 &[
-                    ("Allow", "GET, POST, DELETE"),
+                    ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
                     ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
                 ],
                 "application/json",
-                br#"{"error":"method not allowed"}"#,
+                br#"{"error":"missing or invalid Authorization bearer token"}"#,
             );
             close_http_gracefully(&mut stream);
+            return;
+        }
+
+        if req.path != "/mcp" {
+            reject_and_close(&mut stream, 404, "Not Found", "not found; use /mcp");
+            return;
+        }
+
+        let keep_open = match req.method.as_str() {
+            "POST" => handle_post_mcp(
+                &mut stream,
+                &req,
+                host.as_ref(),
+                &sessions,
+                &config,
+                allow_keep_alive,
+            ),
+            "GET" => {
+                handle_get_mcp_sse(
+                    &mut stream,
+                    &req,
+                    host.as_ref(),
+                    &sessions,
+                    &shutdown,
+                    &config,
+                );
+                return;
+            }
+            "DELETE" => handle_delete_mcp(&mut stream, &req, &sessions, allow_keep_alive),
+            _ => {
+                let _ = write_http_response(
+                    &mut stream,
+                    405,
+                    "Method Not Allowed",
+                    &[
+                        ("Allow", "GET, POST, DELETE"),
+                        ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+                    ],
+                    "application/json",
+                    br#"{"error":"method not allowed"}"#,
+                );
+                false
+            }
+        };
+
+        if !keep_open {
+            close_http_gracefully(&mut stream);
+            return;
         }
     }
 }
@@ -586,11 +667,9 @@ fn close_http_gracefully(stream: &mut TcpStream) {
 }
 
 fn is_json_content_type(header_val: Option<&str>) -> bool {
-    let Some(raw) = header_val else {
-        return false;
-    };
-    let media_type = raw.split(';').next().unwrap_or("").trim();
-    media_type.eq_ignore_ascii_case("application/json")
+    header_val
+        .and_then(|raw| raw.split(';').next())
+        .is_some_and(|mt| mt.trim().eq_ignore_ascii_case("application/json"))
 }
 
 fn handle_post_mcp(
@@ -599,32 +678,26 @@ fn handle_post_mcp(
     host: &dyn OrchestratorHost,
     sessions: &Arc<Mutex<McpSessionStore>>,
     config: &StreamableHttpConfig,
-) {
+    allow_keep_alive: bool,
+) -> bool {
     if !is_json_content_type(req.header("content-type")) {
-        let _ = write_http_response(
+        return reject_err(
             stream,
             415,
             "Unsupported Media Type",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"POST /mcp requires Content-Type: application/json"}"#,
+            "POST /mcp requires Content-Type: application/json",
         );
-        return;
     }
 
-    let raw_body = match std::str::from_utf8(&req.body) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = write_http_response(
-                stream,
-                400,
-                "Bad Request",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: request body must be valid UTF-8"}}"#,
-            );
-            return;
-        }
+    let Ok(raw_body) = std::str::from_utf8(&req.body) else {
+        let _ = write_mcp_json(
+            stream,
+            400,
+            "Bad Request",
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: request body must be valid UTF-8"}}"#,
+            false,
+        );
+        return false;
     };
 
     let dispatcher = McpJsonRpcDispatcher::new()
@@ -645,99 +718,72 @@ fn handle_post_mcp(
         .map(str::to_owned);
     if !is_initialize {
         let Some(ref sid) = client_session_id else {
-            let _ = write_http_response(
+            return reject_err(
                 stream,
                 400,
                 "Bad Request",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"missing Mcp-Session-Id header; call initialize first"}"#,
+                "missing Mcp-Session-Id header; call initialize first",
             );
-            return;
         };
-        let valid = sessions
+        if !sessions
             .lock()
             .map(|mut store| store.touch(sid))
-            .unwrap_or(false);
-        if !valid {
-            let _ = write_http_response(
+            .unwrap_or(false)
+        {
+            return reject_err(
                 stream,
                 404,
                 "Not Found",
-                &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                "application/json",
-                br#"{"error":"unknown or terminated Mcp-Session-Id"}"#,
+                "unknown or terminated Mcp-Session-Id",
             );
-            return;
         }
     }
 
     let (listen_filter, response) = match parsed_frame {
         Ok(rpc_req) => {
-            let filter = if rpc_req.method == "subscriptions/listen" {
-                parse_subscription_filter(rpc_req.params.as_ref()).ok()
-            } else {
-                None
-            };
+            let filter = (rpc_req.method == "subscriptions/listen")
+                .then(|| parse_subscription_filter(rpc_req.params.as_ref()).ok())
+                .flatten();
             let Some(response) = host.dispatch_mcp_request_sync(&dispatcher, rpc_req) else {
-                let _ = write_http_response(
+                return reject_err(
                     stream,
                     500,
                     "Internal Server Error",
-                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                    "application/json",
-                    br#"{"error":"orchestrator state unavailable"}"#,
+                    "orchestrator state unavailable",
                 );
-                return;
             };
             (filter, response)
         }
         Err(err_resp) => (None, Some(*err_resp)),
     };
 
-    let mut assigned_session_id = if is_initialize {
-        None
-    } else {
-        client_session_id
-    };
+    let mut assigned_session_id = (!is_initialize).then_some(client_session_id).flatten();
     if is_initialize && response.as_ref().is_some_and(|r| r.error.is_none()) {
-        let created = match sessions.lock() {
-            Ok(mut store) => store.create_session(),
-            Err(_) => {
-                let _ = write_http_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                    "application/json",
-                    br#"{"error":"session registry unavailable"}"#,
-                );
-                return;
-            }
+        let Ok(created) = sessions.lock().map(|mut store| store.create_session()) else {
+            return reject_err(
+                stream,
+                500,
+                "Internal Server Error",
+                "session registry unavailable",
+            );
         };
         match created {
             Ok(sid) => assigned_session_id = Some(sid),
             Err(SessionCreateError::CapacityExceeded { .. }) => {
-                let _ = write_http_response(
+                return reject_err(
                     stream,
                     503,
                     "Service Unavailable",
-                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                    "application/json",
-                    br#"{"error":"maximum active MCP sessions reached"}"#,
+                    "maximum active MCP sessions reached",
                 );
-                return;
             }
             Err(SessionCreateError::EntropyUnavailable(_)) => {
-                let _ = write_http_response(
+                return reject_err(
                     stream,
                     500,
                     "Internal Server Error",
-                    &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-                    "application/json",
-                    br#"{"error":"failed to generate cryptographic session token"}"#,
+                    "failed to generate cryptographic session token",
                 );
-                return;
             }
         }
     }
@@ -754,32 +800,28 @@ fn handle_post_mcp(
         extra_headers.push(("Mcp-Session-Id", sid.as_str()));
     }
 
-    match response {
-        None => {
-            let _ = write_http_response(
-                stream,
-                202,
-                "Accepted",
-                &extra_headers,
-                "application/json",
-                b"",
-            );
-        }
-        Some(rpc_resp) => {
-            let body = rpc_resp.to_json_string().unwrap_or_else(|_| {
+    let (status, reason, body) = match response {
+        None => (202, "Accepted", String::new()),
+        Some(rpc_resp) => (
+            200,
+            "OK",
+            rpc_resp.to_json_string().unwrap_or_else(|_| {
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
                     .to_owned()
-            });
-            let _ = write_http_response(
-                stream,
-                200,
-                "OK",
-                &extra_headers,
-                "application/json",
-                body.as_bytes(),
-            );
-        }
-    }
+            }),
+        ),
+    };
+    write_http_response_with_keep_alive(
+        stream,
+        status,
+        reason,
+        &extra_headers,
+        "application/json",
+        body.as_bytes(),
+        allow_keep_alive,
+    )
+    .is_ok()
+        && allow_keep_alive
 }
 
 fn is_tcp_peer_closed(stream: &TcpStream) -> bool {
@@ -811,32 +853,21 @@ fn handle_get_mcp_sse(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
     else {
-        let _ = write_http_response(
-            stream,
-            400,
-            "Bad Request",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"missing Mcp-Session-Id header"}"#,
-        );
-        close_http_gracefully(stream);
+        reject_and_close(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
         return;
     };
 
-    let valid = sessions
+    if !sessions
         .lock()
         .map(|mut store| store.touch(&sid))
-        .unwrap_or(false);
-    if !valid {
-        let _ = write_http_response(
+        .unwrap_or(false)
+    {
+        reject_and_close(
             stream,
             404,
             "Not Found",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"unknown or terminated Mcp-Session-Id"}"#,
+            "unknown or terminated Mcp-Session-Id",
         );
-        close_http_gracefully(stream);
         return;
     }
 
@@ -881,6 +912,9 @@ fn handle_get_mcp_sse(
             store.update_event_cursor(&sid, cursor);
         }
 
+        let wait_slice = keepalive_interval
+            .saturating_sub(last_write.elapsed())
+            .clamp(Duration::from_millis(5), Duration::from_millis(250));
         if paused {
             if !was_paused {
                 was_paused = true;
@@ -890,10 +924,6 @@ fn handle_get_mcp_sse(
                 last_write = Instant::now();
             }
             // Park event-driven on HandoffWaitGate with zero orchestrator lock polling.
-            let wait_slice = keepalive_interval
-                .saturating_sub(last_write.elapsed())
-                .min(Duration::from_millis(250))
-                .max(Duration::from_millis(5));
             if let Some(gate) = host.handoff_gate(filter.tab_id) {
                 let _ = gate.wait_until_resumed_sync_timeout(wait_slice);
             } else if let Some(ref notifier) = event_notifier {
@@ -924,10 +954,6 @@ fn handle_get_mcp_sse(
             }
 
             if !delivered_any {
-                let wait_slice = keepalive_interval
-                    .saturating_sub(last_write.elapsed())
-                    .min(Duration::from_millis(250))
-                    .max(Duration::from_millis(5));
                 if let Some(ref notifier) = event_notifier {
                     let _ = notifier.wait_sync_timeout(gen_before, wait_slice);
                 } else {
@@ -949,44 +975,22 @@ fn handle_delete_mcp(
     stream: &mut TcpStream,
     req: &HttpRequest,
     sessions: &Arc<Mutex<McpSessionStore>>,
-) {
+    allow_keep_alive: bool,
+) -> bool {
     let Some(sid) = req
         .header("mcp-session-id")
         .filter(|s| !s.trim().is_empty())
     else {
-        let _ = write_http_response(
-            stream,
-            400,
-            "Bad Request",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"missing Mcp-Session-Id header"}"#,
-        );
-        return;
+        return reject_err(stream, 400, "Bad Request", "missing Mcp-Session-Id header");
     };
 
-    let removed = sessions
+    if sessions
         .lock()
         .map(|mut store| store.remove(sid))
-        .unwrap_or(false);
-
-    if removed {
-        let _ = write_http_response(
-            stream,
-            204,
-            "No Content",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            b"",
-        );
+        .unwrap_or(false)
+    {
+        write_mcp_json(stream, 204, "No Content", b"", allow_keep_alive).is_ok() && allow_keep_alive
     } else {
-        let _ = write_http_response(
-            stream,
-            404,
-            "Not Found",
-            &[("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)],
-            "application/json",
-            br#"{"error":"unknown Mcp-Session-Id"}"#,
-        );
+        reject_err(stream, 404, "Not Found", "unknown Mcp-Session-Id")
     }
 }

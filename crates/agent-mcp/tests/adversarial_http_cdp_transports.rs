@@ -88,8 +88,14 @@ fn post_mcp_json(
         addr.port(),
         body.len()
     );
+    let has_connection = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_connection {
+        req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
     req.push_str(&body);
@@ -427,7 +433,7 @@ fn http_session_lifecycle_unknown_forged_delete_and_concurrent_isolation() {
 
     // 4. DELETE /mcp invalidates sid_a while keeping sid_b valid.
     let del_a = format!(
-        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {sid_a}\r\n\r\n",
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {sid_a}\r\nConnection: close\r\n\r\n",
         addr.port()
     );
     let (status, _, _) = send_raw_http(addr, &del_a);
@@ -957,7 +963,7 @@ fn http_sse_stream_zero_token_sleep_wakeup_and_no_busy_polling() {
 
     // DELETE /mcp terminates the active SSE stream cleanly.
     let del_req = format!(
-        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {sid}\r\n\r\n",
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n",
         addr.port()
     );
     let (status, _, _) = send_raw_http(addr, &del_req);

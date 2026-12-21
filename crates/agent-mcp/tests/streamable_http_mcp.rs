@@ -55,8 +55,14 @@ fn post_mcp(
         addr.port(),
         body.len()
     );
+    let has_connection = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_connection {
+        req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
     req.push_str(&body);
@@ -293,7 +299,7 @@ fn streamable_http_full_lifecycle_resources_trust_clamping_and_delete() {
 
     // 6. DELETE /mcp terminates the session cleanly.
     let delete_req = format!(
-        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {session_id}\r\n\r\n",
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n",
         addr.port()
     );
     let (status, _, _) = send_raw_http(addr, &delete_req);

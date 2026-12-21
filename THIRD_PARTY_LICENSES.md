@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `698`
+- **Total Third-Party Crates:** `700`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,7 +48,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 297 |
+| `MIT OR Apache-2.0` | 299 |
 | `MIT` | 141 |
 | `Apache-2.0 OR MIT` | 86 |
 | `MIT/Apache-2.0` | 29 |
@@ -728,11 +728,13 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `windows-future` | `0.3.2` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-implement` | `0.60.2` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-interface` | `0.59.3` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `windows-link` | `0.101.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-native-keyring-store` | `1.1.0` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/windows-native-keyring-store.git](https://github.com/open-source-cooperative/windows-native-keyring-store.git) |
 | `windows-numerics` | `0.3.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `windows-sys` | `0.101.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
@@ -779,7 +781,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `zerovec-derive` | `0.11.7` | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `zgvariant` | `2.0.0` | `MIT` | [https://github.com/z-galaxy/zgvariant/](https://github.com/z-galaxy/zgvariant/) |
 | `zgvariant_derive` | `2.0.0` | `MIT` | [https://github.com/z-galaxy/zgvariant/](https://github.com/z-galaxy/zgvariant/) |
-| `zip` | `9.9.0` | `MIT` | [https://github.com/zip-rs/zip2](https://github.com/zip-rs/zip2) |
+| `zip` | `9.10.0` | `MIT` | [https://github.com/zip-rs/zip2](https://github.com/zip-rs/zip2) |
 | `zmij` | `1.0.23` | `MIT` | [https://github.com/dtolnay/zmij](https://github.com/dtolnay/zmij) |
 | `zocket` | `0.2.1` | `MIT` | [https://github.com/z-galaxy/zocket](https://github.com/z-galaxy/zocket) |
 | `zruntime` | `0.2.5` | `MIT` | [https://github.com/z-galaxy/zruntime](https://github.com/z-galaxy/zruntime) |

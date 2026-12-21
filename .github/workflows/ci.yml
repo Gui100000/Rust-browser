@@ -32,7 +32,11 @@ jobs:
   workspace-matrix:
     name: Workspace Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +66,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     continue-on-error: true
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -258,7 +266,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|sha2) '
+          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

@@ -1457,3 +1457,154 @@ fn settings_propagate_adblock_and_strict_taint_firewall_to_engine_orchestrator_a
         VaultAccessOutcome::Allowed(true)
     );
 }
+
+#[test]
+fn media_describer_defaults_to_metadata_fallback_and_supports_runtime_injection() {
+    use std::task::{Context, Poll, Waker};
+
+    use media_describer::{
+        BoxFuture, MediaDescriber, MediaDescription, MediaError, MediaKind, MediaMetadata,
+        MediaPayload,
+    };
+
+    struct RecordingMediaDescriber {
+        label: &'static str,
+        describe_calls: Mutex<Vec<String>>,
+        payload_calls: Mutex<Vec<(String, Option<usize>)>>,
+    }
+
+    impl RecordingMediaDescriber {
+        fn new(label: &'static str) -> Self {
+            Self {
+                label,
+                describe_calls: Mutex::new(Vec::new()),
+                payload_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MediaDescriber for RecordingMediaDescriber {
+        fn describe<'a>(
+            &'a self,
+            metadata: &'a MediaMetadata,
+        ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+            let summary = format!("{}:describe:{}", self.label, metadata.uri);
+            if let Ok(mut guard) = self.describe_calls.lock() {
+                guard.push(metadata.uri.clone());
+            }
+            Box::pin(async move {
+                Ok(MediaDescription {
+                    summary,
+                    ocr_text: None,
+                    confidence: 1.0,
+                    trust: TrustLevel::UntrustedWebContent,
+                    provenance: self.label.to_owned(),
+                })
+            })
+        }
+
+        fn describe_with_payload<'a>(
+            &'a self,
+            metadata: &'a MediaMetadata,
+            payload: Option<&'a MediaPayload>,
+        ) -> BoxFuture<'a, Result<MediaDescription, MediaError>> {
+            let payload_len = payload.map(|p| p.bytes.len());
+            let summary = format!("{}:payload:{payload_len:?}", self.label);
+            if let Ok(mut guard) = self.payload_calls.lock() {
+                guard.push((metadata.uri.clone(), payload_len));
+            }
+            Box::pin(async move {
+                Ok(MediaDescription {
+                    summary,
+                    ocr_text: payload_len.map(|len| format!("bytes={len}")),
+                    confidence: 1.0,
+                    trust: TrustLevel::UntrustedWebContent,
+                    provenance: self.label.to_owned(),
+                })
+            })
+        }
+    }
+
+    fn poll_ready<T>(mut fut: BoxFuture<'_, T>) -> T {
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("expected immediate Ready future"),
+        }
+    }
+
+    let metadata = MediaMetadata {
+        uri: "https://example.org/banner.png".to_owned(),
+        kind: MediaKind::Image,
+        mime_type: "image/png".to_owned(),
+        width: Some(640),
+        height: Some(360),
+        duration_ms: None,
+        alt_text: Some("Rust Browser Banner".to_owned()),
+    };
+    let payload = MediaPayload::encoded(vec![0x89, b'P', b'N', b'G']).expect("valid PNG payload");
+
+    // 1. Default BrowserApp uses MetadataFallbackDescriber for both describe_media and
+    //    describe_media_with_payload.
+    let default_app = make_test_app();
+    let default_desc = poll_ready(default_app.describe_media(&metadata))
+        .expect("default metadata fallback describe should succeed");
+    assert_eq!(default_desc.summary, "Rust Browser Banner");
+    assert_eq!(default_desc.trust, TrustLevel::UntrustedWebContent);
+
+    let default_payload_desc =
+        poll_ready(default_app.describe_media_with_payload(&metadata, Some(&payload)))
+            .expect("default metadata fallback describe_with_payload should succeed");
+    assert_eq!(default_payload_desc.summary, "Rust Browser Banner");
+
+    // 2. with_media_describer injects a custom Arc<dyn MediaDescriber> during construction.
+    let describer_a = Arc::new(RecordingMediaDescriber::new("describer-a"));
+    let mut app =
+        make_test_app().with_media_describer(Arc::clone(&describer_a) as Arc<dyn MediaDescriber>);
+
+    let via_ref = poll_ready(app.media_describer().describe(&metadata))
+        .expect("media_describer() ref should route to injected describer");
+    assert_eq!(
+        via_ref.summary,
+        "describer-a:describe:https://example.org/banner.png"
+    );
+
+    let via_describe = poll_ready(app.describe_media(&metadata))
+        .expect("describe_media should route to describer-a");
+    assert_eq!(
+        via_describe.summary,
+        "describer-a:describe:https://example.org/banner.png"
+    );
+
+    let via_payload = poll_ready(app.describe_media_with_payload(&metadata, Some(&payload)))
+        .expect("describe_media_with_payload should route to describer-a");
+    assert_eq!(via_payload.summary, "describer-a:payload:Some(4)");
+    assert_eq!(via_payload.ocr_text.as_deref(), Some("bytes=4"));
+    assert_eq!(via_payload.provenance, "describer-a");
+    assert_eq!(describer_a.describe_calls.lock().expect("lock").len(), 2);
+    assert_eq!(
+        *describer_a.payload_calls.lock().expect("lock"),
+        vec![("https://example.org/banner.png".to_owned(), Some(4))]
+    );
+
+    // 3. set_media_describer swaps the active describer at runtime.
+    let describer_b = Arc::new(RecordingMediaDescriber::new("describer-b"));
+    app.set_media_describer(Arc::clone(&describer_b) as Arc<dyn MediaDescriber>);
+
+    let after_swap_desc = poll_ready(app.describe_media(&metadata))
+        .expect("describe_media should route to describer-b");
+    assert_eq!(
+        after_swap_desc.summary,
+        "describer-b:describe:https://example.org/banner.png"
+    );
+    let after_swap_payload = poll_ready(app.describe_media_with_payload(&metadata, None))
+        .expect("describe_media_with_payload should route to describer-b");
+    assert_eq!(after_swap_payload.summary, "describer-b:payload:None");
+
+    assert_eq!(describer_a.describe_calls.lock().expect("lock").len(), 2);
+    assert_eq!(describer_b.describe_calls.lock().expect("lock").len(), 1);
+    assert_eq!(
+        *describer_b.payload_calls.lock().expect("lock"),
+        vec![("https://example.org/banner.png".to_owned(), None)]
+    );
+}

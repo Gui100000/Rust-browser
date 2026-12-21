@@ -24,6 +24,7 @@ mod cdp_grounding;
 mod handoff;
 mod human_control;
 mod media_and_metadata;
+pub(crate) mod shared_wrappers;
 mod subsystems;
 mod tab_context;
 #[cfg(test)]
@@ -117,6 +118,10 @@ impl<E: AsyncWebEngineBackend> AsyncTabSession<E> {
 
     pub(super) fn lock_state(&self) -> MutexGuard<'_, TabSessionState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn clear_document_state_to_blank(&self) {
+        self.lock_state().gov.clear_document_state_to_blank();
     }
 
     /// Returns the [`TabId`] owned by this session.

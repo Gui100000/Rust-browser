@@ -251,45 +251,6 @@ impl GovernanceCore {
         })
     }
 
-    /// Commits post-I/O state transitions for an MCP `navigate` call (post-redirect rights check,
-    /// `OnDomReady` hook, circuit breaker, rollback checkpoint, and audit). Returns an optional
-    /// [`SubscriptionEvent::SemanticDiffAvailable`] for the caller to enqueue into
-    /// [`GovernanceServices`] after releasing all `core` and per-tab locks.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_navigate(
-        &self,
-        services: &GovernanceServices,
-        prepared: &PreparedNavigate,
-        tab_id: TabId,
-        tab_state: &mut TabGovernanceState,
-        rollback_journal: &mut ActionRollbackJournal,
-        can_emit: bool,
-        current_url: String,
-        current_graph: SemanticGraph,
-        stability_hash: u64,
-        compatibility_diagnostics: Vec<CompatibilityDiagnostic>,
-        actor: &ActorIdentity,
-        trust: TrustLevel,
-        correlation_id: Option<&str>,
-    ) -> GateOutcome<(McpToolResponse, Option<SubscriptionEvent>)> {
-        self.commit_navigate_with_document(
-            services,
-            prepared,
-            tab_id,
-            tab_state,
-            rollback_journal,
-            can_emit,
-            current_url,
-            current_graph,
-            stability_hash,
-            compatibility_diagnostics,
-            None,
-            actor,
-            trust,
-            correlation_id,
-        )
-    }
-
     /// Commits post-I/O state transitions for an MCP `navigate` call with an optional live
     /// [`LoadedDocumentSnapshot`] for page-level HTTP header and HTML `<meta>` rights checks.
     #[allow(clippy::too_many_arguments)]

@@ -1,20 +1,21 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use agent_mcp::{
-    HttpTransportError, MCP_PROTOCOL_VERSION, SharedStateOrchestrator, StreamableHttpConfig,
-    StreamableHttpServer,
+    AsyncOrchestratorHost, AsyncSharedStateOrchestrator, HttpTransportError, MCP_PROTOCOL_VERSION,
+    OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpServer,
 };
-use browser_core::{ControlMode, TrustLevel};
+use browser_core::{ControlMode, HandoffReason, StoragePartitionId, TabId, TrustLevel};
 use serde_json::{Value, json};
-use web_engine::MockWebEngine;
+use web_engine::{AsyncMockWebEngineFactory, MockWebEngine};
 
 fn send_raw_http(addr: SocketAddr, raw_request: &str) -> (u16, Vec<(String, String)>, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback HTTP server");
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set read timeout");
     stream
         .write_all(raw_request.as_bytes())
@@ -428,4 +429,374 @@ fn sse_stream_pauses_during_zero_token_sleep_and_emits_after_resume() {
         received.contains("event: message") && received.contains("notifications/resources/updated"),
         "expected SSE subscription event after resume, got: {received}"
     );
+}
+
+fn initialize_session(addr: SocketAddr) -> String {
+    let (status, headers, _) = post_mcp(
+        addr,
+        &[],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {
+                    "elicitation": { "inputRequired": true }
+                }
+            }
+        }),
+    );
+    assert_eq!(status, 200);
+    header_value(&headers, "mcp-session-id")
+        .expect("initialize should assign Mcp-Session-Id")
+        .to_owned()
+}
+
+fn handoff_status_request(id: u64, wait_secs: u64, tab_id: Option<TabId>) -> Value {
+    let mut params = json!({
+        "name": "handoff_status",
+        "arguments": { "wait_secs": wait_secs }
+    });
+    if let Some(tid) = tab_id {
+        params["tab_id"] = json!(tid.0);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": params
+    })
+}
+
+fn verify_handoff_status_timeout_concurrent_and_resume<F>(
+    addr: SocketAddr,
+    session_id: &str,
+    tab_id: Option<TabId>,
+    resume_handoff: F,
+) where
+    F: FnOnce(),
+{
+    // 1. Bounded timeout expiry: wait_secs = 1 waits at least 900 ms and returns waiting_for_human.
+    let timeout_start = Instant::now();
+    let (status, _, body) = post_mcp(
+        addr,
+        &[("Mcp-Session-Id", session_id)],
+        &handoff_status_request(10, 1, tab_id),
+    );
+    let timeout_elapsed = timeout_start.elapsed();
+    assert_eq!(status, 200);
+    assert!(
+        timeout_elapsed >= Duration::from_millis(900),
+        "handoff_status(wait_secs=1) must park for at least 900ms, took {timeout_elapsed:?}"
+    );
+    let timeout_val: Value = serde_json::from_str(&body).expect("valid timeout JSON");
+    assert_eq!(
+        timeout_val["result"]["structuredContent"]["status"],
+        "waiting_for_human"
+    );
+    assert_eq!(
+        timeout_val["result"]["structuredContent"]["effective_wait_secs"],
+        1
+    );
+
+    // 2. Concurrent non-blocking requests + immediate wakeup on human resolution.
+    let sid_owned = session_id.to_owned();
+    let waiter = thread::spawn(move || {
+        let resp = post_mcp(
+            addr,
+            &[("Mcp-Session-Id", &sid_owned)],
+            &handoff_status_request(11, 5, tab_id),
+        );
+        (resp, Instant::now())
+    });
+
+    // Allow the waiter thread to enter HandoffWaitGate::wait_until_resumed_sync_timeout.
+    thread::sleep(Duration::from_millis(80));
+
+    // Concurrent ping and resources/list must remain responsive with zero lock contention.
+    let ping_start = Instant::now();
+    let (ping_status, _, ping_body) = post_mcp(
+        addr,
+        &[("Mcp-Session-Id", session_id)],
+        &json!({ "jsonrpc": "2.0", "id": 12, "method": "ping" }),
+    );
+    let ping_elapsed = ping_start.elapsed();
+    assert_eq!(ping_status, 200);
+    assert!(
+        ping_elapsed < Duration::from_millis(1500),
+        "concurrent ping must not block behind 5s parked handoff_status waiter, took {ping_elapsed:?}"
+    );
+    let ping_val: Value = serde_json::from_str(&ping_body).expect("valid ping JSON");
+    assert_eq!(ping_val["id"], 12);
+
+    let res_start = Instant::now();
+    let (res_status, _, _) = post_mcp(
+        addr,
+        &[("Mcp-Session-Id", session_id)],
+        &json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/list" }),
+    );
+    let res_elapsed = res_start.elapsed();
+    assert_eq!(res_status, 200);
+    assert!(
+        res_elapsed < Duration::from_millis(1500),
+        "concurrent resources/list must not block behind 5s parked waiter, took {res_elapsed:?}"
+    );
+
+    // Resolve the handoff and confirm prompt wakeup (well before 5s wait) returning status: "resumed".
+    let resumed_at = Instant::now();
+    resume_handoff();
+
+    let ((wait_status, _, wait_body), completed_at) = waiter.join().expect("join waiter thread");
+    let wakeup_latency = completed_at.saturating_duration_since(resumed_at);
+    assert_eq!(wait_status, 200);
+    let wait_val: Value = serde_json::from_str(&wait_body).expect("valid resumed JSON");
+    assert_eq!(wait_val["result"]["structuredContent"]["status"], "resumed");
+    assert!(
+        wakeup_latency < Duration::from_millis(1000),
+        "handoff_status(wait_secs=5) must wake promptly on resume, took {wakeup_latency:?}"
+    );
+}
+
+#[test]
+fn handoff_status_wait_parks_and_wakes_on_sync_orchestrator() {
+    let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+    )));
+    let handle = StreamableHttpServer::bind(
+        Arc::clone(&orch),
+        StreamableHttpConfig::default().with_max_trust_level(TrustLevel::UserDirect),
+    )
+    .expect("bind loopback HTTP server");
+    let addr = handle.local_addr();
+    let session_id = initialize_session(addr);
+
+    // Put active tab into WaitingForHuman via untrusted navigation.
+    let (status, _, body) = post_mcp(
+        addr,
+        &[("Mcp-Session-Id", &session_id)],
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "navigate",
+                "arguments": { "url": "https://example.org/sync-handoff" }
+            }
+        }),
+    );
+    assert_eq!(status, 200);
+    let esc_val: Value = serde_json::from_str(&body).expect("escalation JSON");
+    assert_eq!(esc_val["result"]["waitingForHuman"], true);
+
+    verify_handoff_status_timeout_concurrent_and_resume(addr, &session_id, None, || {
+        let mut guard = orch.lock().expect("lock sync orchestrator");
+        guard
+            .resume_from_human(Some(ControlMode::AutonomousAgent))
+            .expect("resume sync orchestrator");
+    });
+}
+
+#[test]
+fn handoff_status_wait_parks_and_wakes_on_async_orchestrator() {
+    let orch = Arc::new(AsyncSharedStateOrchestrator::new(
+        AsyncMockWebEngineFactory::new(),
+    ));
+    let tab_1 = TabId(1);
+    let tab_2 = TabId(2);
+    orch.register_tab(tab_1, StoragePartitionId("session:tab-1".to_owned()))
+        .expect("register tab 1");
+    orch.register_tab(tab_2, StoragePartitionId("session:tab-2".to_owned()))
+        .expect("register tab 2");
+    orch.set_active_tab(tab_1).expect("set active tab 1");
+
+    let host: Arc<dyn OrchestratorHost> = Arc::new(AsyncOrchestratorHost::new(Arc::clone(&orch)));
+    let handle = StreamableHttpServer::bind_host(
+        host,
+        StreamableHttpConfig::default().with_max_trust_level(TrustLevel::UserDirect),
+    )
+    .expect("bind async loopback HTTP server");
+    let addr = handle.local_addr();
+    let session_id = initialize_session(addr);
+
+    // Trigger human handoff explicitly on tab 2 while tab 1 stays active to also verify `tab_id`.
+    orch.trigger_human_handoff(tab_2, HandoffReason::CaptchaDetected, "Solve CAPTCHA")
+        .expect("trigger handoff on tab 2");
+
+    verify_handoff_status_timeout_concurrent_and_resume(addr, &session_id, Some(tab_2), || {
+        orch.resume_from_human(tab_2, Some(ControlMode::AutonomousAgent))
+            .expect("resume async orchestrator tab 2");
+    });
+}
+
+#[test]
+fn handoff_status_wait_aborts_promptly_on_peer_disconnect_and_shutdown() {
+    // Part A: Peer disconnect during wait_secs=25 releases the sole worker slot promptly.
+    {
+        let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
+            MockWebEngine::new(),
+            ControlMode::AutonomousAgent,
+        )));
+        let cfg = StreamableHttpConfig {
+            max_concurrent_connections: 1,
+            ..StreamableHttpConfig::default()
+        };
+        let handle = StreamableHttpServer::bind(Arc::clone(&orch), cfg)
+            .expect("bind single-slot HTTP server");
+        let addr = handle.local_addr();
+        let session_id = initialize_session(addr);
+
+        // Trigger WaitingForHuman (retry briefly if the prior single-slot ConnectionGuard
+        // is still releasing after sending TCP FIN).
+        let mut escalated = false;
+        for _ in 0..20 {
+            let (status, _, _) = post_mcp(
+                addr,
+                &[("Mcp-Session-Id", &session_id)],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "navigate",
+                        "arguments": { "url": "https://example.org/disconnect-test" }
+                    }
+                }),
+            );
+            if status == 200 {
+                escalated = true;
+                break;
+            }
+            assert_eq!(status, 503, "unexpected status during single-slot setup");
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            escalated,
+            "failed to trigger WaitingForHuman on single-slot server"
+        );
+
+        // Open raw TCP connection sending handoff_status(wait_secs=25) and confirm it occupies
+        // the sole worker slot (retrying if the prior ConnectionGuard was still releasing).
+        let payload = handoff_status_request(3, 25, None).to_string();
+        let raw_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nMcp-Session-Id: {session_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            addr.port(),
+            payload.len()
+        );
+        let mut parked_stream = None;
+        for _ in 0..10 {
+            let mut candidate = TcpStream::connect(addr).expect("connect waiter socket");
+            candidate
+                .write_all(raw_req.as_bytes())
+                .expect("write waiter request");
+            candidate.flush().expect("flush waiter request");
+
+            let probe_deadline = Instant::now() + Duration::from_millis(300);
+            let mut occupied = false;
+            while Instant::now() < probe_deadline {
+                let (probe_status, _, _) = post_mcp(
+                    addr,
+                    &[("Mcp-Session-Id", &session_id)],
+                    &json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }),
+                );
+                if probe_status == 503 {
+                    occupied = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            if occupied {
+                parked_stream = Some(candidate);
+                break;
+            }
+            drop(candidate);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let parked_stream =
+            parked_stream.expect("single worker slot should be occupied while waiter is parked");
+
+        // Drop the peer socket and assert the worker thread exits well before wait_secs=25.
+        drop(parked_stream);
+        let closed_at = Instant::now();
+        let mut recovered = false;
+        while closed_at.elapsed() < Duration::from_millis(2000) {
+            let (probe_status, _, _) = post_mcp(
+                addr,
+                &[("Mcp-Session-Id", &session_id)],
+                &json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }),
+            );
+            if probe_status == 200 {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            recovered,
+            "worker thread did not release within 2000ms after peer disconnect"
+        );
+    }
+
+    // Part B: Server shutdown during wait_secs=25 releases the worker thread promptly.
+    {
+        let orch = Arc::new(AsyncSharedStateOrchestrator::new(
+            AsyncMockWebEngineFactory::new(),
+        ));
+        let tab_1 = TabId(1);
+        orch.register_tab(tab_1, StoragePartitionId("session:shutdown-1".to_owned()))
+            .expect("register tab 1");
+        orch.set_active_tab(tab_1).expect("set active tab 1");
+        orch.trigger_human_handoff(tab_1, HandoffReason::CaptchaDetected, "Shutdown test")
+            .expect("trigger handoff");
+
+        let host: Arc<dyn OrchestratorHost> =
+            Arc::new(AsyncOrchestratorHost::new(Arc::clone(&orch)));
+        let handle = StreamableHttpServer::bind_host(host, StreamableHttpConfig::default())
+            .expect("bind shutdown HTTP server");
+        let addr = handle.local_addr();
+        let session_id = initialize_session(addr);
+
+        let sid_owned = session_id.clone();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let payload = handoff_status_request(6, 25, None).to_string();
+            let raw_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nMcp-Session-Id: {sid_owned}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                addr.port(),
+                payload.len()
+            );
+            let mut stream = TcpStream::connect(addr).expect("connect shutdown waiter");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            stream
+                .write_all(raw_req.as_bytes())
+                .expect("write shutdown waiter request");
+            stream.flush().expect("flush shutdown waiter request");
+            let _ = sent_tx.send(());
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            (buf, Instant::now())
+        });
+
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter should send request");
+        thread::sleep(Duration::from_millis(150));
+        let shutdown_at = Instant::now();
+        handle.shutdown();
+
+        let (buf, finished_at) = waiter.join().expect("join shutdown waiter");
+        let release_elapsed = finished_at.saturating_duration_since(shutdown_at);
+        assert!(
+            buf.is_empty(),
+            "shutdown must abort without dispatching a response, got: {}",
+            String::from_utf8_lossy(&buf)
+        );
+        assert!(
+            release_elapsed < Duration::from_millis(2000),
+            "worker thread must exit within 2000ms of server shutdown, took {release_elapsed:?}"
+        );
+    }
 }

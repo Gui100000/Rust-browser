@@ -25,6 +25,7 @@ media = ["dep:symphonia"]
 [dependencies]
 ammonia.workspace = true
 browser-core = { path = "../browser-core", default-features = false }
+crc32fast.workspace = true
 csv.workspace = true
 fast_image_resize.workspace = true
 hound.workspace = true
@@ -33,6 +34,7 @@ miniz_oxide.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 web-engine.workspace = true
 zip.workspace = true

@@ -27,7 +27,7 @@ use browser_ui::{
 };
 use file_normalizer::converter::BidirectionalFormatConverter;
 use file_normalizer::{FileMetadataInspector, PostCaptureMediaEditor, UniversalNormalizer};
-use media_describer::{MediaDescriber, MediaMetadata, MetadataFallbackDescriber};
+use media_describer::MetadataFallbackDescriber;
 use std::collections::BTreeMap;
 use web_engine::{
     CookieJar, EngineNavigationPolicy, HttpFetcher, MediaQueryContext, PreferredColorScheme,
@@ -395,7 +395,7 @@ impl BrowserApp {
             tls_provider_profile: TlsProviderProfile::PureRustOfflineDefault,
             tls_build_channel: TlsBuildChannel::current(),
             migrator: JsonPortableMigrator,
-            media_describer: MetadataFallbackDescriber,
+            media_describer: Arc::new(MetadataFallbackDescriber),
             oauth_cookie_vault: ZeroizingOAuthCookieVault::new(),
             cookie_jar: Arc::new(CookieJar::new()),
             privacy_signals,
@@ -969,22 +969,5 @@ impl BrowserApp {
     #[must_use]
     pub fn taint_firewall(&self) -> &dyn TaintFirewall {
         self.orchestrator.taint_firewall()
-    }
-
-    /// Exposes the async [`MediaDescriber`] boundary.
-    #[must_use]
-    pub fn media_describer(&self) -> &dyn MediaDescriber {
-        &self.media_describer
-    }
-
-    /// Returns a diagnostic future for a media asset using the configured [`MediaDescriber`].
-    pub fn describe_media<'a>(
-        &'a self,
-        metadata: &'a MediaMetadata,
-    ) -> media_describer::BoxFuture<
-        'a,
-        Result<media_describer::MediaDescription, media_describer::MediaError>,
-    > {
-        self.media_describer.describe(metadata)
     }
 }

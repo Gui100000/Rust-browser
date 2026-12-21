@@ -19,6 +19,7 @@ mod async_host;
 mod control;
 mod host;
 pub mod http_codec;
+mod post_mcp;
 pub mod session;
 
 use std::io::{self, ErrorKind, Read};
@@ -34,10 +35,8 @@ use thiserror::Error;
 use web_engine::WebEngineBackend;
 
 use crate::orchestrator::SharedStateOrchestrator;
-use crate::protocol::jsonrpc_resources::parse_subscription_filter;
 use crate::protocol::{
-    DEFAULT_MAX_JSONRPC_FRAME_BYTES, JsonRpcNotification, MCP_PROTOCOL_VERSION,
-    McpJsonRpcDispatcher, McpServerInfo,
+    DEFAULT_MAX_JSONRPC_FRAME_BYTES, JsonRpcNotification, MCP_PROTOCOL_VERSION, McpServerInfo,
 };
 
 pub use async_host::AsyncOrchestratorHost;
@@ -608,11 +607,12 @@ fn handle_connection(
         }
 
         let keep_open = match req.method.as_str() {
-            "POST" => handle_post_mcp(
+            "POST" => post_mcp::handle_post_mcp(
                 &mut stream,
                 &req,
                 host.as_ref(),
                 &sessions,
+                &shutdown,
                 &config,
                 allow_keep_alive,
             ),
@@ -664,164 +664,6 @@ fn close_http_gracefully(stream: &mut TcpStream) {
             Ok(_) => {}
         }
     }
-}
-
-fn is_json_content_type(header_val: Option<&str>) -> bool {
-    header_val
-        .and_then(|raw| raw.split(';').next())
-        .is_some_and(|mt| mt.trim().eq_ignore_ascii_case("application/json"))
-}
-
-fn handle_post_mcp(
-    stream: &mut TcpStream,
-    req: &HttpRequest,
-    host: &dyn OrchestratorHost,
-    sessions: &Arc<Mutex<McpSessionStore>>,
-    config: &StreamableHttpConfig,
-    allow_keep_alive: bool,
-) -> bool {
-    if !is_json_content_type(req.header("content-type")) {
-        return reject_err(
-            stream,
-            415,
-            "Unsupported Media Type",
-            "POST /mcp requires Content-Type: application/json",
-        );
-    }
-
-    let Ok(raw_body) = std::str::from_utf8(&req.body) else {
-        let _ = write_mcp_json(
-            stream,
-            400,
-            "Bad Request",
-            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: request body must be valid UTF-8"}}"#,
-            false,
-        );
-        return false;
-    };
-
-    let dispatcher = McpJsonRpcDispatcher::new()
-        .with_server_info(config.server_info.clone())
-        .with_max_frame_bytes(config.effective_max_frame_bytes())
-        .with_max_trust_level(config.effective_max_trust_level());
-
-    // Parse and validate the JSON-RPC 2.0 frame exactly once outside all session and host locks.
-    let parsed_frame = dispatcher.parse_and_validate_frame(raw_body);
-    let is_initialize = parsed_frame
-        .as_ref()
-        .is_ok_and(|rpc| rpc.method == "initialize");
-
-    let client_session_id = req
-        .header("mcp-session-id")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if !is_initialize {
-        let Some(ref sid) = client_session_id else {
-            return reject_err(
-                stream,
-                400,
-                "Bad Request",
-                "missing Mcp-Session-Id header; call initialize first",
-            );
-        };
-        if !sessions
-            .lock()
-            .map(|mut store| store.touch(sid))
-            .unwrap_or(false)
-        {
-            return reject_err(
-                stream,
-                404,
-                "Not Found",
-                "unknown or terminated Mcp-Session-Id",
-            );
-        }
-    }
-
-    let (listen_filter, response) = match parsed_frame {
-        Ok(rpc_req) => {
-            let filter = (rpc_req.method == "subscriptions/listen")
-                .then(|| parse_subscription_filter(rpc_req.params.as_ref()).ok())
-                .flatten();
-            let Some(response) = host.dispatch_mcp_request_sync(&dispatcher, rpc_req) else {
-                return reject_err(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    "orchestrator state unavailable",
-                );
-            };
-            (filter, response)
-        }
-        Err(err_resp) => (None, Some(*err_resp)),
-    };
-
-    let mut assigned_session_id = (!is_initialize).then_some(client_session_id).flatten();
-    if is_initialize && response.as_ref().is_some_and(|r| r.error.is_none()) {
-        let Ok(created) = sessions.lock().map(|mut store| store.create_session()) else {
-            return reject_err(
-                stream,
-                500,
-                "Internal Server Error",
-                "session registry unavailable",
-            );
-        };
-        match created {
-            Ok(sid) => assigned_session_id = Some(sid),
-            Err(SessionCreateError::CapacityExceeded { .. }) => {
-                return reject_err(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    "maximum active MCP sessions reached",
-                );
-            }
-            Err(SessionCreateError::EntropyUnavailable(_)) => {
-                return reject_err(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    "failed to generate cryptographic session token",
-                );
-            }
-        }
-    }
-
-    if let Some(filter) = listen_filter
-        && let Some(ref sid) = assigned_session_id
-        && let Ok(mut store) = sessions.lock()
-    {
-        store.set_filter(sid, filter);
-    }
-
-    let mut extra_headers: Vec<(&str, &str)> = vec![("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)];
-    if let Some(ref sid) = assigned_session_id {
-        extra_headers.push(("Mcp-Session-Id", sid.as_str()));
-    }
-
-    let (status, reason, body) = match response {
-        None => (202, "Accepted", String::new()),
-        Some(rpc_resp) => (
-            200,
-            "OK",
-            rpc_resp.to_json_string().unwrap_or_else(|_| {
-                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
-                    .to_owned()
-            }),
-        ),
-    };
-    write_http_response_with_keep_alive(
-        stream,
-        status,
-        reason,
-        &extra_headers,
-        "application/json",
-        body.as_bytes(),
-        allow_keep_alive,
-    )
-    .is_ok()
-        && allow_keep_alive
 }
 
 fn is_tcp_peer_closed(stream: &TcpStream) -> bool {

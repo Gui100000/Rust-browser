@@ -21,14 +21,21 @@ use super::SharedStateOrchestrator;
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     pub(super) fn apply_handoff_trigger(&mut self, trigger: HandoffTriggerRequest) {
+        let tab_id = trigger.tab_id;
+        let pending_terminal = trigger.pending_terminal;
         self.trigger_human_handoff_with_context(
-            trigger.tab_id,
+            tab_id,
             trigger.reason,
             &trigger.prompt,
             trigger.actor,
             trigger.correlation_id,
             trigger.agent_message,
         );
+        if let Some(pending) = pending_terminal
+            && let Some(entry) = self.core.active_handoff_tickets.get_mut(&tab_id)
+        {
+            entry.pending_terminal = Some(*pending);
+        }
     }
 
     pub(super) fn unwrap_gate<T>(&mut self, outcome: GateOutcome<T>) -> Result<T, AgentError> {
@@ -645,6 +652,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
 
         let ticket_tabs: Vec<TabId> = self.core.active_handoff_tickets.keys().copied().collect();
         for ticket_tab_id in ticket_tabs {
+            let ticket_handoff_id = self
+                .core
+                .active_handoff_tickets
+                .get(&ticket_tab_id)
+                .map(|entry| entry.ticket.handoff_id.clone());
+            let pending_terminal = self.core.take_pending_terminal_for_tab(ticket_tab_id);
             let (post_url, post_origin, post_graph) =
                 if let Some(tab) = self.tabs.get(&ticket_tab_id) {
                     (
@@ -665,6 +678,41 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 human_message.clone(),
             ) {
                 self.services.enqueue_subscription_event(event);
+            }
+            if let (Some(handoff_id), Some(pending)) = (ticket_handoff_id, pending_terminal) {
+                match self.core.authorize_and_execute_terminal_command(
+                    &self.services,
+                    ticket_tab_id,
+                    &pending.request,
+                    resolution.clone(),
+                    pending.actor,
+                    false,
+                    |_| {},
+                ) {
+                    Ok(result) => {
+                        self.core.record_completed_handoff_terminal_outcome(
+                            &handoff_id,
+                            Some(result.clone()),
+                            None,
+                        );
+                        if can_emit {
+                            self.services.enqueue_subscription_event(
+                                SubscriptionEvent::TerminalCommandCompleted {
+                                    handoff_id,
+                                    tab_id: ticket_tab_id,
+                                    result,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.core.record_completed_handoff_terminal_outcome(
+                            &handoff_id,
+                            None,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
             }
         }
 

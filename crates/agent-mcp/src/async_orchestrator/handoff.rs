@@ -602,6 +602,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             audit_outcome,
             summary,
             resumed_event,
+            can_emit,
+            completed_handoff_id,
+            pending_terminal,
+            terminal_snapshot,
         ) = {
             let mut core = self.write_core();
             let pending_handoff_id = core
@@ -695,6 +699,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let post_graph = state.gov.last_graph.clone();
             drop(state);
 
+            let completed_handoff_id = core
+                .active_handoff_tickets
+                .get(&tab_id)
+                .map(|entry| entry.ticket.handoff_id.clone());
+            let pending_terminal = core.take_pending_terminal_for_tab(tab_id);
+            let terminal_snapshot = pending_terminal
+                .as_ref()
+                .map(|_| core.snapshot_for_sans_io());
             let resumed_event = core.complete_handoff_ticket_with_response(
                 tab_id,
                 post_url,
@@ -712,6 +724,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 audit_outcome,
                 summary,
                 resumed_event,
+                can_emit,
+                completed_handoff_id,
+                pending_terminal,
+                terminal_snapshot,
             )
         };
 
@@ -721,6 +737,19 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         if let Some(event) = resumed_event {
             self.services.enqueue_subscription_event(event);
+        }
+
+        if let (Some(handoff_id), Some(pending), Some(snapshot)) =
+            (completed_handoff_id, pending_terminal, terminal_snapshot)
+        {
+            self.execute_pending_terminal_after_handoff(
+                tab_id,
+                handoff_id,
+                pending,
+                snapshot,
+                resolution.clone(),
+                can_emit,
+            );
         }
 
         self.services.record_audit(
@@ -815,7 +844,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         session: &AsyncTabSession<F::Engine>,
         trigger: HandoffTriggerRequest,
     ) -> HandoffTicket {
-        self.trigger_tab_handoff_inner(
+        let pending_terminal = trigger.pending_terminal;
+        let ticket = self.trigger_tab_handoff_inner(
             session,
             trigger.reason,
             &trigger.prompt,
@@ -823,7 +853,16 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             trigger.correlation_id,
             trigger.agent_message,
             true,
-        )
+        );
+        if let Some(pending) = pending_terminal
+            && let Some(entry) = self
+                .write_core()
+                .active_handoff_tickets
+                .get_mut(&session.tab_id)
+        {
+            entry.pending_terminal = Some(*pending);
+        }
+        ticket
     }
 
     #[allow(clippy::too_many_arguments)]

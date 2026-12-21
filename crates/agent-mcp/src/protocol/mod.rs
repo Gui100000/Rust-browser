@@ -7,6 +7,7 @@ mod jsonrpc_parse;
 pub(crate) mod jsonrpc_resources;
 mod mcp;
 mod mcp_builders;
+mod subscription;
 mod sync_adapter;
 #[cfg(test)]
 mod tests;
@@ -37,9 +38,9 @@ pub use jsonrpc::{
 pub use mcp::{
     AsyncMcpServerInterface, ClientCapabilities, HandoffResolutionReceipt, HandoffTicket,
     InputRequestDescriptor, InputRequestMode, McpElicitationRequest, McpResourceSubscription,
-    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse, SubscriptionEvent,
-    SubscriptionEventKind, SubscriptionFilter,
+    McpServerInterface, McpToolCall, McpToolOutcome, McpToolResponse,
 };
+pub use subscription::{SubscriptionEvent, SubscriptionEventKind, SubscriptionFilter};
 pub use sync_adapter::SyncOrchestratorAsyncAdapter;
 pub use tool_catalog::mcp_tool_catalog;
 

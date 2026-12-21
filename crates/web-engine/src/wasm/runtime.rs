@@ -1,9 +1,16 @@
+#[cfg(feature = "wasmi")]
+use std::time::{Duration, Instant};
+
 use crate::backend::EngineError;
 use crate::diagnostics::{CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory};
 
 #[cfg(feature = "wasmi")]
-use super::binary::ScannedWasiImports;
+use super::binary::{ScannedWasiImports, validate_core_module_structure};
 use super::binary::{component_model_diagnostic, detect_wasm_binary_kind, scan_core_wasi_imports};
+#[cfg(feature = "wasmi")]
+use super::wasi_p1::{WasiProcExit, WasiStoreState, register_wasi_preview1};
+#[cfg(feature = "wasmi")]
+use super::{WasiHostConfig, WasiModuleReport};
 use super::{
     WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime, WasmRuntimeKind,
 };
@@ -198,12 +205,245 @@ impl wasmi::ResourceLimiter for AggregateStoreLimiter {
     }
 }
 
+/// Fuel slice size per resumable yield so wall-clock `timeout_ms` deadlines interrupt long-running
+/// loops promptly even when `max_fuel` is large.
+#[cfg(feature = "wasmi")]
+const WASMI_DEADLINE_FUEL_SLICE: u64 = 10_000;
+
+/// Executes a zero-arg `wasmi::Func` using `call_resumable` fuel slices, enforcing both the
+/// remaining `fuel_budget` and the wall-clock `timeout_ms` deadline.
+///
+/// Returns `(formatted_output, fuel_consumed, optional_proc_exit_code)`.
+#[cfg(feature = "wasmi")]
+fn call_resumable_with_deadline<T>(
+    func: &wasmi::Func,
+    store: &mut wasmi::Store<T>,
+    mut remaining_budget: u64,
+    timeout_ms: u64,
+) -> Result<(Option<String>, u64, Option<i32>), EngineError> {
+    let clamped_timeout_ms = timeout_ms.clamp(
+        WasmExecutionLimits::MIN_TIMEOUT_MS,
+        WasmExecutionLimits::MAX_TIMEOUT_MS_CAP,
+    );
+    let deadline = Instant::now() + Duration::from_millis(clamped_timeout_ms);
+    let func_ty = func.ty(&*store);
+    let mut results = vec![wasmi::Val::I32(0); func_ty.results().len()];
+
+    let mut fuel_consumed: u64 = 0;
+    let mut current_slice = remaining_budget.min(WASMI_DEADLINE_FUEL_SLICE);
+    remaining_budget = remaining_budget.saturating_sub(current_slice);
+    store.set_fuel(current_slice).map_err(|err| {
+        EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
+    })?;
+
+    let mut call_state = func
+        .call_resumable(&mut *store, &[], &mut results)
+        .map_err(|err| {
+            if let Some(exit) = err.downcast_ref::<WasiProcExit>() {
+                return EngineError::WasmError(format!("__proc_exit__{}", exit.0));
+            }
+            EngineError::WasmError(format!("wasmi execution failed: {err}"))
+        })?;
+
+    loop {
+        match call_state {
+            wasmi::ResumableCall::Finished => {
+                let leftover = store.get_fuel().unwrap_or(0);
+                fuel_consumed =
+                    fuel_consumed.saturating_add(current_slice.saturating_sub(leftover));
+                return Ok((format_wasm_vals(&results), fuel_consumed, None));
+            }
+            wasmi::ResumableCall::HostTrap(trap) => {
+                let leftover = store.get_fuel().unwrap_or(0);
+                fuel_consumed =
+                    fuel_consumed.saturating_add(current_slice.saturating_sub(leftover));
+                let host_err = trap.host_error();
+                if let Some(exit) = host_err.downcast_ref::<WasiProcExit>() {
+                    return Ok((None, fuel_consumed, Some(exit.0)));
+                }
+                return Err(EngineError::WasmError(format!(
+                    "wasmi execution failed: {host_err}"
+                )));
+            }
+            wasmi::ResumableCall::OutOfFuel(handle) => {
+                let leftover = store.get_fuel().unwrap_or(0);
+                fuel_consumed =
+                    fuel_consumed.saturating_add(current_slice.saturating_sub(leftover));
+                remaining_budget = remaining_budget.saturating_add(leftover);
+
+                if Instant::now() >= deadline {
+                    return Err(EngineError::WasmError(format!(
+                        "WebAssembly execution timed out after {clamped_timeout_ms} ms"
+                    )));
+                }
+
+                let needed = handle.required_fuel().max(1);
+                if remaining_budget < needed {
+                    return Err(EngineError::WasmError(
+                        "wasmi execution failed: all fuel consumed by WebAssembly".to_owned(),
+                    ));
+                }
+
+                current_slice = remaining_budget.min(WASMI_DEADLINE_FUEL_SLICE.max(needed));
+                remaining_budget = remaining_budget.saturating_sub(current_slice);
+                store.set_fuel(current_slice).map_err(|err| {
+                    EngineError::WasmError(format!("failed to replenish wasmi fuel slice: {err}"))
+                })?;
+
+                call_state = handle.resume(&mut *store, &mut results).map_err(|err| {
+                    EngineError::WasmError(format!("wasmi execution failed: {err}"))
+                })?;
+            }
+        }
+    }
+}
+
 #[cfg(feature = "wasmi")]
 impl WasmiRuntime {
     /// Creates a new [`WasmiRuntime`].
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Executes a WebAssembly binary with capability-scoped Pure-Rust WASI Preview 1
+    /// (`wasi_snapshot_preview1`) host bindings, enforcing pre-compilation structural size checks,
+    /// deterministic fuel metering, linear memory/table caps, and wall-clock `timeout_ms`
+    /// interruption.
+    ///
+    /// WASI Preview 2 Component Model binaries, `wasi:*` imports, and `wasi_unstable` imports
+    /// degrade gracefully with structured [`CompatibilityDiagnostic`] entries.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::WasmError`] if validation, compilation, instantiation, fuel, memory,
+    /// or timeout limits fail.
+    pub fn execute_wasi_module(
+        &self,
+        wasm_bytes: &[u8],
+        limits: &WasmExecutionLimits,
+        host_config: &WasiHostConfig,
+    ) -> Result<WasiModuleReport, EngineError> {
+        if wasm_bytes.len() > limits.max_module_bytes {
+            return Err(EngineError::WasmError(format!(
+                "WebAssembly module size ({} bytes) exceeds limit ({} bytes)",
+                wasm_bytes.len(),
+                limits.max_module_bytes
+            )));
+        }
+
+        let kind = detect_wasm_binary_kind(wasm_bytes)?;
+        if kind == WasmBinaryKind::ComponentModel {
+            return Ok(WasiModuleReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1,
+                truncated: false,
+                output: None,
+                diagnostics: vec![component_model_diagnostic()],
+            });
+        }
+
+        let pre_scan_diags =
+            scan_core_wasi_imports(wasm_bytes).into_unsupported_for_wasi_p1_diagnostics();
+        if !pre_scan_diags.is_empty() {
+            return Ok(WasiModuleReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1,
+                truncated: false,
+                output: None,
+                diagnostics: pre_scan_diags,
+            });
+        }
+
+        validate_core_module_structure(wasm_bytes, limits)?;
+
+        let mut config = wasmi::Config::default();
+        config.consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm_bytes).map_err(|err| {
+            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
+        })?;
+
+        let mut parsed_wasi_imports = ScannedWasiImports::default();
+        for import in module.imports() {
+            parsed_wasi_imports.push_if_unsupported(import.module());
+        }
+        let post_scan_diags = parsed_wasi_imports.into_unsupported_for_wasi_p1_diagnostics();
+        if !post_scan_diags.is_empty() {
+            return Ok(WasiModuleReport {
+                kind,
+                runtime_kind: self.runtime_kind(),
+                module_bytes: wasm_bytes.len(),
+                fuel_consumed: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1,
+                truncated: false,
+                output: None,
+                diagnostics: post_scan_diags,
+            });
+        }
+
+        let state = WasiStoreState::new(limits, host_config);
+        let mut store = wasmi::Store::new(&engine, state);
+        store.limiter(|state| &mut state.limiter);
+        store.set_fuel(limits.max_fuel).map_err(|err| {
+            EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
+        })?;
+
+        let mut linker = wasmi::Linker::<WasiStoreState>::new(&engine);
+        register_wasi_preview1(&mut linker).map_err(|err| {
+            EngineError::WasmError(format!(
+                "failed to register WASI Preview 1 host bindings: {err}"
+            ))
+        })?;
+
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
+
+        let remaining_after_start = store.get_fuel().map_err(|err| {
+            EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
+        })?;
+        let start_fuel = limits.max_fuel.saturating_sub(remaining_after_start);
+
+        let (output, call_fuel, proc_exit_code) =
+            if let Some(func) = find_zero_arg_entrypoint(&instance, &store) {
+                call_resumable_with_deadline(
+                    &func,
+                    &mut store,
+                    remaining_after_start,
+                    limits.timeout_ms,
+                )?
+            } else {
+                (None, 0, None)
+            };
+
+        let fuel_consumed = start_fuel.saturating_add(call_fuel);
+        let (stdout, stderr, truncated, recorded_exit) = store.into_data().take_output();
+        let exit_code = proc_exit_code.or(recorded_exit).unwrap_or(0);
+
+        Ok(WasiModuleReport {
+            kind,
+            runtime_kind: self.runtime_kind(),
+            module_bytes: wasm_bytes.len(),
+            fuel_consumed,
+            stdout,
+            stderr,
+            exit_code,
+            truncated,
+            output,
+            diagnostics: Vec::new(),
+        })
     }
 }
 
@@ -256,6 +496,8 @@ impl WasmRuntime for WasmiRuntime {
             });
         }
 
+        validate_core_module_structure(wasm_bytes, limits)?;
+
         let mut config = wasmi::Config::default();
         config.consume_fuel(true);
         let engine = wasmi::Engine::new(&config);
@@ -292,20 +534,24 @@ impl WasmRuntime for WasmiRuntime {
             .instantiate_and_start(&mut store, &module)
             .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
 
-        let output = if let Some(func) = find_zero_arg_entrypoint(&instance, &store) {
-            let func_ty = func.ty(&store);
-            let mut results = vec![wasmi::Val::I32(0); func_ty.results().len()];
-            func.call(&mut store, &[], &mut results)
-                .map_err(|err| EngineError::WasmError(format!("wasmi execution failed: {err}")))?;
-            format_wasm_vals(&results)
-        } else {
-            None
-        };
-
-        let remaining_fuel = store.get_fuel().map_err(|err| {
+        let remaining_after_start = store.get_fuel().map_err(|err| {
             EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
         })?;
-        let fuel_consumed = limits.max_fuel.saturating_sub(remaining_fuel);
+        let start_fuel = limits.max_fuel.saturating_sub(remaining_after_start);
+
+        let (output, call_fuel, _) = if let Some(func) = find_zero_arg_entrypoint(&instance, &store)
+        {
+            call_resumable_with_deadline(
+                &func,
+                &mut store,
+                remaining_after_start,
+                limits.timeout_ms,
+            )?
+        } else {
+            (None, 0, None)
+        };
+
+        let fuel_consumed = start_fuel.saturating_add(call_fuel);
 
         Ok(WasmExecutionReport {
             kind,

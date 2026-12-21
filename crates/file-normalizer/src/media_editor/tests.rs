@@ -439,3 +439,136 @@ fn video_editor_exports_avi_png_and_pfs1_to_jpeg_webp_and_gif_first_frame() {
         }
     }
 }
+
+#[test]
+fn resample_filters_support_all_four_variants_serde_and_1x1_edge_cases() {
+    assert_eq!(ResampleFilter::default(), ResampleFilter::Bilinear);
+
+    let serde_cases = [
+        (ResampleFilter::NearestNeighbor, "\"nearest_neighbor\""),
+        (ResampleFilter::Bilinear, "\"bilinear\""),
+        (ResampleFilter::CatmullRom, "\"catmull_rom\""),
+        (ResampleFilter::Lanczos3, "\"lanczos3\""),
+    ];
+    for (variant, expected_json) in serde_cases {
+        let serialized = serde_json::to_string(&variant).expect("serialize ResampleFilter");
+        assert_eq!(serialized, expected_json);
+        let deserialized: ResampleFilter =
+            serde_json::from_str(expected_json).expect("deserialize ResampleFilter");
+        assert_eq!(deserialized, variant);
+    }
+
+    let editor = PostCaptureMediaEditor::new();
+    let solid_color = [120, 80, 200, 255];
+    let solid_16x16 = build_solid_png(16, 16, solid_color);
+    let solid_1x1 = build_solid_png(1, 1, solid_color);
+
+    for filter in [
+        ResampleFilter::NearestNeighbor,
+        ResampleFilter::Bilinear,
+        ResampleFilter::CatmullRom,
+        ResampleFilter::Lanczos3,
+    ] {
+        // Downscale 16x16 -> 6x6
+        let down = editor
+            .edit(
+                &MediaEditRequest::new(MediaFormat::Png, MediaFormat::RawRgba, solid_16x16.clone())
+                    .with_resize(ResizeSpec::new(6, 6, ResizeMode::Exact).with_filter(filter)),
+            )
+            .expect("downscale solid image");
+        assert_eq!((down.final_width, down.final_height), (6, 6));
+        assert_eq!(down.output_bytes.len(), 6 * 6 * 4);
+        assert!(
+            down.output_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &solid_color),
+            "solid color drifted on downscale for {filter:?}"
+        );
+
+        // Upscale 1x1 -> 4x4
+        let up_1x1 = editor
+            .edit(
+                &MediaEditRequest::new(MediaFormat::Png, MediaFormat::RawRgba, solid_1x1.clone())
+                    .with_resize(ResizeSpec::new(4, 4, ResizeMode::Exact).with_filter(filter)),
+            )
+            .expect("upscale 1x1 image");
+        assert_eq!((up_1x1.final_width, up_1x1.final_height), (4, 4));
+        assert!(
+            up_1x1
+                .output_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px == &solid_color),
+            "1x1 upscale drifted for {filter:?}"
+        );
+
+        // Downscale 16x16 -> 1x1
+        let down_1x1 = editor
+            .edit(
+                &MediaEditRequest::new(MediaFormat::Png, MediaFormat::RawRgba, solid_16x16.clone())
+                    .with_resize(ResizeSpec::new(1, 1, ResizeMode::Exact).with_filter(filter)),
+            )
+            .expect("downscale to 1x1");
+        assert_eq!((down_1x1.final_width, down_1x1.final_height), (1, 1));
+        assert_eq!(down_1x1.output_bytes, solid_color);
+    }
+}
+
+#[test]
+fn transparent_edge_downscaling_avoids_dark_alpha_fringing() {
+    let editor = PostCaptureMediaEditor::new();
+    // 16x16 image: left half opaque white [255, 255, 255, 255],
+    // right half fully transparent black [0, 0, 0, 0].
+    // Without premultiplied alpha, downscaling across the edge blends RGB toward ~128 (dark halo).
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for _y in 0..16 {
+        for x in 0..16 {
+            if x < 8 {
+                rgba.extend_from_slice(&[255, 255, 255, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    let meta = MediaMetadata {
+        width: Some(16),
+        height: Some(16),
+        ..MediaMetadata::default()
+    };
+
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::CatmullRom,
+        ResampleFilter::Lanczos3,
+    ] {
+        // Odd target width (7x7) ensures the middle column straddles the opaque/transparent edge.
+        let req = MediaEditRequest::new(MediaFormat::RawRgba, MediaFormat::RawRgba, rgba.clone())
+            .with_metadata(meta.clone())
+            .with_resize(ResizeSpec::new(7, 7, ResizeMode::Exact).with_filter(filter));
+        let res = editor
+            .edit(&req)
+            .expect("transparent-edge downscale succeeds");
+        assert_eq!((res.final_width, res.final_height), (7, 7));
+
+        let mut saw_partial_alpha = false;
+        for px in res.output_bytes.as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            if a > 0 && a < 255 {
+                saw_partial_alpha = true;
+            }
+            if a > 0 {
+                assert!(
+                    r >= 250 && g >= 250 && b >= 250,
+                    "dark alpha-fringing detected for {filter:?}: pixel={px:?}"
+                );
+            }
+        }
+        assert!(
+            saw_partial_alpha,
+            "expected partially transparent edge pixels for {filter:?}"
+        );
+    }
+}

@@ -189,6 +189,10 @@ pub enum ResampleFilter {
     /// Smooth 2x2 bilinear interpolation (default).
     #[default]
     Bilinear,
+    /// Sharp bicubic Catmull-Rom convolution filter balancing edge crispness and throughput.
+    CatmullRom,
+    /// High-quality Lanczos3 windowed-sinc filter (ideal for downscaled text and UI captures).
+    Lanczos3,
 }
 
 /// Aspect-ratio handling mode for [`ResizeSpec`].
@@ -214,7 +218,7 @@ pub struct ResizeSpec {
     /// Aspect-ratio handling mode (`Exact`, `FitWithin`, or `Cover`).
     #[serde(default)]
     pub mode: ResizeMode,
-    /// Resampling filter (`NearestNeighbor` or `Bilinear`).
+    /// Resampling filter (`NearestNeighbor`, `Bilinear`, `CatmullRom`, or `Lanczos3`).
     #[serde(default)]
     pub filter: ResampleFilter,
 }

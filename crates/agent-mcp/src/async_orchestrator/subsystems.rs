@@ -1,4 +1,4 @@
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use browser_core::{
     ActorIdentity, AgentConfig, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord,
@@ -181,17 +181,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
     /// Overrides the configured lifecycle [`InMemoryHookBus`] (builder pattern).
     #[must_use]
-    pub fn with_hook_bus(mut self, hook_bus: InMemoryHookBus) -> Self {
-        self.base_hook_bus = Arc::new(hook_bus);
+    pub fn with_hook_bus(self, hook_bus: InMemoryHookBus) -> Self {
+        self.write_core().hook_bus = hook_bus;
         self
     }
 
-    /// Registers a [`LifecycleHook`] on the orchestrator's lock-free hook dispatch chain.
+    /// Registers a [`LifecycleHook`] on the shared `GovernanceCore::hook_bus`.
     pub fn register_hook<H: LifecycleHook + 'static>(&self, hook: H) {
-        self.extra_hooks
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::new(hook));
+        self.read_core().hook_bus.register(hook);
     }
 
     /// Overrides the configured [`InMemorySkillRegistry`] (builder pattern).
@@ -652,6 +649,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         // waking parked waiters.
         {
             self.write_core().active_handoff_tickets.remove(&tab_id);
+        }
+        if !self.any_tab_waiting_for_human() {
+            self.read_core().hook_bus.set_paused(false);
         }
 
         // Wake parked waiters strictly outside any registry or core lock.

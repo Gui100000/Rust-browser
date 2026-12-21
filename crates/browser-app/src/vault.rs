@@ -82,7 +82,6 @@ impl ApiKeyVault for ByokVaultBackend {
 
 /// Suffix appended to the user-facing BYOK OS keyring service name to form the
 /// isolated internal keyring namespace for the profile AEAD master key.
-#[cfg(any(feature = "desktop-keyring", test))]
 pub(crate) const PROFILE_MASTER_KEYRING_SUFFIX: &str = ".profile-master";
 
 /// Reserved internal vault handle prefixes blocked across all user-facing BYOK APIs.
@@ -95,7 +94,6 @@ const RESERVED_HANDLE_ERROR_MESSAGE: &str = "That vault key handle uses a reserv
 
 /// Derives the isolated internal OS keyring service name used exclusively for the profile AEAD
 /// master key from the user-facing BYOK keyring `byok_service_name`.
-#[cfg(any(feature = "desktop-keyring", test))]
 #[must_use]
 pub(crate) fn profile_master_keyring_service_name(byok_service_name: &str) -> String {
     format!("{byok_service_name}{PROFILE_MASTER_KEYRING_SUFFIX}")
@@ -139,9 +137,32 @@ impl BrowserApp {
         self.os_keyring_vault_active
     }
 
+    /// Returns the isolated OS keyring service name derived from `service_name` for storing
+    /// the internal profile AEAD master key separately from user BYOK API keys.
+    #[must_use]
+    pub fn profile_master_keyring_service_name(service_name: &str) -> String {
+        profile_master_keyring_service_name(service_name)
+    }
+
+    /// Validates that a caller-supplied BYOK key handle does not target a reserved internal
+    /// namespace (such as `profile/` or `internal/`), trimming whitespace and ASCII-lowercasing
+    /// before checking.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if the handle targets a reserved internal namespace.
+    pub fn validate_byok_key_handle(raw_handle: &str) -> Result<(), CoreError> {
+        if is_reserved_internal_vault_handle(raw_handle) {
+            return Err(CoreError::ConfigError(
+                RESERVED_HANDLE_ERROR_MESSAGE.to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Replaces the in-memory BYOK vault with a desktop [`browser_core::OsKeyringVault`] scoped
-    /// to `service_name`, wrapped in [`TaintGuardedVault`], and records a redacted
-    /// [`AuditRecord`].
+    /// to `service_name`, wrapped in [`TaintGuardedVault`], and attaches a dedicated internal
+    /// [`browser_core::OsKeyringVault`] scoped to `<service_name>.profile-master` for the
+    /// profile AEAD master key.
     ///
     /// Non-desktop host targets ([`AppHostTarget::Android`] and [`AppHostTarget::Ios`]) fail
     /// closed with [`CoreError::TaintBlocked`].
@@ -242,6 +263,35 @@ impl BrowserApp {
         Ok(self)
     }
 
+    /// Resolves (or migrates once from a legacy `profile/oauth-vault-master-key` slot in
+    /// `byok_vault`) the profile AEAD master key using a dedicated caller-provided isolated
+    /// [`ApiKeyVault`] (such as a platform keystore), and hydrates any attached `profile.redb`
+    /// OAuth/cookie records.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if reading, migrating, or storing the profile master
+    /// key fails, or if hydrating persisted records from `profile.redb` fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_isolated_profile_master_vault(
+        mut self,
+        isolated_vault: &dyn ApiKeyVault,
+    ) -> Result<Self, CoreError> {
+        let cipher = crate::profile_vault::OAuthVaultCipher::resolve_from_isolated_vault(
+            &self,
+            isolated_vault,
+        )?;
+        if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
+            crate::profile_vault::rehydrate_oauth_vault_for_attached_store(
+                &mut self,
+                store,
+                Some(cipher),
+            )?;
+        } else {
+            self.oauth_vault_cipher = Some(cipher);
+        }
+        Ok(self)
+    }
+
     fn record_vault_audit(
         &self,
         trust: TrustLevel,
@@ -292,6 +342,8 @@ impl BrowserApp {
     /// - [`TrustLevel::UserDirect`] and [`TrustLevel::TrustedSystem`] are allowed.
     /// - [`TrustLevel::ExternalToolOutput`] pauses with [`VaultAccessOutcome::RequireHumanApproval`].
     /// - [`TrustLevel::UntrustedWebContent`] fails closed with [`CoreError::TaintBlocked`].
+    /// - Reserved internal handles (such as `profile/...`) are rejected with
+    ///   [`CoreError::ConfigError`].
     ///
     /// # Errors
     /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace,
@@ -476,6 +528,10 @@ impl BrowserApp {
     /// On each translation request, the callback evaluates `TaintGuardedVault::get_key(trust, &handle)`,
     /// wraps the formatted header value in a zero-on-drop [`ZeroizingSecret`], and immediately drops
     /// the [`SecretApiKey`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `handle` targets a reserved internal namespace
+    /// (such as `profile/`).
     pub(crate) fn build_vault_credential_provider(
         &self,
         trust: TrustLevel,

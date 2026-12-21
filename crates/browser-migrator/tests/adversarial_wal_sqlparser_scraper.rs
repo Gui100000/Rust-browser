@@ -1649,6 +1649,83 @@ mod desktop_scraper_adversarial {
             ));
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_scraper_rejects_unix_fifo_without_blocking() {
+        let _lock = DESKTOP_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let chrome_roots = allowed_profile_roots(DesktopBrowserKind::Chrome);
+        let Some(chrome_root) = chrome_roots.first() else {
+            return;
+        };
+        let Some(scoped) = ScopedProfileDir::create_under(chrome_root, "fifo_guard") else {
+            return;
+        };
+
+        let history_fifo = scoped.path().join("History");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&history_fifo)
+            .status()
+            .expect("spawn mkfifo for History");
+        assert!(status.success(), "mkfifo failed for History");
+
+        let loc = DesktopProfileLocation {
+            browser: DesktopBrowserKind::Chrome,
+            profile_name: scoped
+                .path()
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned(),
+            profile_path: scoped.path().to_string_lossy().into_owned(),
+        };
+        let auth = ProfileScrapeAuthorization::grant_explicit_user_consent(
+            DesktopBrowserKind::Chrome,
+            false,
+            "FIFO non-regular file rejection test",
+        )
+        .expect("chrome auth");
+
+        // Direct read_profile_sqlite_snapshot must reject the FIFO immediately without blocking.
+        assert!(matches!(
+            read_profile_sqlite_snapshot(&loc, "History", Some(&auth)),
+            Err(MigrationError::InvalidProfilePath(_))
+        ));
+
+        // LocalDesktopProfileScraper::scrape_profile must also reject the FIFO immediately.
+        let scraper = LocalDesktopProfileScraper::new();
+        assert!(matches!(
+            scraper.scrape_profile(&loc, Some(&auth)),
+            Err(MigrationError::InvalidProfilePath(_))
+        ));
+
+        // Replace History with a regular SQLite DB and place a FIFO at History-wal.
+        std::fs::remove_file(&history_fifo).expect("remove History FIFO");
+        let base_db = make_chromium_base_db(4096);
+        std::fs::write(&history_fifo, &base_db).expect("write regular History");
+
+        // Without History-wal present, scrape_profile succeeds (NotFound -> Ok(None)).
+        let ok_bundle = scraper
+            .scrape_profile(&loc, Some(&auth))
+            .expect("regular History without WAL companion should succeed");
+        assert_eq!(ok_bundle.history.len(), 1);
+
+        // With History-wal as a FIFO, scrape_profile must reject it immediately without blocking.
+        let wal_fifo = scoped.path().join("History-wal");
+        let wal_status = std::process::Command::new("mkfifo")
+            .arg(&wal_fifo)
+            .status()
+            .expect("spawn mkfifo for History-wal");
+        assert!(wal_status.success(), "mkfifo failed for History-wal");
+
+        assert!(matches!(
+            scraper.scrape_profile(&loc, Some(&auth)),
+            Err(MigrationError::InvalidProfilePath(_))
+        ));
+    }
 }
 
 // ============================================================================

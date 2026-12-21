@@ -258,7 +258,8 @@ impl DocumentNormalizer for PlainTextNormalizer {
         selection: ChannelSelection,
     ) -> Result<ProjectedNormalizedBundle, NormalizerError> {
         let validated_uri = validate_source_uri(&input.source_uri)?;
-        if !self.supports_mime(&input.mime_type) {
+        let clean_mime = canonicalize_mime_type(&input.mime_type);
+        if !matches!(clean_mime.as_str(), "text/plain" | "text/markdown") {
             return Err(NormalizerError::UnsupportedMimeType(
                 input.mime_type.clone(),
             ));
@@ -274,7 +275,7 @@ impl DocumentNormalizer for PlainTextNormalizer {
             let blocks = extracted_code_blocks.as_deref().unwrap_or(&[]);
             Some(build_deduplicated_semantic_graph(
                 &validated_uri,
-                &input.mime_type,
+                &clean_mime,
                 &input.content,
                 blocks,
             ))
@@ -284,7 +285,7 @@ impl DocumentNormalizer for PlainTextNormalizer {
 
         let raw = selection.raw.then(|| RawChannel {
             source_uri: validated_uri.clone(),
-            mime_type: input.mime_type.clone(),
+            mime_type: clean_mime,
             content: input.content.clone(),
         });
         let markdown = selection.markdown.then(|| input.content.clone());
@@ -387,6 +388,45 @@ pub(crate) fn sanitize_fence_lang(lang: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// Escapes untrusted text for use inside Markdown link/image labels (`[label]`),
+/// replacing control characters and newlines with spaces and escaping backslashes
+/// and square brackets.
+pub(crate) fn escape_markdown_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            c if c.is_control() => out.push(' '),
+            '\\' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Sanitizes a Markdown link/image destination (`(destination)`) by trimming surrounding
+/// whitespace, stripping control characters and newlines, and percent-encoding spaces,
+/// parentheses, angle brackets, and backslashes while preserving bare syntax for benign URLs.
+pub(crate) fn escape_markdown_destination(dest: &str) -> String {
+    let trimmed = dest.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            c if c.is_control() => {}
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '\\' => out.push_str("%5C"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Formats an inline Markdown code span using a backtick delimiter strictly longer than any

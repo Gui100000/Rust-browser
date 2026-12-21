@@ -134,6 +134,7 @@ pub use ai_inspector::AiInspectorExecutionOutcome;
 #[cfg(feature = "desktop-profiles")]
 pub use audit_file::FileAuditSink;
 pub use bootstrap::DEFAULT_DESKTOP_STARTUP_URL;
+pub use browsing::normalize_cli_startup_url;
 pub use file_normalizer::{
     ConversionRoute, CropRect, DeviceClass, FileMetadataReport, FocalAnchor, FpsAdjustment,
     MAX_CONVERSION_INPUT_BYTES, MediaEditRequest, MediaEditResult, MediaFormat, MediaMetadata,

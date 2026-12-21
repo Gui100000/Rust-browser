@@ -1,3 +1,5 @@
+use browser_core::ControlMode;
+
 use crate::accessibility::{ChromeFocusTarget, FocusVisibleMode};
 use crate::browsing::BrowserDrawerKind;
 use crate::input::{
@@ -601,6 +603,18 @@ impl HeadlessUiShell {
         let current_landmark = match self.focus_state.active_target {
             ChromeFocusTarget::TabItem(_) => ChromeFocusTarget::TabTree,
             ChromeFocusTarget::ViewportNode(_) => ChromeFocusTarget::WebViewport,
+            ChromeFocusTarget::BookmarksDrawer
+            | ChromeFocusTarget::HistoryDrawer
+            | ChromeFocusTarget::DownloadsDrawer
+            | ChromeFocusTarget::AiInspectorPanel
+            | ChromeFocusTarget::ActionLogPanel
+            | ChromeFocusTarget::TabContextPanel
+            | ChromeFocusTarget::MediaEditorPanel
+            | ChromeFocusTarget::MetadataInspectorPanel
+            | ChromeFocusTarget::TranslationOverrideSection
+            | ChromeFocusTarget::TranslationOverrideLanguageInput => {
+                ChromeFocusTarget::SettingsPanel
+            }
             other => other,
         };
         let current_idx = landmarks
@@ -817,6 +831,7 @@ impl HeadlessUiShell {
             ChromeFocusTarget::TabItem(tab_id) => {
                 InputOutcome::Command(UiCommand::SelectTab { tab_id })
             }
+            ChromeFocusTarget::HandoffSwitch => self.toggle_handoff_control_mode_command(),
             ChromeFocusTarget::EmergencyStopButton => {
                 self.emergency_stop_triggered = true;
                 InputOutcome::Command(UiCommand::EmergencyStop)
@@ -859,5 +874,19 @@ impl HeadlessUiShell {
             }
             _ => InputOutcome::Unhandled,
         }
+    }
+
+    pub(super) fn toggle_handoff_control_mode_command(&self) -> InputOutcome {
+        let next_mode = if self.handoff_switch.waiting_for_human {
+            ControlMode::HumanGui
+        } else {
+            match self.handoff_switch.active_mode {
+                ControlMode::HumanGui => ControlMode::AutonomousAgent,
+                ControlMode::AutonomousAgent
+                | ControlMode::Collaborative
+                | ControlMode::HeadlessGrounding => ControlMode::HumanGui,
+            }
+        };
+        InputOutcome::Command(UiCommand::RequestControlMode { mode: next_mode })
     }
 }

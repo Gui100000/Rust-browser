@@ -21,10 +21,7 @@ pub const WATCHLIST_MIN_LINES: usize = 950;
 /// - If a listed file grows above its recorded ceiling, the gate fails.
 /// - If a listed file drops below 1,000 production lines (or is split/deleted),
 ///   the gate fails until its stale entry is removed from this table.
-pub const LEGACY_MODULE_CEILINGS: &[(&str, usize)] = &[
-    ("crates/web-engine/src/dom/css.rs", 1226),
-    ("crates/web-engine/src/net/cookies.rs", 1187),
-];
+pub const LEGACY_MODULE_CEILINGS: &[(&str, usize)] = &[];
 
 /// Options for running `check-module-size`.
 #[derive(Debug, Clone)]
@@ -1033,6 +1030,14 @@ mod tests {
                 .any(|e| { e.contains("crates/demo/src/deleted_stale.rs") && e.contains("stale") }),
             "missing deleted stale allowlist error: {:?}",
             report.errors
+        );
+    }
+
+    #[test]
+    fn legacy_module_ceilings_is_empty() {
+        assert!(
+            LEGACY_MODULE_CEILINGS.is_empty(),
+            "expected zero legacy module-size exemptions, found: {LEGACY_MODULE_CEILINGS:?}"
         );
     }
 }

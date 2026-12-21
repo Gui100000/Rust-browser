@@ -328,7 +328,7 @@ fn parse_resample_filter(arguments: &Value) -> Result<ResampleFilter, AgentError
         Some(val) => {
             let s = val.as_str().ok_or_else(|| {
                 AgentError::Protocol(
-                    "`filter` must be a string (`nearest`, `nearest_neighbor`, or `bilinear`)"
+                    "`filter` must be a string (`nearest`, `nearest_neighbor`, `bilinear`, `catmull_rom`, or `lanczos3`)"
                         .to_owned(),
                 )
             })?;
@@ -337,8 +337,10 @@ fn parse_resample_filter(arguments: &Value) -> Result<ResampleFilter, AgentError
                     Ok(ResampleFilter::NearestNeighbor)
                 }
                 "bilinear" => Ok(ResampleFilter::Bilinear),
+                "catmull_rom" | "catmull-rom" => Ok(ResampleFilter::CatmullRom),
+                "lanczos3" | "lanczos" => Ok(ResampleFilter::Lanczos3),
                 other => Err(AgentError::Protocol(format!(
-                    "unsupported resample filter `{other}`; expected `nearest` or `bilinear`"
+                    "unsupported resample filter `{other}`; expected `nearest`, `bilinear`, `catmull_rom`, or `lanczos3`"
                 ))),
             }
         }

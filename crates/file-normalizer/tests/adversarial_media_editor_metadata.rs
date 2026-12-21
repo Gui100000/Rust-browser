@@ -233,7 +233,12 @@ fn editor_focal_clamping_edges_nonfinite_anchors_and_1x1_images() {
 
     for anchor in anchors {
         for &factor in &[0.25f32, 3.5, 8.0] {
-            for filter in [ResampleFilter::NearestNeighbor, ResampleFilter::Bilinear] {
+            for filter in [
+                ResampleFilter::NearestNeighbor,
+                ResampleFilter::Bilinear,
+                ResampleFilter::CatmullRom,
+                ResampleFilter::Lanczos3,
+            ] {
                 let req = edit_req(F::Png, F::RawRgba, png_7x5.clone())
                     .with_zoom(ZoomAdjustment::zoom(factor, anchor))
                     .with_resample_filter(filter);
@@ -249,7 +254,12 @@ fn editor_focal_clamping_edges_nonfinite_anchors_and_1x1_images() {
     // 1x1 image: zoom-in/out must never divide by zero or underflow.
     let png_1x1 = encode_img(F::Png, 1, 1, vec![12, 34, 56, 255]);
     for &factor in &[0.25f32, 1.0, 8.0] {
-        for filter in [ResampleFilter::NearestNeighbor, ResampleFilter::Bilinear] {
+        for filter in [
+            ResampleFilter::NearestNeighbor,
+            ResampleFilter::Bilinear,
+            ResampleFilter::CatmullRom,
+            ResampleFilter::Lanczos3,
+        ] {
             let req = edit_req(F::Png, F::RawRgba, png_1x1.clone())
                 .with_zoom(ZoomAdjustment::zoom(factor, FocalAnchor::BottomRight))
                 .with_resample_filter(filter);
@@ -323,7 +333,12 @@ fn editor_resize_anti_oom_overflow_and_odd_aspect_ratios() {
         Err(MediaEditError::InvalidResizeSpec { .. })
     ));
 
-    for filter in [ResampleFilter::NearestNeighbor, ResampleFilter::Bilinear] {
+    for filter in [
+        ResampleFilter::NearestNeighbor,
+        ResampleFilter::Bilinear,
+        ResampleFilter::CatmullRom,
+        ResampleFilter::Lanczos3,
+    ] {
         let res_e = editor
             .edit(
                 &edit_req(F::Png, F::RawRgba, png.clone())
@@ -353,6 +368,61 @@ fn editor_resize_anti_oom_overflow_and_odd_aspect_ratios() {
         let res_c = editor.edit(&req_c).expect("Cover");
         assert_eq!((res_c.final_width, res_c.final_height), (5, 9));
         assert_eq!(res_c.output_bytes.len(), 180);
+    }
+
+    // CatmullRom and Lanczos3 must also enforce anti-OOM dimension caps and preserve taint.
+    for filter in [ResampleFilter::CatmullRom, ResampleFilter::Lanczos3] {
+        let over_max = edit_req(F::Png, F::Png, png.clone()).with_resize(
+            ResizeSpec::new(MAX_EDIT_DIMENSION + 1, 8, ResizeMode::Exact).with_filter(filter),
+        );
+        assert!(matches!(
+            editor.edit(&over_max),
+            Err(MediaEditError::InvalidResizeSpec { .. })
+        ));
+
+        let tight_over = edit_req(F::Png, F::Png, png.clone())
+            .with_resize(ResizeSpec::new(17, 17, ResizeMode::Exact).with_filter(filter));
+        assert!(matches!(
+            tight.edit(&tight_over),
+            Err(MediaEditError::InvalidResizeSpec { .. })
+        ));
+    }
+
+    // Transparent-edge adversarial check: white opaque pixels adjacent to transparent black
+    // must never bleed dark gray halos when downscaled with convolution filters.
+    let mut edge_rgba = Vec::with_capacity(12 * 12 * 4);
+    for _y in 0..12 {
+        for x in 0..12 {
+            edge_rgba.extend_from_slice(if x < 6 {
+                &[255, 255, 255, 255]
+            } else {
+                &[0, 0, 0, 0]
+            });
+        }
+    }
+    let edge_meta = MediaMetadata {
+        width: Some(12),
+        height: Some(12),
+        ..Default::default()
+    };
+    for filter in [
+        ResampleFilter::Bilinear,
+        ResampleFilter::CatmullRom,
+        ResampleFilter::Lanczos3,
+    ] {
+        let req = edit_req(F::RawRgba, F::RawRgba, edge_rgba.clone())
+            .with_metadata(edge_meta.clone())
+            .with_resize(ResizeSpec::new(5, 5, ResizeMode::Exact).with_filter(filter));
+        let res = editor.edit(&req).expect("transparent-edge resize succeeds");
+        assert_eq!(res.trust, UNTRUSTED);
+        for px in res.output_bytes.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert!(
+                    px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                    "alpha-fringing halo detected for {filter:?}: {px:?}"
+                );
+            }
+        }
     }
 }
 

@@ -793,3 +793,80 @@ fn mcp_tool_catalog_jsonrpc_and_stdio_server_discovery_and_trust_ceiling() {
         MCP_ERR_TAINT_DENIED
     );
 }
+
+#[test]
+fn mcp_resample_filter_parsing_supports_catmull_rom_and_lanczos3_and_rejects_unknown() {
+    let (mut sync_orch, async_orch) = make_sync_and_async_orchestrators(DeviceFormFactor::Desktop);
+    let png_b64 = encode_base64(&build_quadrant_png(16, 16));
+
+    for (key, value) in [
+        ("filter", "catmull_rom"),
+        ("filter", "catmull-rom"),
+        ("filter", "lanczos3"),
+        ("filter", "lanczos"),
+        ("resample_filter", "catmull_rom"),
+        ("resample_filter", "lanczos3"),
+    ] {
+        let call = McpToolCall::edit_captured_media(
+            json!({
+                "payload_base64": png_b64,
+                "source_format": "png",
+                "target_format": "png",
+                "target_width": 8,
+                "target_height": 8,
+                "resize_mode": "exact",
+                key: value
+            }),
+            TrustLevel::ExternalToolOutput,
+        );
+        let sync_res = sync_orch
+            .handle_tool_call(call.clone())
+            .unwrap_or_else(|err| panic!("sync `{key}={value}` failed: {err}"));
+        let async_res = poll_ready(async_orch.handle_tool_call(call))
+            .unwrap_or_else(|err| panic!("async `{key}={value}` failed: {err}"));
+        assert_eq!(sync_res, async_res);
+        assert!(sync_res.success);
+        assert_eq!(sync_res.payload["final_width"], json!(8));
+        assert_eq!(sync_res.payload["final_height"], json!(8));
+    }
+
+    // Unsupported filter name fails with clear plain-language error listing all supported filters.
+    let bad_name_call = McpToolCall::edit_captured_media(
+        json!({
+            "payload_base64": png_b64,
+            "source_format": "png",
+            "target_width": 8,
+            "target_height": 8,
+            "filter": "bicubic"
+        }),
+        TrustLevel::ExternalToolOutput,
+    );
+    let err = sync_orch
+        .handle_tool_call(bad_name_call)
+        .expect_err("unknown filter must fail");
+    let AgentError::Protocol(msg) = err else {
+        panic!("expected AgentError::Protocol, got {err:?}");
+    };
+    assert!(msg.contains("catmull_rom"), "missing catmull_rom in: {msg}");
+    assert!(msg.contains("lanczos3"), "missing lanczos3 in: {msg}");
+
+    // Non-string filter value also fails cleanly with plain-language guidance.
+    let non_string_call = McpToolCall::edit_captured_media(
+        json!({
+            "payload_base64": png_b64,
+            "source_format": "png",
+            "target_width": 8,
+            "target_height": 8,
+            "filter": 42
+        }),
+        TrustLevel::ExternalToolOutput,
+    );
+    let err = sync_orch
+        .handle_tool_call(non_string_call)
+        .expect_err("non-string filter must fail");
+    let AgentError::Protocol(msg) = err else {
+        panic!("expected AgentError::Protocol, got {err:?}");
+    };
+    assert!(msg.contains("catmull_rom"), "missing catmull_rom in: {msg}");
+    assert!(msg.contains("lanczos3"), "missing lanczos3 in: {msg}");
+}

@@ -165,10 +165,20 @@ pub fn run_check_docs_sync(
     }
 
     // -----------------------------------------------------------------------
-    // 2. Verify browser-app CLI flags in README.md match crates/browser-app/src/main.rs
+    // 2. Verify browser-app CLI flags in README.md match crates/browser-app/src/main.rs (+ cli.rs)
     // -----------------------------------------------------------------------
     let main_rs_prod = main_rs.split("#[cfg(test)]").next().unwrap_or(&main_rs);
-    let parsed_flags = extract_quoted_cli_flags(main_rs_prod);
+    let mut parsed_flags = extract_quoted_cli_flags(main_rs_prod);
+    let cli_rs_path = main_rs_path.with_file_name("cli.rs");
+    let cli_rs_content = if cli_rs_path.is_file() {
+        fs::read_to_string(&cli_rs_path).ok()
+    } else {
+        None
+    };
+    if let Some(ref cli_rs) = cli_rs_content {
+        let cli_rs_prod = cli_rs.split("#[cfg(test)]").next().unwrap_or(cli_rs);
+        parsed_flags.extend(extract_quoted_cli_flags(cli_rs_prod));
+    }
     let documented_flags = extract_readme_cli_flags(&readme);
 
     let unknown_doc_flags: Vec<&String> = documented_flags.difference(&parsed_flags).collect();

@@ -23,12 +23,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod cli;
 mod profile_bootstrap;
 mod updater;
 
 use std::env;
 use std::io;
-use std::net::SocketAddr;
 #[cfg(feature = "updater")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,49 +39,22 @@ use std::process::ExitCode;
 ))]
 use std::sync::Arc;
 
-use agent_mcp::JsonRpcFraming;
 use browser_app::{
     AppHostTarget, BrowserApp, LaunchSecretSource, ProfileBootstrapOptions, ResolvedLaunchSecret,
     RuntimeLaunchSecretFile, TlsProviderProfile, default_cdp_server_config_with_secret,
     default_mcp_http_config_with_secret, default_mcp_stdio_config,
-    format_loopback_auth_stderr_notice, parse_loopback_socket_addr, parse_mcp_framing,
-    parse_remote_debugging_port, parse_transport_trust_ceiling, resolve_launch_secret,
-    runtime_auth_file_path, write_runtime_launch_secret_file,
+    format_loopback_auth_stderr_notice, resolve_launch_secret, runtime_auth_file_path,
+    write_runtime_launch_secret_file,
 };
-use browser_core::{BrowserConfig, ExecutionMode, TrustLevel, ViewportSize};
+use browser_core::{BrowserConfig, ExecutionMode, TabManager, ViewportSize};
 use browser_ui::LayoutMode;
+use cli::{CLI_USAGE, CliOptions, sanitize_cli_diagnostic_token};
 #[cfg(all(test, unix, feature = "persistence"))]
 use profile_bootstrap::configure_desktop_subsystems;
 use profile_bootstrap::{
     apply_cli_terminal_workdir, attach_desktop_keyring, configure_http_fetcher,
-    resolve_desktop_startup_homepage, resolve_profile_dir, sanitize_cli_diagnostic_token,
-    validate_profile_dir_arg, validate_profile_dir_path, validate_terminal_workdir_arg,
+    resolve_desktop_startup_homepage, resolve_profile_dir, validate_profile_dir_path,
 };
-use updater::CliUpdateChannel;
-
-const CLI_USAGE: &str = "\
-Usage: browser-app [OPTIONS]
-
-Options:
-  --gui                              Launch in desktop GUI mode (default; requires --features gui-wgpu)
-  --headless                         Launch in Headless Grounding mode
-  --offline                          Disable live HTTP/HTTPS fetching and use offline fallback pages
-  --experimental-pure-rust-tls       Opt into experimental Pure-Rust TLS (rustls-rustcrypto) on non-production builds (requires net)
-  --dry-run                          Initialize BrowserApp without entering GUI or transport server loops
-  --profile-dir <PATH>               Use a custom profile directory for config.toml, tabs.redb, audit.redb, and profile.redb (requires persistence)
-  --mcp-stdio                        Serve MCP 2026-07-28 JSON-RPC 2.0 over stdin/stdout (combinable with --gui, --mcp-http, and --remote-debugging-port)
-  --mcp-framing <MODE>               Wire framing for --mcp-stdio: auto (default), ndjson, content-length
-  --mcp-http <ADDR>                  Serve loopback Streamable-HTTP MCP 2026-07-28 on <ADDR> (e.g. 127.0.0.1:8787; bearer auth via RUST_BROWSER_LAUNCH_SECRET or auto-generated token file)
-  --remote-debugging-port <PORT>     Serve loopback CDP discovery & WebSocket on 127.0.0.1:<PORT> (1..=65535; bearer auth via RUST_BROWSER_LAUNCH_SECRET or auto-generated token file)
-  --transport-trust-ceiling <LEVEL>  Opt-in wire transport trust ceiling: untrusted (default), external, user-direct
-  --js-worker                        Run the isolated Pure-Rust boa_engine JS worker loop over stdin/stdout
-  --terminal-workdir <PATH>          Opt-in desktop HITL terminal allowlisted working directory (requires desktop-profiles)
-  --check-update                     Check for a signed update manifest on the selected channel (requires updater,net)
-  --apply-update                     Download, verify, stage, and atomically apply a signed desktop update (requires updater,net)
-  --rollback-update                  Restore the previous desktop binary backup (<exe>.old) and clear any pending-upgrade marker
-  --update-channel <CHANNEL>         Release channel for updates: stable (default) or prerelease
-  -V, --version                      Print version and target triple and exit
-  -h, --help                         Print this help message and exit";
 
 const fn format_host_target(target: AppHostTarget) -> &'static str {
     match target {
@@ -122,218 +95,48 @@ fn emit_status_line(use_stderr: bool, line: &str) {
     }
 }
 
-/// Parsed CLI options for the desktop `browser-app` binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CliOptions {
-    mode: ExecutionMode,
-    mode_explicit: bool,
-    offline: bool,
-    experimental_pure_rust_tls: bool,
-    dry_run: bool,
-    show_help: bool,
-    show_version: bool,
-    check_update: bool,
-    apply_update: bool,
-    rollback_update: bool,
-    update_channel: CliUpdateChannel,
-    profile_dir: Option<PathBuf>,
-    mcp_stdio: bool,
-    mcp_framing: JsonRpcFraming,
-    mcp_http: Option<SocketAddr>,
-    remote_debugging_port: Option<u16>,
-    transport_trust_ceiling: Option<TrustLevel>,
-    js_worker: bool,
-    terminal_workdir: Option<PathBuf>,
-}
-
-impl CliOptions {
-    fn from_args<I, S>(args: I) -> Result<Self, String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut mode = ExecutionMode::Gui;
-        let mut mode_explicit = false;
-        let mut offline = false;
-        let mut experimental_pure_rust_tls = false;
-        let mut dry_run = false;
-        let mut show_help = false;
-        let mut show_version = false;
-        let mut check_update = false;
-        let mut apply_update = false;
-        let mut rollback_update = false;
-        let mut update_channel = CliUpdateChannel::Stable;
-        let mut profile_dir: Option<PathBuf> = None;
-        let mut mcp_stdio = false;
-        let mut mcp_framing = JsonRpcFraming::AutoDetect;
-        let mut mcp_http: Option<SocketAddr> = None;
-        let mut remote_debugging_port: Option<u16> = None;
-        let mut transport_trust_ceiling: Option<TrustLevel> = None;
-        let mut js_worker = false;
-        let mut terminal_workdir: Option<PathBuf> = None;
-
-        let mut iter = args.into_iter();
-        while let Some(arg) = iter.next() {
-            let text = arg.as_ref();
-            if let Some(value) = text.strip_prefix("--mcp-framing=") {
-                mcp_framing = parse_mcp_framing(value)?;
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--mcp-http=") {
-                mcp_http = Some(parse_loopback_socket_addr(value)?);
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--remote-debugging-port=") {
-                remote_debugging_port = Some(parse_remote_debugging_port(value)?);
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--transport-trust-ceiling=") {
-                transport_trust_ceiling = Some(parse_transport_trust_ceiling(value)?);
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--terminal-workdir=") {
-                terminal_workdir = Some(validate_terminal_workdir_arg(value)?);
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--profile-dir=") {
-                profile_dir = Some(validate_profile_dir_arg(value)?);
-                continue;
-            }
-            if let Some(value) = text.strip_prefix("--update-channel=") {
-                update_channel = value.parse::<CliUpdateChannel>()?;
-                continue;
-            }
-            match text {
-                "--gui" => {
-                    mode = ExecutionMode::Gui;
-                    mode_explicit = true;
-                }
-                "--headless" => {
-                    mode = ExecutionMode::Headless;
-                    mode_explicit = true;
-                }
-                "--offline" => offline = true,
-                "--experimental-pure-rust-tls" => experimental_pure_rust_tls = true,
-                "--dry-run" => dry_run = true,
-                "--help" | "-h" => show_help = true,
-                "--version" | "-V" => show_version = true,
-                "--check-update" => check_update = true,
-                "--apply-update" => apply_update = true,
-                "--rollback-update" => rollback_update = true,
-                "--mcp-stdio" => mcp_stdio = true,
-                "--js-worker" => js_worker = true,
-                "--profile-dir" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --profile-dir; expected a directory path".to_owned()
-                        );
-                    };
-                    profile_dir = Some(validate_profile_dir_arg(next.as_ref())?);
-                }
-                "--update-channel" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --update-channel; expected 'stable' or 'prerelease'"
-                                .to_owned(),
-                        );
-                    };
-                    update_channel = next.as_ref().parse::<CliUpdateChannel>()?;
-                }
-                "--mcp-framing" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --mcp-framing; expected one of: auto, ndjson, content-length"
-                                .to_owned(),
-                        );
-                    };
-                    mcp_framing = parse_mcp_framing(next.as_ref())?;
-                }
-                "--mcp-http" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --mcp-http; expected a loopback address such as 127.0.0.1:8787"
-                                .to_owned(),
-                        );
-                    };
-                    mcp_http = Some(parse_loopback_socket_addr(next.as_ref())?);
-                }
-                "--remote-debugging-port" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --remote-debugging-port; expected a TCP port in 1..=65535"
-                                .to_owned(),
-                        );
-                    };
-                    remote_debugging_port = Some(parse_remote_debugging_port(next.as_ref())?);
-                }
-                "--transport-trust-ceiling" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --transport-trust-ceiling; expected one of: untrusted, external, user-direct"
-                                .to_owned(),
-                        );
-                    };
-                    transport_trust_ceiling = Some(parse_transport_trust_ceiling(next.as_ref())?);
-                }
-                "--terminal-workdir" => {
-                    let Some(next) = iter.next() else {
-                        return Err(
-                            "missing value for --terminal-workdir; expected an existing directory path"
-                                .to_owned(),
-                        );
-                    };
-                    terminal_workdir = Some(validate_terminal_workdir_arg(next.as_ref())?);
-                }
-                unexpected => {
-                    let safe_arg = sanitize_cli_diagnostic_token(unexpected);
-                    return Err(format!(
-                        "unexpected argument '{safe_arg}'; run with --help to see supported options"
-                    ));
-                }
-            }
-        }
-
-        if offline && experimental_pure_rust_tls {
-            return Err(
-                "--experimental-pure-rust-tls cannot be combined with --offline; choose either offline mode or explicit experimental TLS opt-in on a non-production build"
-                    .to_owned(),
-            );
-        }
-
-        if js_worker && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
-            return Err(
-                "--js-worker cannot be combined with --mcp-stdio, --mcp-http, or --remote-debugging-port"
-                    .to_owned(),
-            );
-        }
-
-        if !mode_explicit && (mcp_stdio || mcp_http.is_some() || remote_debugging_port.is_some()) {
-            mode = ExecutionMode::Headless;
-            mode_explicit = true;
-        }
-
-        Ok(Self {
-            mode,
-            mode_explicit,
-            offline,
-            experimental_pure_rust_tls,
-            dry_run,
-            show_help,
-            show_version,
-            check_update,
-            apply_update,
-            rollback_update,
-            update_channel,
-            profile_dir,
-            mcp_stdio,
-            mcp_framing,
-            mcp_http,
-            remote_debugging_port,
-            transport_trust_ceiling,
-            js_worker,
-            terminal_workdir,
-        })
+fn apply_cli_startup_urls(
+    app: &mut BrowserApp,
+    config: &BrowserConfig,
+    startup_urls: &[String],
+) -> Result<(), String> {
+    if startup_urls.is_empty() {
+        return Ok(());
     }
+
+    let mut validated_urls = Vec::with_capacity(startup_urls.len());
+    for raw_url in startup_urls {
+        let validated = config.navigation.validate_url(raw_url).map_err(|err| {
+            let safe_url = sanitize_cli_diagnostic_token(raw_url);
+            format!("startup URL '{safe_url}' was blocked by navigation policy: {err}")
+        })?;
+        validated_urls.push(validated.into_inner());
+    }
+
+    let existing_tabs = app.tabs().list_tabs();
+    let replaceable_tab_id = if existing_tabs.len() == 1 {
+        let tab = &existing_tabs[0];
+        let is_default_homepage = tab.url == config.default_homepage || tab.url == "about:blank";
+        let is_untouched = !app.tabs().can_go_back(tab.id) && !app.tabs().can_go_forward(tab.id);
+        (is_default_homepage && is_untouched).then_some(tab.id)
+    } else {
+        None
+    };
+
+    let mut urls = validated_urls.into_iter();
+    if let Some(tab_id) = replaceable_tab_id
+        && let Some(first_url) = urls.next()
+    {
+        app.update_tab_url_and_sync(tab_id, first_url)
+            .map_err(|err| format!("failed to open startup URL in initial tab: {err}"))?;
+    }
+
+    for url in urls {
+        app.open_tab_without_engine_sync(url)
+            .map_err(|err| format!("failed to open startup URL tab: {err}"))?;
+    }
+
+    Ok(())
 }
 
 #[cfg(feature = "updater")]
@@ -674,13 +477,17 @@ fn run_with_options(
             return ExitCode::FAILURE;
         }
     };
-    let app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
+    let mut app = match apply_cli_terminal_workdir(app, options.terminal_workdir.as_deref()) {
         Ok(configured) => configured,
         Err(err) => {
             eprintln!("Rust-browser CLI error: {err}");
             return ExitCode::FAILURE;
         }
     };
+    if let Err(err) = apply_cli_startup_urls(&mut app, &config, &options.startup_urls) {
+        eprintln!("Rust-browser CLI error: {err}");
+        return ExitCode::FAILURE;
+    }
     let summary = app.status_summary();
     let use_stderr = options.mcp_stdio;
     let has_network_transports =
@@ -1083,7 +890,11 @@ fn run_with_options(
 mod tests {
     use std::path::Path;
 
+    use agent_mcp::JsonRpcFraming;
     use browser_app::DEFAULT_DESKTOP_STARTUP_URL;
+    use browser_core::TrustLevel;
+
+    use crate::updater::CliUpdateChannel;
 
     use super::*;
 
@@ -1112,6 +923,7 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                startup_urls: Vec::new(),
             })
         );
     }
@@ -1232,6 +1044,7 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                startup_urls: Vec::new(),
             })
         );
 
@@ -1259,6 +1072,7 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                startup_urls: Vec::new(),
             })
         );
 
@@ -1286,6 +1100,7 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                startup_urls: Vec::new(),
             })
         );
 
@@ -1365,6 +1180,7 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                startup_urls: Vec::new(),
             })
         );
 
@@ -2059,5 +1875,133 @@ mod tests {
             explicit_custom.default_homepage,
             "https://www.rust-lang.org"
         );
+    }
+
+    #[test]
+    fn apply_cli_startup_urls_replaces_untouched_default_tab_and_opens_extras_without_mutating_homepage()
+     {
+        let mut config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        resolve_desktop_startup_homepage(&mut config, false, false);
+        let original_homepage = config.default_homepage.clone();
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        assert_eq!(app.tabs().list_tabs().len(), 1);
+        assert_eq!(app.tabs().list_tabs()[0].url, original_homepage);
+
+        let urls = vec![
+            "https://www.rust-lang.org".to_owned(),
+            "https://docs.rs".to_owned(),
+        ];
+        apply_cli_startup_urls(&mut app, &config, &urls)
+            .expect("valid public startup URLs should apply cleanly");
+
+        let tabs = app.tabs().list_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].url, "https://www.rust-lang.org");
+        assert_eq!(tabs[1].url, "https://docs.rs");
+        assert_eq!(
+            app.config().default_homepage,
+            original_homepage,
+            "CLI startup URLs must not mutate default_homepage"
+        );
+    }
+
+    #[test]
+    fn apply_cli_startup_urls_appends_to_restored_session_tabs() {
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+        let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+        let existing_id = app.tabs().list_tabs()[0].id;
+        app.update_tab_url_and_sync(existing_id, "https://existing.example")
+            .expect("seed restored tab");
+
+        let urls = vec!["https://new.example".to_owned()];
+        apply_cli_startup_urls(&mut app, &config, &urls)
+            .expect("startup URL should append to restored session");
+
+        let tabs = app.tabs().list_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].url, "https://existing.example");
+        assert_eq!(tabs[1].url, "https://new.example");
+    }
+
+    #[test]
+    fn apply_cli_startup_urls_blocks_dangerous_schemes_and_private_networks_fail_closed() {
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let viewport = ViewportSize::new(1440, 900, 1.0);
+
+        for blocked in [
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "file:///etc/passwd",
+            "http://127.0.0.1/admin",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let mut app = BrowserApp::new(AppHostTarget::Desktop, config.clone(), viewport);
+            let urls = vec!["https://example.com".to_owned(), blocked.to_owned()];
+            let err = apply_cli_startup_urls(&mut app, &config, &urls)
+                .expect_err("blocked startup URL must fail closed");
+            assert!(
+                err.contains("blocked by navigation policy"),
+                "expected plain-language policy error for '{blocked}', got: {err}"
+            );
+            assert_eq!(
+                app.tabs().list_tabs().len(),
+                1,
+                "blocked URL must not open earlier tabs before failing"
+            );
+            assert_eq!(app.tabs().list_tabs()[0].url, "about:blank");
+        }
+    }
+
+    #[test]
+    fn dry_run_wires_valid_startup_urls_and_rejects_blocked_schemes() {
+        let temp_profile = env::temp_dir().join(format!(
+            "rust-browser-cli-startup-urls-dry-run-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_profile);
+
+        let ok_opts = CliOptions::from_args([
+            "--headless",
+            "--offline",
+            "--dry-run",
+            "--url",
+            "https://example.com",
+            "rust-lang.org",
+        ])
+        .expect("parse valid startup URLs");
+        assert_eq!(
+            run_with_options(ok_opts, None, Some(temp_profile.clone())),
+            ExitCode::SUCCESS
+        );
+
+        let blocked_opts =
+            CliOptions::from_args(["--headless", "--dry-run", "javascript:alert(1)"])
+                .expect("javascript: passes normalization so NavigationPolicy rejects it");
+        assert_eq!(
+            run_with_options(blocked_opts, None, Some(temp_profile.clone())),
+            ExitCode::FAILURE
+        );
+
+        let data_opts =
+            CliOptions::from_args(["--headless", "--dry-run", "--url=data:text/html,<h1>x</h1>"])
+                .expect("data: passes normalization so NavigationPolicy rejects it");
+        assert_eq!(
+            run_with_options(data_opts, None, Some(temp_profile.clone())),
+            ExitCode::FAILURE
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_profile);
     }
 }

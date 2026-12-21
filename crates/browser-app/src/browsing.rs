@@ -175,65 +175,98 @@ fn classify_direct_authority_scheme(authority: &str) -> Option<&'static str> {
     None
 }
 
-/// Normalizes omnibox input into a navigable URL:
+/// Returns `true` when `ch` is a Unicode control or bidirectional override character.
+const fn is_bidi_or_control_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Attempts to normalize a trimmed, control-char-free input as either an explicit URI scheme
+/// or a direct navigation authority (`domain.tld`, `localhost`, IPv4, or bracketed IPv6).
+fn try_normalize_direct_url(trimmed: &str) -> Option<String> {
+    // Preserve dangerous/known explicit schemes even when followed by whitespace (e.g. "javascript: alert(1)").
+    if let Some((before_colon, _)) = trimmed.split_once(':')
+        && !before_colon.chars().any(char::is_whitespace)
+        && is_known_uri_scheme(before_colon)
+    {
+        return Some(trimmed.to_owned());
+    }
+
+    if trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let prefix = &trimmed[..authority_end];
+    if !prefix.starts_with('[')
+        && let Some((before_colon, after_colon)) = prefix.split_once(':')
+    {
+        let rest_after_colon = &trimmed[before_colon.len() + 1..];
+        if rest_after_colon.starts_with("//") || is_known_uri_scheme(before_colon) {
+            return Some(trimmed.to_owned());
+        }
+        let valid_scheme_chars = !before_colon.is_empty()
+            && before_colon
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && before_colon
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
+        let is_port = !after_colon.is_empty()
+            && after_colon.bytes().all(|b| b.is_ascii_digit())
+            && after_colon.parse::<u16>().is_ok();
+        if valid_scheme_chars && !is_port {
+            return Some(trimmed.to_owned());
+        }
+    }
+
+    classify_direct_authority_scheme(prefix).map(|scheme| format!("{scheme}://{trimmed}"))
+}
+
+/// Normalizes a CLI startup URL strictly without search-query fallback.
 ///
-/// - Preserves explicit schemes (`https://`, `http://`, `about:`, `file:`, `javascript:`, `data:`,
-///   etc.) and empty/control-character inputs verbatim so [`browser_core::NavigationPolicy`]
-///   continues to enforce all scheme and SSRF security rules.
-/// - Prepends `http://` to bare `localhost` and IPv4/IPv6 hosts (e.g., `localhost:8080`,
-///   `127.0.0.1/admin`, `[::1]`) and `https://` to explicit `domain.tld` hosts (e.g., `google.com`,
-///   `example.com/path`, `example.com:8443/api`).
-/// - Routes non-URL queries (single words like `google` or `wikipedia`, or multi-word search
-///   terms) to a percent-encoded search URL (`https://www.google.com/search?q=...`).
+/// Rejects empty strings, control/bidi characters, and bare non-URL words; preserves explicit
+/// schemes for [`browser_core::NavigationPolicy`] validation; prepends `http://` to `localhost`/IPs
+/// and `https://` to bare `domain.tld` hosts.
+///
+/// # Errors
+/// Returns a plain-language error when `raw` is empty, contains control/bidi characters, or is not
+/// a valid explicit URL, domain, `localhost`, or IP literal.
+pub fn normalize_cli_startup_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(is_bidi_or_control_char) {
+        return Err(
+            "startup URL must not contain control or bidirectional override characters".to_owned(),
+        );
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("startup URL must not be empty".to_owned());
+    }
+    try_normalize_direct_url(trimmed).ok_or_else(|| {
+        "not a valid startup URL; expected an explicit URL (for example https://example.com) or a domain, localhost, or IP address"
+            .to_owned()
+    })
+}
+
+/// Normalizes omnibox input: preserves explicit schemes and empty/control inputs for
+/// [`browser_core::NavigationPolicy`], prepends `http://` or `https://` to direct hosts, and
+/// routes non-URL queries to a percent-encoded search URL.
 pub(crate) fn normalize_omnibox_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return trimmed.to_owned();
     }
 
-    // Preserve dangerous/known explicit schemes even when followed by whitespace (e.g. "javascript: alert(1)").
-    if let Some((before_colon, _)) = trimmed.split_once(':')
-        && !before_colon.chars().any(char::is_whitespace)
-        && is_known_uri_scheme(before_colon)
-    {
-        return trimmed.to_owned();
-    }
-
-    if !trimmed.chars().any(char::is_whitespace) {
-        let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
-        let prefix = &trimmed[..authority_end];
-        if !prefix.starts_with('[')
-            && let Some((before_colon, after_colon)) = prefix.split_once(':')
-        {
-            let rest_after_colon = &trimmed[before_colon.len() + 1..];
-            if rest_after_colon.starts_with("//") || is_known_uri_scheme(before_colon) {
-                return trimmed.to_owned();
-            }
-            let valid_scheme_chars = !before_colon.is_empty()
-                && before_colon
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphabetic)
-                && before_colon
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'));
-            let is_port = !after_colon.is_empty()
-                && after_colon.bytes().all(|b| b.is_ascii_digit())
-                && after_colon.parse::<u16>().is_ok();
-            if valid_scheme_chars && !is_port {
-                return trimmed.to_owned();
-            }
-        }
-
-        if let Some(scheme) = classify_direct_authority_scheme(prefix) {
-            return format!("{scheme}://{trimmed}");
-        }
-    }
-
-    format!(
-        "{DEFAULT_OMNIBOX_SEARCH_PREFIX}{}",
-        percent_encode_query_component(trimmed)
-    )
+    try_normalize_direct_url(trimmed).unwrap_or_else(|| {
+        format!(
+            "{DEFAULT_OMNIBOX_SEARCH_PREFIX}{}",
+            percent_encode_query_component(trimmed)
+        )
+    })
 }
 
 impl BrowserApp {

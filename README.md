@@ -220,6 +220,9 @@ cargo run -p browser-app -- --headless
 # - Opt-in gui-wgpu desktop dry-run (--dry-run): initializes WgpuEguiUiHost and drains initial bridge commands without opening a window
 cargo run -p browser-app --features gui-wgpu -- --dry-run
 
+# - Startup URLs (--url <URL> / positional [--] [URL...]): open one or more validated URLs at launch
+cargo run -p browser-app -- --headless --dry-run --url https://www.rust-lang.org example.com
+
 # - Pure-Rust MCP 2026-07-28 stdio JSON-RPC 2.0 server (--mcp-stdio): initializes in Headless mode, serves stdin/stdout,
 #   and routes all startup/diagnostic logs strictly to stderr.
 #   Framing modes for `--mcp-framing <auto|ndjson|content-length>`: `auto` (default), `ndjson`, or `content-length`

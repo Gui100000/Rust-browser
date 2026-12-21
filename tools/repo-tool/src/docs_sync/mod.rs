@@ -23,7 +23,10 @@ use governance::{
     check_chrome_render_action_parity, check_cli_copy_hygiene, check_doc_readability,
     check_privacy_config_alignment, check_registry_metadata, check_repo_state_and_doc_counts,
 };
-use parity::{check_contributor_funnel_docs, check_crate_readmes_parity, check_llms_txt_sync};
+use parity::{
+    check_contributor_funnel_docs, check_crate_readmes_parity, check_llms_txt_sync,
+    check_workflow_doc_parity,
+};
 use truth_guards::{
     check_capability_truth_invariants, check_cross_device_feature_matrix,
     check_readme_license_and_cli_hygiene,
@@ -336,8 +339,9 @@ pub fn run_check_docs_sync(
     check_crate_readmes_parity(repo_root, &workspace_packages, &parsed_flags, &mut errors);
 
     // -----------------------------------------------------------------------
-    // 14. Verify llms.txt coverage, workflow/ADR links, and freshness
+    // 14. Verify docs/github-automation.md workflow parity & llms.txt sync
     // -----------------------------------------------------------------------
+    check_workflow_doc_parity(repo_root, &mut errors);
     check_llms_txt_sync(
         repo_root,
         expected_crate_count,

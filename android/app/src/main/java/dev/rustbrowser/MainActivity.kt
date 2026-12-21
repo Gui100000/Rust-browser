@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -72,6 +73,10 @@ class MainActivity : Activity() {
 
     @Volatile
     private var viewportHeightDp: Int = 640
+
+    private var lastReportedWindowLogicalWidthDp: Int = -1
+    private var lastReportedWindowLogicalHeightDp: Int = -1
+    private var rootLayoutChangeListener: View.OnLayoutChangeListener? = null
 
     private val viewportMotionLock = Any()
     private var pendingScrollDeltaXDp: Float = 0f
@@ -185,10 +190,15 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         isNightModeActive = isNightModeUiMode(resources.configuration.uiMode)
 
-        val metrics = resources.displayMetrics
-        val density = metrics.density.coerceAtLeast(1f)
-        val logicalW = (metrics.widthPixels / density).roundToInt().coerceAtLeast(320)
-        val logicalH = (metrics.heightPixels / density).roundToInt().coerceAtLeast(480)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val initialWindowBoundsPx = resolveWindowBoundsPx(this, rootLayout = null)
+        val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+            widthPx = initialWindowBoundsPx.widthPx,
+            heightPx = initialWindowBoundsPx.heightPx,
+            density = density,
+            minWidthDp = 320,
+            minHeightDp = 480
+        )
         viewportWidthDp = logicalW
         viewportHeightDp = (logicalH - 132).coerceAtLeast(240)
 
@@ -209,6 +219,7 @@ class MainActivity : Activity() {
         buildUi()
         setContentView(rootLayout)
         attachWindowInsetListener()
+        attachWindowLayoutChangeListener()
         setupBackNavigation()
         setupAccessibilityStateListener()
         applyModeChromeStyling(isAiMode = false)
@@ -276,6 +287,12 @@ class MainActivity : Activity() {
         if (::aiInspectorController.isInitialized) aiInspectorController.activeDialog?.dismiss()
         if (::actionLogController.isInitialized) actionLogController.activeDialog?.dismiss()
         if (::browsingDrawerController.isInitialized) browsingDrawerController.activeDialog?.dismiss()
+        rootLayoutChangeListener?.let { listener ->
+            if (::rootLayout.isInitialized) {
+                rootLayout.removeOnLayoutChangeListener(listener)
+            }
+        }
+        rootLayoutChangeListener = null
         accessibilityStateChangeListener?.let { listener ->
             accessibilityManager?.removeAccessibilityStateChangeListener(listener)
         }
@@ -309,6 +326,65 @@ class MainActivity : Activity() {
             return
         }
         super.onBackPressed()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val shortcut = resolveHardwareBrowserShortcut(event.keyCode, event)
+            if (shortcut != null) {
+                if (event.repeatCount == 0) {
+                    executeHardwareShortcut(shortcut)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        val shortcut = resolveHardwareBrowserShortcut(keyCode, event)
+        if (shortcut != null) {
+            if (event.repeatCount == 0) {
+                executeHardwareShortcut(shortcut)
+            }
+            return true
+        }
+        if (isEditableFocusView(currentFocus)) {
+            return super.onKeyShortcut(keyCode, event)
+        }
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    private fun executeHardwareShortcut(shortcut: HardwareBrowserShortcut) {
+        when (shortcut) {
+            HardwareBrowserShortcut.FOCUS_ADDRESS_BAR -> {
+                if (::urlInput.isInitialized) {
+                    urlInput.requestFocus()
+                    urlInput.selectAll()
+                }
+            }
+            HardwareBrowserShortcut.OPEN_NEW_TAB -> {
+                openNewTab(DEFAULT_HOME_URL)
+            }
+            HardwareBrowserShortcut.CLOSE_ACTIVE_TAB -> {
+                val closingId = activeTabId
+                if (closingId > 0L) {
+                    closeActiveTab(closingId)
+                }
+            }
+            HardwareBrowserShortcut.RELOAD_ACTIVE_TAB -> {
+                performReloadActiveTab()
+            }
+            HardwareBrowserShortcut.NAVIGATE_BACK -> {
+                performHistoryNavigation(forward = false)
+            }
+            HardwareBrowserShortcut.NAVIGATE_FORWARD -> {
+                performHistoryNavigation(forward = true)
+            }
+            HardwareBrowserShortcut.EMERGENCY_STOP -> {
+                triggerEmergencyStop()
+            }
+        }
     }
 
     private fun setupBackNavigation() {
@@ -1014,6 +1090,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun attachWindowLayoutChangeListener() {
+        val listener = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val widthPx = right - left
+            val heightPx = bottom - top
+            if (widthPx <= 0 || heightPx <= 0) return@OnLayoutChangeListener
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                density = density
+            )
+            if (logicalW != lastReportedWindowLogicalWidthDp ||
+                logicalH != lastReportedWindowLogicalHeightDp
+            ) {
+                lastReportedWindowLogicalWidthDp = logicalW
+                lastReportedWindowLogicalHeightDp = logicalH
+                reportViewportGeometry()
+            }
+        }
+        rootLayoutChangeListener = listener
+        rootLayout.addOnLayoutChangeListener(listener)
+    }
+
     private data class ViewportGeometry(
         val width: Int,
         val height: Int,
@@ -1026,10 +1125,16 @@ class MainActivity : Activity() {
     )
 
     private fun captureViewportGeometry(): ViewportGeometry {
-        val metrics = resources.displayMetrics
-        val density = metrics.density.coerceAtLeast(1f)
-        val logicalW = (metrics.widthPixels / density).roundToInt().coerceAtLeast(1)
-        val logicalH = (metrics.heightPixels / density).roundToInt().coerceAtLeast(1)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val boundsPx = resolveWindowBoundsPx(
+            activity = this,
+            rootLayout = if (::rootLayout.isInitialized) rootLayout else null
+        )
+        val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+            widthPx = boundsPx.widthPx,
+            heightPx = boundsPx.heightPx,
+            density = density
+        )
         val orientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             BrowserFfiBridge.ORIENTATION_LANDSCAPE
         } else {
@@ -1069,6 +1174,8 @@ class MainActivity : Activity() {
     private fun reportViewportGeometry() {
         if (!bridge.isInitialized) return
         val geometry = captureViewportGeometry()
+        lastReportedWindowLogicalWidthDp = geometry.width
+        lastReportedWindowLogicalHeightDp = geometry.height
         runOnFfiThread {
             applyViewportGeometry(geometry)
         }

@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
@@ -581,6 +582,39 @@ internal class AccessibleViewportView(
         renderedBitmap?.recycle()
         renderedBitmap = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val isPointerOrScrollSource =
+                (event.source and InputDevice.SOURCE_CLASS_POINTER) != 0 ||
+                    (event.source and InputDevice.SOURCE_CLASS_POSITION) != 0 ||
+                    event.source == InputDevice.SOURCE_UNKNOWN
+            if (isPointerOrScrollSource) {
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val hFactorPx = viewConfig.scaledHorizontalScrollFactor
+                    .takeIf { it.isFinite() && it > 0f }
+                    ?: (DEFAULT_WHEEL_SCROLL_FACTOR_DP * density)
+                val vFactorPx = viewConfig.scaledVerticalScrollFactor
+                    .takeIf { it.isFinite() && it > 0f }
+                    ?: (DEFAULT_WHEEL_SCROLL_FACTOR_DP * density)
+                val deltas = computeGenericScrollDeltasDp(
+                    hScroll = hScroll,
+                    vScroll = vScroll,
+                    horizontalScrollFactorPx = hFactorPx,
+                    verticalScrollFactorPx = vFactorPx,
+                    density = density
+                )
+                if (deltas != null) {
+                    stopFling()
+                    onViewportScrolled(deltas.first, deltas.second)
+                    return true
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1805,6 +1839,31 @@ internal class AccessibleViewportView(
             val dyDp = deltaYPx / safeDensity
             if (dxDp == 0f && dyDp == 0f) return null
             return dxDp to dyDp
+        }
+
+        internal const val DEFAULT_WHEEL_SCROLL_FACTOR_DP: Float = 64f
+
+        /**
+         * Converts mouse wheel / trackpad `MotionEvent.ACTION_SCROLL` axis values into logical dp
+         * viewport scroll deltas matching `onViewportScrolled` / `browser_app_scroll_viewport`:
+         * - `AXIS_VSCROLL` positive scrolls UP (negative `deltaYDp`); negative scrolls DOWN
+         *   (positive `deltaYDp`).
+         * - `AXIS_HSCROLL` positive scrolls RIGHT (positive `deltaXDp`); negative scrolls LEFT
+         *   (negative `deltaXDp`).
+         */
+        internal fun computeGenericScrollDeltasDp(
+            hScroll: Float,
+            vScroll: Float,
+            horizontalScrollFactorPx: Float,
+            verticalScrollFactorPx: Float,
+            density: Float
+        ): Pair<Float, Float>? {
+            if (!hScroll.isFinite() || !vScroll.isFinite()) return null
+            if (!horizontalScrollFactorPx.isFinite() || !verticalScrollFactorPx.isFinite()) return null
+            if (horizontalScrollFactorPx <= 0f || verticalScrollFactorPx <= 0f) return null
+            val deltaXPx = hScroll * horizontalScrollFactorPx
+            val deltaYPx = -vScroll * verticalScrollFactorPx
+            return computeScrollDeltasDp(deltaXPx, deltaYPx, density)
         }
 
         internal fun computeFlingVelocityPx(

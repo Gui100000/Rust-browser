@@ -166,8 +166,9 @@ internal fun createAndShowTabSwitcherDialog(
                     radiusPx = dpToPx(12)
                 )
                 stateListAnimator = null
-                // Keep ListView item clicks unblocked while preserving TalkBack focus and button taps.
-                isFocusable = false
+                // Allow hardware keyboard (Tab/D-pad) and Switch Access focus while keeping
+                // touch-mode ListView item selection unblocked.
+                isFocusable = true
                 isFocusableInTouchMode = false
                 setOnClickListener {
                     tabDialog.dismiss()

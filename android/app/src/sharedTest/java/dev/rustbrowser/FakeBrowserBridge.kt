@@ -21,7 +21,8 @@ internal class FakeBrowserBridge : BrowserBridge {
         val xMaxDp: Float,
         val yMaxDp: Float,
         val targetUrl: String,
-        val label: String
+        val label: String,
+        val simulateNetworkError: Boolean = false
     ) {
         fun contains(xDp: Float, yDp: Float): Boolean =
             xDp >= xMinDp && xDp <= xMaxDp && yDp >= yMinDp && yDp <= yMaxDp
@@ -60,8 +61,11 @@ internal class FakeBrowserBridge : BrowserBridge {
     var setAdblockEnabledResult: Int? = null
     val setAdblockEnabledCalls = CopyOnWriteArrayList<Boolean>()
     var switchTabStatusOverride: Int? = null
+    var switchTabLoadsErrorPage: Boolean = false
+    var omitActiveTabZoomInSnapshot: Boolean = false
     var renderViewportRgbaNullCount: Int = 0
     var onDispatchTouchTap: (() -> Unit)? = null
+    private var renderedViewportUrl: String = "about:blank"
     private var a11yRevision: Long = 1L
 
     /** Interactive link hit-regions registered for webpage touch hit-testing. */
@@ -291,6 +295,8 @@ internal class FakeBrowserBridge : BrowserBridge {
             )
         )
         activeTabId = id
+        renderedViewportUrl = normalized
+        a11yRevision++
         id
     }
 
@@ -309,20 +315,28 @@ internal class FakeBrowserBridge : BrowserBridge {
         tab.history.add(normalized)
         tab.historyIndex = tab.history.lastIndex
         tab.title = titleForUrl(normalized)
+        if (tabId == activeTabId) {
+            renderedViewportUrl = normalized
+            a11yRevision++
+        }
         BrowserFfiBridge.FFI_OK
     }
 
     override fun switchTab(tabId: Long): Int = synchronized(lock) {
-        if (tabs.none { it.id == tabId }) return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
+        val target = tabs.firstOrNull { it.id == tabId } ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
         switchedTabIds.add(tabId)
         val forced = switchTabStatusOverride
         if (forced != null) {
             if (forced == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED) {
                 activeTabId = tabId
+                renderedViewportUrl = "about:error"
+                a11yRevision++
             }
             return forced
         }
         activeTabId = tabId
+        renderedViewportUrl = if (switchTabLoadsErrorPage) "about:error" else target.currentUrl
+        a11yRevision++
         BrowserFfiBridge.FFI_OK
     }
 
@@ -334,9 +348,13 @@ internal class FakeBrowserBridge : BrowserBridge {
         closedTabIds.add(tabId)
         if (tabs.isEmpty()) {
             activeTabId = -1L
+            renderedViewportUrl = ""
         } else if (wasActive) {
-            activeTabId = if (idx < tabs.size) tabs[idx].id else tabs.last().id
+            val nextActive = if (idx < tabs.size) tabs[idx] else tabs.last()
+            activeTabId = nextActive.id
+            renderedViewportUrl = nextActive.currentUrl
         }
+        a11yRevision++
         BrowserFfiBridge.FFI_OK
     }
 
@@ -403,6 +421,8 @@ internal class FakeBrowserBridge : BrowserBridge {
             active.title = titleForUrl(normalized)
             active.zoomFactor = 1.0f
         }
+        renderedViewportUrl = normalized
+        a11yRevision++
         BrowserFfiBridge.FFI_OK
     }
 
@@ -411,6 +431,8 @@ internal class FakeBrowserBridge : BrowserBridge {
         if (active.historyIndex > 0) {
             active.historyIndex--
             active.title = titleForUrl(active.currentUrl)
+            renderedViewportUrl = active.currentUrl
+            a11yRevision++
         }
         BrowserFfiBridge.FFI_OK
     }
@@ -420,6 +442,8 @@ internal class FakeBrowserBridge : BrowserBridge {
         if (active.historyIndex + 1 < active.history.size) {
             active.historyIndex++
             active.title = titleForUrl(active.currentUrl)
+            renderedViewportUrl = active.currentUrl
+            a11yRevision++
         }
         BrowserFfiBridge.FFI_OK
     }
@@ -427,6 +451,8 @@ internal class FakeBrowserBridge : BrowserBridge {
     override fun reloadActiveTab(): Int = synchronized(lock) {
         val active = activeTabLocked() ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
         reloadedTabIds.add(active.id)
+        renderedViewportUrl = active.currentUrl
+        a11yRevision++
         BrowserFfiBridge.FFI_OK
     }
 
@@ -437,19 +463,29 @@ internal class FakeBrowserBridge : BrowserBridge {
             val matchedLink = webpageLinks.firstOrNull { it.contains(x, y) }
             val outcome = JSONObject()
             if (matchedLink != null) {
-                val active = activeTabLocked()
-                if (active != null) {
-                    while (active.history.size > active.historyIndex + 1) {
-                        active.history.removeAt(active.history.lastIndex)
+                if (matchedLink.simulateNetworkError) {
+                    // Mirror real Rust FFI (viewport_hit_test.rs): active_tab.url stays on the
+                    // previous URL while web_engine loads about:error into viewport_subtree.url.
+                    renderedViewportUrl = "about:error"
+                } else {
+                    val active = activeTabLocked()
+                    if (active != null) {
+                        while (active.history.size > active.historyIndex + 1) {
+                            active.history.removeAt(active.history.lastIndex)
+                        }
+                        active.history.add(matchedLink.targetUrl)
+                        active.historyIndex = active.history.lastIndex
+                        active.title = titleForUrl(matchedLink.targetUrl)
                     }
-                    active.history.add(matchedLink.targetUrl)
-                    active.historyIndex = active.history.lastIndex
-                    active.title = titleForUrl(matchedLink.targetUrl)
+                    renderedViewportUrl = matchedLink.targetUrl
                 }
+                a11yRevision++
+                outcome.put("consumed", true)
                 outcome.put("hit", true)
                 outcome.put("target_url", matchedLink.targetUrl)
                 outcome.put("label", matchedLink.label)
             } else {
+                outcome.put("consumed", false)
                 outcome.put("hit", false)
             }
             outcome.toString()
@@ -474,7 +510,17 @@ internal class FakeBrowserBridge : BrowserBridge {
         BrowserFfiBridge.FFI_OK
     }
 
-    override fun accessibilitySnapshotJson(): String = "{}"
+    override fun accessibilitySnapshotJson(): String = synchronized(lock) {
+        val active = activeTabLocked()
+        JSONObject()
+            .put(
+                "viewport_subtree",
+                JSONObject()
+                    .put("url", renderedViewportUrl)
+                    .put("title", active?.title ?: "Rust Browser")
+            )
+            .toString()
+    }
 
     override fun dispatchAccessibilityAction(
         targetNodeId: Long,
@@ -572,6 +618,7 @@ internal class FakeBrowserBridge : BrowserBridge {
                 JSONObject().put(
                     "viewport_subtree",
                     JSONObject()
+                        .put("url", renderedViewportUrl)
                         .put("title", active?.title ?: "Rust Browser")
                         .put("root_ids", JSONArray().put(1L).put(2L).put(3L))
                         .put("nodes", nodesObj)
@@ -580,14 +627,14 @@ internal class FakeBrowserBridge : BrowserBridge {
         }
 
         if (active != null) {
-            root.put(
-                "active_tab",
-                JSONObject()
-                    .put("id", active.id)
-                    .put("url", active.currentUrl)
-                    .put("title", active.title)
-                    .put("zoom", active.zoomFactor.toDouble())
-            )
+            val activeJson = JSONObject()
+                .put("id", active.id)
+                .put("url", active.currentUrl)
+                .put("title", active.title)
+            if (!omitActiveTabZoomInSnapshot) {
+                activeJson.put("zoom", active.zoomFactor.toDouble())
+            }
+            root.put("active_tab", activeJson)
         }
 
         if (includeTabs) {

@@ -1780,13 +1780,14 @@ class MainActivity : Activity() {
         setViewportOverlayState(loading = true, errorMessage = null)
         val scheduled = runOnFfiThread {
             val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
+            val tapConsumed = parseTapConsumedFromOutcomeJson(outcomeJson)
             val announcement = AccessibleViewportView.parseLiveAnnouncementFromOutcomeJson(outcomeJson)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
-            val uiSnapshot = captureUiSnapshot()
+            val uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
             val urlChanged = uiSnapshot.activeTabUrl.isNotEmpty() &&
                 uiSnapshot.activeTabUrl != previousUrl
-            val isErrorPage = uiSnapshot.activeTabUrl.equals("about:error", ignoreCase = true)
-            val didNavigate = urlChanged || isErrorPage
+            val isErrorNavigation = uiSnapshot.isErrorPage && (tapConsumed || urlChanged)
+            val didNavigate = urlChanged || isErrorNavigation
             postToUi {
                 if (didNavigate || urlInput.hasFocus()) {
                     hideSoftKeyboard()
@@ -1795,7 +1796,7 @@ class MainActivity : Activity() {
                     resetViewportZoomState()
                 }
                 viewportSurface.announceLiveRegion(announcement)
-                if (isErrorPage) {
+                if (isErrorNavigation) {
                     val errText = BrowserFfiBridge.userFacingMessage(
                         BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
                     )
@@ -2158,7 +2159,7 @@ class MainActivity : Activity() {
 
             if (switchStatus == BrowserFfiBridge.FFI_OK) {
                 frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
-                uiSnapshot = captureUiSnapshot()
+                uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
                 val pageUnloaded = frame == null || uiSnapshot.activeTabUrl.isBlank()
                 if (pageUnloaded) {
                     effectiveStatus = bridge.reloadActiveTab()
@@ -2167,20 +2168,20 @@ class MainActivity : Activity() {
                     if (shouldPaintReloadFrame) {
                         frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
                     }
-                    uiSnapshot = captureUiSnapshot()
+                    uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
                 }
             } else {
                 if (switchStatus == BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED) {
                     frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
                 }
-                uiSnapshot = captureUiSnapshot()
+                uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
             }
 
             postToUi {
                 when (effectiveStatus) {
                     BrowserFfiBridge.FFI_OK -> {
                         activeTabId = if (uiSnapshot.activeTabId > 0L) uiSnapshot.activeTabId else tabId
-                        if (uiSnapshot.activeTabUrl.equals("about:error", ignoreCase = true)) {
+                        if (uiSnapshot.isErrorPage) {
                             val errText = BrowserFfiBridge.userFacingMessage(
                                 BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
                             )
@@ -2276,9 +2277,10 @@ class MainActivity : Activity() {
                     } else if (closedActiveTab) {
                         syncViewportZoomState(uiSnapshot.activeTabZoom)
                         viewportSurface.updateBitmapFrame(frame)
-                    } else {
-                        syncViewportZoomState(uiSnapshot.activeTabZoom)
                     }
+                    // When closing an inactive tab (!closedActiveTab), leave the active tab's
+                    // viewport zoom untouched because browser_core::TabSummary omits a `zoom`
+                    // field so uiSnapshot.activeTabZoom falls back to 1.0f in production.
                 }
                 applyUiSnapshot(
                     uiSnapshot,
@@ -2295,6 +2297,7 @@ class MainActivity : Activity() {
         val tabCount: Long,
         val activeTabId: Long,
         val activeTabUrl: String,
+        val renderedViewportUrl: String,
         val activeTabZoom: Float,
         val canGoBack: Boolean,
         val canGoForward: Boolean,
@@ -2309,12 +2312,20 @@ class MainActivity : Activity() {
         val a11yUnchanged: Boolean,
         val parsedA11ySnapshot: AccessibleViewportView.ParsedA11ySnapshot?,
         val pendingPreAuthPrompt: PreAuthModalController.PendingPreAuthPrompt? = null
-    )
+    ) {
+        val isErrorPage: Boolean
+            get() = activeTabUrl.equals("about:error", ignoreCase = true) ||
+                renderedViewportUrl.equals("about:error", ignoreCase = true)
+    }
 
-    private fun captureUiSnapshot(forceA11yRefresh: Boolean = false): UiSnapshot {
+    private fun captureUiSnapshot(
+        forceA11yRefresh: Boolean = false,
+        includeRenderedViewportUrl: Boolean = false
+    ): UiSnapshot {
         var count = 0L
         var resolvedActiveTabId = -1L
         var resolvedActiveUrl = ""
+        var resolvedRenderedViewportUrl = ""
         var resolvedActiveZoom = 1.0f
         var canGoBack = false
         var canGoForward = false
@@ -2335,11 +2346,17 @@ class MainActivity : Activity() {
             isAccessibilityActive = isA11yActive || needsAgentSemanticTree,
             forceA11yRefresh = forceA11yRefresh
         )
+        val requestIncludeA11y = request.includeA11y || includeRenderedViewportUrl
+        val requestLastA11yRevision = if (includeRenderedViewportUrl) {
+            0L
+        } else {
+            request.lastA11yRevision
+        }
 
         val snapshotJson = bridge.uiSnapshotJson(
             includeTabs = false,
-            includeA11y = request.includeA11y,
-            lastA11yRevision = request.lastA11yRevision
+            includeA11y = requestIncludeA11y,
+            lastA11yRevision = requestLastA11yRevision
         )
         if (!snapshotJson.isNullOrBlank()) {
             try {
@@ -2382,21 +2399,48 @@ class MainActivity : Activity() {
                 }
 
                 reportedA11yRevision = root.optLong("a11y_revision", 0L)
-                a11yUnchanged = root.optBoolean("a11y_unchanged", false)
-                if (request.includeA11y && !a11yUnchanged) {
-                    val a11yObj = root.optJSONObject("accessibility")
-                    if (a11yObj != null) {
+                val rawA11yUnchanged = root.optBoolean("a11y_unchanged", false)
+                val a11yObj = if (requestIncludeA11y && !rawA11yUnchanged) {
+                    root.optJSONObject("accessibility")
+                } else {
+                    null
+                }
+                if (a11yObj != null) {
+                    resolvedRenderedViewportUrl = a11yObj
+                        .optJSONObject("viewport_subtree")
+                        ?.optString("url", "")
+                        .orEmpty()
+                }
+                if (request.includeA11y) {
+                    a11yUnchanged = rawA11yUnchanged
+                    if (!rawA11yUnchanged && a11yObj != null) {
                         parsedA11ySnapshot = AccessibleViewportView.parseAccessibilitySnapshot(a11yObj)
                     }
+                    uiSnapshotRevisionTracker.recordSnapshotResult(
+                        includeA11y = request.includeA11y,
+                        reportedRevision = reportedA11yRevision,
+                        hasParsedA11y = parsedA11ySnapshot != null,
+                        a11yUnchanged = a11yUnchanged
+                    )
+                } else {
+                    a11yUnchanged = true
                 }
-                uiSnapshotRevisionTracker.recordSnapshotResult(
-                    includeA11y = request.includeA11y,
-                    reportedRevision = reportedA11yRevision,
-                    hasParsedA11y = parsedA11ySnapshot != null,
-                    a11yUnchanged = a11yUnchanged
-                )
             } catch (_: Throwable) {
                 // Keep fail-closed defaults when snapshot JSON is malformed.
+            }
+        }
+
+        if (includeRenderedViewportUrl && resolvedRenderedViewportUrl.isEmpty()) {
+            val a11yJson = bridge.accessibilitySnapshotJson()
+            if (!a11yJson.isNullOrBlank()) {
+                try {
+                    resolvedRenderedViewportUrl = JSONObject(a11yJson)
+                        .optJSONObject("viewport_subtree")
+                        ?.optString("url", "")
+                        .orEmpty()
+                } catch (_: Throwable) {
+                    // Keep empty fallback when accessibility snapshot JSON is malformed.
+                }
             }
         }
 
@@ -2408,6 +2452,7 @@ class MainActivity : Activity() {
             tabCount = count,
             activeTabId = resolvedActiveTabId,
             activeTabUrl = resolvedActiveUrl,
+            renderedViewportUrl = resolvedRenderedViewportUrl,
             activeTabZoom = resolvedActiveZoom,
             canGoBack = canGoBack,
             canGoForward = canGoForward,
@@ -2540,6 +2585,24 @@ class MainActivity : Activity() {
 
         @Volatile
         internal var testExecutorFactory: (() -> ExecutorService)? = null
+    }
+}
+
+/**
+ * Parses whether a `browser_app_dispatch_touch_tap` JSON outcome consumed the tap
+ * (real Rust FFI emits `"consumed": true|false`; fake test harnesses may also emit `"hit"`).
+ */
+internal fun parseTapConsumedFromOutcomeJson(outcomeJson: String?): Boolean {
+    if (outcomeJson.isNullOrBlank()) return false
+    return try {
+        val root = JSONObject(outcomeJson)
+        when {
+            root.has("consumed") -> root.optBoolean("consumed", false)
+            root.has("hit") -> root.optBoolean("hit", false)
+            else -> false
+        }
+    } catch (_: Throwable) {
+        false
     }
 }
 

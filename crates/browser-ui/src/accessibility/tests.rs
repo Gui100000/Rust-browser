@@ -915,3 +915,139 @@ fn accesskit_bridge_scales_viewport_child_bounds_to_physical_pixels_at_hidpi() {
         );
     }
 }
+
+#[test]
+fn programmatic_focus_node_supports_focus_action_and_tab_continuation() {
+    let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Docs");
+    doc.children = vec![10, 2, 3, 20];
+
+    let mut start_target = ViewportAccessibilityNode::new(10, ViewportNodeRole::Region, "Start");
+    start_target.focusable = false;
+    start_target.programmatically_focusable = true;
+
+    let nav_link = ViewportAccessibilityNode::new(2, ViewportNodeRole::Link, "Navigation");
+
+    let mut main_target = ViewportAccessibilityNode::new(3, ViewportNodeRole::Main, "Main Content");
+    main_target.focusable = false;
+    main_target.programmatically_focusable = true;
+    main_target.children = vec![4, 5];
+
+    let first_btn = ViewportAccessibilityNode::new(4, ViewportNodeRole::Button, "First Action");
+
+    let mut disabled_target =
+        ViewportAccessibilityNode::new(5, ViewportNodeRole::Region, "Disabled Region");
+    disabled_target.focusable = false;
+    disabled_target.programmatically_focusable = true;
+    disabled_target.disabled = true;
+
+    let mut end_target = ViewportAccessibilityNode::new(20, ViewportNodeRole::Region, "End");
+    end_target.focusable = false;
+    end_target.programmatically_focusable = true;
+
+    assert!(main_target.can_receive_focus());
+    assert!(!main_target.can_receive_sequential_focus());
+    assert!(!disabled_target.can_receive_focus());
+    assert!(!disabled_target.can_receive_sequential_focus());
+    assert!(first_btn.can_receive_focus());
+    assert!(first_btn.can_receive_sequential_focus());
+
+    let mut nodes = std::collections::BTreeMap::new();
+    for node in [
+        doc,
+        start_target,
+        nav_link,
+        main_target,
+        first_btn,
+        disabled_target,
+        end_target,
+    ] {
+        nodes.insert(node.id, node);
+    }
+
+    let subtree = ViewportAccessibilitySubtree {
+        url: "https://a11y.example/skip".to_owned(),
+        title: "Docs".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        focus_order: vec![2, 4],
+        ..Default::default()
+    };
+
+    // Sequential boundaries skip tabindex="-1" nodes.
+    assert_eq!(subtree.first_focusable(), Some(2));
+    assert_eq!(subtree.last_focusable(), Some(4));
+    assert!(subtree.is_focusable(3));
+    assert!(!subtree.is_focusable(5));
+
+    // Tab / Shift+Tab from a focused tabindex="-1" node continues to adjacent sequential focusables.
+    assert_eq!(subtree.next_focusable(3), Some(4));
+    assert_eq!(subtree.previous_focusable(3), Some(2));
+    assert_eq!(subtree.previous_focusable(10), None);
+    assert_eq!(subtree.next_focusable(10), Some(2));
+    assert_eq!(subtree.next_focusable(20), None);
+    assert_eq!(subtree.previous_focusable(20), Some(4));
+
+    // Shell Focus action succeeds on tabindex="-1" and Tab/Shift+Tab continues cleanly.
+    let mut shell = crate::HeadlessUiShell::new(
+        browser_core::ViewportSize::new(1280, 800, 1.0),
+        browser_core::HandoffState::Active {
+            mode: browser_core::ControlMode::HumanGui,
+        },
+    );
+    shell.mount_viewport_accessibility(subtree);
+
+    let focus_outcome = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 3,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    assert_eq!(
+        focus_outcome,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(3),
+        }
+    );
+
+    let disabled_outcome = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 5,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    assert_eq!(disabled_outcome, crate::InputOutcome::Unhandled);
+
+    let tab_forward = shell.handle_input_command(crate::InputEvent::FocusNext);
+    assert_eq!(
+        tab_forward,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(4),
+        }
+    );
+
+    // Re-focus tabindex="-1" and verify Shift+Tab goes backward to node 2.
+    let _ = shell.handle_input_command(crate::InputEvent::AccessibilityAction {
+        target_node_id: VIEWPORT_NODE_ID_BASE + 3,
+        action: crate::AccessibilityActionKind::Focus,
+    });
+    let tab_backward = shell.handle_input_command(crate::InputEvent::FocusPrevious);
+    assert_eq!(
+        tab_backward,
+        crate::InputOutcome::FocusChanged {
+            target: ChromeFocusTarget::ViewportNode(2),
+        }
+    );
+
+    #[cfg(feature = "accesskit")]
+    {
+        let snapshot = shell.accessibility_snapshot();
+        let update = AccessKitBridge::build_tree_update(&snapshot);
+        let by_id: BTreeMap<_, _> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let ak_main = by_id[&AccessKitBridge::viewport_node_id(3)];
+        assert!(
+            ak_main.supports_action(accesskit::Action::Focus),
+            "enabled visible tabindex=-1 node must expose AccessKit Action::Focus"
+        );
+        let ak_disabled = by_id[&AccessKitBridge::viewport_node_id(5)];
+        assert!(
+            !ak_disabled.supports_action(accesskit::Action::Focus),
+            "disabled tabindex=-1 node must not expose AccessKit Action::Focus"
+        );
+    }
+}

@@ -104,7 +104,7 @@ jobs:
           output-dir: dist
           sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
           label: Rust-browser (browser-app + browser-app-ffi)
-          expected-crates: wgpu,wasmi,redb,keyring,symphonia,vello_cpu,ed25519-dalek,semver,sha2,adblock
+          expected-crates: wgpu,wasmi,redb,${{ contains(matrix.target, 'linux') && 'oo7' || 'keyring' }},symphonia,vello_cpu,ed25519-dalek,semver,sha2,adblock
           forbidden-crates: rustls-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}

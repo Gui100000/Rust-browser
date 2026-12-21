@@ -85,8 +85,14 @@ fn post_json(
         addr.port(),
         body.len()
     );
+    let has_connection = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_connection {
+        req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
     req.push_str(&body);

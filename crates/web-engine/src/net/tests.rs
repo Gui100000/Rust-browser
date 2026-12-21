@@ -4650,11 +4650,13 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
 
     let parse = |u: &str| ParsedHttpUrl::parse(u).expect("valid URL");
 
-    // 1. Same-site subdomain and HTTP -> HTTPS upgrade return same_site = true, same_origin = false.
+    // 1. Same-scheme subdomains and identical same-scheme IP literals remain same_site = true
+    // (with same_origin = false), while HTTP -> HTTPS scheme upgrades are cross-site per RFC
+    // 6265bis Section 5.2.
     let http_root = parse("http://example.com/start");
     let https_www = parse("https://www.example.com/app");
     assert!(!http_root.same_origin(&https_www));
-    assert!(http_root.same_site(&https_www));
+    assert!(!http_root.same_site(&https_www));
 
     let https_auth = parse("https://auth.example.com/login");
     let https_app = parse("https://app.example.com/home");
@@ -4665,13 +4667,15 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
     let co_uk_b = parse("https://b.shop.co.uk/");
     assert!(co_uk_a.same_site(&co_uk_b));
 
-    // 2. HTTPS -> HTTP downgrade is cross-site even on identical host.
+    // 2. Both HTTPS -> HTTP downgrades and HTTP -> HTTPS upgrades are cross-site even on the
+    // identical host.
     let https_origin = parse("https://example.com/secure");
     let http_origin = parse("http://example.com/plain");
     assert!(!https_origin.same_site(&http_origin));
+    assert!(!http_origin.same_site(&https_origin));
 
     // 3. Cross-registrable-domain, PSL shared-hosting boundaries, and IP-literal host changes are
-    // cross-site.
+    // cross-site, whereas identical same-scheme IP literals remain same-site.
     let other_domain = parse("https://other.org/");
     assert!(!https_app.same_site(&other_domain));
 
@@ -4680,14 +4684,18 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
     assert!(!alice_gh.same_site(&bob_gh));
 
     let ip_a = parse("http://127.0.0.1:8080/a");
+    let ip_a_other_port = parse("http://127.0.0.1:9090/b");
+    let ip_a_https = parse("https://127.0.0.1:8443/a");
     let ip_b = parse("http://127.0.0.2:8080/b");
     let ip_v6 = parse("http://[::1]:8080/b");
+    assert!(ip_a.same_site(&ip_a_other_port));
+    assert!(!ip_a.same_site(&ip_a_https));
     assert!(!ip_a.same_site(&ip_b));
     assert!(!ip_a.same_site(&ip_v6));
     assert!(!ip_a.same_site(&http_root));
 
-    // 4. Verify CookieJar behavior under HTTP -> HTTPS upgrade (is_cross_site = false) vs
-    // HTTPS -> HTTP downgrade (is_cross_site = true).
+    // 4. Verify CookieJar behavior under both HTTP -> HTTPS upgrades and HTTPS -> HTTP downgrades
+    // (both set is_cross_site = true).
     let jar = CookieJar::new();
     let now = 1_750_000_000i64;
     jar.store_set_cookies_for_url(
@@ -4699,14 +4707,20 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
         now,
     );
 
-    // HTTP -> HTTPS upgrade keeps is_cross_site = false, retaining Strict and Lax cookies.
+    // HTTP -> HTTPS upgrade sets is_cross_site = true: strips Strict on GET (retaining Lax) and
+    // blocks both Strict and Lax on unsafe POST requests.
     let upgrade_cross_site = !http_root.same_site(&https_www);
-    assert!(!upgrade_cross_site);
-    let upgrade_cookie = jar
-        .cookie_header_for_parsed_url(&https_www, HttpMethod::Post, upgrade_cross_site, now)
-        .expect("HTTP->HTTPS upgrade must retain SameSite=Strict and Lax cookies");
-    assert!(upgrade_cookie.contains("strict_c=s"));
-    assert!(upgrade_cookie.contains("lax_c=l"));
+    assert!(upgrade_cross_site);
+    let upgrade_get = jar
+        .cookie_header_for_parsed_url(&https_www, HttpMethod::Get, upgrade_cross_site, now)
+        .expect("GET cross-site after HTTP->HTTPS upgrade still permits SameSite=Lax");
+    assert!(!upgrade_get.contains("strict_c=s"));
+    assert!(upgrade_get.contains("lax_c=l"));
+    assert_eq!(
+        jar.cookie_header_for_parsed_url(&https_www, HttpMethod::Post, upgrade_cross_site, now),
+        None,
+        "POST cross-site after HTTP->HTTPS upgrade must block both Strict and Lax cookies"
+    );
 
     // HTTPS -> HTTP downgrade sets is_cross_site = true, blocking Strict on GET and both on POST.
     let downgrade_cross_site = !https_origin.same_site(&http_origin);
@@ -4721,6 +4735,194 @@ fn schemeful_same_site_classification_and_cookie_enforcement() {
         None,
         "POST cross-site after HTTPS->HTTP downgrade must block both Strict and Lax cookies"
     );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn http_to_https_redirect_enforces_cross_site_samesite_cookies() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+    use super::{CookieJar, default_pure_rust_crypto_provider};
+
+    fn hex_decode(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).expect("valid hex utf8");
+                u8::from_str_radix(s, 16).expect("valid hex byte")
+            })
+            .collect()
+    }
+
+    // Test-only P-256 CA + end-entity certificate + PKCS#8 key for loopback IP 127.0.0.1.
+    const TEST_LOOPBACK_CA_DER_HEX: &str = "\
+        3082019f30820145a00302010202146493f13c36c2abcd19fd6387ac33e4a2f6493b6f300a06082a8648ce3d\
+        040302301c311a301806035504030c115275737442726f777365725465737443413020170d32363132313631\
+        37333435315a180f32313236313132323137333435315a301c311a301806035504030c115275737442726f77\
+        7365725465737443413059301306072a8648ce3d020106082a8648ce3d030107034200040fee3480f52626f4\
+        3d0c016152be84bb4dd370258bb758c4e29d4b02c48eaef70ce599c985d9504771ec48aef7dd515da6907c35\
+        5cf65b801a2d3d8af6c1398ca3633061301d0603551d0e04160414f3319afb9d8eabc0b8f14cbb3c8da8a028\
+        d796bf301f0603551d23041830168014f3319afb9d8eabc0b8f14cbb3c8da8a028d796bf300f0603551d1301\
+        01ff040530030101ff300e0603551d0f0101ff040403020204300a06082a8648ce3d04030203480030450221\
+        00970b8ce092b1934bceca1d11cbd313bfd6de640e284603a0de3d7b6d005cc60c0220411db189e6b553971f\
+        59d8ab28ee380bf0c5ceb3f4e14e3bf9eaf99892f9e294";
+    const TEST_LOOPBACK_CERT_DER_HEX: &str = "\
+        308201b53082015ba003020102021410074aa583334bb8d18879021044f3b06fae839e300a06082a8648ce3d\
+        040302301c311a301806035504030c115275737442726f777365725465737443413020170d32363132313631\
+        37333435315a180f32313236313132323137333435315a30143112301006035504030c093132372e302e302e\
+        313059301306072a8648ce3d020106082a8648ce3d03010703420004defc895a4f9ee3cf027eca240ecaeb05\
+        18eeafdea062dc293159070294ac6868a5796be1810ef72de406b86e378c394bc88598160a9ea61977851932\
+        35bb7caea38180307e30090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a\
+        06082b06010505070301300f0603551d110408300687047f000001301d0603551d0e0416041418ec4de47aa0\
+        9d4bec6c2ed64a753908700b0e16301f0603551d23041830168014f3319afb9d8eabc0b8f14cbb3c8da8a028\
+        d796bf300a06082a8648ce3d0403020348003045022013235a6e972f84612cb2cf5b915ec80f9bd06fdcb3b5\
+        86813f86bfc15b8c7921022100d25941caf2b5c9124cae7154fb95da569f60b315c4bf64c37557b331852b49\
+        8f";
+    const TEST_LOOPBACK_KEY_DER_HEX: &str = "\
+        308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420397a70385e3d38e6\
+        72edc13279e0006cac4df8e00d7e23ee0aee65e6cc8c4f91a14403420004defc895a4f9ee3cf027eca240eca\
+        eb0518eeafdea062dc293159070294ac6868a5796be1810ef72de406b86e378c394bc88598160a9ea6197785\
+        193235bb7cae";
+
+    let provider = default_pure_rust_crypto_provider();
+    let ca_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CA_DER_HEX));
+    let cert_der = CertificateDer::from(hex_decode(TEST_LOOPBACK_CERT_DER_HEX));
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(hex_decode(
+        TEST_LOOPBACK_KEY_DER_HEX,
+    )));
+
+    let server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server cert"),
+    );
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_der).expect("add test root CA");
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    // HTTPS destination on 127.0.0.1 echoing the received method and SameSite cookie presence.
+    let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
+    let tls_port = tls_listener.local_addr().expect("tls addr").port();
+    let tls_handle = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((tcp, _)) = tls_listener.accept() else {
+                break;
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+            let mut tls_stream = StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 16384 {
+                match tls_stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let method = req_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or("UNKNOWN");
+            let lower = req_text.to_ascii_lowercase();
+            let has_strict = lower.contains("strict_sid=s1");
+            let has_lax = lower.contains("lax_sid=l1");
+            let out = format!("method={method};strict={has_strict};lax={has_lax}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            );
+            let _ = tls_stream.write_all(resp.as_bytes());
+            let _ = tls_stream.flush();
+        }
+    });
+
+    // Plaintext HTTP server on 127.0.0.1 redirecting to HTTPS on the same host (scheme upgrade).
+    let (http_origin, http_handle) = spawn_mock_server(4, move |req| {
+        let first_line = req.lines().next().unwrap_or("");
+        let (status, target_path) = if first_line.starts_with("POST /r307 ") {
+            ("307 Temporary Redirect", "/post-target")
+        } else if first_line.starts_with("POST /r308 ") {
+            ("308 Permanent Redirect", "/post-target")
+        } else if first_line.starts_with("GET /r302 ") {
+            ("302 Found", "/get-target")
+        } else {
+            ("307 Temporary Redirect", "/get-target")
+        };
+        format!(
+            "HTTP/1.1 {status}\r\n\
+             Location: https://127.0.0.1:{tls_port}{target_path}\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    jar.store_from_response(
+        &format!("https://127.0.0.1:{tls_port}/"),
+        &[
+            "strict_sid=s1; Path=/; SameSite=Strict; Secure",
+            "lax_sid=l1; Path=/; SameSite=Lax; Secure",
+        ],
+    );
+
+    let fetcher = PureRustHttpFetcher::new()
+        .with_cookie_jar(jar)
+        .with_allow_loopback_for_tests(true)
+        .with_tls_client_config(client_cfg)
+        .with_allow_cross_origin_body_redirects(true);
+
+    // 1. HTTP -> HTTPS 307 and 308 POST redirects are cross-site and must strip both Strict & Lax.
+    for path in ["/r307", "/r308"] {
+        let resp = fetcher
+            .fetch(&HttpRequest::post(
+                format!("{http_origin}{path}"),
+                "application/x-www-form-urlencoded",
+                b"payload=1".to_vec(),
+            ))
+            .expect("HTTP->HTTPS POST redirect should succeed");
+        assert_eq!(
+            resp.body_text_lossy(),
+            "method=POST;strict=false;lax=false",
+            "HTTP->HTTPS {path} POST redirect must strip both SameSite=Strict and SameSite=Lax"
+        );
+    }
+
+    // 2. HTTP -> HTTPS safe GET redirects strip SameSite=Strict while preserving SameSite=Lax.
+    for path in ["/r302", "/r307"] {
+        let resp = fetcher
+            .fetch(&HttpRequest::get(format!("{http_origin}{path}")))
+            .expect("HTTP->HTTPS GET redirect should succeed");
+        assert_eq!(
+            resp.body_text_lossy(),
+            "method=GET;strict=false;lax=true",
+            "HTTP->HTTPS {path} GET redirect must strip SameSite=Strict and preserve SameSite=Lax"
+        );
+    }
+
+    http_handle.join().expect("http redirect server finished");
+    tls_handle.join().expect("https target server finished");
 }
 
 #[cfg(feature = "net")]

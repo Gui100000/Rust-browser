@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #553 (`dbfdc861`, covering PRs #284–#555); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #548 (`15b93d9c`, covering PRs #284–#555); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -147,6 +147,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Preserved translation guards in extraction and source hints in cache in `web-engine` (PR #488).
 - Borrowed `SemanticGraph` via trait and pruned FFI hit-test work across `web-engine`, `browser-app`, and `browser-app-ffi` (PR #507).
 - Adopted Pure-Rust `oo7` as the sole Linux keyring backend and scoped `keyring` to macOS/Windows across `browser-core`, `Cargo.toml`, and `deny.toml` (PR #525), synced GitHub automation guides (`AGENTS.md`, `CONTRIBUTING.md`, `docs/github-automation.md`) while adding `tools/repo-tool/README.md` (PR #533), and authenticated loopback HTTP checks in `.github/actions/smoke-test-desktop` (PR #552).
+- Upgraded Android shell, accessibility views/tests, and CI/release workflows to Android API 36 with JDK 21 Robolectric (`android/`, `.github/workflows/{ci,build-artifacts,prerelease-windows-android,release}.yml`; PR #548).
 
 ### Fixed
 
@@ -188,6 +189,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Enforced desktop loopback bridge deadlines and transactional detach rollback across `browser-app` and `browser-ui` (Wave 22C; PR #518).
 - Propagated `ancestor_hidden` in `document_order_ids` traversal (PR #536), wired live origin/page rights enforcement and `Agent-Disclosure` header (PR #526), delegated `browser-app-ffi` C-ABI translation override state to `BrowserApp` (PR #530), and guarded idempotent viewport geometry updates in `browser-app-ffi` (PR #540).
 - Eliminated Android tab-switch double-load and added tap feedback, per-tab close, and 48dp AI targets (`android/`; PR #529), and replaced remaining CLI/UI debug labels while simplifying GitHub issue forms (`browser-app`, `browser-ui`, `.github/ISSUE_TEMPLATE/`; PR #550).
+- Restored post-merge orchestrator permission parity and added a reusable-workflow guard in `tools/repo-tool` (`.github/workflows/post-merge-orchestrator.yml`, `tools/repo-tool/src/audit/`; PR #554).
 
 ### Security
 

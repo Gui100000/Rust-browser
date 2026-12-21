@@ -202,12 +202,15 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_tap(
             InputEvent::TouchTap { x, y, finger_id },
             true,
         );
-        let tabs = handle_ref.app.tabs().list_tabs();
-        handle_ref.app.ui_mut().sync_tabs(&tabs);
-        handle_ref.bump_accessibility_revision();
+        let consumed = !matches!(outcome, InputOutcome::Unhandled);
+        if consumed {
+            let tabs = handle_ref.app.tabs().list_tabs();
+            handle_ref.app.ui_mut().sync_tabs(&tabs);
+            handle_ref.bump_accessibility_revision();
+        }
 
         let payload = json!({
-            "consumed": !matches!(outcome, InputOutcome::Unhandled),
+            "consumed": consumed,
             "outcome": outcome,
             "tab_drawer_open": handle_ref.app.ui().is_tab_drawer_open(),
             "emergency_stop_triggered": handle_ref.app.ui().emergency_stop_triggered(),
@@ -329,12 +332,15 @@ pub unsafe extern "C" fn browser_app_dispatch_pointer_click(
             },
             pointer_button == PointerButton::Primary,
         );
-        let tabs = handle_ref.app.tabs().list_tabs();
-        handle_ref.app.ui_mut().sync_tabs(&tabs);
-        handle_ref.bump_accessibility_revision();
+        let consumed = !matches!(outcome, InputOutcome::Unhandled);
+        if consumed {
+            let tabs = handle_ref.app.tabs().list_tabs();
+            handle_ref.app.ui_mut().sync_tabs(&tabs);
+            handle_ref.bump_accessibility_revision();
+        }
 
         let payload = json!({
-            "consumed": !matches!(outcome, InputOutcome::Unhandled),
+            "consumed": consumed,
             "outcome": outcome,
             "tab_drawer_open": handle_ref.app.ui().is_tab_drawer_open(),
             "emergency_stop_triggered": handle_ref.app.ui().emergency_stop_triggered(),

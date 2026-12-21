@@ -757,6 +757,10 @@ impl WebEngineBackend for PureRustWebEngine {
         self.graph.clone()
     }
 
+    fn semantic_graph_ref(&self) -> Option<&SemanticGraph> {
+        Some(&self.graph)
+    }
+
     fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
         let ctx = JsPageContext {
             url: self.url.clone(),

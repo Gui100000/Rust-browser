@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
@@ -412,10 +413,16 @@ internal class AccessibleViewportView(
 
         val manager = accessibilityManager
         if (manager != null && manager.isEnabled) {
-            @Suppress("DEPRECATION")
-            val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_ANNOUNCEMENT).apply {
+            val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+            } else {
+                @Suppress("DEPRECATION")
+                AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+            }.apply {
+                contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
                 packageName = context.packageName
                 className = this@AccessibleViewportView.javaClass.name
+                setSource(this@AccessibleViewportView)
                 text.add(message)
             }
             manager.sendAccessibilityEvent(event)
@@ -575,6 +582,39 @@ internal class AccessibleViewportView(
         renderedBitmap?.recycle()
         renderedBitmap = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val isPointerOrScrollSource =
+                (event.source and InputDevice.SOURCE_CLASS_POINTER) != 0 ||
+                    (event.source and InputDevice.SOURCE_CLASS_POSITION) != 0 ||
+                    event.source == InputDevice.SOURCE_UNKNOWN
+            if (isPointerOrScrollSource) {
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val hFactorPx = viewConfig.scaledHorizontalScrollFactor
+                    .takeIf { it.isFinite() && it > 0f }
+                    ?: (DEFAULT_WHEEL_SCROLL_FACTOR_DP * density)
+                val vFactorPx = viewConfig.scaledVerticalScrollFactor
+                    .takeIf { it.isFinite() && it > 0f }
+                    ?: (DEFAULT_WHEEL_SCROLL_FACTOR_DP * density)
+                val deltas = computeGenericScrollDeltasDp(
+                    hScroll = hScroll,
+                    vScroll = vScroll,
+                    horizontalScrollFactorPx = hFactorPx,
+                    verticalScrollFactorPx = vFactorPx,
+                    density = density
+                )
+                if (deltas != null) {
+                    stopFling()
+                    onViewportScrolled(deltas.first, deltas.second)
+                    return true
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1172,6 +1212,8 @@ internal class AccessibleViewportView(
         private const val TAB_TREE_NODE_ID = 3L
         private const val HANDOFF_SWITCH_NODE_ID = 4L
         private const val SAFETY_PROMPT_NODE_ID = 9L
+        internal const val SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID = 20L
+        internal const val SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID = 21L
         private const val SAFETY_PROMPT_ACTION_BASE = 1_000L
         private const val TAB_NODE_BASE = 1_000_000L
         private const val VIEWPORT_NODE_ID_BASE = 1L shl 32
@@ -1266,7 +1308,10 @@ internal class AccessibleViewportView(
         internal data class RawSafetyPrompt(
             val title: String,
             val description: String = "",
-            val actionLabels: List<String> = emptyList()
+            val actionLabels: List<String> = emptyList(),
+            val agentMessage: String? = null,
+            val humanMessageDraft: String = "",
+            val hasPreAuthDetails: Boolean = false
         )
 
         internal data class RawTabItem(
@@ -1301,21 +1346,38 @@ internal class AccessibleViewportView(
                         val actionObj = actions.optJSONObject(i) ?: continue
                         actionLabels.add(actionObj.optString("label", "Action ${i + 1}"))
                     }
+                    val agentMessage = if (safetyPrompt.isNull("agent_message")) {
+                        null
+                    } else {
+                        safetyPrompt.optString("agent_message", "").trim().takeIf { it.isNotEmpty() }
+                    }
+                    val humanMessageDraft = if (safetyPrompt.isNull("human_message_draft")) {
+                        ""
+                    } else {
+                        safetyPrompt.optString("human_message_draft", "")
+                    }
+                    val hasPreAuthDetails =
+                        !safetyPrompt.isNull("pre_auth_details") &&
+                            safetyPrompt.optJSONObject("pre_auth_details") != null
                     projectSafetyPrompt(
                         RawSafetyPrompt(
                             title = safetyPrompt.optString("title", "Safety confirmation required"),
                             description = safetyPrompt.optString("description", ""),
-                            actionLabels = actionLabels
+                            actionLabels = actionLabels,
+                            agentMessage = agentMessage,
+                            humanMessageDraft = humanMessageDraft,
+                            hasPreAuthDetails = hasPreAuthDetails
                         )
                     )
                 } else {
                     val viewportSubtree = root.optJSONObject("viewport_subtree")
                     if (viewportSubtree != null) {
                         projectViewportSubtree(viewportSubtree)
-                    }
-                    val tabTree = root.optJSONObject("tab_tree")
-                    if (tabTree != null) {
-                        projectTabTreeJson(tabTree)
+                    } else {
+                        val tabTree = root.optJSONObject("tab_tree")
+                        if (tabTree != null) {
+                            projectTabTreeJson(tabTree)
+                        }
                     }
                     if (rootIds.isEmpty()) {
                         projectChromeFallbackLandmarks(root)
@@ -1375,6 +1437,55 @@ internal class AccessibleViewportView(
                 nodes[dialogVirtualId] = dialogNode
 
                 val childIds = mutableListOf<Int>()
+                val agentMessage = prompt.agentMessage?.trim()?.takeIf { it.isNotEmpty() }
+                if (agentMessage != null) {
+                    val agentMsgId = allocateVirtualId(SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID)
+                    nodes[agentMsgId] = VirtualA11yNode(
+                        virtualId = agentMsgId,
+                        ffiNodeId = SAFETY_PROMPT_AGENT_MESSAGE_NODE_ID,
+                        parentVirtualId = dialogVirtualId,
+                        role = "status",
+                        label = "Message from AI Agent",
+                        value = agentMessage,
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = false,
+                        editable = false,
+                        disabled = false,
+                        checked = null,
+                        expanded = null,
+                        selected = null,
+                        heading = false
+                    )
+                    childIds.add(agentMsgId)
+                }
+
+                val showHumanMessageInput =
+                    prompt.hasPreAuthDetails || agentMessage != null || prompt.humanMessageDraft.isNotEmpty()
+                if (showHumanMessageInput) {
+                    val humanMsgId = allocateVirtualId(SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID)
+                    val charCount = prompt.humanMessageDraft.codePointCount(0, prompt.humanMessageDraft.length)
+                    nodes[humanMsgId] = VirtualA11yNode(
+                        virtualId = humanMsgId,
+                        ffiNodeId = SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
+                        parentVirtualId = dialogVirtualId,
+                        role = "text_input",
+                        label = "Optional message to AI Agent (max 1000 chars)",
+                        description = "$charCount / 1000 characters",
+                        value = prompt.humanMessageDraft,
+                        logicalBounds = null,
+                        focusable = true,
+                        clickable = true,
+                        editable = true,
+                        disabled = false,
+                        checked = null,
+                        expanded = null,
+                        selected = null,
+                        heading = false
+                    )
+                    childIds.add(humanMsgId)
+                }
+
                 for ((i, label) in prompt.actionLabels.withIndex()) {
                     val ffiId = SAFETY_PROMPT_ACTION_BASE + i.toLong()
                     val childId = allocateVirtualId(ffiId)
@@ -1730,6 +1841,31 @@ internal class AccessibleViewportView(
             return dxDp to dyDp
         }
 
+        internal const val DEFAULT_WHEEL_SCROLL_FACTOR_DP: Float = 64f
+
+        /**
+         * Converts mouse wheel / trackpad `MotionEvent.ACTION_SCROLL` axis values into logical dp
+         * viewport scroll deltas matching `onViewportScrolled` / `browser_app_scroll_viewport`:
+         * - `AXIS_VSCROLL` positive scrolls UP (negative `deltaYDp`); negative scrolls DOWN
+         *   (positive `deltaYDp`).
+         * - `AXIS_HSCROLL` positive scrolls RIGHT (positive `deltaXDp`); negative scrolls LEFT
+         *   (negative `deltaXDp`).
+         */
+        internal fun computeGenericScrollDeltasDp(
+            hScroll: Float,
+            vScroll: Float,
+            horizontalScrollFactorPx: Float,
+            verticalScrollFactorPx: Float,
+            density: Float
+        ): Pair<Float, Float>? {
+            if (!hScroll.isFinite() || !vScroll.isFinite()) return null
+            if (!horizontalScrollFactorPx.isFinite() || !verticalScrollFactorPx.isFinite()) return null
+            if (horizontalScrollFactorPx <= 0f || verticalScrollFactorPx <= 0f) return null
+            val deltaXPx = hScroll * horizontalScrollFactorPx
+            val deltaYPx = -vScroll * verticalScrollFactorPx
+            return computeScrollDeltasDp(deltaXPx, deltaYPx, density)
+        }
+
         internal fun computeFlingVelocityPx(
             velocityXPx: Float,
             velocityYPx: Float,
@@ -1819,7 +1955,8 @@ internal class AccessibleViewportView(
             paddingRight: Int,
             density: Float
         ): Int {
-            var bestId = AccessibilityNodeProvider.HOST_VIEW_ID
+            var bestExplicitId = AccessibilityNodeProvider.HOST_VIEW_ID
+            var bestFallbackId = AccessibilityNodeProvider.HOST_VIEW_ID
             for (node in virtualNodes.values) {
                 val px = computeNodeScreenBoundsPx(
                     node = node,
@@ -1835,10 +1972,20 @@ internal class AccessibleViewportView(
                     screenX >= px[0] && screenX < px[2] &&
                     screenY >= px[1] && screenY < px[3]
                 ) {
-                    bestId = node.virtualId
+                    val hasExplicitBounds = node.logicalBounds != null &&
+                        (node.logicalBounds.width > 0f || node.logicalBounds.height > 0f)
+                    if (hasExplicitBounds) {
+                        bestExplicitId = node.virtualId
+                    } else {
+                        bestFallbackId = node.virtualId
+                    }
                 }
             }
-            return bestId
+            return if (bestExplicitId != AccessibilityNodeProvider.HOST_VIEW_ID) {
+                bestExplicitId
+            } else {
+                bestFallbackId
+            }
         }
 
         internal fun computeScreenBoundsPx(

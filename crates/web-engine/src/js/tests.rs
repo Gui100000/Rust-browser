@@ -1147,3 +1147,33 @@ fn subprocess_eval_batch_with_journal_executes_multiple_scripts_in_one_ipc_round
     );
     assert!(!terminated.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[cfg(feature = "js")]
+#[test]
+fn boa_supports_modern_float16_xsum_and_temporal_features() {
+    let mut rt = BoaJsRuntime::new();
+    let ctx = JsPageContext::default();
+
+    let float16_sum = rt
+        .eval("const a = new Float16Array([1.5, 2.25]); a[0] + a[1]", &ctx)
+        .expect("Float16Array should be enabled via boa_engine float16 feature");
+    assert_eq!(float16_sum, "3.75");
+
+    let f16_round = rt
+        .eval("Math.f16round(1.5)", &ctx)
+        .expect("Math.f16round should be enabled via boa_engine float16 feature");
+    assert_eq!(f16_round, "1.5");
+
+    let precise_sum = rt
+        .eval("Math.sumPrecise([1e20, 1, -1e20])", &ctx)
+        .expect("Math.sumPrecise should be enabled via boa_engine xsum feature");
+    assert_eq!(precise_sum, "1");
+
+    let temporal_date = rt
+        .eval(
+            "Temporal.PlainDate.from('2026-12-20').add({ days: 5 }).toString()",
+            &ctx,
+        )
+        .expect("Temporal.PlainDate should be enabled via boa_engine temporal feature");
+    assert_eq!(temporal_date, "2026-12-25");
+}

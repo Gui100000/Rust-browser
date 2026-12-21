@@ -254,6 +254,13 @@ class BrowserFfiBridge : BrowserBridge {
             nativeSetMediaPreferences(handle, colorScheme, contrast, reducedMotion)
         }
 
+    override fun setFontScale(fontScale: Float): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        if (!fontScale.isFinite() || fontScale <= 0f) return FFI_ERR_INVALID_ARGUMENT
+        nativeSetFontScale(handle, fontScale)
+    }
+
     override fun statusSummaryJson(): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
@@ -520,6 +527,11 @@ class BrowserFfiBridge : BrowserBridge {
         colorScheme: Int,
         contrast: Int,
         reducedMotion: Int
+    ): Int
+
+    private external fun nativeSetFontScale(
+        handle: Long,
+        fontScale: Float
     ): Int
 
     private external fun nativeStatusSummaryJson(handle: Long): ByteArray?

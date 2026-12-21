@@ -6,8 +6,6 @@
 //! space) and activate links/controls without being intercepted by phantom Rust desktop chrome
 //! (such as Emergency Stop or the docked tab sidebar) on mobile host shells.
 
-use std::collections::HashMap;
-
 use browser_app::{AppHostTarget, WebEngineBackend};
 use browser_core::CoreError;
 use browser_ui::{InputEvent, InputOutcome, UiCommand};
@@ -90,10 +88,7 @@ pub(crate) fn dispatch_viewport_point_activation(
             if layout.web_viewport_rect.contains(x, y) {
                 let local_x = x - layout.web_viewport_rect.x as f32;
                 let local_y = y - layout.web_viewport_rect.y as f32;
-                let window_space_hit = activate_web_viewport_point(handle_ref, local_x, local_y);
-                if !matches!(window_space_hit, InputOutcome::Unhandled) {
-                    return window_space_hit;
-                }
+                return activate_web_viewport_point(handle_ref, local_x, local_y);
             }
             activate_web_viewport_point(handle_ref, x, y)
         }
@@ -179,7 +174,14 @@ pub(crate) fn hit_test_viewport_interactive_node(
     }
 
     let engine = handle_ref.app.web_engine();
-    let graph = engine.extract_semantic_graph();
+    let owned_graph;
+    let graph = match engine.semantic_graph_ref() {
+        Some(graph) => graph,
+        None => {
+            owned_graph = engine.extract_semantic_graph();
+            &owned_graph
+        }
+    };
     if graph.nodes.is_empty() {
         return None;
     }
@@ -202,21 +204,7 @@ pub(crate) fn hit_test_viewport_interactive_node(
         1.0
     };
 
-    // Map child -> parent node IDs so tapping a non-interactive descendant inside an `<a href>` or
-    // `<button>` (such as `<span>` or `<img>`) still resolves to its interactive ancestor.
-    let mut parent_by_child: HashMap<u64, u64> = HashMap::with_capacity(graph.nodes.len());
-    for (&parent_id, node) in &graph.nodes {
-        for &child_id in &node.children {
-            if child_id.0 != parent_id.0 {
-                parent_by_child.insert(child_id.0, parent_id.0);
-            }
-        }
-    }
-
-    // Index nodes by raw `u64` ID for O(1) ancestor walks without naming transitive `NodeId`.
-    let node_by_id: HashMap<u64, _> = graph.nodes.iter().map(|(&id, node)| (id.0, node)).collect();
-
-    let mut best: Option<(f32, u64, Option<String>)> = None;
+    let mut best: Option<(f32, u64, Option<&str>)> = None;
 
     for (&node_id, node) in &graph.nodes {
         let Some(bounds) = node.bounds else {
@@ -240,15 +228,16 @@ pub(crate) fn hit_test_viewport_interactive_node(
             continue;
         }
 
-        // Resolve either this node (if interactive) or the nearest interactive ancestor, failing
-        // closed if any node along the chain is disabled or hidden.
-        let mut cursor = Some(node_id.0);
-        let mut resolved: Option<(u64, Option<String>)> = None;
+        // Resolve either this node (if interactive) or the nearest interactive ancestor using the
+        // graph's maintained parent index, failing closed if any node along the chain is disabled
+        // or hidden.
+        let mut cursor = Some(node_id);
+        let mut resolved: Option<(u64, Option<&str>)> = None;
         for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
             let Some(cur_id) = cursor else {
                 break;
             };
-            let Some(cur_node) = node_by_id.get(&cur_id) else {
+            let Some(cur_node) = graph.nodes.get(&cur_id) else {
                 break;
             };
             let states = cur_node.aria_states();
@@ -260,8 +249,7 @@ pub(crate) fn hit_test_viewport_interactive_node(
                 .attributes
                 .get("href")
                 .map(|raw| raw.trim())
-                .filter(|trimmed| !trimmed.is_empty())
-                .map(str::to_owned);
+                .filter(|trimmed| !trimmed.is_empty());
             let tabindex_focusable = cur_node
                 .attributes
                 .get("tabindex")
@@ -269,10 +257,12 @@ pub(crate) fn hit_test_viewport_interactive_node(
                 .is_some_and(|idx| idx >= 0);
 
             if cur_node.role.is_interactive() || href.is_some() || tabindex_focusable {
-                resolved = Some((cur_id, href));
+                resolved = Some((cur_id.0, href));
                 break;
             }
-            cursor = parent_by_child.get(&cur_id).copied();
+            cursor = graph
+                .parent_of(cur_id)
+                .filter(|&parent_id| parent_id != cur_id);
         }
 
         let Some((target_id, href)) = resolved else {
@@ -292,7 +282,10 @@ pub(crate) fn hit_test_viewport_interactive_node(
         }
     }
 
-    best.map(|(_, node_id, href)| ViewportHitTarget { node_id, href })
+    best.map(|(_, node_id, href)| ViewportHitTarget {
+        node_id,
+        href: href.map(str::to_owned),
+    })
 }
 
 /// Resolves an HTML `href` attribute against `base_url` while failing closed on disallowed schemes
@@ -668,6 +661,303 @@ mod tests {
             FfiStatus::Ok as i32
         );
         assert_eq!(take_json(tab_ptr)["active_tab"]["url"], "about:blank");
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn unhandled_touch_tap_and_pointer_click_do_not_bump_accessibility_revision() {
+        // 1) Android touch tap: miss leaves revision unchanged; button hit increments it.
+        let mut android_handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut android_handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!android_handle.is_null());
+        unsafe { android_handle.as_mut().expect("non-null BrowserAppHandle") }
+            .load_html_for_testing(
+                "https://rev.e2e.invalid/mobile",
+                "<html><body>\
+                 <p><button aria-pressed=\"false\">Tap Target</button></p>\
+                 </body></html>",
+            );
+
+        let rev_before_miss =
+            unsafe { android_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision;
+        let mut out_ptr: *mut c_char = ptr::null_mut();
+        // Tap bottom-right empty page background (well below the single button).
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_touch_tap(android_handle, 380.0, 820.0, 0, &mut out_ptr)
+            },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], false);
+        assert_eq!(
+            unsafe { android_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before_miss,
+            "unhandled touch tap must not increment accessibility_snapshot_revision"
+        );
+
+        let (bx, by) = find_node_bounds(
+            android_handle,
+            ViewportNodeRole::Button,
+            "Tap Target",
+            false,
+        );
+        assert_eq!(
+            unsafe { browser_app_dispatch_touch_tap(android_handle, bx, by, 0, &mut out_ptr) },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], true);
+        assert_eq!(
+            unsafe { android_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before_miss + 1,
+            "handled touch tap must increment accessibility_snapshot_revision"
+        );
+        assert_eq!(
+            unsafe { browser_app_destroy(android_handle) },
+            FfiStatus::Ok as i32
+        );
+
+        // 2) Desktop pointer click: empty miss & secondary click leave revision unchanged.
+        let mut desktop_handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_DESKTOP,
+                    BROWSER_APP_MODE_GUI,
+                    1280,
+                    800,
+                    1.0,
+                    &mut desktop_handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!desktop_handle.is_null());
+        unsafe { desktop_handle.as_mut().expect("non-null BrowserAppHandle") }
+            .load_html_for_testing(
+                "https://rev.e2e.invalid/desktop",
+                "<html><body>\
+                 <p><button aria-pressed=\"false\">Click Target</button></p>\
+                 </body></html>",
+            );
+
+        let rev_before_click_miss =
+            unsafe { desktop_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision;
+        let (wx, wy) = find_node_bounds(
+            desktop_handle,
+            ViewportNodeRole::Button,
+            "Click Target",
+            true,
+        );
+
+        // Secondary click on button is unhandled and must not bump revision.
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_pointer_click(
+                    desktop_handle,
+                    wx,
+                    wy,
+                    BROWSER_APP_POINTER_SECONDARY,
+                    &mut out_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], false);
+        assert_eq!(
+            unsafe { desktop_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before_click_miss,
+            "unhandled secondary click must not increment accessibility_snapshot_revision"
+        );
+
+        // Primary click on empty background inside web_viewport_rect must not bump revision.
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_pointer_click(
+                    desktop_handle,
+                    1200.0,
+                    750.0,
+                    BROWSER_APP_POINTER_PRIMARY,
+                    &mut out_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], false);
+        assert_eq!(
+            unsafe { desktop_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before_click_miss,
+            "unhandled primary click on empty background must not increment accessibility_snapshot_revision"
+        );
+
+        // Primary click on button is handled and bumps revision.
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_pointer_click(
+                    desktop_handle,
+                    wx,
+                    wy,
+                    BROWSER_APP_POINTER_PRIMARY,
+                    &mut out_ptr,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], true);
+        assert_eq!(
+            unsafe { desktop_handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before_click_miss + 1,
+            "handled primary click must increment accessibility_snapshot_revision"
+        );
+        assert_eq!(
+            unsafe { browser_app_destroy(desktop_handle) },
+            FfiStatus::Ok as i32
+        );
+    }
+
+    #[test]
+    fn ios_missed_tap_inside_web_viewport_rect_does_not_run_second_hit_test_pass() {
+        use crate::{BROWSER_APP_HOST_IOS, browser_app_handle_viewport_resize};
+
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_IOS,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!handle.is_null());
+
+        // Apply realistic iOS safe-area insets (status bar / Dynamic Island) so
+        // `web_viewport_rect.y > 0`, making window-space and viewport-local Y distinct.
+        assert_eq!(
+            unsafe { browser_app_handle_viewport_resize(handle, 390, 844, 3.0, 59, 34, 0, 0) },
+            FfiStatus::Ok as i32
+        );
+
+        let viewport_rect = unsafe { handle.as_ref().expect("non-null") }
+            .app
+            .layout()
+            .web_viewport_rect;
+        assert!(
+            viewport_rect.y > 0,
+            "expected non-zero iOS safe-area offset above web_viewport_rect"
+        );
+
+        // Place a tall spacer above a button so the button's viewport-local center `(lx, ly)`
+        // falls inside `web_viewport_rect` in window coordinates, while `(lx, ly - viewport_rect.y)`
+        // lands on empty spacer background. A buggy second pass using raw `(lx, ly)` would falsely
+        // activate the button.
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }.load_html_for_testing(
+            "https://ios.e2e.invalid/single-pass",
+            "<html><body>\
+             <div style=\"height: 200px;\"></div>\
+             <p><button aria-pressed=\"false\">Lower iOS Button</button></p>\
+             </body></html>",
+        );
+
+        let (lx, ly) =
+            find_node_bounds(handle, ViewportNodeRole::Button, "Lower iOS Button", false);
+        let (wx, wy) = find_node_bounds(handle, ViewportNodeRole::Button, "Lower iOS Button", true);
+        assert!(
+            viewport_rect.contains(lx, ly),
+            "test setup requires viewport-local button center ({lx}, {ly}) to lie inside web_viewport_rect ({viewport_rect:?})"
+        );
+        assert!(
+            (wy - ly - viewport_rect.y as f32).abs() < 1.0,
+            "window_bounds should be shifted by web_viewport_rect.y"
+        );
+
+        let rev_before =
+            unsafe { handle.as_ref().expect("non-null") }.accessibility_snapshot_revision;
+        let mut out_ptr: *mut c_char = ptr::null_mut();
+        // Tap at `(lx, ly)` in window space: inside `web_viewport_rect`, misses the button in
+        // viewport-local space `(lx - rect.x, ly - rect.y)`, and must return Unhandled in one pass
+        // without falling through to a second hit-test at raw `(lx, ly)`.
+        assert_eq!(
+            unsafe { browser_app_dispatch_touch_tap(handle, lx, ly, 0, &mut out_ptr) },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(
+            take_json(out_ptr)["consumed"],
+            false,
+            "missed iOS tap inside web_viewport_rect must return Unhandled without a second pass"
+        );
+        assert_eq!(
+            unsafe { handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before,
+            "missed iOS tap must not increment accessibility_snapshot_revision"
+        );
+
+        // Tapping the actual window-space button coordinates succeeds in one pass.
+        assert_eq!(
+            unsafe { browser_app_dispatch_touch_tap(handle, wx, wy, 0, &mut out_ptr) },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!(take_json(out_ptr)["consumed"], true);
+        assert_eq!(
+            unsafe { handle.as_ref().expect("non-null") }.accessibility_snapshot_revision,
+            rev_before + 1
+        );
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn large_dom_hit_test_resolves_nested_interactive_target_without_cloning_graph() {
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    390,
+                    844,
+                    3.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!handle.is_null());
+
+        let mut html = String::from(
+            "<html><body>\
+             <p><a href=\"about:blank\"><span>Nested Link Target</span></a></p>",
+        );
+        for i in 0..2000 {
+            html.push_str(&format!("<p>Filler paragraph {i}</p>"));
+        }
+        html.push_str("</body></html>");
+
+        unsafe { handle.as_mut().expect("non-null BrowserAppHandle") }
+            .load_html_for_testing("https://large.e2e.invalid/page", &html);
+
+        let (lx, ly) =
+            find_node_bounds(handle, ViewportNodeRole::Link, "Nested Link Target", false);
+        let handle_ref = unsafe { handle.as_ref().expect("non-null BrowserAppHandle") };
+        let target = super::hit_test_viewport_interactive_node(handle_ref, lx, ly)
+            .expect("nested link should be hit on large DOM");
+        assert_eq!(target.href.as_deref(), Some("about:blank"));
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }

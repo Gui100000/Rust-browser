@@ -2820,3 +2820,99 @@ fn alternate_viewport_som_and_granular_capture_preserve_live_node_ids_after_dom_
         dom_before_inserted
     );
 }
+
+#[test]
+fn pure_rust_web_engine_semantic_graph_ref_matches_extract_semantic_graph() {
+    let mut engine = PureRustWebEngine::new();
+    engine.load_html(
+        "https://borrow.example/page",
+        "<html><head><title>Borrow Test</title></head><body><button>Activate</button></body></html>",
+    );
+
+    let borrowed = engine
+        .semantic_graph_ref()
+        .expect("PureRustWebEngine must expose a borrowed SemanticGraph");
+    let extracted = engine.extract_semantic_graph();
+    assert_eq!(borrowed, &extracted);
+    assert_eq!(borrowed.url, "https://borrow.example/page");
+    assert_eq!(borrowed.title, "Borrow Test");
+
+    // Subsequent DOM mutations are immediately reflected through the borrowed reference.
+    let btn_id = borrowed
+        .nodes
+        .values()
+        .find(|node| node.text.contains("Activate"))
+        .expect("button node must exist")
+        .id;
+    let _ = engine.apply_mutations(vec![DomMutation::SetAttribute {
+        node_id: btn_id,
+        name: "aria-pressed".to_owned(),
+        value: Some("true".to_owned()),
+    }]);
+    let updated = engine
+        .semantic_graph_ref()
+        .expect("PureRustWebEngine must continue returning Some after mutation");
+    assert_eq!(
+        updated
+            .nodes
+            .get(&btn_id)
+            .and_then(|node| node.attributes.get("aria-pressed"))
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(updated, &engine.extract_semantic_graph());
+}
+
+#[test]
+fn custom_web_engine_backend_compiles_with_default_semantic_graph_ref_none() {
+    struct MinimalCustomBackend {
+        url: String,
+    }
+
+    impl WebEngineBackend for MinimalCustomBackend {
+        fn navigate(&mut self, url: &str) -> Result<(), EngineError> {
+            self.url = url.to_owned();
+            Ok(())
+        }
+
+        fn current_url(&self) -> &str {
+            &self.url
+        }
+
+        fn extract_semantic_graph(&self) -> SemanticGraph {
+            SemanticGraph::new(&self.url, "Minimal")
+        }
+
+        fn evaluate_script(&mut self, _script: &str) -> Result<String, EngineError> {
+            Ok(String::new())
+        }
+
+        fn capture_set_of_mark(
+            &self,
+            viewport_width: u32,
+            viewport_height: u32,
+        ) -> SetOfMarkOverlay {
+            SetOfMarkOverlay {
+                viewport_width,
+                viewport_height,
+                items: Vec::new(),
+            }
+        }
+
+        fn diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
+            Vec::new()
+        }
+    }
+
+    let backend = MinimalCustomBackend {
+        url: "https://custom.example".to_owned(),
+    };
+    assert!(
+        backend.semantic_graph_ref().is_none(),
+        "default WebEngineBackend::semantic_graph_ref must return None"
+    );
+    assert_eq!(
+        backend.extract_semantic_graph().url,
+        "https://custom.example"
+    );
+}

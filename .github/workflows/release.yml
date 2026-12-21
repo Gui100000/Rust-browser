@@ -19,7 +19,9 @@ env:
   RUST_BROWSER_BUILD_CHANNEL: "production"
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,persistence,desktop-keyring,media,vector-render,updater,adblock"
   DESKTOP_FFI_FEATURES: "desktop-profiles,vector-render,layout,js,persistence,adblock,wasmi,updater"
+  DESKTOP_FFI_PREVIEW_NET_FEATURES: "desktop-profiles,net,vector-render,layout,js,persistence,adblock,wasmi,updater"
   MOBILE_FFI_FEATURES: "vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_PREVIEW_NET_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   build:
@@ -107,13 +109,29 @@ jobs:
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
+      - name: Generate third-party notices, NOTICE, and SBOM (desktop FFI - offline)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: ${{ matrix.target }}
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.DESKTOP_FFI_FEATURES }}
+          describe-1: crate
+          output-dir: dist/ffi-offline
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-offline.cdx.json
+          label: Rust-browser (browser-app-ffi offline)
+          expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: rustls-rustcrypto
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
       - name: Smoke test binary (--help, --dry-run, --mcp-stdio, --mcp-http, --remote-debugging-port)
         uses: ./.github/actions/smoke-test-desktop
         with:
           binary-path: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
           target: ${{ matrix.target }}
 
-      - name: Package release archive (Unix)
+      - name: Package desktop and offline FFI release archives (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -134,7 +152,15 @@ jobs:
           tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}.tar.gz" "rust-browser-${TAG}-${TARGET}"
           gzip -9 -n -c "target/${TARGET}/release/${BIN_NAME}" > "dist/rust-browser-${TAG}-${TARGET}.bin.gz"
 
-      - name: Package release archive (Windows)
+          ffi_offline_dir="dist/rust-browser-${TAG}-${TARGET}-ffi-offline"
+          mkdir -p "$ffi_offline_dir/include" "$ffi_offline_dir/lib"
+          cp "crates/browser-app-ffi/include/browser_app_ffi.h" "$ffi_offline_dir/include/"
+          cp "target/${TARGET}/release/${FFI_STATIC_LIB}" "$ffi_offline_dir/lib/"
+          cp "target/${TARGET}/release/${FFI_DYNAMIC_LIB}" "$ffi_offline_dir/lib/"
+          cp LICENSE README.md dist/ffi-offline/THIRD_PARTY_LICENSES.txt dist/ffi-offline/NOTICE "$ffi_offline_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}-ffi-offline.tar.gz" "rust-browser-${TAG}-${TARGET}-ffi-offline"
+
+      - name: Package desktop and offline FFI release archives (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -168,6 +194,77 @@ jobs:
             $binSrc.Dispose()
           }
 
+          $ffiOfflineDir = "dist\rust-browser-$env:TAG-$env:TARGET-ffi-offline"
+          New-Item -ItemType Directory -Force -Path "$ffiOfflineDir\include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$ffiOfflineDir\lib" | Out-Null
+          Copy-Item "crates\browser-app-ffi\include\browser_app_ffi.h" "$ffiOfflineDir\include\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_STATIC_LIB" "$ffiOfflineDir\lib\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_DYNAMIC_LIB" "$ffiOfflineDir\lib\"
+          Copy-Item "LICENSE", "README.md", "dist\ffi-offline\THIRD_PARTY_LICENSES.txt", "dist\ffi-offline\NOTICE" "$ffiOfflineDir\"
+          Compress-Archive -Path $ffiOfflineDir -DestinationPath "dist\rust-browser-$env:TAG-$env:TARGET-ffi-offline.zip" -Force
+
+      - name: Build browser-app-ffi preview-net libraries (with net)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RUST_BROWSER_BUILD_CHANNEL: "non-production"
+        run: |
+          set -euo pipefail
+          cargo build --release --target "$TARGET" -p browser-app-ffi --no-default-features --features "$DESKTOP_FFI_PREVIEW_NET_FEATURES"
+
+      - name: Generate third-party notices, NOTICE, and SBOM (desktop FFI - preview-net)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: ${{ matrix.target }}
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.DESKTOP_FFI_PREVIEW_NET_FEATURES }}
+          describe-1: crate
+          output-dir: dist/ffi-preview-net
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-preview-net.cdx.json
+          label: Rust-browser (browser-app-ffi preview-net)
+          expected-crates: rustls,vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Package desktop preview-net FFI release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          FFI_STATIC_LIB: ${{ matrix.ffi_static_lib }}
+          FFI_DYNAMIC_LIB: ${{ matrix.ffi_dynamic_lib }}
+        run: |
+          set -euo pipefail
+          ffi_preview_dir="dist/rust-browser-${TAG}-${TARGET}-ffi-preview-net"
+          mkdir -p "$ffi_preview_dir/include" "$ffi_preview_dir/lib"
+          cp "crates/browser-app-ffi/include/browser_app_ffi.h" "$ffi_preview_dir/include/"
+          cp "target/${TARGET}/release/${FFI_STATIC_LIB}" "$ffi_preview_dir/lib/"
+          cp "target/${TARGET}/release/${FFI_DYNAMIC_LIB}" "$ffi_preview_dir/lib/"
+          cp LICENSE README.md dist/ffi-preview-net/THIRD_PARTY_LICENSES.txt dist/ffi-preview-net/NOTICE "$ffi_preview_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-${TARGET}-ffi-preview-net.tar.gz" "rust-browser-${TAG}-${TARGET}-ffi-preview-net"
+
+      - name: Package desktop preview-net FFI release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          FFI_STATIC_LIB: ${{ matrix.ffi_static_lib }}
+          FFI_DYNAMIC_LIB: ${{ matrix.ffi_dynamic_lib }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffiPreviewDir = "dist\rust-browser-$env:TAG-$env:TARGET-ffi-preview-net"
+          New-Item -ItemType Directory -Force -Path "$ffiPreviewDir\include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$ffiPreviewDir\lib" | Out-Null
+          Copy-Item "crates\browser-app-ffi\include\browser_app_ffi.h" "$ffiPreviewDir\include\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_STATIC_LIB" "$ffiPreviewDir\lib\"
+          Copy-Item "target\$env:TARGET\release\$env:FFI_DYNAMIC_LIB" "$ffiPreviewDir\lib\"
+          Copy-Item "LICENSE", "README.md", "dist\ffi-preview-net\THIRD_PARTY_LICENSES.txt", "dist\ffi-preview-net\NOTICE" "$ffiPreviewDir\"
+          Compress-Archive -Path $ffiPreviewDir -DestinationPath "dist\rust-browser-$env:TAG-$env:TARGET-ffi-preview-net.zip" -Force
+
       - name: Upload release artifact and SBOM
         uses: actions/upload-artifact@v7
         with:
@@ -176,9 +273,13 @@ jobs:
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive_ext }}
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.bin.gz
             dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-offline.${{ matrix.archive_ext }}
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-offline.cdx.json
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-preview-net.${{ matrix.archive_ext }}
+            dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-preview-net.cdx.json
 
   mobile-ffi-android:
-    name: Build Mobile FFI (aarch64-linux-android)
+    name: Build Mobile FFI - Offline (aarch64-linux-android)
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -211,7 +312,7 @@ jobs:
             exit 1
           fi
 
-          echo "Building Android ARM64 staticlib + cdylib with NDK linker: ${android_linker}"
+          echo "Building Android ARM64 offline staticlib + cdylib with NDK linker: ${android_linker}"
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
             cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_FEATURES" --release --target aarch64-linux-android
 
@@ -224,7 +325,7 @@ jobs:
             fi
           done
 
-      - name: Generate third-party notices, NOTICE, and SBOM (Android FFI)
+      - name: Generate third-party notices, NOTICE, and SBOM (Android FFI - offline)
         uses: ./.github/actions/generate-compliance-bundle
         with:
           target: aarch64-linux-android
@@ -233,50 +334,150 @@ jobs:
           features-1: ${{ env.MOBILE_FFI_FEATURES }}
           describe-1: crate
           output-dir: dist
-          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.cdx.json
-          label: Rust-browser (browser-app-ffi)
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-offline.cdx.json
+          label: Rust-browser (browser-app-ffi offline)
           expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
           forbidden-crates: rustls-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
-      - name: Package Android FFI release archive and stage for APK
+      - name: Package Android FFI offline release archive and stage for APK
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          stage_dir="dist/rust-browser-${TAG}-aarch64-linux-android-ffi"
+          stage_dir="dist/rust-browser-${TAG}-aarch64-linux-android-ffi-offline"
           mkdir -p "$stage_dir/include" "$stage_dir/lib/android-aarch64"
           cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
           cp target/aarch64-linux-android/release/libbrowser_app_ffi.a "$stage_dir/lib/android-aarch64/"
           cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$stage_dir/lib/android-aarch64/"
           cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
-          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-linux-android-ffi.tar.gz" "rust-browser-${TAG}-aarch64-linux-android-ffi"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-linux-android-ffi-offline.tar.gz" "rust-browser-${TAG}-aarch64-linux-android-ffi-offline"
 
-          apk_stage="dist/staging-mobile-ffi-android"
+          apk_stage="dist/staging-mobile-ffi-android-offline"
           mkdir -p "$apk_stage"
           cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$apk_stage/"
           cp dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$apk_stage/"
-          cp "dist/rust-browser-${TAG}-aarch64-linux-android-ffi.cdx.json" "$apk_stage/android-ffi.cdx.json"
+          cp "dist/rust-browser-${TAG}-aarch64-linux-android-ffi-offline.cdx.json" "$apk_stage/android-ffi.cdx.json"
 
-      - name: Upload Android FFI release artifact and SBOM
+      - name: Upload Android FFI offline release artifact and SBOM
         uses: actions/upload-artifact@v7
         with:
-          name: release-aarch64-linux-android-ffi
+          name: release-aarch64-linux-android-ffi-offline
           path: |
-            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.tar.gz
-            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi.cdx.json
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-offline.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-offline.cdx.json
 
-      - name: Upload Android FFI staging artifact for APK job
+      - name: Upload Android FFI offline staging artifact for APK job
         uses: actions/upload-artifact@v7
         with:
-          name: staging-mobile-ffi-android
-          path: dist/staging-mobile-ffi-android
+          name: staging-mobile-ffi-android-offline
+          path: dist/staging-mobile-ffi-android-offline
+          retention-days: 1
+
+  mobile-ffi-android-preview-net:
+    name: Build Mobile FFI - Preview Net (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      RUST_BROWSER_BUILD_CHANNEL: "non-production"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-linux-android
+          cache: "false"
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build Android ARM64 FFI preview-net libraries (--no-default-features --features MOBILE_FFI_PREVIEW_NET_FEATURES --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_PREVIEW_NET_FEATURES" --target aarch64-linux-android
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          android_linker=""
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            android_linker="$(ls "${ndk_dir}/toolchains/llvm/prebuilt/linux-x86_64/bin"/aarch64-linux-android*-clang 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "${android_linker}" ] || [ ! -x "${android_linker}" ]; then
+            echo "ERROR: Android NDK aarch64-linux-android clang linker not found on runner" >&2
+            exit 1
+          fi
+
+          echo "Building Android ARM64 preview-net staticlib + cdylib with NDK linker: ${android_linker}"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${android_linker}" \
+            cargo build -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_PREVIEW_NET_FEATURES" --release --target aarch64-linux-android
+
+          for lib in \
+            target/aarch64-linux-android/release/libbrowser_app_ffi.a \
+            target/aarch64-linux-android/release/libbrowser_app_ffi.so; do
+            if [ ! -s "${lib}" ]; then
+              echo "ERROR: Expected Android FFI library not found or empty at ${lib}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate third-party notices, NOTICE, and SBOM (Android FFI - preview-net)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: aarch64-linux-android
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.MOBILE_FFI_PREVIEW_NET_FEATURES }}
+          describe-1: crate
+          output-dir: dist
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-preview-net.cdx.json
+          label: Rust-browser (browser-app-ffi preview-net)
+          expected-crates: rustls,vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Package Android FFI preview-net release archive and stage for APK
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-aarch64-linux-android-ffi-preview-net"
+          mkdir -p "$stage_dir/include" "$stage_dir/lib/android-aarch64"
+          cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.a "$stage_dir/lib/android-aarch64/"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$stage_dir/lib/android-aarch64/"
+          cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-linux-android-ffi-preview-net.tar.gz" "rust-browser-${TAG}-aarch64-linux-android-ffi-preview-net"
+
+          apk_stage="dist/staging-mobile-ffi-android-preview-net"
+          mkdir -p "$apk_stage"
+          cp target/aarch64-linux-android/release/libbrowser_app_ffi.so "$apk_stage/"
+          cp dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$apk_stage/"
+          cp "dist/rust-browser-${TAG}-aarch64-linux-android-ffi-preview-net.cdx.json" "$apk_stage/android-ffi.cdx.json"
+
+      - name: Upload Android FFI preview-net release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-aarch64-linux-android-ffi-preview-net
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-preview-net.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-preview-net.cdx.json
+
+      - name: Upload Android FFI preview-net staging artifact for APK job
+        uses: actions/upload-artifact@v7
+        with:
+          name: staging-mobile-ffi-android-preview-net
+          path: dist/staging-mobile-ffi-android-preview-net
           retention-days: 1
 
   mobile-ffi-ios:
-    name: Build Mobile FFI (aarch64-apple-ios)
+    name: Build Mobile FFI - Offline (aarch64-apple-ios)
     runs-on: macos-latest
     timeout-minutes: 50
     steps:
@@ -292,7 +493,7 @@ jobs:
       - name: Validate C99 FFI header
         run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
 
-      - name: Build iOS ARM64 FFI staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
+      - name: Build iOS ARM64 FFI offline staticlib (--no-default-features --features MOBILE_FFI_FEATURES --release)
         shell: bash
         run: |
           set -euo pipefail
@@ -303,7 +504,7 @@ jobs:
             exit 1
           fi
 
-      - name: Generate third-party notices, NOTICE, and SBOM (iOS FFI)
+      - name: Generate third-party notices, NOTICE, and SBOM (iOS FFI - offline)
         uses: ./.github/actions/generate-compliance-bundle
         with:
           target: aarch64-apple-ios
@@ -312,36 +513,103 @@ jobs:
           features-1: ${{ env.MOBILE_FFI_FEATURES }}
           describe-1: crate
           output-dir: dist
-          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.cdx.json
-          label: Rust-browser (browser-app-ffi)
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-offline.cdx.json
+          label: Rust-browser (browser-app-ffi offline)
           expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
           forbidden-crates: rustls-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
-      - name: Package iOS FFI release archive
+      - name: Package iOS FFI offline release archive
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          stage_dir="dist/rust-browser-${TAG}-aarch64-apple-ios-ffi"
+          stage_dir="dist/rust-browser-${TAG}-aarch64-apple-ios-ffi-offline"
           mkdir -p "$stage_dir/include" "$stage_dir/lib/ios-aarch64"
           cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
           cp target/aarch64-apple-ios/release/libbrowser_app_ffi.a "$stage_dir/lib/ios-aarch64/"
           cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
-          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-apple-ios-ffi.tar.gz" "rust-browser-${TAG}-aarch64-apple-ios-ffi"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-apple-ios-ffi-offline.tar.gz" "rust-browser-${TAG}-aarch64-apple-ios-ffi-offline"
 
-      - name: Upload iOS FFI release artifact and SBOM
+      - name: Upload iOS FFI offline release artifact and SBOM
         uses: actions/upload-artifact@v7
         with:
-          name: release-aarch64-apple-ios-ffi
+          name: release-aarch64-apple-ios-ffi-offline
           path: |
-            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.tar.gz
-            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi.cdx.json
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-offline.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-offline.cdx.json
+
+  mobile-ffi-ios-preview-net:
+    name: Build Mobile FFI - Preview Net (aarch64-apple-ios)
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      RUST_BROWSER_BUILD_CHANNEL: "non-production"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-ios
+          cache: "false"
+
+      - name: Validate C99 FFI header
+        run: cc -std=c99 -Wall -Wextra -Werror -fsyntax-only crates/browser-app-ffi/include/browser_app_ffi.h
+
+      - name: Build iOS ARM64 FFI preview-net staticlib (--no-default-features --features MOBILE_FFI_PREVIEW_NET_FEATURES --release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_PREVIEW_NET_FEATURES" --target aarch64-apple-ios
+          cargo rustc -p browser-app-ffi --no-default-features --features "$MOBILE_FFI_PREVIEW_NET_FEATURES" --release --target aarch64-apple-ios --lib --crate-type staticlib
+          if [ ! -s target/aarch64-apple-ios/release/libbrowser_app_ffi.a ]; then
+            echo "ERROR: Expected iOS FFI staticlib not found or empty" >&2
+            exit 1
+          fi
+
+      - name: Generate third-party notices, NOTICE, and SBOM (iOS FFI - preview-net)
+        uses: ./.github/actions/generate-compliance-bundle
+        with:
+          target: aarch64-apple-ios
+          manifest-1: crates/browser-app-ffi/Cargo.toml
+          no-default-features-1: "true"
+          features-1: ${{ env.MOBILE_FFI_PREVIEW_NET_FEATURES }}
+          describe-1: crate
+          output-dir: dist
+          sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-preview-net.cdx.json
+          label: Rust-browser (browser-app-ffi preview-net)
+          expected-crates: rustls,vello_cpu,taffy,boa_engine,redb,adblock,wasmi
+          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls
+          cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
+          cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
+
+      - name: Package iOS FFI preview-net release archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-aarch64-apple-ios-ffi-preview-net"
+          mkdir -p "$stage_dir/include" "$stage_dir/lib/ios-aarch64"
+          cp crates/browser-app-ffi/include/browser_app_ffi.h "$stage_dir/include/"
+          cp target/aarch64-apple-ios/release/libbrowser_app_ffi.a "$stage_dir/lib/ios-aarch64/"
+          cp LICENSE README.md dist/THIRD_PARTY_LICENSES.txt dist/NOTICE "$stage_dir/"
+          tar -C dist -czf "dist/rust-browser-${TAG}-aarch64-apple-ios-ffi-preview-net.tar.gz" "rust-browser-${TAG}-aarch64-apple-ios-ffi-preview-net"
+
+      - name: Upload iOS FFI preview-net release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-aarch64-apple-ios-ffi-preview-net
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-preview-net.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-preview-net.cdx.json
 
   android-apk:
-    name: Build Android APK (arm64-v8a)
+    name: Build Android APK - Offline (arm64-v8a)
     needs: mobile-ffi-android
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -349,17 +617,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Download Android FFI staging artifact
+      - name: Download Android FFI offline staging artifact
         uses: actions/download-artifact@v8
         with:
-          name: staging-mobile-ffi-android
-          path: dist/staging-mobile-ffi-android
+          name: staging-mobile-ffi-android-offline
+          path: dist/staging-mobile-ffi-android-offline
 
       - name: Stage libbrowser_app_ffi.so and legal assets into Android project
         shell: bash
         run: |
           set -euo pipefail
-          so_src="dist/staging-mobile-ffi-android/libbrowser_app_ffi.so"
+          so_src="dist/staging-mobile-ffi-android-offline/libbrowser_app_ffi.so"
           if [ ! -s "${so_src}" ]; then
             echo "ERROR: Missing or empty Android FFI shared library at ${so_src}" >&2
             exit 1
@@ -367,8 +635,8 @@ jobs:
           mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/legal-staging
           cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
           cp LICENSE android/app/legal-staging/LICENSE
-          cp dist/staging-mobile-ffi-android/THIRD_PARTY_LICENSES.txt android/app/legal-staging/THIRD_PARTY_LICENSES.txt
-          cp dist/staging-mobile-ffi-android/NOTICE android/app/legal-staging/NOTICE
+          cp dist/staging-mobile-ffi-android-offline/THIRD_PARTY_LICENSES.txt android/app/legal-staging/THIRD_PARTY_LICENSES.txt
+          cp dist/staging-mobile-ffi-android-offline/NOTICE android/app/legal-staging/NOTICE
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so android/app/legal-staging/
 
       - name: Set up JDK 17
@@ -476,56 +744,236 @@ jobs:
           echo "${badging}" | grep -q "targetSdkVersion:'35'"
           echo "${badging}" | grep -q "arm64-v8a"
 
-      - name: Package Android APK release archive and matching SBOM
+      - name: Package Android APK offline release archive and matching SBOM
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          stage_dir="dist/rust-browser-${TAG}-android-arm64-apk"
+          stage_dir="dist/rust-browser-${TAG}-android-arm64-apk-offline"
           rm -rf "${stage_dir}"
           mkdir -p "${stage_dir}"
 
           cp android/app/build/outputs/apk/debug/app-debug.apk \
-            "${stage_dir}/rust-browser-${TAG}-android-arm64-debug.apk"
+            "${stage_dir}/rust-browser-${TAG}-android-arm64-offline-debug.apk"
 
           release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           if [ -s "${release_apk}" ]; then
             cp "${release_apk}" \
-              "${stage_dir}/rust-browser-${TAG}-android-arm64-release-unsigned.apk"
+              "${stage_dir}/rust-browser-${TAG}-android-arm64-offline-release-unsigned.apk"
           fi
 
           cp LICENSE README.md \
-            dist/staging-mobile-ffi-android/THIRD_PARTY_LICENSES.txt \
-            dist/staging-mobile-ffi-android/NOTICE \
+            dist/staging-mobile-ffi-android-offline/THIRD_PARTY_LICENSES.txt \
+            dist/staging-mobile-ffi-android-offline/NOTICE \
             "${stage_dir}/"
 
-          tar -C dist -czf "dist/rust-browser-${TAG}-android-arm64-apk.tar.gz" "rust-browser-${TAG}-android-arm64-apk"
-          cp dist/staging-mobile-ffi-android/android-ffi.cdx.json \
-            "dist/rust-browser-${TAG}-android-arm64-apk.cdx.json"
+          tar -C dist -czf "dist/rust-browser-${TAG}-android-arm64-apk-offline.tar.gz" "rust-browser-${TAG}-android-arm64-apk-offline"
+          cp dist/staging-mobile-ffi-android-offline/android-ffi.cdx.json \
+            "dist/rust-browser-${TAG}-android-arm64-apk-offline.cdx.json"
 
-      - name: Upload Android APK release artifact and SBOM
+      - name: Upload Android APK offline release artifact and SBOM
         uses: actions/upload-artifact@v7
         with:
-          name: release-android-arm64-apk
+          name: release-android-arm64-apk-offline
           path: |
-            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk.tar.gz
-            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk.cdx.json
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-offline.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-offline.cdx.json
+
+  android-apk-preview-net:
+    name: Build Android APK - Preview Net (arm64-v8a)
+    needs: mobile-ffi-android-preview-net
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Android FFI preview-net staging artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: staging-mobile-ffi-android-preview-net
+          path: dist/staging-mobile-ffi-android-preview-net
+
+      - name: Stage libbrowser_app_ffi.so and legal assets into Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          so_src="dist/staging-mobile-ffi-android-preview-net/libbrowser_app_ffi.so"
+          if [ ! -s "${so_src}" ]; then
+            echo "ERROR: Missing or empty Android FFI shared library at ${so_src}" >&2
+            exit 1
+          fi
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/legal-staging
+          cp "${so_src}" android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so
+          cp LICENSE android/app/legal-staging/LICENSE
+          cp dist/staging-mobile-ffi-android-preview-net/THIRD_PARTY_LICENSES.txt android/app/legal-staging/THIRD_PARTY_LICENSES.txt
+          cp dist/staging-mobile-ffi-android-preview-net/NOTICE android/app/legal-staging/NOTICE
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libbrowser_app_ffi.so android/app/legal-staging/
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+          cache-disabled: true
+
+      - name: Ensure Android SDK 35, Build-Tools, and CMake are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="${sdk_root}"
+          export ANDROID_SDK_ROOT="${sdk_root}"
+          echo "ANDROID_HOME=${sdk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${sdk_root}" >> "$GITHUB_ENV"
+
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -n "${ndk_dir}" ] && [ -d "${ndk_dir}" ]; then
+            echo "ANDROID_NDK_HOME=${ndk_dir}" >> "$GITHUB_ENV"
+          fi
+
+          sdkmanager_bin="$(command -v sdkmanager || ls "${sdk_root}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "${sdkmanager_bin}" ] && [ -x "${sdkmanager_bin}" ]; then
+            yes | "${sdkmanager_bin}" --sdk_root="${sdk_root}" --licenses >/dev/null || true
+            missing_pkgs=()
+            [ -d "${sdk_root}/platforms/android-35" ] || missing_pkgs+=("platforms;android-35")
+            [ -d "${sdk_root}/build-tools/35.0.0" ] || missing_pkgs+=("build-tools;35.0.0")
+            [ -d "${sdk_root}/cmake/3.22.1" ] || missing_pkgs+=("cmake;3.22.1")
+            if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${missing_pkgs[*]}"
+              "${sdkmanager_bin}" --sdk_root="${sdk_root}" "${missing_pkgs[@]}"
+            fi
+          fi
+
+      - name: Build Android APKs (debug-signed + unsigned release)
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          delay=15
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
+            if ./gradlew --no-daemon --max-workers=2 -PrustBrowserRequireStagedLegal=true assembleDebug assembleRelease; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Gradle build attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
+          exit 1
+
+      - name: Verify APK archive structure and aapt2 metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${debug_apk}" ]; then
+            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+            exit 1
+          fi
+
+          python3 - "${debug_apk}" <<'PY'
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          required = [
+              "AndroidManifest.xml",
+              "classes.dex",
+              "lib/arm64-v8a/libbrowser_app_ffi.so",
+              "lib/arm64-v8a/libbrowser_jni.so",
+              "assets/legal/LICENSE",
+              "assets/legal/THIRD_PARTY_LICENSES.txt",
+              "assets/legal/NOTICE",
+          ]
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              infos = {info.filename: info for info in zf.infolist()}
+              for entry in required:
+                  if entry not in infos:
+                      raise SystemExit(f"ERROR: Missing required APK entry: {entry}")
+                  if infos[entry].file_size <= 0:
+                      raise SystemExit(f"ERROR: APK entry is empty: {entry}")
+          PY
+
+          aapt2_bin="$(ls "${ANDROID_HOME}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${aapt2_bin}" ] || [ ! -x "${aapt2_bin}" ]; then
+            echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
+          echo "${badging}" | grep -q "targetSdkVersion:'35'"
+          echo "${badging}" | grep -q "arm64-v8a"
+
+      - name: Package Android APK preview-net release archive and matching SBOM
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          stage_dir="dist/rust-browser-${TAG}-android-arm64-apk-preview-net"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "${stage_dir}/rust-browser-${TAG}-android-arm64-preview-net-debug.apk"
+
+          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -s "${release_apk}" ]; then
+            cp "${release_apk}" \
+              "${stage_dir}/rust-browser-${TAG}-android-arm64-preview-net-release-unsigned.apk"
+          fi
+
+          cp LICENSE README.md \
+            dist/staging-mobile-ffi-android-preview-net/THIRD_PARTY_LICENSES.txt \
+            dist/staging-mobile-ffi-android-preview-net/NOTICE \
+            "${stage_dir}/"
+
+          tar -C dist -czf "dist/rust-browser-${TAG}-android-arm64-apk-preview-net.tar.gz" "rust-browser-${TAG}-android-arm64-apk-preview-net"
+          cp dist/staging-mobile-ffi-android-preview-net/android-ffi.cdx.json \
+            "dist/rust-browser-${TAG}-android-arm64-apk-preview-net.cdx.json"
+
+      - name: Upload Android APK preview-net release artifact and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android-arm64-apk-preview-net
+          path: |
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-preview-net.tar.gz
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-preview-net.cdx.json
 
   release:
     name: Create GitHub Release
     needs:
       - build
       - mobile-ffi-android
+      - mobile-ffi-android-preview-net
       - mobile-ffi-ios
+      - mobile-ffi-ios-preview-net
       - android-apk
+      - android-apk-preview-net
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v8
@@ -534,14 +982,21 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Generate update-manifest.json and SHA256 checksums
+      - name: Generate signed update-manifest.json and SHA256 checksums
         shell: bash
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
         run: |
           set -euo pipefail
-          cd release-assets
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            echo "ERROR: Tagged release signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
+            exit 1
+          fi
+
+          pushd release-assets >/dev/null
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
           bin_gzs=(*.bin.gz)
@@ -610,10 +1065,17 @@ jobs:
               encoding="utf-8",
           )
           PY
+          popd >/dev/null
 
-          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json > SHA256SUMS.txt
+          cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
+            --manifest release-assets/update-manifest.json \
+            --output release-assets/update-manifest.json.sig
+
+          pushd release-assets >/dev/null
+          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json update-manifest.json.sig > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+          popd >/dev/null
 
       - name: Create GitHub Release
         env:

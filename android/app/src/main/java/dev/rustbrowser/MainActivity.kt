@@ -2,6 +2,7 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -13,10 +14,12 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -70,6 +73,10 @@ class MainActivity : Activity() {
 
     @Volatile
     private var viewportHeightDp: Int = 640
+
+    private var lastReportedWindowLogicalWidthDp: Int = -1
+    private var lastReportedWindowLogicalHeightDp: Int = -1
+    private var rootLayoutChangeListener: View.OnLayoutChangeListener? = null
 
     private val viewportMotionLock = Any()
     private var pendingScrollDeltaXDp: Float = 0f
@@ -183,10 +190,15 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         isNightModeActive = isNightModeUiMode(resources.configuration.uiMode)
 
-        val metrics = resources.displayMetrics
-        val density = metrics.density.coerceAtLeast(1f)
-        val logicalW = (metrics.widthPixels / density).roundToInt().coerceAtLeast(320)
-        val logicalH = (metrics.heightPixels / density).roundToInt().coerceAtLeast(480)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val initialWindowBoundsPx = resolveWindowBoundsPx(this, rootLayout = null)
+        val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+            widthPx = initialWindowBoundsPx.widthPx,
+            heightPx = initialWindowBoundsPx.heightPx,
+            density = density,
+            minWidthDp = 320,
+            minHeightDp = 480
+        )
         viewportWidthDp = logicalW
         viewportHeightDp = (logicalH - 132).coerceAtLeast(240)
 
@@ -207,6 +219,7 @@ class MainActivity : Activity() {
         buildUi()
         setContentView(rootLayout)
         attachWindowInsetListener()
+        attachWindowLayoutChangeListener()
         setupBackNavigation()
         setupAccessibilityStateListener()
         applyModeChromeStyling(isAiMode = false)
@@ -259,7 +272,7 @@ class MainActivity : Activity() {
             isNightModeActive = nightNow
             applyModeChromeStyling(isAiMode = isAiModeActive)
         }
-        syncSystemMediaPreferences()
+        syncSystemMediaPreferences(newConfig)
         reportViewportGeometry()
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             "Landscape"
@@ -274,6 +287,12 @@ class MainActivity : Activity() {
         if (::aiInspectorController.isInitialized) aiInspectorController.activeDialog?.dismiss()
         if (::actionLogController.isInitialized) actionLogController.activeDialog?.dismiss()
         if (::browsingDrawerController.isInitialized) browsingDrawerController.activeDialog?.dismiss()
+        rootLayoutChangeListener?.let { listener ->
+            if (::rootLayout.isInitialized) {
+                rootLayout.removeOnLayoutChangeListener(listener)
+            }
+        }
+        rootLayoutChangeListener = null
         accessibilityStateChangeListener?.let { listener ->
             accessibilityManager?.removeAccessibilityStateChangeListener(listener)
         }
@@ -307,6 +326,65 @@ class MainActivity : Activity() {
             return
         }
         super.onBackPressed()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val shortcut = resolveHardwareBrowserShortcut(event.keyCode, event)
+            if (shortcut != null) {
+                if (event.repeatCount == 0) {
+                    executeHardwareShortcut(shortcut)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        val shortcut = resolveHardwareBrowserShortcut(keyCode, event)
+        if (shortcut != null) {
+            if (event.repeatCount == 0) {
+                executeHardwareShortcut(shortcut)
+            }
+            return true
+        }
+        if (isEditableFocusView(currentFocus)) {
+            return super.onKeyShortcut(keyCode, event)
+        }
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    private fun executeHardwareShortcut(shortcut: HardwareBrowserShortcut) {
+        when (shortcut) {
+            HardwareBrowserShortcut.FOCUS_ADDRESS_BAR -> {
+                if (::urlInput.isInitialized) {
+                    urlInput.requestFocus()
+                    urlInput.selectAll()
+                }
+            }
+            HardwareBrowserShortcut.OPEN_NEW_TAB -> {
+                openNewTab(DEFAULT_HOME_URL)
+            }
+            HardwareBrowserShortcut.CLOSE_ACTIVE_TAB -> {
+                val closingId = activeTabId
+                if (closingId > 0L) {
+                    closeActiveTab(closingId)
+                }
+            }
+            HardwareBrowserShortcut.RELOAD_ACTIVE_TAB -> {
+                performReloadActiveTab()
+            }
+            HardwareBrowserShortcut.NAVIGATE_BACK -> {
+                performHistoryNavigation(forward = false)
+            }
+            HardwareBrowserShortcut.NAVIGATE_FORWARD -> {
+                performHistoryNavigation(forward = true)
+            }
+            HardwareBrowserShortcut.EMERGENCY_STOP -> {
+                triggerEmergencyStop()
+            }
+        }
     }
 
     private fun setupBackNavigation() {
@@ -402,6 +480,15 @@ class MainActivity : Activity() {
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             isClickable = true
             isFocusable = true
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfo
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
+                }
+            }
             setOnClickListener {
                 toggleControlMode()
             }
@@ -494,7 +581,6 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            contentDescription = "Browser status and AI handoff state"
             visibility = View.GONE
         }
         rootLayout.addView(
@@ -517,7 +603,6 @@ class MainActivity : Activity() {
         }
         agentModeStatusText = TextView(this).apply {
             text = formatAgentModeStatus("headless", isLiveTlsActive)
-            contentDescription = "AI Agent automation status"
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setSingleLine(true)
@@ -531,7 +616,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -546,7 +631,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -564,7 +649,7 @@ class MainActivity : Activity() {
             agentRefreshButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             ).apply {
                 marginEnd = dpToPx(6)
             }
@@ -573,7 +658,7 @@ class MainActivity : Activity() {
             agentTakeControlButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -590,7 +675,6 @@ class MainActivity : Activity() {
         }
         agentSemanticSummaryText = TextView(this).apply {
             text = formatAgentSemanticSummary(0, 0)
-            contentDescription = "AI Agent live semantic snapshot summary"
             textSize = 11f
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
@@ -603,7 +687,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -621,7 +705,7 @@ class MainActivity : Activity() {
             agentInspectButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -950,6 +1034,11 @@ class MainActivity : Activity() {
 
     private fun showStatusBanner(message: String, isError: Boolean) {
         lastStatusBannerIsError = isError
+        statusBanner.accessibilityLiveRegion = if (isError) {
+            View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+        } else {
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
         applyStatusBannerColors(AndroidChromePalette.forNightMode(isNightModeActive), isError)
@@ -1001,6 +1090,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun attachWindowLayoutChangeListener() {
+        val listener = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val widthPx = right - left
+            val heightPx = bottom - top
+            if (widthPx <= 0 || heightPx <= 0) return@OnLayoutChangeListener
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                density = density
+            )
+            if (logicalW != lastReportedWindowLogicalWidthDp ||
+                logicalH != lastReportedWindowLogicalHeightDp
+            ) {
+                lastReportedWindowLogicalWidthDp = logicalW
+                lastReportedWindowLogicalHeightDp = logicalH
+                reportViewportGeometry()
+            }
+        }
+        rootLayoutChangeListener = listener
+        rootLayout.addOnLayoutChangeListener(listener)
+    }
+
     private data class ViewportGeometry(
         val width: Int,
         val height: Int,
@@ -1013,10 +1125,16 @@ class MainActivity : Activity() {
     )
 
     private fun captureViewportGeometry(): ViewportGeometry {
-        val metrics = resources.displayMetrics
-        val density = metrics.density.coerceAtLeast(1f)
-        val logicalW = (metrics.widthPixels / density).roundToInt().coerceAtLeast(1)
-        val logicalH = (metrics.heightPixels / density).roundToInt().coerceAtLeast(1)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val boundsPx = resolveWindowBoundsPx(
+            activity = this,
+            rootLayout = if (::rootLayout.isInitialized) rootLayout else null
+        )
+        val (logicalW, logicalH) = computeLogicalWindowSizeDp(
+            widthPx = boundsPx.widthPx,
+            heightPx = boundsPx.heightPx,
+            density = density
+        )
         val orientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             BrowserFfiBridge.ORIENTATION_LANDSCAPE
         } else {
@@ -1056,19 +1174,47 @@ class MainActivity : Activity() {
     private fun reportViewportGeometry() {
         if (!bridge.isInitialized) return
         val geometry = captureViewportGeometry()
+        lastReportedWindowLogicalWidthDp = geometry.width
+        lastReportedWindowLogicalHeightDp = geometry.height
         runOnFfiThread {
             applyViewportGeometry(geometry)
         }
     }
 
-    private fun syncSystemMediaPreferences() {
+    private fun resolveSystemContrastPreference(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val contrast = try {
+                uiModeManager?.contrast
+            } catch (_: Throwable) {
+                null
+            }
+            if (contrast != null && contrast.isFinite()) {
+                if (contrast > 0f) return BrowserFfiBridge.CONTRAST_MORE
+                if (contrast < 0f) return BrowserFfiBridge.CONTRAST_LESS
+            }
+        }
+        val highTextContrast = try {
+            Settings.Secure.getInt(contentResolver, "high_text_contrast_enabled", 0)
+        } catch (_: Throwable) {
+            0
+        }
+        return if (highTextContrast == 1) {
+            BrowserFfiBridge.CONTRAST_MORE
+        } else {
+            BrowserFfiBridge.CONTRAST_NO_PREFERENCE
+        }
+    }
+
+    internal fun syncSystemMediaPreferences(config: Configuration = resources.configuration) {
         if (!bridge.isInitialized) return
-        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightMask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
         val colorScheme = when (nightMask) {
             Configuration.UI_MODE_NIGHT_YES -> BrowserFfiBridge.COLOR_SCHEME_DARK
             Configuration.UI_MODE_NIGHT_NO -> BrowserFfiBridge.COLOR_SCHEME_LIGHT
             else -> BrowserFfiBridge.COLOR_SCHEME_NO_PREFERENCE
         }
+        val contrast = resolveSystemContrastPreference()
         val animScale = try {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         } catch (_: Throwable) {
@@ -1079,13 +1225,19 @@ class MainActivity : Activity() {
         } else {
             BrowserFfiBridge.REDUCED_MOTION_NO_PREFERENCE
         }
+        val fontScale = if (config.fontScale.isFinite() && config.fontScale > 0f) {
+            config.fontScale
+        } else {
+            1.0f
+        }
         runOnFfiThread {
             if (!bridge.isInitialized) return@runOnFfiThread
             bridge.setMediaPreferences(
                 colorScheme = colorScheme,
-                contrast = BrowserFfiBridge.CONTRAST_NO_PREFERENCE,
+                contrast = contrast,
                 reducedMotion = reducedMotion
             )
+            bridge.setFontScale(fontScale)
         }
     }
 
@@ -1434,7 +1586,6 @@ class MainActivity : Activity() {
                     showBanner = true,
                     isError = banner.isError
                 )
-                statusBanner.announceForAccessibility(banner.message)
             }
         }
     }

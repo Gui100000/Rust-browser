@@ -435,25 +435,40 @@ jobs:
       - validate-manifest
       - build-windows
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+
       - name: Download Windows prerelease artifact
         uses: actions/download-artifact@v8
         with:
           name: prerelease-windows-x86_64
           path: release-assets
 
-      - name: Verify SHA256SUMS.txt and generate prerelease update-manifest.json
+      - name: Verify SHA256SUMS.txt and generate signed prerelease update-manifest.json
         shell: bash
         env:
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.validate-manifest.outputs.version }}
           TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
         run: |
           set -euo pipefail
-          cd release-assets
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            echo "ERROR: Prerelease manifest signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
+            exit 1
+          fi
+
+          pushd release-assets >/dev/null
           sha256sum -c SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -495,10 +510,17 @@ jobs:
               encoding="utf-8",
           )
           PY
+          popd >/dev/null
 
-          sha256sum update-manifest.json >> SHA256SUMS.txt
+          cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
+            --manifest release-assets/update-manifest.json \
+            --output release-assets/update-manifest.json.sig
+
+          pushd release-assets >/dev/null
+          sha256sum update-manifest.json update-manifest.json.sig >> SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           ls -lh
+          popd >/dev/null
 
       - name: Publish Windows GitHub prerelease (idempotent)
         shell: bash
@@ -610,6 +632,64 @@ jobs:
             fi
           done
           echo "ERROR: Failed to publish Windows prerelease ${TAG} after ${max_attempts} attempts" >&2
+          exit 1
+
+      - name: Publish rolling prerelease manifest tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          VERSIONED_TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+        run: |
+          set -euo pipefail
+          cat > prerelease-channel-notes.md <<EOF
+          ## Rolling Prerelease Update Channel
+
+          This floating \`prerelease\` GitHub Release hosts the latest signed desktop update manifest (\`update-manifest.json\` and \`update-manifest.json.sig\`) consumed by \`browser-app --check-update --update-channel prerelease\`.
+
+          - **Latest Prerelease Version:** \`${VERSION}\`
+          - **Immutable Artifact Tag:** \`${VERSIONED_TAG}\`
+          - **Target Commit:** \`${TARGET_SHA}\`
+
+          Binary \`.bin.gz\` download URLs inside \`update-manifest.json\` remain pinned to the immutable versioned release tag (\`${VERSIONED_TAG}\`).
+          EOF
+
+          max_attempts=3
+          delay=10
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Updating rolling 'prerelease' manifest release for ${VERSIONED_TAG} (attempt ${attempt}/${max_attempts})..."
+            if gh release view prerelease --repo "$REPO" >/dev/null 2>&1; then
+              if gh release upload prerelease \
+                  release-assets/update-manifest.json \
+                  release-assets/update-manifest.json.sig \
+                  --repo "$REPO" \
+                  --clobber && \
+                gh release edit prerelease \
+                  --repo "$REPO" \
+                  --prerelease \
+                  --title "Rolling Prerelease Update Channel (${VERSION})" \
+                  --notes-file prerelease-channel-notes.md; then
+                exit 0
+              fi
+            elif gh release create prerelease \
+                release-assets/update-manifest.json \
+                release-assets/update-manifest.json.sig \
+                --repo "$REPO" \
+                --prerelease \
+                --target "$TARGET_SHA" \
+                --title "Rolling Prerelease Update Channel (${VERSION})" \
+                --notes-file prerelease-channel-notes.md; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Rolling 'prerelease' manifest publish attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Failed to update rolling 'prerelease' release after ${max_attempts} attempts" >&2
           exit 1
 
   build-android-ffi:

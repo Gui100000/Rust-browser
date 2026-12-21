@@ -72,8 +72,37 @@ internal class FakeBrowserBridge : BrowserBridge {
     fun seedRestoredTab(url: String) {
         preseededRestoredTabs.add(url)
     }
+    data class MediaPreferencesCall(
+        val colorScheme: Int,
+        val contrast: Int,
+        val reducedMotion: Int
+    )
+
+    data class AccessibilityActionCall(
+        val targetNodeId: Long,
+        val action: Int,
+        val value: String?
+    )
+
+    data class ViewportGeometryCall(
+        val width: Int,
+        val height: Int,
+        val devicePixelRatio: Float,
+        val orientation: Int
+    )
+
+    data class ScrollCall(
+        val deltaX: Float,
+        val deltaY: Float
+    )
+
     val recordedTaps = CopyOnWriteArrayList<TapEvent>()
     val recordedZoomRequests = CopyOnWriteArrayList<Float>()
+    val recordedViewportGeometries = CopyOnWriteArrayList<ViewportGeometryCall>()
+    val recordedScrolls = CopyOnWriteArrayList<ScrollCall>()
+    val setMediaPreferencesCalls = CopyOnWriteArrayList<MediaPreferencesCall>()
+    val setFontScaleCalls = CopyOnWriteArrayList<Float>()
+    val dispatchedAccessibilityActions = CopyOnWriteArrayList<AccessibilityActionCall>()
     val reloadedTabIds = CopyOnWriteArrayList<Long>()
     val switchedTabIds = CopyOnWriteArrayList<Long>()
     val closedTabIds = CopyOnWriteArrayList<Long>()
@@ -81,6 +110,8 @@ internal class FakeBrowserBridge : BrowserBridge {
     var currentExecutionMode: Int = BrowserFfiBridge.MODE_GUI
         private set
     var emergencyStopCallCount: Int = 0
+        private set
+    var destroyCallCount: Int = 0
         private set
 
     override val isInitialized: Boolean
@@ -138,6 +169,7 @@ internal class FakeBrowserBridge : BrowserBridge {
     }
 
     override fun destroy(): Int = synchronized(lock) {
+        destroyCallCount++
         initialized = false
         tabs.clear()
         activeTabId = -1L
@@ -207,6 +239,14 @@ internal class FakeBrowserBridge : BrowserBridge {
         safeLeft: Int,
         orientation: Int
     ): String {
+        recordedViewportGeometries.add(
+            ViewportGeometryCall(
+                width = width,
+                height = height,
+                devicePixelRatio = devicePixelRatio,
+                orientation = orientation
+            )
+        )
         val layoutMode = when {
             width >= 1024 -> "desktop_multi_pane"
             width >= 600 -> "tablet_split_view"
@@ -426,10 +466,23 @@ internal class FakeBrowserBridge : BrowserBridge {
         targetNodeId: Long,
         action: Int,
         value: String?
-    ): String = "{}"
+    ): String {
+        dispatchedAccessibilityActions.add(AccessibilityActionCall(targetNodeId, action, value))
+        return "{}"
+    }
 
-    override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
-        BrowserFfiBridge.FFI_OK
+    override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int {
+        if (!isInitialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        setMediaPreferencesCalls.add(MediaPreferencesCall(colorScheme, contrast, reducedMotion))
+        return BrowserFfiBridge.FFI_OK
+    }
+
+    override fun setFontScale(fontScale: Float): Int {
+        if (!isInitialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (!fontScale.isFinite() || fontScale <= 0f) return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        setFontScaleCalls.add(fontScale)
+        return BrowserFfiBridge.FFI_OK
+    }
 
     override fun statusSummaryJson(): String = synchronized(lock) {
         JSONObject()
@@ -598,6 +651,7 @@ internal class FakeBrowserBridge : BrowserBridge {
 
     override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(lock) {
         val active = activeTabLocked() ?: return BrowserFfiBridge.FFI_ERR_TAB_NOT_FOUND
+        recordedScrolls.add(ScrollCall(deltaX = deltaX, deltaY = deltaY))
         active.scrollX = (active.scrollX + deltaX).coerceAtLeast(0f)
         active.scrollY = (active.scrollY + deltaY).coerceAtLeast(0f)
         BrowserFfiBridge.FFI_OK

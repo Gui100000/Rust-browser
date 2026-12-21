@@ -3,6 +3,8 @@
 //!
 //! All interactive controls enforce WCAG 2.2 SC 2.5.8 minimum `>= 24px` logical touch targets.
 
+use browser_core::TrustLevel;
+
 use crate::accessibility::ChromeFocusTarget;
 use crate::media_editor_ui::{
     MAX_MEDIA_DIMENSION, MAX_MEDIA_FPS, MAX_MEDIA_ZOOM_FACTOR, MIN_MEDIA_DIMENSION, MIN_MEDIA_FPS,
@@ -19,6 +21,11 @@ use crate::wgpu_host::theme::ChromePalette;
 
 /// Minimum WCAG 2.2 SC 2.5.8 interactive target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
+
+/// Formats a [`TrustLevel`] into a plain-language metadata inspector label.
+fn format_metadata_trust_label(trust_level: TrustLevel) -> String {
+    format!("Trust: {trust_level}")
+}
 
 /// Renders the Post-Capture Screenshot & Video Editor + Universal Export right-hand drawer.
 pub(crate) fn render_media_editor_drawer(
@@ -317,7 +324,7 @@ pub(crate) fn render_metadata_inspector_drawer(
                     active.detected_format, active.canonical_extension, active.mime_type
                 ));
                 ui.label(format!("Size: {} bytes", active.byte_size));
-                ui.label(format!("Trust: {:?}", active.trust_level));
+                ui.label(format_metadata_trust_label(active.trust_level));
                 ui.weak(format!("Provenance: {}", active.provenance_label));
                 ui.weak(format!("SHA-256: {}", active.sha256_hex));
             });
@@ -391,4 +398,42 @@ pub(crate) fn render_metadata_inspector_drawer(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::TrustLevel;
+
+    use super::format_metadata_trust_label;
+
+    #[test]
+    fn metadata_trust_label_uses_plain_language_display_for_all_variants() {
+        let cases = [
+            (
+                TrustLevel::UntrustedWebContent,
+                "Trust: untrusted web content",
+                "UntrustedWebContent",
+            ),
+            (
+                TrustLevel::ExternalToolOutput,
+                "Trust: external tool output",
+                "ExternalToolOutput",
+            ),
+            (TrustLevel::UserDirect, "Trust: user direct", "UserDirect"),
+            (
+                TrustLevel::TrustedSystem,
+                "Trust: trusted system",
+                "TrustedSystem",
+            ),
+        ];
+
+        for (level, expected, debug_name) in cases {
+            let rendered = format_metadata_trust_label(level);
+            assert_eq!(rendered, expected);
+            assert!(
+                !rendered.contains(debug_name),
+                "metadata trust label leaked raw Debug variant: {rendered}"
+            );
+        }
+    }
 }

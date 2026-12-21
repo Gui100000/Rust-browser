@@ -29,15 +29,17 @@ body:
   - type: dropdown
     id: subsystem
     attributes:
-      label: Affected Compatibility Subsystem
+      label: Affected Area
+      description: Which part of the browser or web page is affected? Choose Unsure if you do not know.
       options:
-        - HTML Parsing / DOM (html5ever)
-        - CSS Layout / Media Queries (taffy / stylo)
-        - Painting / Text / Fonts (vello_cpu / parley)
-        - JavaScript / WebAssembly (boa_engine / wasmi)
-        - Pure-Rust HTTP / TLS / Charset (rustls-rustcrypto / brotli / encoding_rs)
-        - Desktop GUI / GPU Host (egui / wgpu / winit / AccessKit)
-        - Mobile FFI / Touch / Safe Area (browser-app-ffi / Android)
+        - Web page structure and HTML
+        - Page layout, styling, and responsive design (CSS)
+        - Text, fonts, colors, or visual rendering
+        - Interactive scripts or WebAssembly (JavaScript / Wasm)
+        - Loading pages, HTTPS/TLS, or character encoding
+        - Desktop window, controls, or accessibility
+        - Mobile app, touch controls, or screen safe areas
+        - Unsure
         - Other
     validations:
       required: true

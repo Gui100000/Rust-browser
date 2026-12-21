@@ -39,6 +39,7 @@ use std::process::ExitCode;
 ))]
 use std::sync::Arc;
 
+use agent_mcp::JsonRpcFraming;
 use browser_app::{
     AppHostTarget, BrowserApp, LaunchSecretSource, ProfileBootstrapOptions, ResolvedLaunchSecret,
     RuntimeLaunchSecretFile, TlsProviderProfile, default_cdp_server_config_with_secret,
@@ -84,6 +85,14 @@ const fn format_tls_profile(profile: TlsProviderProfile) -> &'static str {
         TlsProviderProfile::PureRustOfflineDefault => "PureRustOfflineDefault",
         TlsProviderProfile::PureRustRustCryptoExperimental => "PureRustRustCryptoExperimental",
         TlsProviderProfile::AuditedPostQuantumExternal => "AuditedPostQuantumExternal",
+    }
+}
+
+const fn format_mcp_framing(framing: JsonRpcFraming) -> &'static str {
+    match framing {
+        JsonRpcFraming::NewlineDelimited => "newline-delimited",
+        JsonRpcFraming::ContentLength => "content-length",
+        JsonRpcFraming::AutoDetect => "auto-detect",
     }
 }
 
@@ -497,10 +506,10 @@ fn run_with_options(
         emit_status_line(
             true,
             &format!(
-                "Rust-browser MCP stdio initialized | host={} mode={} framing={:?} tabs={} desktop_profiles={} tls={} handoff=\"{}\"",
+                "Rust-browser MCP stdio initialized | host={} mode={} framing={} tabs={} desktop_profiles={} tls={} handoff=\"{}\"",
                 format_host_target(summary.host_target),
                 format_execution_mode(summary.execution_mode),
-                options.mcp_framing,
+                format_mcp_framing(options.mcp_framing),
                 summary.active_tab_count,
                 summary.desktop_profiles_enabled,
                 format_tls_profile(summary.tls_provider_profile),
@@ -890,7 +899,6 @@ fn run_with_options(
 mod tests {
     use std::path::Path;
 
-    use agent_mcp::JsonRpcFraming;
     use browser_app::DEFAULT_DESKTOP_STARTUP_URL;
     use browser_core::TrustLevel;
 
@@ -1016,6 +1024,28 @@ mod tests {
             format_layout_mode(LayoutMode::PhoneCompactSinglePane),
             "Phone Compact Single-Pane"
         );
+        assert_eq!(
+            format_mcp_framing(JsonRpcFraming::NewlineDelimited),
+            "newline-delimited"
+        );
+        assert_eq!(
+            format_mcp_framing(JsonRpcFraming::ContentLength),
+            "content-length"
+        );
+        assert_eq!(
+            format_mcp_framing(JsonRpcFraming::AutoDetect),
+            "auto-detect"
+        );
+        for variant in [
+            JsonRpcFraming::NewlineDelimited,
+            JsonRpcFraming::ContentLength,
+            JsonRpcFraming::AutoDetect,
+        ] {
+            let label = format_mcp_framing(variant);
+            assert!(!label.contains("NewlineDelimited"));
+            assert!(!label.contains("ContentLength"));
+            assert!(!label.contains("AutoDetect"));
+        }
         assert!(CLI_USAGE.contains("--features gui-wgpu"));
     }
 

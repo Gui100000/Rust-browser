@@ -414,12 +414,7 @@ internal class AccessibleViewportView(
 
         val manager = accessibilityManager
         if (manager != null && manager.isEnabled) {
-            val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
-            } else {
-                @Suppress("DEPRECATION")
-                AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
-            }.apply {
+            val event = obtainAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
                 contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
                 packageName = context.packageName
                 className = this@AccessibleViewportView.javaClass.name
@@ -871,10 +866,37 @@ internal class AccessibleViewportView(
         }
     }
 
+    private fun obtainAccessibilityEvent(eventType: Int): AccessibilityEvent =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AccessibilityEvent(eventType)
+        } else {
+            @Suppress("DEPRECATION")
+            AccessibilityEvent.obtain(eventType)
+        }
+
+    private fun obtainAccessibilityNodeInfo(host: View): AccessibilityNodeInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AccessibilityNodeInfo(host)
+        } else {
+            @Suppress("DEPRECATION")
+            AccessibilityNodeInfo.obtain(host)
+        }
+
+    private fun obtainAccessibilityNodeInfo(
+        host: View,
+        virtualDescendantId: Int
+    ): AccessibilityNodeInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AccessibilityNodeInfo(host, virtualDescendantId)
+        } else {
+            @Suppress("DEPRECATION")
+            AccessibilityNodeInfo.obtain(host, virtualDescendantId)
+        }
+
     private fun notifySubtreeChanged() {
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
-        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+        val event = obtainAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
             packageName = context.packageName
             className = this@AccessibleViewportView.javaClass.name
             contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
@@ -887,7 +909,7 @@ internal class AccessibleViewportView(
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_SCROLLED).apply {
+        val event = obtainAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SCROLLED).apply {
             packageName = context.packageName
             className = this@AccessibleViewportView.javaClass.name
             setSource(this@AccessibleViewportView)
@@ -905,7 +927,7 @@ internal class AccessibleViewportView(
         val manager = accessibilityManager ?: return
         if (!manager.isEnabled) return
         val node = a11yTreeState.virtualNodes[virtualViewId]
-        val event = AccessibilityEvent.obtain(eventType).apply {
+        val event = obtainAccessibilityEvent(eventType).apply {
             packageName = context.packageName
             className = mapRoleToAndroidClassName(node?.role ?: "generic")
             setSource(this@AccessibleViewportView, virtualViewId)
@@ -950,7 +972,7 @@ internal class AccessibleViewportView(
 
         override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
             if (virtualViewId == HOST_VIEW_ID) {
-                val info = AccessibilityNodeInfo.obtain(this@AccessibleViewportView)
+                val info = obtainAccessibilityNodeInfo(this@AccessibleViewportView)
                 onInitializeAccessibilityNodeInfo(info)
                 info.packageName = context.packageName
                 info.className = View::class.java.name
@@ -977,7 +999,7 @@ internal class AccessibleViewportView(
             }
 
             val node = a11yTreeState.virtualNodes[virtualViewId] ?: return null
-            val info = AccessibilityNodeInfo.obtain(this@AccessibleViewportView, virtualViewId)
+            val info = obtainAccessibilityNodeInfo(this@AccessibleViewportView, virtualViewId)
             info.packageName = context.packageName
             info.className = mapRoleToAndroidClassName(node.role)
             info.setSource(this@AccessibleViewportView, virtualViewId)
@@ -1019,10 +1041,20 @@ internal class AccessibleViewportView(
                 node.checkedMixed || node.pressedMixed || node.checked != null || node.pressed != null
             if (isCheckableControl) {
                 info.isCheckable = true
-                info.isChecked = when {
-                    node.checkedMixed || node.pressedMixed -> false
-                    node.checked != null -> node.checked
-                    else -> node.pressed == true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                    info.checked = when {
+                        node.checkedMixed || node.pressedMixed -> AccessibilityNodeInfo.CHECKED_STATE_PARTIAL
+                        node.checked == true || (node.checked == null && node.pressed == true) ->
+                            AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                        else -> AccessibilityNodeInfo.CHECKED_STATE_FALSE
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    info.isChecked = when {
+                        node.checkedMixed || node.pressedMixed -> false
+                        node.checked != null -> node.checked
+                        else -> node.pressed == true
+                    }
                 }
             }
             val invalidError = ViewportAriaMetadata.mapInvalidErrorMessage(node.invalid)

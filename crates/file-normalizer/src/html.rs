@@ -18,8 +18,8 @@ use crate::bundle::{
 };
 use crate::normalizer::{
     DocumentNormalizer, NormalizationHeaders, NormalizationInput, NormalizerError,
-    canonicalize_mime_type, compute_backtick_fence, format_inline_code_span, sanitize_fence_lang,
-    validate_source_uri,
+    canonicalize_mime_type, compute_backtick_fence, escape_markdown_destination,
+    escape_markdown_label, format_inline_code_span, sanitize_fence_lang, validate_source_uri,
 };
 
 mod extract;
@@ -470,6 +470,7 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                 if let Some(href) = href {
                     active_anchors = active_anchors.saturating_sub(1);
                     if ctx.include_markdown {
+                        let safe_dest = escape_markdown_destination(&href);
                         let body = ctx.markdown.get(body_start..).unwrap_or("");
                         if body.trim().is_empty() {
                             if body_start <= ctx.markdown.len()
@@ -477,9 +478,10 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                             {
                                 ctx.markdown.truncate(body_start);
                             }
-                            ctx.markdown.push_str(&href);
+                            let safe_label = escape_markdown_label(&href);
+                            ctx.markdown.push_str(&safe_label);
                             ctx.markdown.push_str("](");
-                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str(&safe_dest);
                             ctx.markdown.push(')');
                         } else if body.contains('\n') {
                             if body.starts_with('\n') {
@@ -493,16 +495,17 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                             } else if ctx.markdown.as_bytes().get(bracket_pos) == Some(&b'[') {
                                 ctx.markdown.remove(bracket_pos);
                             }
+                            let safe_label = escape_markdown_label(&href);
                             push_block_break(&mut ctx.markdown);
                             ctx.markdown.push('[');
-                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str(&safe_label);
                             ctx.markdown.push_str("](");
-                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str(&safe_dest);
                             ctx.markdown.push(')');
                             push_block_break(&mut ctx.markdown);
                         } else {
                             ctx.markdown.push_str("](");
-                            ctx.markdown.push_str(&href);
+                            ctx.markdown.push_str(&safe_dest);
                             ctx.markdown.push(')');
                         }
                         ctx.pending_prose_space = false;
@@ -642,6 +645,11 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                         .filter(|s| !s.is_empty())
                                         .map(str::to_owned);
                                     if ctx.include_markdown {
+                                        let safe_alt = alt
+                                            .as_deref()
+                                            .map(escape_markdown_label)
+                                            .unwrap_or_default();
+                                        let safe_src = escape_markdown_destination(src);
                                         if active_anchors > 0 || active_headings > 0 {
                                             if !ctx.markdown.is_empty()
                                                 && !ctx.markdown.ends_with('\n')
@@ -650,17 +658,12 @@ fn walk_dom(doc: &DomDocument, root_id: DomNodeId, ctx: &mut ExtractContext) {
                                             {
                                                 ctx.markdown.push(' ');
                                             }
-                                            ctx.markdown.push_str(&format!(
-                                                "![{}]({})",
-                                                alt.as_deref().unwrap_or(""),
-                                                src
-                                            ));
+                                            ctx.markdown
+                                                .push_str(&format!("![{safe_alt}]({safe_src})"));
                                         } else {
                                             push_block_break(&mut ctx.markdown);
                                             ctx.markdown.push_str(&format!(
-                                                "![{}]({})\n\n",
-                                                alt.as_deref().unwrap_or(""),
-                                                src
+                                                "![{safe_alt}]({safe_src})\n\n"
                                             ));
                                         }
                                         ctx.pending_prose_space = false;

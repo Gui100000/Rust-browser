@@ -1025,3 +1025,205 @@ fn sync_and_async_circuit_breaker_rollback_and_hook_parity_across_navigate_cdp_a
         ground_trip_hash,
     );
 }
+
+#[test]
+fn navigate_human_enforces_policy_per_tab_isolation_and_audit_logging() {
+    let orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    orch.register_tab(TabId(1), StoragePartitionId("human:tab-1".to_owned()))
+        .expect("tab 1 should register");
+    orch.register_tab(TabId(2), StoragePartitionId("human:tab-2".to_owned()))
+        .expect("tab 2 should register");
+
+    // Valid human navigation on Tab 1 succeeds without mutating Tab 2.
+    let url =
+        poll_ready(orch.navigate_human("https://human-tab1.example.org/docs", Some(TabId(1))))
+            .expect("human navigation on tab 1 should succeed");
+    assert_eq!(url, "https://human-tab1.example.org/docs");
+
+    let tab1_url = poll_ready(
+        orch.tab_session(TabId(1))
+            .expect("tab 1 session")
+            .engine()
+            .current_url(),
+    );
+    let tab2_url = poll_ready(
+        orch.tab_session(TabId(2))
+            .expect("tab 2 session")
+            .engine()
+            .current_url(),
+    );
+    assert_eq!(
+        tab1_url.as_deref(),
+        Some("https://human-tab1.example.org/docs")
+    );
+    assert_eq!(tab2_url.as_deref(), Some("about:blank"));
+
+    // NavigationPolicy blocks dangerous schemes and loopback SSRF on Tab 2.
+    let js_err = poll_ready(orch.navigate_human("javascript:alert(1)", Some(TabId(2))))
+        .expect_err("javascript: scheme must be blocked");
+    assert!(matches!(js_err, AgentError::NavigationBlocked(_)));
+
+    let ssrf_err = poll_ready(orch.navigate_human("http://127.0.0.1/admin", Some(TabId(2))))
+        .expect_err("loopback SSRF must be blocked");
+    assert!(matches!(ssrf_err, AgentError::NavigationBlocked(_)));
+
+    // Unknown tab returns TabNotFound and still logs an audit record.
+    let missing_err = poll_ready(orch.navigate_human("https://example.org", Some(TabId(99))))
+        .expect_err("unregistered tab must fail");
+    assert!(matches!(
+        missing_err,
+        AgentError::Core(CoreError::TabNotFound(TabId(99)))
+    ));
+
+    // Verify compliance AuditSink records for allowed, blocked, and tab-not-found navigations.
+    let records = orch.audit_sink_arc().snapshot();
+    assert!(records.iter().any(|r| {
+        r.event == AuditEventKind::Navigation
+            && r.tab_id == Some(TabId(1))
+            && matches!(r.outcome, AuditOutcome::Allowed)
+            && r.summary
+                .contains("human navigated to https://human-tab1.example.org/docs")
+    }));
+    assert!(records.iter().any(|r| {
+        r.event == AuditEventKind::Navigation
+            && r.tab_id == Some(TabId(2))
+            && matches!(r.outcome, AuditOutcome::Denied { .. })
+            && r.summary.contains("javascript:alert(1)")
+    }));
+    assert!(records.iter().any(|r| {
+        r.event == AuditEventKind::Navigation
+            && r.tab_id == Some(TabId(99))
+            && matches!(r.outcome, AuditOutcome::Error { .. })
+    }));
+}
+
+#[test]
+fn switch_control_mode_and_resume_from_human_enforce_per_tab_isolation_and_gate_wakeup() {
+    let orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    orch.register_tab(TabId(1), StoragePartitionId("mode:tab-1".to_owned()))
+        .expect("tab 1 should register");
+    orch.register_tab(TabId(2), StoragePartitionId("mode:tab-2".to_owned()))
+        .expect("tab 2 should register");
+
+    orch.set_active_tab(TabId(1)).expect("activate tab 1");
+    poll_ready(orch.subscribe_resource("browser://tabs/1/dom")).expect("tab 1 subscription");
+    orch.set_active_tab(TabId(2)).expect("activate tab 2");
+    poll_ready(orch.subscribe_resource("browser://tabs/2/dom")).expect("tab 2 subscription");
+
+    // Switching Tab 1 to HumanGui pauses only Tab 1's subscriptions; Tab 2 stays AutonomousAgent.
+    orch.switch_control_mode(TabId(1), ControlMode::HumanGui)
+        .expect("switch_control_mode on tab 1");
+    assert_eq!(
+        orch.tab_session(TabId(1)).expect("tab 1").handoff_state(),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui
+        }
+    );
+    assert_eq!(
+        orch.tab_session(TabId(2)).expect("tab 2").handoff_state(),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent
+        }
+    );
+    assert!(
+        orch.tab_session(TabId(1))
+            .expect("tab 1")
+            .subscriptions()
+            .iter()
+            .all(|s| s.paused_for_human)
+    );
+    assert!(
+        orch.tab_session(TabId(2))
+            .expect("tab 2")
+            .subscriptions()
+            .iter()
+            .all(|s| !s.paused_for_human)
+    );
+
+    // Unregistered tab fails closed with TabNotFound.
+    assert!(matches!(
+        orch.switch_control_mode(TabId(99), ControlMode::HumanGui),
+        Err(AgentError::Core(CoreError::TabNotFound(TabId(99))))
+    ));
+
+    // Trigger human handoff on Tab 1 and park a waiter on its HandoffWaitGate.
+    orch.trigger_human_handoff(
+        TabId(1),
+        HandoffReason::UserRequested,
+        "Human review required on tab 1",
+    )
+    .expect("trigger handoff on tab 1");
+    assert!(matches!(
+        orch.tab_session(TabId(1)).expect("tab 1").handoff_state(),
+        HandoffState::WaitingForHuman { .. }
+    ));
+    assert_eq!(
+        orch.tab_session(TabId(2)).expect("tab 2").handoff_state(),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent
+        }
+    );
+
+    // Security invariant: switch_control_mode must never bypass WaitingForHuman.
+    orch.switch_control_mode(TabId(1), ControlMode::AutonomousAgent)
+        .expect("switch_control_mode call succeeds without bypassing gate");
+    assert!(matches!(
+        orch.tab_session(TabId(1)).expect("tab 1").handoff_state(),
+        HandoffState::WaitingForHuman { .. }
+    ));
+    assert!(
+        orch.tab_session(TabId(1))
+            .expect("tab 1")
+            .pending_elicitation()
+            .is_some()
+    );
+
+    let wake_counter = CountingWake::new();
+    let waker = Waker::from(Arc::clone(&wake_counter));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait_fut = orch.await_handoff_resume(TabId(1));
+    assert_eq!(wait_fut.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(wake_counter.count(), 0);
+
+    // Resuming Tab 1 wakes its HandoffWaitGate, unpauses its subscriptions, and records audit.
+    let next_mode = orch
+        .resume_from_human(TabId(1), Some(ControlMode::AutonomousAgent))
+        .expect("resume_from_human on tab 1");
+    assert_eq!(next_mode, ControlMode::AutonomousAgent);
+    assert_eq!(wake_counter.count(), 1);
+    assert_eq!(
+        wait_fut.as_mut().poll(&mut cx),
+        Poll::Ready(HandoffGateEvent::Resumed)
+    );
+    assert!(
+        orch.tab_session(TabId(1))
+            .expect("tab 1")
+            .pending_elicitation()
+            .is_none()
+    );
+    assert!(
+        orch.tab_session(TabId(1))
+            .expect("tab 1")
+            .subscriptions()
+            .iter()
+            .all(|s| !s.paused_for_human)
+    );
+
+    // Calling resume_from_human on Tab 2 (not waiting) returns InvalidTransition.
+    assert!(matches!(
+        orch.resume_from_human(TabId(2), None),
+        Err(AgentError::Core(CoreError::InvalidTransition(_)))
+    ));
+
+    let records = orch.audit_sink_arc().snapshot();
+    assert!(records.iter().any(|r| {
+        r.event == AuditEventKind::HandoffResolved
+            && r.tab_id == Some(TabId(1))
+            && matches!(r.outcome, AuditOutcome::Approved)
+    }));
+    assert!(records.iter().any(|r| {
+        r.event == AuditEventKind::HandoffResolved
+            && r.tab_id == Some(TabId(2))
+            && matches!(r.outcome, AuditOutcome::Error { .. })
+    }));
+}

@@ -5,6 +5,7 @@
 
 mod css;
 mod media;
+pub(crate) mod media_interaction;
 mod mutation;
 mod parser;
 mod resources;
@@ -29,13 +30,20 @@ pub use self::media::{
     MAX_MEDIA_QUERY_CLAUSES, MAX_MEDIA_QUERY_LENGTH, MediaOrientation, MediaQueryContext,
     PreferredColorScheme, PreferredContrast, PreferredReducedMotion, evaluate_media_query_list,
 };
+pub use self::media_interaction::{
+    AvailablePointers, CssSafeAreaInsets, DEFAULT_SCALE_FACTOR, HoverCapability, PointerCapability,
+    ViewportEnvironment,
+};
 pub use self::mutation::{apply_dom_mutation, apply_dom_mutations};
 pub use self::resources::{DocumentResources, ImageResource, ScriptResource, StylesheetResource};
 pub use self::style::{
     ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
     DEFAULT_FONT_WEIGHT, DEFAULT_OPACITY, NodeVisualStyle,
 };
-pub use self::values::{parse_css_color, parse_css_length_px, parse_font_weight, parse_opacity};
+pub use self::values::{
+    parse_css_color, parse_css_length_px, parse_css_length_px_with_env, parse_font_weight,
+    parse_opacity,
+};
 
 use self::css::{
     CurrentColorFlags, ParsedSelector, SelectorIndex, apply_css_declaration, apply_ua_defaults,
@@ -476,12 +484,14 @@ impl DomDocument {
         // Top-down cascade so inherited properties (`white-space`, `font-family`, `visibility`)
         // propagate naturally from ancestors to descendants.
         let root = self.root;
+        let safe_area_insets = media.safe_area_insets_sanitized();
         self.compute_subtree_styles(
             root,
             &ComputedStyle::default(),
             &rules,
             &selector_index,
             &sibling_info,
+            safe_area_insets,
         );
     }
 
@@ -529,6 +539,7 @@ impl DomDocument {
         rules: &[CssRule],
         selector_index: &SelectorIndex,
         sibling_info: &[ElementSiblingInfo],
+        safe_area_insets: CssSafeAreaInsets,
     ) {
         let mut stack: Vec<(DomNodeId, InheritedStyle, f32, usize)> = vec![(
             root_id,
@@ -586,6 +597,7 @@ impl DomDocument {
                                     &mut style,
                                     parent_font_size_px,
                                     root_font_size_px,
+                                    safe_area_insets,
                                     parent_font_weight,
                                     parent_color,
                                     &mut current_color_flags,
@@ -609,6 +621,7 @@ impl DomDocument {
                                 &mut style,
                                 parent_font_size_px,
                                 root_font_size_px,
+                                safe_area_insets,
                                 parent_font_weight,
                                 parent_color,
                                 &mut current_color_flags,
@@ -625,6 +638,7 @@ impl DomDocument {
                         &mut style,
                         parent_font_size_px,
                         root_font_size_px,
+                        safe_area_insets,
                         parent_font_weight,
                         parent_color,
                         &mut current_color_flags,
@@ -639,6 +653,7 @@ impl DomDocument {
                         &mut style,
                         parent_font_size_px,
                         root_font_size_px,
+                        safe_area_insets,
                         parent_font_weight,
                         parent_color,
                         &mut current_color_flags,

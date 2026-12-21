@@ -314,8 +314,8 @@ fn unknown_features_and_media_types_fail_closed_even_with_not() {
     let ctx = MediaQueryContext::desktop();
 
     let unsupported = [
-        "(hover: hover)",
-        "(pointer: fine)",
+        "(hover: invalid)",
+        "(pointer: stylus)",
         "(forced-colors: active)",
         "(unknown-feature: foo)",
         "not (unknown-feature: foo)",

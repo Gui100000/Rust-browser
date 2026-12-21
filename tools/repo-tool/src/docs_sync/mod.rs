@@ -4,6 +4,7 @@
 
 mod governance;
 mod parity;
+mod truth_guards;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,10 @@ use governance::{
     check_privacy_config_alignment, check_registry_metadata, check_repo_state_and_doc_counts,
 };
 use parity::{check_contributor_funnel_docs, check_crate_readmes_parity, check_llms_txt_sync};
+use truth_guards::{
+    check_capability_truth_invariants, check_cross_device_feature_matrix,
+    check_readme_license_and_cli_hygiene,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DocsSyncOptions {
@@ -333,6 +338,14 @@ pub fn run_check_docs_sync(
         &expected_crate_names,
         &mut errors,
     );
+
+    // -----------------------------------------------------------------------
+    // 15. Verify README license badge & CLI deduplication, cross-device feature matrix,
+    //     and capability-truth invariants against live manifests
+    // -----------------------------------------------------------------------
+    check_readme_license_and_cli_hygiene(repo_root, &readme, &mut errors);
+    check_cross_device_feature_matrix(repo_root, &mut errors);
+    check_capability_truth_invariants(repo_root, &readme, &mut errors);
 
     if !errors.is_empty() {
         eprintln!("Documentation sync check FAILED:");

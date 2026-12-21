@@ -2,10 +2,13 @@ package dev.rustbrowser
 
 import android.graphics.drawable.ColorDrawable
 import android.view.View
+import android.widget.Button
+import android.widget.TextView
 import dev.rustbrowser.AndroidBrowserE2EHarness.DeviceProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -317,15 +320,87 @@ class AndroidBrowserE2ETest {
             harness.enterUrlAndSubmit("https://wikipedia.org")
 
             harness.bridge.reloadedTabIds.clear()
+            harness.bridge.switchedTabIds.clear()
             harness.selectTabFromSwitcher(tabIndex = 0)
 
             assertTrue(
-                "Expected selecting previous tab $firstTabId to trigger automatic reloadActiveTab()",
-                harness.bridge.reloadedTabIds.contains(firstTabId)
+                "Expected switchTab($firstTabId) to be dispatched for single-fetch tab switch",
+                harness.bridge.switchedTabIds.contains(firstTabId)
+            )
+            assertTrue(
+                "Expected single-fetch tab switch without redundant reloadActiveTab(), got reloads=${harness.bridge.reloadedTabIds}",
+                harness.bridge.reloadedTabIds.isEmpty()
             )
             assertEquals("https://rust-lang.org", harness.activity.activeTabUrlForTesting)
             assertEquals("https://rust-lang.org", harness.activity.urlInput.text.toString())
             assertTrue(harness.activity.viewportSurface.hasRenderedBitmapForTesting())
+            assertFalse(harness.activity.isViewportLoadingForTesting)
+        }
+    }
+
+    @Test
+    fun switchTabFallsBackToReloadOnNullFrameAndSurfacesDirectNavigationErrors() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            harness.enterUrlAndSubmit("https://rust-lang.org")
+            val firstTabId = harness.activity.activeTabIdForTesting
+            harness.openNewTab()
+            harness.enterUrlAndSubmit("https://wikipedia.org")
+            val secondTabId = harness.activity.activeTabIdForTesting
+
+            // 1. Null frame on first renderViewportRgba -> falls back to reloadActiveTab() once.
+            harness.bridge.reloadedTabIds.clear()
+            harness.bridge.renderViewportRgbaNullCount = 1
+            harness.selectTabFromSwitcher(tabIndex = 0)
+            assertEquals(listOf(firstTabId), harness.bridge.reloadedTabIds.toList())
+            assertEquals("https://rust-lang.org", harness.activity.activeTabUrlForTesting)
+            assertTrue(harness.activity.viewportSurface.hasRenderedBitmapForTesting())
+
+            // 2. FFI_ERR_NAVIGATION_FAILED directly from switchTab -> surfaces plain-language error banner.
+            harness.bridge.reloadedTabIds.clear()
+            harness.bridge.switchTabStatusOverride = BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED
+            harness.selectTabFromSwitcher(tabIndex = 1)
+            assertTrue(
+                "Direct switchTab failure must not trigger redundant reloadActiveTab()",
+                harness.bridge.reloadedTabIds.isEmpty()
+            )
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+            val failedBanner = harness.activity.statusBanner.text.toString()
+            assertEquals(
+                BrowserFfiBridge.userFacingMessage(BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED),
+                failedBanner
+            )
+            assertFalse(failedBanner.contains("FFI_ERR"))
+            assertFalse(harness.activity.isViewportLoadingForTesting)
+
+            // 3. FFI_ERR_NAVIGATION_BLOCKED directly from switchTab -> surfaces plain-language safety banner.
+            harness.bridge.switchTabStatusOverride = BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED
+            harness.selectTabFromSwitcher(tabIndex = 0)
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+            assertEquals(
+                BrowserFfiBridge.userFacingMessage(BrowserFfiBridge.FFI_ERR_NAVIGATION_BLOCKED),
+                harness.activity.statusBanner.text.toString()
+            )
+            assertEquals(secondTabId, harness.activity.activeTabIdForTesting)
+            harness.bridge.switchTabStatusOverride = null
+
+            // 4. Real Rust FFI contract: browser_app_switch_tab returns FFI_OK and leaves
+            //    active_tab.url on the tab's original URL while loading about:error into
+            //    web_engine (exposed via accessibility.viewport_subtree.url).
+            harness.bridge.reloadedTabIds.clear()
+            harness.bridge.switchTabLoadsErrorPage = true
+            harness.selectTabFromSwitcher(tabIndex = 0)
+            assertTrue(
+                "Offline/failed switchTab returning FFI_OK with rendered error frame must not double-load",
+                harness.bridge.reloadedTabIds.isEmpty()
+            )
+            assertEquals(firstTabId, harness.activity.activeTabIdForTesting)
+            assertEquals("https://rust-lang.org", harness.activity.activeTabUrlForTesting)
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+            assertEquals(
+                BrowserFfiBridge.userFacingMessage(BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED),
+                harness.activity.statusBanner.text.toString()
+            )
+            harness.bridge.switchTabLoadsErrorPage = false
         }
     }
 
@@ -621,6 +696,220 @@ class AndroidBrowserE2ETest {
             harness.settleAndLayout()
             assertFalse(harness.activity.isAiModeActive)
             assertFalse(harness.activity.viewportSurface.isAiAgentModeForTesting)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Viewport Tap Feedback, Per-Tab Close Rows & 48dp AI Panel Targets
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun viewportTapShowsLoadingResetsZoomOnNavigationAndShowsPlainLanguageErrorOnAboutError() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            harness.bridge.webpageLinks.add(
+                FakeBrowserBridge.WebpageLinkRegion(
+                    xMinDp = 40f,
+                    yMinDp = 80f,
+                    xMaxDp = 240f,
+                    yMaxDp = 160f,
+                    targetUrl = "https://rust-lang.org/guide",
+                    label = "Guide"
+                )
+            )
+            harness.bridge.webpageLinks.add(
+                FakeBrowserBridge.WebpageLinkRegion(
+                    xMinDp = 40f,
+                    yMinDp = 200f,
+                    xMaxDp = 240f,
+                    yMaxDp = 280f,
+                    targetUrl = "https://unreachable.example/broken",
+                    label = "Broken Link",
+                    simulateNetworkError = true
+                )
+            )
+
+            // Zoom to 2.0x before tapping.
+            assertTrue(harness.pinchZoomViewport(scaleFactor = 2.0f))
+            assertEquals(2.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
+
+            // 1. Non-navigating blank-canvas tap: loading shows during dispatch and clears after,
+            //    zoom stays at 2.0x, and no error banner flashes.
+            var observedLoadingDuringTap = false
+            harness.bridge.onDispatchTouchTap = {
+                observedLoadingDuringTap = harness.activity.isViewportLoadingForTesting
+            }
+            harness.tapViewportDp(viewportXDp = 10f, viewportYDp = 10f)
+            assertTrue("Expected loading overlay while dispatchTouchTap runs", observedLoadingDuringTap)
+            assertFalse("Expected loading overlay to clear after tap completes", harness.activity.isViewportLoadingForTesting)
+            assertEquals(
+                "Non-navigating tap must preserve current viewport zoom",
+                2.0f,
+                harness.activity.currentViewportZoomForTesting,
+                0.01f
+            )
+            assertEquals(
+                "Non-navigating tap must not flash an error banner",
+                View.GONE,
+                harness.activity.statusBanner.visibility
+            )
+
+            // 2. Navigating link tap: resets zoom to 1.0x and syncs URL bar.
+            observedLoadingDuringTap = false
+            harness.tapViewportDp(viewportXDp = 120f, viewportYDp = 120f)
+            assertTrue("Expected loading overlay while navigating link tap runs", observedLoadingDuringTap)
+            assertFalse(harness.activity.isViewportLoadingForTesting)
+            assertEquals("https://rust-lang.org/guide", harness.activity.activeTabUrlForTesting)
+            assertEquals("https://rust-lang.org/guide", harness.activity.urlInput.text.toString())
+            assertEquals(
+                "Navigating link tap must reset viewport zoom to 1.0x",
+                1.0f,
+                harness.activity.currentViewportZoomForTesting,
+                0.01f
+            )
+            assertEquals(1.0f, harness.activity.viewportSurface.currentZoomForTesting, 0.01f)
+            assertEquals(View.GONE, harness.activity.statusBanner.visibility)
+
+            // 3. Re-zoom to 1.8x and tap link that fails with network/DNS/TLS error under real
+            //    Rust FFI contract (active_tab.url stays on previousUrl while
+            //    accessibility.viewport_subtree.url reports about:error) -> resets zoom and shows
+            //    plain-language error banner.
+            assertTrue(harness.pinchZoomViewport(scaleFactor = 1.8f))
+            assertEquals(1.8f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            harness.tapViewportDp(viewportXDp = 120f, viewportYDp = 240f)
+            assertFalse(harness.activity.isViewportLoadingForTesting)
+            assertEquals("https://rust-lang.org/guide", harness.activity.activeTabUrlForTesting)
+            assertEquals(1.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+            val errBanner = harness.activity.statusBanner.text.toString()
+            assertEquals(
+                BrowserFfiBridge.userFacingMessage(BrowserFfiBridge.FFI_ERR_NAVIGATION_FAILED),
+                errBanner
+            )
+            assertFalse(errBanner.contains("FFI_ERR"))
+            assertFalse(errBanner.contains("{:?}"))
+
+            // 4. While already on about:error, zooming and tapping empty space (non-consumed tap)
+            //    must NOT reset zoom and must preserve the existing error banner.
+            assertTrue(harness.pinchZoomViewport(scaleFactor = 2.0f))
+            assertEquals(2.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            harness.tapViewportDp(viewportXDp = 10f, viewportYDp = 10f)
+            assertFalse(harness.activity.isViewportLoadingForTesting)
+            assertEquals(
+                "Non-navigating tap while already on about:error must preserve viewport zoom",
+                2.0f,
+                harness.activity.currentViewportZoomForTesting,
+                0.01f
+            )
+            assertEquals(View.VISIBLE, harness.activity.statusBanner.visibility)
+        }
+    }
+
+    @Test
+    fun tabSwitcherPerTabCloseClosesInactiveTabWithoutSwitchingAndSyncsLastTabClose() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            harness.enterUrlAndSubmit("https://rust-lang.org")
+            val firstTabId = harness.activity.activeTabIdForTesting
+
+            harness.openNewTab()
+            harness.enterUrlAndSubmit("https://wikipedia.org")
+            val secondTabId = harness.activity.activeTabIdForTesting
+            assertTrue(harness.pinchZoomViewport(scaleFactor = 1.75f))
+            assertEquals(1.75f, harness.activity.currentViewportZoomForTesting, 0.01f)
+
+            // Open tab switcher and inspect row controls for inactive Tab 1.
+            val dialog = harness.openTabSwitcherDialog()
+            val listView = dialog.listView
+            assertNotNull("Expected tab switcher dialog to have a ListView", listView)
+            val row0 = listView!!.adapter.getView(0, null, listView)
+            val selectView = row0.findViewWithTag<TextView>("$TAB_SWITCHER_SELECT_TAG_PREFIX$firstTabId")
+            val closeButton = row0.findViewWithTag<Button>("$TAB_SWITCHER_CLOSE_TAG_PREFIX$firstTabId")
+            assertNotNull("Expected switch target for inactive tab", selectView)
+            assertNotNull("Expected close button for inactive tab", closeButton)
+
+            val minTouchPx =
+                (BOTTOM_BAR_MIN_TOUCH_DP * harness.activity.resources.displayMetrics.density).toInt()
+            assertTrue("Tab switch target must be >= 48dp", selectView!!.minHeight >= minTouchPx)
+            assertTrue("Tab close button minHeight must be >= 48dp", closeButton!!.minHeight >= minTouchPx)
+            assertTrue("Tab close button minWidth must be >= 48dp", closeButton.minWidth >= minTouchPx)
+            assertTrue(
+                "Tab close button must be focusable for hardware keyboard (Tab/D-pad) and Switch Access",
+                closeButton.isFocusable
+            )
+            assertFalse(
+                "Tab close button must stay non-focusable-in-touch-mode so ListView item clicks remain unblocked",
+                closeButton.isFocusableInTouchMode
+            )
+            val closeDesc = closeButton.contentDescription?.toString().orEmpty()
+            assertTrue(
+                "Close button must have plain-language TalkBack description, got: $closeDesc",
+                closeDesc.startsWith("Close tab ") && !closeDesc.contains("{:?}")
+            )
+
+            // Click inactive Tab 1's close button under real Rust FFI contract where TabSummary
+            // omits `zoom` -> closes Tab 1 directly without switching away from Tab 2 and leaves
+            // Tab 2's 1.75x zoom untouched.
+            harness.bridge.omitActiveTabZoomInSnapshot = true
+            harness.bridge.switchedTabIds.clear()
+            harness.bridge.closedTabIds.clear()
+            closeButton.performClick()
+            harness.settleAndLayout()
+
+            assertEquals(listOf(firstTabId), harness.bridge.closedTabIds.toList())
+            assertTrue(
+                "Closing inactive tab must not call switchTab()",
+                harness.bridge.switchedTabIds.isEmpty()
+            )
+            assertEquals(secondTabId, harness.activity.activeTabIdForTesting)
+            assertEquals("https://wikipedia.org", harness.activity.activeTabUrlForTesting)
+            assertEquals("https://wikipedia.org", harness.activity.urlInput.text.toString())
+            assertEquals(1.75f, harness.activity.currentViewportZoomForTesting, 0.01f)
+            assertEquals(1.75f, harness.activity.viewportSurface.currentZoomForTesting, 0.01f)
+            assertEquals("Tabs (1)", harness.activity.tabSwitcherButton.text.toString())
+            harness.bridge.omitActiveTabZoomInSnapshot = false
+
+            // Close the last remaining tab (Tab 2) via its per-tab close button -> counter=0, zoom=1.0x, URL cleared.
+            val dialogLast = harness.openTabSwitcherDialog()
+            val lastList = dialogLast.listView!!
+            val lastRow = lastList.adapter.getView(0, null, lastList)
+            val lastCloseBtn = lastRow.findViewWithTag<Button>("$TAB_SWITCHER_CLOSE_TAG_PREFIX$secondTabId")
+            assertNotNull(lastCloseBtn)
+            lastCloseBtn!!.performClick()
+            harness.settleAndLayout()
+
+            assertEquals(0L, harness.bridge.tabCount())
+            assertEquals("Tabs (0)", harness.activity.tabSwitcherButton.text.toString())
+            assertEquals("", harness.activity.urlInput.text.toString())
+            assertEquals(1.0f, harness.activity.currentViewportZoomForTesting, 0.01f)
+        }
+    }
+
+    @Test
+    fun aiPanelButtonsMeet48dpMinimumTouchTargetHeight() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            harness.tapModeBadge()
+            assertEquals(View.VISIBLE, harness.activity.agentModePanel.visibility)
+
+            val minTouchPx =
+                (BOTTOM_BAR_MIN_TOUCH_DP * harness.activity.resources.displayMetrics.density).toInt()
+            val refreshBtn = harness.activity.agentRefreshButton
+            val humanBtn = harness.activity.agentTakeControlButton
+
+            assertTrue(
+                "agentRefreshButton minHeight (${refreshBtn.minHeight}px) must be >= 48dp (${minTouchPx}px)",
+                refreshBtn.minHeight >= minTouchPx
+            )
+            assertTrue(
+                "agentRefreshButton layout height (${refreshBtn.layoutParams.height}px) must be >= 48dp (${minTouchPx}px)",
+                refreshBtn.layoutParams.height >= minTouchPx
+            )
+            assertTrue(
+                "agentTakeControlButton minHeight (${humanBtn.minHeight}px) must be >= 48dp (${minTouchPx}px)",
+                humanBtn.minHeight >= minTouchPx
+            )
+            assertTrue(
+                "agentTakeControlButton layout height (${humanBtn.layoutParams.height}px) must be >= 48dp (${minTouchPx}px)",
+                humanBtn.layoutParams.height >= minTouchPx
+            )
         }
     }
 }

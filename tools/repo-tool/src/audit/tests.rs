@@ -1,5 +1,6 @@
 use super::ci_parity::*;
 use super::codeql::*;
+use super::watermarks::*;
 use super::workflows::*;
 use super::*;
 use crate::json::{JsonValue, parse_json};
@@ -894,4 +895,237 @@ fn extract_milestone_pr_commit_supports_plain_and_backticked_tokens() {
         extract_milestone_pr_commit("Too short PR #386 (abc123) or unclosed PR #386 (`2ac0fcdd)"),
         None
     );
+}
+
+#[test]
+fn commit_subject_matches_pr_enforces_exact_pr_number_boundaries() {
+    assert!(commit_subject_matches_pr(
+        "fix(browser-app-ffi): delegate translation state (#530)",
+        "530"
+    ));
+    assert!(commit_subject_matches_pr(
+        "docs: sync watermarks for PR #530 on main",
+        "530"
+    ));
+    assert!(!commit_subject_matches_pr(
+        "fix(browser-app-ffi): delegate translation state (#530)",
+        "53"
+    ));
+    assert!(!commit_subject_matches_pr(
+        "docs: sync watermarks for PR #530 on main",
+        "53"
+    ));
+    assert!(!commit_subject_matches_pr(
+        "unrelated commit message",
+        "530"
+    ));
+}
+
+#[test]
+fn watermark_accuracy_catches_latest_merged_pr_mismatch_and_degrades_without_git() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_watermark_nogit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(base.join("docs")).unwrap();
+    fs::write(
+        base.join("CHANGELOG.md"),
+        "# Changelog\n> Merged through PR #100 (`abcdef01`).\n## [Unreleased]\n",
+    )
+    .unwrap();
+
+    let matching_manifest = parse_json(
+        r#"{"schema_version": 1, "latest_merged_pr": 100, "milestone_phase": "Merged through PR #100 (abcdef01)"}"#,
+    )
+    .unwrap();
+
+    // Without .git and require_git_history=false, degrades gracefully with zero errors.
+    let ok_errors = check_watermark_accuracy(
+        &base,
+        &matching_manifest,
+        ValidateOptions {
+            max_commit_lag: 3,
+            require_git_history: false,
+            check_milestone_lag: true,
+        },
+    );
+    assert!(
+        ok_errors.is_empty(),
+        "expected graceful degradation without .git, got: {ok_errors:?}"
+    );
+
+    // With require_git_history=true, reports missing .git metadata.
+    let req_errors = check_watermark_accuracy(
+        &base,
+        &matching_manifest,
+        ValidateOptions {
+            max_commit_lag: 3,
+            require_git_history: true,
+            check_milestone_lag: true,
+        },
+    );
+    assert!(
+        req_errors
+            .iter()
+            .any(|e| e.contains("Git repository metadata not found")),
+        "expected missing .git error when require_git_history=true, got: {req_errors:?}"
+    );
+
+    // Mismatched latest_merged_pr vs milestone_phase is caught even without git history.
+    let mismatch_manifest = parse_json(
+        r#"{"schema_version": 1, "latest_merged_pr": 99, "milestone_phase": "Merged through PR #100 (abcdef01)"}"#,
+    )
+    .unwrap();
+    let mismatch_errors = check_watermark_accuracy(
+        &base,
+        &mismatch_manifest,
+        ValidateOptions {
+            max_commit_lag: 3,
+            require_git_history: false,
+            check_milestone_lag: true,
+        },
+    );
+    assert!(
+        mismatch_errors
+            .iter()
+            .any(|e| e.contains("latest_merged_pr") && e.contains("99") && e.contains("PR #100")),
+        "expected latest_merged_pr mismatch error, got: {mismatch_errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn watermark_accuracy_verifies_git_subject_and_lag_across_core_docs() {
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_watermark_git_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(base.join("docs")).unwrap();
+    let repo_str = base.to_string_lossy().to_string();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_str)
+            .args(args)
+            .output()
+            .expect("git command should execute");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test User"]);
+
+    fs::write(base.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "feat: first milestone (#100)"]);
+    let sha_100 = git(&["rev-parse", "--short=8", "HEAD"]);
+
+    fs::write(base.join("b.txt"), "two\n").unwrap();
+    git(&["add", "b.txt"]);
+    git(&["commit", "-q", "-m", "fix: second milestone (#101)"]);
+    let sha_101 = git(&["rev-parse", "--short=8", "HEAD"]);
+
+    // 1. Passing case: all four files match PR #101 (sha_101) with 0 lag.
+    fs::write(
+        base.join("CHANGELOG.md"),
+        format!("# Changelog\n> Merged through PR #101 (`{sha_101}`).\n## [Unreleased]\n"),
+    )
+    .unwrap();
+    fs::write(
+        base.join("docs/architecture.md"),
+        format!("# Architecture\n> Status through PR #101 (`{sha_101}`).\n"),
+    )
+    .unwrap();
+    fs::write(
+        base.join("docs/security.md"),
+        format!("# Security\n> Status through PR #101 (`{sha_101}`).\n"),
+    )
+    .unwrap();
+    let manifest_ok = parse_json(&format!(
+        r#"{{"schema_version": 1, "latest_merged_pr": 101, "milestone_phase": "Merged through PR #101 ({sha_101})"}}"#
+    ))
+    .unwrap();
+
+    let pass_errors = check_watermark_accuracy(
+        &base,
+        &manifest_ok,
+        ValidateOptions {
+            max_commit_lag: 0,
+            require_git_history: true,
+            check_milestone_lag: true,
+        },
+    );
+    assert!(
+        pass_errors.is_empty(),
+        "expected aligned watermarks to pass, got: {pass_errors:?}"
+    );
+
+    // 2. Failing case: wrong PR number paired with sha_101 in docs/architecture.md,
+    //    and stale sha_100 (lag=1 > max_commit_lag=0) in docs/security.md and CHANGELOG.md.
+    fs::write(
+        base.join("CHANGELOG.md"),
+        format!("# Changelog\n> Merged through PR #100 (`{sha_100}`).\n## [Unreleased]\n"),
+    )
+    .unwrap();
+    fs::write(
+        base.join("docs/architecture.md"),
+        format!("# Architecture\n> Status through PR #999 (`{sha_101}`).\n"),
+    )
+    .unwrap();
+    fs::write(
+        base.join("docs/security.md"),
+        format!("# Security\n> Status through PR #100 (`{sha_100}`).\n"),
+    )
+    .unwrap();
+
+    let fail_errors = check_watermark_accuracy(
+        &base,
+        &manifest_ok,
+        ValidateOptions {
+            max_commit_lag: 0,
+            require_git_history: true,
+            check_milestone_lag: true,
+        },
+    );
+    assert!(
+        fail_errors
+            .iter()
+            .any(|e| e.contains("docs/architecture.md")
+                && e.contains("PR #999")
+                && e.contains("does not match commit")),
+        "expected PR-to-commit mismatch error for docs/architecture.md, got: {fail_errors:?}"
+    );
+    assert!(
+        fail_errors
+            .iter()
+            .any(|e| e.contains("CHANGELOG.md") && e.contains("lags HEAD by 1 commits")),
+        "expected lag error for CHANGELOG.md, got: {fail_errors:?}"
+    );
+    assert!(
+        fail_errors
+            .iter()
+            .any(|e| e.contains("docs/security.md") && e.contains("lags HEAD by 1 commits")),
+        "expected lag error for docs/security.md, got: {fail_errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

@@ -3,11 +3,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use super::{
-    CRATE_DROPDOWN_ISSUE_FORMS, REQUIRED_ISSUE_TEMPLATE_FILES, extract_milestone_pr_commit,
-};
+use super::{CRATE_DROPDOWN_ISSUE_FORMS, REQUIRED_ISSUE_TEMPLATE_FILES};
 
 pub(super) fn leading_spaces(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
@@ -463,90 +460,4 @@ pub(super) fn check_human_centric_governance(repo_root: &Path) -> Vec<String> {
         }
     }
     errors
-}
-
-pub(super) fn check_milestone_freshness(
-    repo_root: &Path,
-    milestone_phase: &str,
-    max_commit_lag: usize,
-    require_git_history: bool,
-) -> Vec<String> {
-    let Some((pr_num, commit_sha)) = extract_milestone_pr_commit(milestone_phase) else {
-        return vec![
-            "Milestone metadata drift: manifest.milestone_phase must include a milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')".to_string(),
-        ];
-    };
-
-    if !repo_root.join(".git").exists() {
-        if require_git_history {
-            return vec![format!(
-                "Git repository metadata not found under {}",
-                repo_root.display()
-            )];
-        }
-        return Vec::new();
-    }
-
-    let repo_str = repo_root.to_string_lossy().to_string();
-    let verify = Command::new("git")
-        .args([
-            "-C",
-            &repo_str,
-            "rev-parse",
-            "--verify",
-            &format!("{commit_sha}^{{commit}}"),
-        ])
-        .output();
-
-    let verified = verify.as_ref().map(|o| o.status.success()).unwrap_or(false);
-    if !verified {
-        let is_shallow = Command::new("git")
-            .args(["-C", &repo_str, "rev-parse", "--is-shallow-repository"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
-            .unwrap_or(false);
-        if is_shallow && !require_git_history {
-            return Vec::new();
-        }
-        return vec![format!(
-            "Milestone metadata drift: repo-state.json references PR #{pr_num} commit `{commit_sha}`, which was not found in git history"
-        )];
-    }
-
-    let lag_proc = match Command::new("git")
-        .args([
-            "-C",
-            &repo_str,
-            "rev-list",
-            "--count",
-            &format!("{commit_sha}..HEAD"),
-        ])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return vec![format!(
-                "Failed to compute commit lag from `{commit_sha}` to HEAD: {e}"
-            )];
-        }
-    };
-    if !lag_proc.status.success() {
-        return vec![format!(
-            "Failed to compute commit lag from `{commit_sha}` to HEAD: {}",
-            String::from_utf8_lossy(&lag_proc.stderr).trim()
-        )];
-    }
-
-    let lag = String::from_utf8_lossy(&lag_proc.stdout)
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(0);
-    if lag > max_commit_lag {
-        return vec![format!(
-            "Milestone metadata drift: repo-state.json references PR #{pr_num} ({commit_sha}), which lags HEAD by {lag} commits (max allowed: {max_commit_lag}). Refresh repo-state.json and docs."
-        )];
-    }
-    Vec::new()
 }

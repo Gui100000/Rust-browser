@@ -4,7 +4,9 @@ use std::ffi::c_char;
 use std::ptr;
 
 use browser_core::{TabManager, ViewportSize};
-use browser_ui::{InputEvent, InputOutcome, PointerButton, SafeAreaInsets, UiCommand};
+use browser_ui::{
+    InputEvent, InputOutcome, PointerButton, ResponsiveLayout, SafeAreaInsets, UiCommand,
+};
 use serde_json::json;
 
 use crate::string_ffi::write_json_string;
@@ -23,6 +25,24 @@ fn validate_viewport_point(handle_ref: &BrowserAppHandle, x: f32, y: f32) -> Res
         return Err(FfiStatus::InvalidArgument);
     }
     Ok(())
+}
+
+fn is_viewport_geometry_unchanged(
+    handle_ref: &BrowserAppHandle,
+    orientation: u32,
+    viewport: ViewportSize,
+    safe_area: SafeAreaInsets,
+) -> bool {
+    let current_layout = handle_ref.app.layout();
+    let clamped_safe_area = ResponsiveLayout::from_viewport(viewport, safe_area).safe_area;
+    let current_engine = handle_ref.app.web_engine().viewport_metrics();
+    handle_ref.orientation == orientation
+        && current_layout.viewport.width == viewport.width
+        && current_layout.viewport.height == viewport.height
+        && current_layout.viewport.scale_factor.to_bits() == viewport.scale_factor.to_bits()
+        && current_layout.safe_area == clamped_safe_area
+        && current_engine.scale_factor.to_bits() == viewport.scale_factor.to_bits()
+        && current_engine.font_scale.to_bits() == current_layout.scale_metrics.font_scale.to_bits()
 }
 
 /// Updates the logical viewport dimensions, display scale factor, and mobile safe-area insets.
@@ -131,9 +151,11 @@ pub unsafe extern "C" fn browser_app_update_viewport_geometry_json(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        handle_ref.orientation = orientation;
-        handle_ref.app.handle_viewport_resize(viewport, safe_area);
-        handle_ref.bump_accessibility_revision();
+        if !is_viewport_geometry_unchanged(handle_ref, orientation, viewport, safe_area) {
+            handle_ref.orientation = orientation;
+            handle_ref.app.handle_viewport_resize(viewport, safe_area);
+            handle_ref.bump_accessibility_revision();
+        }
 
         let layout = handle_ref.app.layout();
         let payload = json!({

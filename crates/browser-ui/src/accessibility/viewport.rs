@@ -747,9 +747,20 @@ impl ViewportAccessibilitySubtree {
         for &root_id in &self.root_ids {
             self.collect_document_order(root_id, &mut visited, &mut order);
         }
-        for &id in self.nodes.keys() {
-            if !visited.contains(&id) {
-                self.collect_document_order(id, &mut visited, &mut order);
+        if self.nodes.keys().any(|id| !visited.contains(id)) {
+            let mut referenced_children = HashSet::with_capacity(self.nodes.len());
+            for node in self.nodes.values() {
+                referenced_children.extend(node.children.iter().copied());
+            }
+            for &id in self.nodes.keys() {
+                if !visited.contains(&id) && !referenced_children.contains(&id) {
+                    self.collect_document_order(id, &mut visited, &mut order);
+                }
+            }
+            for &id in self.nodes.keys() {
+                if !visited.contains(&id) {
+                    self.collect_document_order(id, &mut visited, &mut order);
+                }
             }
         }
         order
@@ -761,21 +772,21 @@ impl ViewportAccessibilitySubtree {
         visited: &mut HashSet<u64>,
         order: &mut Vec<u64>,
     ) {
-        let mut stack = vec![start_id];
-        while let Some(node_id) = stack.pop() {
+        let mut stack = vec![(start_id, false)];
+        while let Some((node_id, ancestor_hidden)) = stack.pop() {
             if !visited.insert(node_id) {
                 continue;
             }
             let Some(node) = self.nodes.get(&node_id) else {
                 continue;
             };
-            if node.hidden {
-                continue;
+            let is_hidden = ancestor_hidden || node.hidden;
+            if !is_hidden {
+                order.push(node_id);
             }
-            order.push(node_id);
             for &child_id in node.children.iter().rev() {
                 if !visited.contains(&child_id) {
-                    stack.push(child_id);
+                    stack.push((child_id, is_hidden));
                 }
             }
         }

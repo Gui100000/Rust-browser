@@ -1051,3 +1051,86 @@ fn programmatic_focus_node_supports_focus_action_and_tab_continuation() {
         );
     }
 }
+
+#[test]
+fn tabindex_minus_one_traversal_skips_non_hidden_descendants_of_hidden_containers() {
+    let mut doc = ViewportAccessibilityNode::new(1, ViewportNodeRole::Document, "Docs");
+    doc.children = vec![2, 3, 4, 6, 7];
+
+    let before_link = ViewportAccessibilityNode::new(2, ViewportNodeRole::Link, "Before");
+
+    let mut before_target =
+        ViewportAccessibilityNode::new(3, ViewportNodeRole::Main, "Before Hidden");
+    before_target.focusable = false;
+    before_target.programmatically_focusable = true;
+
+    let mut hidden_container =
+        ViewportAccessibilityNode::new(4, ViewportNodeRole::Region, "Hidden Container");
+    hidden_container.hidden = true;
+    hidden_container.children = vec![5];
+
+    let mut hidden_child_btn =
+        ViewportAccessibilityNode::new(5, ViewportNodeRole::Button, "Hidden Child Button");
+    hidden_child_btn.children = vec![51];
+
+    let hidden_grandchild_link =
+        ViewportAccessibilityNode::new(51, ViewportNodeRole::Link, "Hidden Grandchild Link");
+
+    let mut after_target =
+        ViewportAccessibilityNode::new(6, ViewportNodeRole::Region, "After Hidden");
+    after_target.focusable = false;
+    after_target.programmatically_focusable = true;
+
+    let after_btn = ViewportAccessibilityNode::new(7, ViewportNodeRole::Button, "After");
+
+    // Unreferenced orphan hidden container whose non-hidden child has a smaller ID (50 < 200).
+    let mut orphan_hidden_parent =
+        ViewportAccessibilityNode::new(200, ViewportNodeRole::Region, "Orphan Hidden Parent");
+    orphan_hidden_parent.hidden = true;
+    orphan_hidden_parent.children = vec![50];
+
+    let orphan_hidden_child =
+        ViewportAccessibilityNode::new(50, ViewportNodeRole::Button, "Orphan Hidden Child");
+
+    let mut nodes = std::collections::BTreeMap::new();
+    for node in [
+        doc,
+        before_link,
+        before_target,
+        hidden_container,
+        hidden_child_btn,
+        hidden_grandchild_link,
+        after_target,
+        after_btn,
+        orphan_hidden_parent,
+        orphan_hidden_child,
+    ] {
+        nodes.insert(node.id, node);
+    }
+
+    let mut subtree = ViewportAccessibilitySubtree {
+        url: "https://a11y.example/hidden-subtree".to_owned(),
+        title: "Hidden Subtree".to_owned(),
+        root_ids: vec![1],
+        nodes,
+        focus_order: vec![2, 7],
+        ..Default::default()
+    };
+
+    // Tab forward from node 3 must skip non-hidden descendants (5, 51) inside hidden container 4.
+    assert_eq!(subtree.next_focusable(3), Some(7));
+    assert_eq!(subtree.previous_focusable(3), Some(2));
+
+    // Shift+Tab backward from node 6 must skip non-hidden descendants (5, 51) inside hidden container 4.
+    assert_eq!(subtree.previous_focusable(6), Some(2));
+    // Tab forward from node 6 must land on node 7 and never leak orphan hidden child 50.
+    assert_eq!(subtree.next_focusable(6), Some(7));
+
+    // Even when no visible sequential focusable follows node 6, hidden descendants (5, 51, 50)
+    // must never be leaked at the end of document order.
+    if let Some(after) = subtree.nodes.get_mut(&7) {
+        after.disabled = true;
+    }
+    assert_eq!(subtree.next_focusable(3), None);
+    assert_eq!(subtree.next_focusable(6), None);
+}

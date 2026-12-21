@@ -561,6 +561,7 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
     let dom_id_to_node_id = build_dom_id_index(graph, &root_ids);
 
     let mut nodes = BTreeMap::new();
+    let mut positive_tabindices = HashMap::new();
     for (&node_id, semantic_node) in &graph.nodes {
         let states = semantic_node.aria_states();
         let role = map_aria_role_to_viewport_role(&semantic_node.role);
@@ -568,6 +569,11 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
             .attributes
             .get("tabindex")
             .and_then(|value| value.trim().parse::<i32>().ok());
+        if let Some(idx) = tabindex
+            && idx > 0
+        {
+            positive_tabindices.insert(node_id.0, idx);
+        }
         let focusable = !states.disabled
             && !states.hidden
             && match tabindex {
@@ -575,6 +581,9 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
                 Some(_) => true,
                 None => semantic_node.role.is_interactive(),
             };
+        let programmatically_focusable = !states.disabled
+            && !states.hidden
+            && (tabindex.is_some() || semantic_node.role.is_interactive());
         let viewport_bounds = semantic_node.bounds.map(|b| {
             ViewportBounds::new(
                 b.x * zoom - scroll_x,
@@ -616,6 +625,7 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
                 viewport_bounds,
                 window_bounds,
                 focusable,
+                programmatically_focusable,
                 disabled: states.disabled,
                 hidden: states.hidden,
                 checked: states.checked,
@@ -659,7 +669,9 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
         }
     }
 
-    // Build deterministic depth-first sequential focus order (WCAG 2.2 SC 2.4.3).
+    // Build deterministic sequential focus order (HTML §6.6.3 / WCAG 2.2 SC 2.4.3):
+    // collect sequentially focusable nodes in document order, then stably order positive
+    // `tabindex` values ascending ahead of `tabindex="0"` and naturally interactive nodes.
     let mut focus_order = Vec::new();
     let mut visited = HashSet::with_capacity(nodes.len());
     for &root_id in &root_ids {
@@ -669,6 +681,14 @@ pub fn project_semantic_graph_to_viewport_subtree_with_scroll_and_zoom(
         if !visited.contains(&id) {
             collect_focus_order(id, &nodes, &mut visited, &mut focus_order);
         }
+    }
+    if !positive_tabindices.is_empty() {
+        focus_order.sort_by_key(|id| {
+            positive_tabindices
+                .get(id)
+                .copied()
+                .map_or((1u8, 0i32), |idx| (0u8, idx))
+        });
     }
 
     let mut subtree = ViewportAccessibilitySubtree {
@@ -864,7 +884,7 @@ fn collect_focus_order(
     if node.hidden {
         return;
     }
-    if node.can_receive_focus() {
+    if node.can_receive_sequential_focus() {
         out.push(node_id);
     }
     for &child_id in &node.children {
@@ -1349,5 +1369,110 @@ mod tests {
         assert!(app.viewport_accessibility_fingerprint.is_none());
         assert!(app.sync_viewport_accessibility_if_needed());
         assert!(app.viewport_accessibility_fingerprint.is_some());
+    }
+
+    #[test]
+    fn projects_programmatic_focus_sorts_positive_tabindex_and_handles_focus_action() {
+        let html = r##"<html><head><title>Tabindex Order</title></head><body>
+            <a href="#main">Skip Link</a>
+            <main id="main" tabindex="-1">
+                <button tabindex="2">Second A</button>
+                <button tabindex="1">First</button>
+                <button tabindex="2">Second B</button>
+                <button tabindex="0">Zero</button>
+                <button>Natural</button>
+                <div tabindex="-1" aria-disabled="true">Disabled Target</div>
+                <div tabindex="-1" hidden>Hidden Target</div>
+            </main>
+        </body></html>"##;
+
+        let doc = DomDocument::parse_html(html);
+        let graph = extract_semantic_graph_from_dom(
+            "https://a11y.example/tabindex",
+            &doc,
+            &LayoutBoundsMap::new(),
+        );
+        let layout = ResponsiveLayout::from_viewport(
+            ViewportSize::new(1280, 800, 1.0),
+            SafeAreaInsets::default(),
+        );
+        let subtree = project_semantic_graph_to_viewport_subtree(&graph, &layout, "en-US");
+
+        let main_node = subtree
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Main)
+            .expect("main tabindex=-1 node must be projected");
+        assert!(!main_node.focusable);
+        assert!(main_node.programmatically_focusable);
+        assert!(main_node.can_receive_focus());
+        assert!(!main_node.can_receive_sequential_focus());
+        assert!(!subtree.focus_order.contains(&main_node.id));
+
+        let disabled_node = subtree
+            .nodes
+            .values()
+            .find(|n| n.name.contains("Disabled Target"))
+            .expect("disabled tabindex=-1 node must be projected");
+        assert!(!disabled_node.focusable);
+        assert!(!disabled_node.programmatically_focusable);
+        assert!(!disabled_node.can_receive_focus());
+
+        if let Some(hidden_node) = subtree
+            .nodes
+            .values()
+            .find(|n| n.name.contains("Hidden Target"))
+        {
+            assert!(!hidden_node.focusable);
+            assert!(!hidden_node.programmatically_focusable);
+            assert!(!hidden_node.can_receive_focus());
+        }
+
+        // Positive tabindex values come first in ascending order (preserving document order on ties),
+        // followed by tabindex="0" and naturally interactive elements in document order.
+        let ordered_names: Vec<&str> = subtree
+            .focus_order
+            .iter()
+            .filter_map(|id| subtree.nodes.get(id).map(|n| n.name.as_str()))
+            .collect();
+        assert_eq!(
+            ordered_names,
+            vec![
+                "First",
+                "Second A",
+                "Second B",
+                "Skip Link",
+                "Zero",
+                "Natural"
+            ]
+        );
+
+        // Verify Focus action on tabindex="-1" succeeds instead of returning NoOp.
+        let mut app = crate::BrowserApp::new(
+            crate::AppHostTarget::Desktop,
+            browser_core::BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        app.web_engine_mut()
+            .load_html("https://a11y.example/tabindex", html);
+        app.sync_viewport_accessibility();
+        let live_main_id = app
+            .ui()
+            .viewport_accessibility()
+            .expect("mounted subtree")
+            .nodes
+            .values()
+            .find(|n| n.role == ViewportNodeRole::Main)
+            .expect("main node in mounted subtree")
+            .id;
+        let outcome = app.perform_viewport_accessibility_action_deferring_navigation(
+            live_main_id,
+            browser_ui::AccessibilityActionKind::Focus,
+        );
+        assert_eq!(outcome, super::ViewportActivationOutcome::LocalUpdate);
+        assert_eq!(
+            app.ui().focus_state().active_target,
+            browser_ui::ChromeFocusTarget::ViewportNode(live_main_id)
+        );
     }
 }

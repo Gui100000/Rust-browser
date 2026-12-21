@@ -173,6 +173,7 @@ pub use tls_policy::{
 };
 pub use ui_controls::{ChatModerationOutcome, TranslationOverrideOutcome};
 pub use vault::ByokVaultBackend;
+pub use web_engine::translation::{AgentTranslationOverride, TranslationTargetLanguage};
 pub use web_engine::{
     HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,

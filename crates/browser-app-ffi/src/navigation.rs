@@ -264,7 +264,6 @@ pub unsafe extern "C" fn browser_app_close_tab(handle: *mut BrowserAppHandle, ta
         let handle_ref = unsafe { &mut *handle };
         match handle_ref.app.close_tab(TabId(tab_id)) {
             Ok(()) => {
-                handle_ref.tab_translation_overrides.remove(&TabId(tab_id));
                 handle_ref.app.sync_viewport_accessibility();
                 handle_ref.bump_accessibility_revision();
                 FfiStatus::Ok
@@ -618,7 +617,6 @@ mod tests {
         app.with_http_fetcher(fetcher);
         Box::into_raw(Box::new(BrowserAppHandle {
             app,
-            tab_translation_overrides: BTreeMap::new(),
             orientation: BROWSER_APP_ORIENTATION_PORTRAIT,
             accessibility_snapshot_revision: 0,
         }))

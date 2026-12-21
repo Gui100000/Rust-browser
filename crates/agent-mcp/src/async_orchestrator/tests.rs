@@ -293,19 +293,10 @@ fn circuit_breaker_on_tab_2_suspends_only_tab_2_and_wakes_exactly_once_on_resolv
     );
 
     // Resolving Tab 2's handoff wakes its parked future exactly once.
-    let resumed_state = orch
-        .resolve_handoff(
-            TabId(2),
-            HandoffResolution::Approved,
-            Some("human verified state".to_owned()),
-        )
+    let resumed_mode = orch
+        .resolve_handoff(TabId(2), HandoffResolution::Approved, None)
         .expect("resolve_handoff should succeed");
-    assert_eq!(
-        resumed_state,
-        HandoffState::Active {
-            mode: ControlMode::AutonomousAgent,
-        }
-    );
+    assert_eq!(resumed_mode, ControlMode::AutonomousAgent);
     assert_eq!(wake_counter.count(), 1, "must wake exactly once");
     assert_eq!(gate2.active_waiter_count(), 0);
     assert_eq!(
@@ -320,7 +311,7 @@ fn dropping_parked_waiters_leaks_zero_wakers_and_close_tab_wakes_with_tab_closed
     let orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
     orch.register_tab(TabId(10), StoragePartitionId("p10".to_owned()))
         .expect("tab 10 registers");
-    orch.emergency_stop(TabId(10));
+    orch.emergency_stop_tab(TabId(10));
 
     let gate = orch.tab_handoff_gate(TabId(10)).expect("tab 10 gate");
     let counter = CountingWake::new();

@@ -33,13 +33,6 @@ jobs:
       run_wiki_sync: ${{ steps.changes.outputs.run_wiki_sync }}
       run_labels_and_milestones: ${{ steps.changes.outputs.run_labels_and_milestones }}
     steps:
-      - name: Checkout merge commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 1
-          persist-credentials: false
-
       - name: Classify changed files on merge commit
         id: changes
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -214,6 +207,7 @@ jobs:
       contents: read
       actions: read
       issues: write
+      pull-requests: write
     uses: ./.github/workflows/labels-and-milestones.yml
     with:
       ref: ${{ needs.detect-changes.outputs.merge_sha }}

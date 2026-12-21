@@ -4,7 +4,7 @@ Minimal, installable Android host shell (`dev.rustbrowser`) packaged over the Pu
 
 ## Architecture & Privacy Guarantees
 
-- **Zero telemetry & zero proprietary Google Play Services** — uses only the Android SDK stdlib (`minSdk = 26`, `targetSdk = 35`, `compileSdk = 35`), Kotlin stdlib, and a C99 JNI shim (`app/src/main/cpp/browser_jni.c`) bridging [`crates/browser-app-ffi/include/browser_app_ffi.h`](../crates/browser-app-ffi/include/browser_app_ffi.h).
+- **Zero telemetry & zero proprietary Google Play Services** — uses only the Android SDK stdlib (`minSdk = 26`, `targetSdk = 36`, `compileSdk = 36`), Kotlin stdlib, and a C99 JNI shim (`app/src/main/cpp/browser_jni.c`) bridging [`crates/browser-app-ffi/include/browser_app_ffi.h`](../crates/browser-app-ffi/include/browser_app_ffi.h).
 - **Browser parity controls** (`MainActivity.kt`):
   - Omnibox URL bar + Go/Navigate with live Pure-Rust HTTP/HTTPS fetching (`net` feature)
   - Live RGBA Bitmap viewport rendering (`vector-render` + `layout`) with vertical touch scrolling
@@ -31,7 +31,7 @@ Both Android unit test suites run locally without an emulator or Android device,
 
 ### Kotlin JUnit 4 Unit Tests
 
-Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` (including `AccessibleViewportViewTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
+Run the JVM unit tests under `android/app/src/test/java/dev/rustbrowser/` using JDK 21 (required by Robolectric `4.18.1` for Android API 36 tests, including `AccessibleViewportViewTest.kt`, `MainActivityAccessibilityTest.kt`, `AndroidUiFormattersTest.kt`, `BackNavigationAndTapTest.kt`, and `UiSnapshotRevisionTrackerTest.kt`):
 
 ```bash
 cd android && ./gradlew --no-daemon testDebugUnitTest

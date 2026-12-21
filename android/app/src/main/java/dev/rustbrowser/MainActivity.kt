@@ -18,6 +18,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
@@ -491,6 +492,7 @@ class MainActivity : Activity() {
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             isClickable = true
             isFocusable = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             accessibilityDelegate = object : View.AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(
                     host: View,
@@ -994,10 +996,12 @@ class MainActivity : Activity() {
     }
 
     private fun applySystemBarAppearance(palette: AndroidChromePalette, isAiMode: Boolean) {
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = if (isAiMode) palette.aiTopBg else palette.humanTopBg
-            window.navigationBarColor = palette.bottomBarBg
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            run {
+                window.statusBarColor = if (isAiMode) palette.aiTopBg else palette.humanTopBg
+                window.navigationBarColor = palette.bottomBarBg
+            }
         }
         val lightStatusBar = !isAiMode && palette.useLightStatusBarIcons
         val lightNavBar = palette.useLightNavBarIcons
@@ -1049,6 +1053,9 @@ class MainActivity : Activity() {
             View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         } else {
             View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        if (statusBanner.text?.toString() == message) {
+            statusBanner.text = ""
         }
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
@@ -1331,7 +1338,7 @@ class MainActivity : Activity() {
                         showBanner = false,
                         isError = false
                     )
-                    modeBadge.announceForAccessibility(modeAnnouncement)
+                    announceModeChange(modeAnnouncement)
                 } else {
                     val errText = BrowserFfiBridge.userFacingMessage(status)
                     applyUiSnapshot(
@@ -1342,6 +1349,29 @@ class MainActivity : Activity() {
                     )
                 }
             }
+        }
+    }
+
+    private fun announceModeChange(modeAnnouncement: String) {
+        modeBadge.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val manager = accessibilityManager
+        if (manager != null && manager.isEnabled) {
+            val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+                    contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+                    contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION
+                }
+            }.apply {
+                packageName = this@MainActivity.packageName
+                className = Button::class.java.name
+                setSource(modeBadge)
+                text.add(modeAnnouncement)
+            }
+            manager.sendAccessibilityEvent(event)
         }
     }
 

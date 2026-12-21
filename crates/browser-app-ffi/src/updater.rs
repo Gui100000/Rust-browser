@@ -181,12 +181,14 @@ pub(crate) fn check_update_with_fetcher_and_keyring(
     validate_https_update_url(&sig_url)
         .map_err(|err| (FfiStatus::PolicyDenied, err.to_string()))?;
 
-    let manifest_resp = fetcher.fetch(&HttpRequest::get(&manifest_url)).map_err(|err| {
-        (
-            FfiStatus::NavigationFailed,
-            format!("failed to fetch update manifest: {err}"),
-        )
-    })?;
+    let manifest_resp = fetcher
+        .fetch(&HttpRequest::get(&manifest_url))
+        .map_err(|err| {
+            (
+                FfiStatus::NavigationFailed,
+                format!("failed to fetch update manifest: {err}"),
+            )
+        })?;
     validate_https_update_url(&manifest_resp.metadata.final_url)
         .map_err(|err| (FfiStatus::PolicyDenied, err.to_string()))?;
     if manifest_resp.metadata.status_code != 200 {
@@ -201,9 +203,7 @@ pub(crate) fn check_update_with_fetcher_and_keyring(
     if manifest_resp.body.len() > MAX_UPDATE_MANIFEST_BYTES {
         return Err((
             FfiStatus::PolicyDenied,
-            format!(
-                "update manifest exceeded maximum size of {MAX_UPDATE_MANIFEST_BYTES} bytes"
-            ),
+            format!("update manifest exceeded maximum size of {MAX_UPDATE_MANIFEST_BYTES} bytes"),
         ));
     }
 
@@ -227,9 +227,7 @@ pub(crate) fn check_update_with_fetcher_and_keyring(
     if sig_resp.body.len() > MAX_UPDATE_SIGNATURE_BYTES {
         return Err((
             FfiStatus::PolicyDenied,
-            format!(
-                "update signature exceeded maximum size of {MAX_UPDATE_SIGNATURE_BYTES} bytes"
-            ),
+            format!("update signature exceeded maximum size of {MAX_UPDATE_SIGNATURE_BYTES} bytes"),
         ));
     }
 
@@ -368,7 +366,7 @@ pub(crate) fn serialize_update_check_outcome(outcome: &UpdateCheckOutcome) -> se
 }
 
 /// Checks for a signed update manifest (`update-manifest.json` + `update-manifest.json.sig`)
-/// against [`browser_core::UpdateKeyRing::default_pinned`] (enforcing Ed25519 signature,
+/// against `browser_core::UpdateKeyRing::default_pinned` (enforcing Ed25519 signature,
 /// expiration, anti-downgrade, and strict HTTPS checks) and writes a structured JSON outcome into
 /// `*out_json`.
 ///

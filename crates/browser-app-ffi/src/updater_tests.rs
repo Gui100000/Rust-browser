@@ -59,20 +59,14 @@ fn updater_ffi_rejects_null_and_invalid_arguments_safely() {
         FfiStatus::NullPointer as i32
     );
     assert_eq!(
-        unsafe {
-            browser_app_check_update_json(
-                handle,
-                99,
-                version.as_ptr(),
-                &mut out_json,
-            )
-        },
+        unsafe { browser_app_check_update_json(handle, 99, version.as_ptr(), &mut out_json,) },
         FfiStatus::InvalidArgument as i32
     );
 
     // Download null & zero-size checks
-    let url = CString::new("https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk")
-        .expect("url");
+    let url =
+        CString::new("https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk")
+            .expect("url");
     let sha = CString::new("a".repeat(64)).expect("sha");
     let dest = CString::new("/tmp/test-update.apk").expect("dest");
     assert_eq!(
@@ -110,8 +104,9 @@ fn updater_ffi_rejects_null_and_invalid_arguments_safely() {
 fn updater_ffi_returns_unsupported_when_feature_disabled() {
     let handle = create_test_handle();
     let version = CString::new("0.1.0").expect("valid cstr");
-    let url = CString::new("https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk")
-        .expect("url");
+    let url =
+        CString::new("https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk")
+            .expect("url");
     let sha = CString::new("a".repeat(64)).expect("sha");
     let dest = CString::new("/tmp/test-update.apk").expect("dest");
     let mut out_json: *mut std::ffi::c_char = ptr::null_mut();
@@ -155,12 +150,14 @@ mod enabled_tests {
     use std::ptr;
     use std::sync::Arc;
 
-    use browser_app::{HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata};
+    use browser_app::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+    };
+    use browser_core::updater::sign_manifest_bytes;
     use browser_core::{
         UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel, UpdateCheckOutcome, UpdateKeyRing,
         UpdateManifest, UpdateTargetArtifact, sha256_hex,
     };
-    use browser_core::updater::sign_manifest_bytes;
 
     use crate::updater::{
         check_update_with_fetcher_and_keyring, download_and_verify_apk_with_fetcher,
@@ -234,8 +231,7 @@ mod enabled_tests {
 
     #[test]
     fn valid_signed_manifest_expired_manifest_and_bad_signature_are_enforced() {
-        let apk_url =
-            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0-android-arm64-release.apk";
+        let apk_url = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0-android-arm64-release.apk";
         let apk_bytes = b"PK\x03\x04verified-android-release-apk-bytes";
         let now_ms = 1_800_000_000_000_u64;
         let future_exp_ms = now_ms + 7 * 24 * 60 * 60 * 1000;
@@ -324,15 +320,12 @@ mod enabled_tests {
 
     #[test]
     fn download_verified_apk_commits_on_match_and_deletes_staged_bytes_on_sha256_mismatch() {
-        let dir = std::env::temp_dir().join(format!(
-            "rust-browser-ffi-apk-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rust-browser-ffi-apk-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
 
-        let apk_url =
-            "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0-android-arm64-release.apk";
+        let apk_url = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser-v0.2.0-android-arm64-release.apk";
         let good_bytes = b"PK\x03\x04good-signed-apk-payload-1234567890";
         let good_sha = sha256_hex(good_bytes);
         let bad_bytes = b"PK\x03\x04CORRUPTED-apk-payload-1234567890";
@@ -374,7 +367,10 @@ mod enabled_tests {
             unsafe { browser_app_string_free(out_json) },
             FfiStatus::Ok as i32
         );
-        assert_eq!(fs::read(&dest_good).expect("read committed apk"), good_bytes);
+        assert_eq!(
+            fs::read(&dest_good).expect("read committed apk"),
+            good_bytes
+        );
 
         // SHA-256 mismatch must fail closed and leave zero staged temp files behind.
         let mut bad_map = BTreeMap::new();
@@ -391,7 +387,10 @@ mod enabled_tests {
         .expect_err("SHA-256 mismatch must fail closed");
         assert_eq!(err_status, FfiStatus::PolicyDenied);
         assert!(err_msg.contains("SHA-256"), "unexpected error: {err_msg}");
-        assert!(!dest_bad.exists(), "destination APK must not be created on mismatch");
+        assert!(
+            !dest_bad.exists(),
+            "destination APK must not be created on mismatch"
+        );
 
         let leftover_parts: Vec<_> = fs::read_dir(&dir)
             .expect("read temp dir")

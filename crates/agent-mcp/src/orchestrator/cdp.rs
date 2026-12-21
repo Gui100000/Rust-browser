@@ -140,8 +140,23 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         trust: TrustLevel,
         correlation_id: Option<&str>,
     ) -> Result<CdpResponse, AgentError> {
-        self.engine.navigate(expected_url)?;
+        self.sync_outbound_disclosure_header();
+        let nav_res = self.engine.navigate(expected_url);
+        self.engine.set_outbound_disclosure_header(None);
+        nav_res?;
         let current_url = self.engine.current_url().to_owned();
+        let loaded_document = self.engine.last_loaded_document();
+        self.core.enforce_page_rights_after_navigation(
+            &self.services,
+            target_tab,
+            mode,
+            expected_url,
+            &current_url,
+            loaded_document.as_ref(),
+            actor,
+            trust,
+            correlation_id,
+        )?;
         let current_graph = self.engine.extract_semantic_graph();
         let stability_hash = current_graph.stability_root_hash();
         let commit_outcome = {
@@ -378,8 +393,23 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 self.register_tab(next_id);
                 let url_str = validated_url.as_str().to_owned();
                 if url_str != "about:blank" {
-                    self.engine.navigate(&url_str)?;
+                    self.sync_outbound_disclosure_header();
+                    let nav_res = self.engine.navigate(&url_str);
+                    self.engine.set_outbound_disclosure_header(None);
+                    nav_res?;
                     let loaded_url = self.engine.current_url().to_owned();
+                    let loaded_document = self.engine.last_loaded_document();
+                    self.core.enforce_page_rights_after_navigation(
+                        &self.services,
+                        next_id,
+                        mode,
+                        &url_str,
+                        &loaded_url,
+                        loaded_document.as_ref(),
+                        actor,
+                        command.trust,
+                        correlation_id,
+                    )?;
                     let graph = self.engine.extract_semantic_graph();
                     let origin = extract_origin(&loaded_url);
                     if let Some(tab) = self.tabs.get_mut(&next_id) {

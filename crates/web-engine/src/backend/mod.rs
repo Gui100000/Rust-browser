@@ -19,7 +19,7 @@ mod subresources;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -511,6 +511,44 @@ impl SemanticGraph {
     }
 }
 
+/// Bounded snapshot of the most recently loaded document and its HTTP response headers,
+/// retained for page-level rights evaluation and HTML grounding normalization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedDocumentSnapshot {
+    /// Final canonical URL of the loaded document.
+    pub final_url: String,
+    /// Captured `Content-Type` header value, if present.
+    pub content_type: Option<String>,
+    /// Lowercase HTTP response headers captured for the document.
+    pub headers: BTreeMap<String, String>,
+    /// Raw HTML document text, bounded by [`crate::net::HttpFetchLimits::max_body_bytes`].
+    pub raw_html: String,
+}
+
+impl LoadedDocumentSnapshot {
+    /// Constructs a [`LoadedDocumentSnapshot`] with `raw_html` truncated cleanly on a UTF-8
+    /// character boundary to at most `max_body_bytes`.
+    #[must_use]
+    pub fn bounded(
+        final_url: String,
+        content_type: Option<String>,
+        headers: BTreeMap<String, String>,
+        raw_html: &str,
+        max_body_bytes: usize,
+    ) -> Self {
+        let mut end = raw_html.len().min(max_body_bytes);
+        while end > 0 && !raw_html.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            final_url,
+            content_type,
+            headers,
+            raw_html: raw_html[..end].to_owned(),
+        }
+    }
+}
+
 /// Modular trait encapsulating concrete Pure-Rust web engines (`html5ever` + `taffy` + `boa_engine`).
 ///
 /// # Examples
@@ -736,6 +774,16 @@ pub trait WebEngineBackend: Send + Sync {
     ) -> Result<CaptureOutcome, RecordingError> {
         recorder.capture_frame(self, elapsed_ms)
     }
+
+    /// Returns a bounded snapshot of the most recently loaded live document (final URL, content
+    /// type, HTTP response headers, and raw HTML), if available.
+    fn last_loaded_document(&self) -> Option<LoadedDocumentSnapshot> {
+        None
+    }
+
+    /// Configures the optional outbound `Agent-Disclosure` HTTP header value attached to
+    /// subsequent live network navigations (`None` omits the header).
+    fn set_outbound_disclosure_header(&mut self, _header: Option<String>) {}
 }
 
 fn build_set_of_mark_overlay(

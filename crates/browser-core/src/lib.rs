@@ -80,13 +80,19 @@ pub use audit::{
 };
 pub use authorization::{
     ActionRiskLevel, AgentOAuthCookieVault, AuthorizationRequest, AuthorizationRiskAssessment,
-    AuthorizedCookieMetadata, CookieSameSite, GrantDuration, HumanAuthorizationDecision,
-    HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS, MAX_COOKIE_IDENTIFIER_LEN,
-    MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN, OAuthClientRegistration,
+    AuthorizedCookieMetadata, CookieSameSite, DisabledWebAuthnProvider, GrantDuration,
+    HumanAuthorizationDecision, HumanAuthorizationResponse, MAX_AUTH_MESSAGE_CHARS,
+    MAX_COOKIE_IDENTIFIER_LEN, MAX_OAUTH_CLIENT_ID_LEN, MAX_OAUTH_PROVIDER_ID_LEN,
+    MAX_WEBAUTHN_ALLOW_CREDENTIALS, MAX_WEBAUTHN_CHALLENGE_BYTES, MAX_WEBAUTHN_CREDENTIAL_ID_BYTES,
+    MAX_WEBAUTHN_DISPLAY_LEN, MAX_WEBAUTHN_PAYLOAD_BYTES, MAX_WEBAUTHN_RP_ID_LEN,
+    MAX_WEBAUTHN_USER_HANDLE_BYTES, MIN_WEBAUTHN_CHALLENGE_BYTES, OAuthClientRegistration,
     OAuthClientSummary, PreAuthorizationDecision, PreAuthorizationGrant, PreAuthorizationScope,
     PreAuthorizationStore, SecretCookieValue, SecretOAuthClientSecret, TaintGuardedOAuthAccess,
-    ZeroizingOAuthCookieVault, assess_action_risk, is_bidi_or_zero_width, sanitize_auth_message,
-    sanitize_display_text, sanitize_optional_auth_message, validate_oauth_redirect_uri,
+    WebAuthnAssertionRequest, WebAuthnAssertionResponse, WebAuthnCreationRequest,
+    WebAuthnCreationResponse, WebAuthnError, WebAuthnProvider, WebAuthnUserVerification,
+    ZeroizingOAuthCookieVault, assess_action_risk, enforce_webauthn_taint_policy,
+    is_bidi_or_zero_width, sanitize_auth_message, sanitize_display_text,
+    sanitize_optional_auth_message, validate_oauth_redirect_uri,
 };
 pub use browsing::{
     BookmarkEntry, BookmarkId, BookmarkStore, BrowsingHistoryEntry, BrowsingHistoryStore,

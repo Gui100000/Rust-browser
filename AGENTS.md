@@ -13,7 +13,8 @@ Before planning or modifying code, inspect the relevant authoritative documents:
 3. [`docs/roadmap.md`](./docs/roadmap.md) — 6-phase roadmap with entry/exit gates (Phases 1–2 implemented and Phases 3–5 foundations merged on `main`; remaining Phases 3–6 work planned; see [`CHANGELOG.md`](./CHANGELOG.md) for PR history).
 4. [`docs/security.md`](./docs/security.md) — Fail-closed `TaintFirewall`, `MerkleCircuitBreaker`, `WaitingForHuman` Zero-Token Sleep, BYOK vault, granular pre-auth/OAuth, rollback journal, WASI/terminal HITL boundaries, and `deny.toml` supply-chain rules.
 5. [`docs/cross-device.md`](./docs/cross-device.md) — `DeviceFormFactor` breakpoints, embeddable `BrowserApp` / `browser-app-ffi` C-ABI boundary, and `--no-default-features` mobile portability.
-6. The target crate's `crates/<crate>/README.md` and `Cargo.toml`.
+6. [`docs/github-automation.md`](./docs/github-automation.md) & [`tools/repo-tool/README.md`](./tools/repo-tool/README.md) — Active GitHub Actions workflows, `CI Required Gate` upstream jobs, and `tools/repo-tool` local governance CLI reference.
+7. The target crate's `crates/<crate>/README.md` and `Cargo.toml`.
 
 ---
 
@@ -91,12 +92,17 @@ cargo test --manifest-path tools/repo-tool/Cargo.toml
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- stage-wiki
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
+
+See [`tools/repo-tool/README.md`](./tools/repo-tool/README.md) for all `repo-tool` flags and [`docs/github-automation.md`](./docs/github-automation.md) for CI workflow expectations.
 
 If you modify `Cargo.toml`, `Cargo.lock`, or `deny.toml`, also run:
 
 ```bash
 cargo deny check licenses bans sources
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 ```

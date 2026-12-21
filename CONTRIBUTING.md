@@ -100,7 +100,7 @@ git status --short
 
 All contributions must comply with [`deny.toml`](./deny.toml):
 
-- **100% Pure Rust & OS FFI Scope:** Do not introduce C/C++ `-sys` crates or FFI traps. `deny.toml` explicitly bans `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, and `yeslogic-fontconfig-sys`. Standard platform ABI and Wasm binding crates (`libc`, `winapi`, `js-sys`) are permitted only as thin transitive OS/Wasm bindings with zero C/C++ build toolchains.
+- **100% Pure Rust & OS FFI Scope:** Do not introduce C/C++ `-sys` crates or FFI traps. `deny.toml` explicitly bans `openssl-sys`, `native-tls`, `zstd-sys`, `deno_core`, `v8`, `tesseract-sys`, `cc`, `cmake`, `bindgen`, `aws-lc-sys`, `ring`, `libsqlite3-sys`, `yeslogic-fontconfig-sys`, `wasmtime`, and `wasmtime-wasi`. Standard platform ABI and Wasm binding crates (`libc`, `winapi`, `js-sys`) are permitted only as thin transitive OS/Wasm bindings with zero C/C++ build toolchains.
 - **Dependency Hygiene:** Declare dependencies in the root [`Cargo.toml`](./Cargo.toml) with `default-features = false` and enable only the minimal Pure-Rust features required. Wildcard versions are denied.
 - **Permissive Licensing & Attribution:** Global allowed licenses are `MIT`, `Apache-2.0`, `Unicode-3.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `CC0-1.0`, and `Unlicense`. Copyleft licenses (`GPL`, `AGPL`, `LGPL`) are rejected. Whenever `Cargo.lock` changes, regenerate [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) with `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses`.
 - **Isolated `MPL-2.0` Exceptions:** Strictly scoped in `[licenses.exceptions]` to `adblock` (behind the optional `web-engine/adblock` feature), merged `symphonia*` audio crates (behind the `file-normalizer/media` feature), and `ammonia`'s `cssparser`/`dtoa-short`. Do not add `MPL-2.0` to the global `allow` list.
@@ -149,6 +149,8 @@ cargo check -p file-normalizer --no-default-features
 cargo test -p file-normalizer --no-default-features
 cargo check -p browser-app --no-default-features
 cargo test -p browser-app --no-default-features
+cargo check -p browser-app-ffi --no-default-features
+cargo test -p browser-app-ffi --no-default-features
 
 # 4. Lint with Clippy (warnings denied)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -156,10 +158,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 5. Build workspace rustdoc with warnings denied
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# 6. Verify README.md, compliance docs, THIRD_PARTY_LICENSES.md, and PrivacyConfig defaults
+# 6. Verify repo governance, workflows, docs sync, licenses, and Wiki staging
 cargo test --manifest-path tools/repo-tool/Cargo.toml
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- stage-wiki
 
 # 7. Verify Pure-Rust and license governance
 cargo deny check licenses bans sources
@@ -167,6 +173,8 @@ cargo deny check licenses bans sources
 # 8. Check RustSec security advisories
 cargo audit
 ```
+
+See [`tools/repo-tool/README.md`](./tools/repo-tool/README.md) for all `repo-tool` subcommands and flags, and [`docs/github-automation.md`](./docs/github-automation.md) for the full CI workflow and `CI Required Gate` matrix.
 
 For Android shell changes (`android/`), also run the Kotlin JUnit (`./gradlew --no-daemon testDebugUnitTest`) and host C99 JNI unit tests (`browser_jni_test.c`) documented in [`android/README.md`](./android/README.md#testing).
 

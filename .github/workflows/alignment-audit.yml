@@ -56,5 +56,8 @@ jobs:
       - name: Validate hot-surface lease registry, labeler parity, and C-ABI symbol uniqueness
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-hotsurface --check-labeler
 
+      - name: Enforce <1,000-line production module size ratchet
+        run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size
+
       - name: Verify documentation, workspace crate sync, and license notices
         run: cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync

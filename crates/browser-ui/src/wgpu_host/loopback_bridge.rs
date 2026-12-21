@@ -6,12 +6,12 @@
 //! [`UiHostCommand::Shutdown`] through [`WgpuHostProxy`].
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser_core::ViewportSize;
 
@@ -22,8 +22,13 @@ use crate::wgpu_host::runner::WgpuHostProxy;
 const MAX_CONTROL_LINE_BYTES: usize = 256;
 /// Poll interval while waiting for local control connections so [`Drop`] exits promptly.
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// Per-connection read/write timeout so a stalled local client cannot block the bridge thread.
+/// Poll interval while reading/writing a non-blocking client stream so [`LoopbackControlBridge::stop`]
+/// interrupts slowloris clients within milliseconds.
+const CLIENT_IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Total per-connection deadline so a slow local client cannot stall the bridge worker thread.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(500);
+/// Short write deadline for sending compact single-line responses on a non-blocking client stream.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Caller-supplied secret token authenticating local TCP commands on [`LoopbackControlBridge`].
 ///
@@ -196,17 +201,122 @@ fn run_bridge_loop(
                 if !peer_addr.ip().is_loopback() {
                     continue;
                 }
-                if handle_client_connection(stream, proxy, viewport, stack, secret) {
+                if handle_client_connection(stream, proxy, viewport, stack, secret, stop_flag) {
                     stop_flag.store(true, Ordering::Release);
                     break;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(_) => {
                 thread::sleep(ACCEPT_POLL_INTERVAL);
             }
+        }
+    }
+}
+
+enum ReadLineOutcome {
+    Line(String),
+    LineTooLong,
+    TimedOut,
+    Stopped,
+    IoError,
+}
+
+fn read_control_line(
+    stream: &mut TcpStream,
+    stop_flag: &AtomicBool,
+    deadline: Instant,
+) -> ReadLineOutcome {
+    let mut buf = [0u8; MAX_CONTROL_LINE_BYTES + 1];
+    let mut len = 0usize;
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return ReadLineOutcome::Stopped;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return ReadLineOutcome::TimedOut;
+        }
+
+        match stream.read(&mut buf[len..]) {
+            Ok(0) => {
+                if len == 0 {
+                    return ReadLineOutcome::IoError;
+                }
+                // EOF without a terminating newline: reject explicitly before token verification.
+                return ReadLineOutcome::LineTooLong;
+            }
+            Ok(n) => {
+                let prev_len = len;
+                len += n;
+                if let Some(rel_pos) = buf[prev_len..len].iter().position(|&b| b == b'\n') {
+                    let newline_idx = prev_len + rel_pos;
+                    if newline_idx + 1 > MAX_CONTROL_LINE_BYTES {
+                        return ReadLineOutcome::LineTooLong;
+                    }
+                    return match std::str::from_utf8(&buf[..=newline_idx]) {
+                        Ok(line) => ReadLineOutcome::Line(line.to_owned()),
+                        Err(_) => ReadLineOutcome::IoError,
+                    };
+                }
+                if len > MAX_CONTROL_LINE_BYTES {
+                    return ReadLineOutcome::LineTooLong;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return ReadLineOutcome::TimedOut;
+                }
+                thread::sleep(remaining.min(CLIENT_IO_POLL_INTERVAL));
+            }
+            Err(_) => return ReadLineOutcome::IoError,
+        }
+    }
+}
+
+fn write_response(stream: &mut TcpStream, payload: &[u8], stop_flag: &AtomicBool) {
+    let deadline = Instant::now() + CLIENT_WRITE_TIMEOUT;
+    let mut written = 0usize;
+
+    while written < payload.len() {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match stream.write(&payload[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(CLIENT_IO_POLL_INTERVAL));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = stream.shutdown(Shutdown::Write);
+
+    // Drain a small bounded amount of already-buffered unread bytes (non-blocking, zero sleep)
+    // so closing the socket after rejecting an oversized line sends a clean FIN rather than RST.
+    let mut discard = [0u8; 256];
+    for _ in 0..16 {
+        match stream.read(&mut discard) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
         }
     }
 }
@@ -219,19 +329,29 @@ fn handle_client_connection(
     viewport: ViewportSize,
     stack: GraphicsStackProfile,
     secret: &LoopbackBridgeSecret,
+    stop_flag: &AtomicBool,
 ) -> bool {
-    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-
-    let mut line = String::new();
-    let read_ok = {
-        let mut reader = BufReader::new((&mut stream).take(MAX_CONTROL_LINE_BYTES as u64));
-        reader.read_line(&mut line).is_ok()
-    };
-    if !read_ok {
-        let _ = stream.write_all(b"ERR read failed\n");
+    if stream.set_nonblocking(true).is_err() {
         return false;
     }
+
+    let deadline = Instant::now() + CLIENT_IO_TIMEOUT;
+    let line = match read_control_line(&mut stream, stop_flag, deadline) {
+        ReadLineOutcome::Line(line) => line,
+        ReadLineOutcome::LineTooLong => {
+            write_response(&mut stream, b"ERR line too long\n", stop_flag);
+            return false;
+        }
+        ReadLineOutcome::TimedOut => {
+            write_response(&mut stream, b"ERR read timeout\n", stop_flag);
+            return false;
+        }
+        ReadLineOutcome::Stopped => return false,
+        ReadLineOutcome::IoError => {
+            write_response(&mut stream, b"ERR read failed\n", stop_flag);
+            return false;
+        }
+    };
 
     let mut parts = line.split_whitespace();
     let command = parts.next();
@@ -239,12 +359,12 @@ fn handle_client_connection(
     let extra = parts.next();
 
     let (Some(raw_command), Some(candidate_token), None) = (command, token, extra) else {
-        let _ = stream.write_all(b"ERR unauthorized\n");
+        write_response(&mut stream, b"ERR unauthorized\n", stop_flag);
         return false;
     };
 
     if !secret.verify_token(candidate_token) {
-        let _ = stream.write_all(b"ERR unauthorized\n");
+        write_response(&mut stream, b"ERR unauthorized\n", stop_flag);
         return false;
     }
 
@@ -252,28 +372,168 @@ fn handle_client_connection(
     match command_upper.as_str() {
         "ATTACH" => match proxy.send_command(UiHostCommand::AttachSurface { viewport, stack }) {
             Ok(()) => {
-                let _ = stream.write_all(b"OK attach\n");
+                write_response(&mut stream, b"OK attach\n", stop_flag);
                 false
             }
             Err(_) => {
-                let _ = stream.write_all(b"ERR host shut down\n");
+                write_response(&mut stream, b"ERR host shut down\n", stop_flag);
                 true
             }
         },
         "SHUTDOWN" => {
             let _ = proxy.send_command(UiHostCommand::Shutdown);
-            let _ = stream.write_all(b"OK shutdown\n");
+            write_response(&mut stream, b"OK shutdown\n", stop_flag);
             true
         }
         "PING" => {
-            let _ = stream.write_all(b"OK pong\n");
+            write_response(&mut stream, b"OK pong\n", stop_flag);
             false
         }
         _ => {
-            let _ = stream.write_all(
+            write_response(
+                &mut stream,
                 b"ERR unknown command (expected ATTACH <token>, SHUTDOWN <token>, or PING <token>)\n",
+                stop_flag,
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use browser_core::ViewportSize;
+
+    use super::{LoopbackBridgeSecret, LoopbackControlBridge};
+    use crate::host::GraphicsStackProfile;
+    use crate::wgpu_host::runner::WgpuHostProxy;
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn spawn_test_bridge() -> (LoopbackControlBridge, WgpuHostProxy) {
+        let proxy = WgpuHostProxy::recording();
+        let viewport = ViewportSize::new(1280, 800, 1.0);
+        let stack = GraphicsStackProfile::UnifiedWgpu30Egui;
+        let secret = LoopbackBridgeSecret::from_token(TEST_TOKEN).expect("valid test token");
+        let bridge = LoopbackControlBridge::bind_ephemeral(proxy.clone(), viewport, stack, secret)
+            .expect("bind ephemeral loopback bridge");
+        (bridge, proxy)
+    }
+
+    #[test]
+    fn slowloris_client_aborts_within_total_deadline_and_stop_returns_promptly() {
+        let (mut bridge, proxy) = spawn_test_bridge();
+        let addr = bridge.local_addr();
+
+        // Part 1: Send 1 byte every 100 ms; total deadline (500 ms) must abort well under 1 s.
+        let mut slow_stream = TcpStream::connect(addr).expect("connect slowloris client");
+        slow_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client read timeout");
+        let started = Instant::now();
+        let payload = format!("ATTACH {TEST_TOKEN}\n");
+        for byte in payload.as_bytes() {
+            if slow_stream.write_all(&[*byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            if started.elapsed() >= Duration::from_millis(900) {
+                break;
+            }
+        }
+        let mut reply = String::new();
+        let _ = slow_stream.read_to_string(&mut reply);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "slowloris connection must abort within total deadline (<1s), took {elapsed:?}"
+        );
+        assert!(
+            reply.starts_with("ERR read timeout"),
+            "expected ERR read timeout for slowloris client, got {reply:?}"
+        );
+        assert!(
+            proxy.drain_recorded_commands().is_empty(),
+            "timed-out slowloris connection must not trigger any UiHostCommand"
+        );
+        drop(slow_stream);
+
+        // Part 2: Keep a slow local client connected while calling stop(); stop() must return <200ms.
+        let mut stalled_client = TcpStream::connect(addr).expect("connect stalled client");
+        stalled_client
+            .write_all(b"P")
+            .expect("write single byte to enter handle_client_connection");
+        thread::sleep(Duration::from_millis(40));
+
+        let stop_started = Instant::now();
+        bridge.stop();
+        let stop_elapsed = stop_started.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_millis(200),
+            "LoopbackControlBridge::stop() must return in <200ms under slow client, took {stop_elapsed:?}"
+        );
+        drop(stalled_client);
+    }
+
+    #[test]
+    fn oversized_and_unterminated_lines_are_rejected_before_token_verification() {
+        let (mut bridge, proxy) = spawn_test_bridge();
+        let addr = bridge.local_addr();
+
+        // 300-byte line starting with a valid ATTACH <token> prefix must return ERR line too long
+        // and never trigger AttachSurface or Shutdown.
+        for cmd in ["ATTACH", "SHUTDOWN"] {
+            let prefix = format!("{cmd} {TEST_TOKEN} ");
+            let padding = "x".repeat(300 - prefix.len() - 1);
+            let oversized = format!("{prefix}{padding}\n");
+            assert_eq!(oversized.len(), 300);
+
+            let mut stream = TcpStream::connect(addr).expect("connect oversized client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .write_all(oversized.as_bytes())
+                .expect("write oversized line");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).expect("read reply");
+            assert_eq!(
+                reply, "ERR line too long\n",
+                "300-byte {cmd} line must be rejected with ERR line too long"
+            );
+            assert!(
+                proxy.drain_recorded_commands().is_empty(),
+                "300-byte {cmd} line must never trigger AttachSurface or Shutdown"
+            );
+        }
+
+        // Unterminated line (valid command + token, EOF without '\n') must also be rejected.
+        {
+            let mut stream = TcpStream::connect(addr).expect("connect unterminated client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .write_all(format!("ATTACH {TEST_TOKEN}").as_bytes())
+                .expect("write unterminated command");
+            stream.shutdown(Shutdown::Write).expect("shutdown write");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).expect("read reply");
+            assert_eq!(
+                reply, "ERR line too long\n",
+                "unterminated line without trailing newline must be rejected with ERR line too long"
+            );
+            assert!(
+                proxy.drain_recorded_commands().is_empty(),
+                "unterminated ATTACH line must not trigger AttachSurface"
+            );
+        }
+
+        bridge.stop();
     }
 }

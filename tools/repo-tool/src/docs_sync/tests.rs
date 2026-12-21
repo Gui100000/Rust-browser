@@ -1,0 +1,685 @@
+use super::governance::*;
+use super::parity::*;
+use super::*;
+use crate::compliance_sync::{check_markdown_readability, count_pr_citations, is_badge_line};
+
+#[test]
+fn parses_badge_and_pr_citations() {
+    assert!(is_badge_line(
+        "[![CI](https://example.com/ci.svg)](https://example.com/ci)"
+    ));
+    assert!(!is_badge_line("Regular text line"));
+    assert_eq!(count_pr_citations("Merged in PR #10 and pr #248."), 2);
+    assert_eq!(count_pr_citations("Not a APR #10 match."), 0);
+}
+
+#[test]
+fn extracts_macro_calls_with_nested_parens() {
+    let src = r#"fn main() { println!("hello ({})", foo(1)); eprintln!("Phase 1"); }"#;
+    let calls = extract_macro_calls(src, "println");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.contains("foo(1)"));
+    assert!(contains_phase_1("Starting Phase 1 shell"));
+    assert!(!contains_phase_1("Phase 10"));
+}
+
+#[test]
+fn validates_keywords_and_categories() {
+    assert!(is_valid_keyword("pure-rust"));
+    assert!(!is_valid_keyword("-bad"));
+    assert!(is_valid_category("web-programming::http-client"));
+    assert!(!is_valid_category("Invalid_Cat"));
+}
+
+#[test]
+fn contributor_funnel_drift_guard_passes_for_aligned_fixtures() {
+    let contributing = r#"
+# Contributing
+Use `rust-toolchain.toml` (`1.100.1`).
+```bash
+git clone https://github.com/emilk/egui.git
+git clone https://github.com/gfx-rs/wgpu.git
+git clone https://github.com/rust-windowing/winit.git
+```
+"#;
+    let issue_config = r#"
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/Gui100000/Rust-browser/discussions
+    about: Ask questions in Discussions.
+"#;
+    let support = r#"
+| **General questions** | Ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions). |
+"#;
+    let mut errors = Vec::new();
+    validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn contributor_funnel_drift_guard_allows_no_discussions_when_blank_issues_enabled() {
+    let contributing = "Use `rust-toolchain.toml`.\n";
+    let issue_config = "blank_issues_enabled: true\n";
+    let support =
+        "Ask in [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions).\n";
+    let mut errors = Vec::new();
+    validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn contributor_funnel_drift_guard_catches_all_regressions() {
+    let contributing = r#"
+```bash
+rustup toolchain install stable --component clippy
+rustup default stable
+git clone https://github.com/iced-rs/iced.git
+```
+"#;
+    let issue_config = r#"
+blank_issues_enabled: false
+contact_links:
+  - name: Support
+    url: https://github.com/Gui100000/Rust-browser/blob/main/SUPPORT.md
+    about: Read SUPPORT.md.
+"#;
+    let support = r#"
+| **General questions** | Use [GitHub Discussions](https://github.com/Gui100000/Rust-browser/discussions) (if enabled). |
+"#;
+    let mut errors = Vec::new();
+    validate_contributor_funnel_docs(contributing, issue_config, support, &mut errors);
+    assert_eq!(errors.len(), 5, "expected 5 errors, got: {errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("CONTRIBUTING.md") && e.contains("rust-toolchain.toml"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("CONTRIBUTING.md") && e.contains("iced-rs/iced"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("config.yml") && e.contains("blank_issues_enabled: false"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("SUPPORT.md") && e.contains("(if enabled)"))
+    );
+}
+
+#[test]
+fn changelog_readability_enforces_500_char_limit_without_pr_cap() {
+    let long_line = format!("- {}", "a".repeat(505));
+    let ok_many_prs = "- Summarizes PR #1, PR #2, PR #3, and PR #4.\n";
+    let mut errors = Vec::new();
+    check_markdown_readability("CHANGELOG.md", ok_many_prs, false, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+
+    check_markdown_readability("CHANGELOG.md", &long_line, false, &mut errors);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("CHANGELOG.md:1") && errors[0].contains("500"));
+}
+
+#[test]
+fn changelog_freshness_catches_missing_header_marker_and_pr_drift() {
+    let no_git_dir = std::env::temp_dir().join("repo_tool_no_git_dir_fixture");
+    let missing_header = "# Changelog\n\n## [Unreleased]\n\n- PR #386 (`2ac0fcdd`)\n";
+    let mut errors = Vec::new();
+    validate_changelog_freshness(
+        &no_git_dir,
+        missing_header,
+        Some(386),
+        DocsSyncOptions::default(),
+        &mut errors,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("CHANGELOG.md") && e.contains("## [Unreleased]")),
+        "expected missing header marker error, got: {errors:?}"
+    );
+
+    let drifted = "# Changelog\n\n> Summary through PR #350 (`2ac0fcdd`).\n\n## [Unreleased]\n";
+    let mut drift_errors = Vec::new();
+    validate_changelog_freshness(
+        &no_git_dir,
+        drifted,
+        Some(386),
+        DocsSyncOptions {
+            max_commit_lag: 3,
+            require_git_history: false,
+        },
+        &mut drift_errors,
+    );
+    assert!(
+        drift_errors
+            .iter()
+            .any(|e| e.contains("PR #350") && e.contains("PR #386")),
+        "expected PR drift error, got: {drift_errors:?}"
+    );
+}
+
+#[test]
+fn git_milestone_lag_respects_require_git_history_and_custom_max_lag() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_git_lag_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let origin = base.join("origin");
+    let shallow = base.join("shallow");
+    let _ = fs::create_dir_all(&origin);
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&origin, &["init", "-b", "main"]);
+    run_git(&origin, &["config", "user.email", "test@example.com"]);
+    run_git(&origin, &["config", "user.name", "Test"]);
+    fs::write(origin.join("a.txt"), "1\n").unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "c1"]);
+    let first_sha = run_git(&origin, &["rev-parse", "--short=8", "HEAD"]);
+
+    for n in 2..=5 {
+        fs::write(origin.join("a.txt"), format!("{n}\n")).unwrap();
+        run_git(&origin, &["add", "."]);
+        run_git(&origin, &["commit", "-m", &format!("c{n}")]);
+    }
+
+    // Full repo: lag is 4 commits -> fails with max_commit_lag=3, passes with max_commit_lag=4
+    let mut errs_default = Vec::new();
+    check_git_milestone_lag(
+        &origin,
+        "`CHANGELOG.md`",
+        "10",
+        &first_sha,
+        DocsSyncOptions {
+            max_commit_lag: 3,
+            require_git_history: true,
+        },
+        &mut errs_default,
+    );
+    assert!(
+        errs_default
+            .iter()
+            .any(|e| e.contains("lags HEAD by 4 commits")),
+        "expected lag=4 failure, got: {errs_default:?}"
+    );
+
+    let mut errs_custom = Vec::new();
+    check_git_milestone_lag(
+        &origin,
+        "`CHANGELOG.md`",
+        "10",
+        &first_sha,
+        DocsSyncOptions {
+            max_commit_lag: 4,
+            require_git_history: true,
+        },
+        &mut errs_custom,
+    );
+    assert!(
+        errs_custom.is_empty(),
+        "expected lag=4 to pass with max_commit_lag=4, got: {errs_custom:?}"
+    );
+
+    // Shallow clone (depth 1) cannot see first_sha
+    let origin_url = format!("file://{}", origin.display());
+    run_git(
+        &base,
+        &[
+            "clone",
+            "--depth",
+            "1",
+            &origin_url,
+            &shallow.to_string_lossy(),
+        ],
+    );
+
+    let mut errs_shallow_skip = Vec::new();
+    check_git_milestone_lag(
+        &shallow,
+        "`CHANGELOG.md`",
+        "10",
+        &first_sha,
+        DocsSyncOptions {
+            max_commit_lag: 3,
+            require_git_history: false,
+        },
+        &mut errs_shallow_skip,
+    );
+    assert!(
+        errs_shallow_skip.is_empty(),
+        "expected shallow clone without --require-git-history to skip, got: {errs_shallow_skip:?}"
+    );
+
+    let mut errs_shallow_req = Vec::new();
+    check_git_milestone_lag(
+        &shallow,
+        "`CHANGELOG.md`",
+        "10",
+        &first_sha,
+        DocsSyncOptions {
+            max_commit_lag: 3,
+            require_git_history: true,
+        },
+        &mut errs_shallow_req,
+    );
+    assert!(
+        errs_shallow_req
+            .iter()
+            .any(|e| e.contains("shallow git clone") && e.contains("fetch-depth: 0")),
+        "expected shallow clone with --require-git-history to fail, got: {errs_shallow_req:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn extract_pub_mod_names_ignores_pub_crate_and_cfg_test_but_keeps_following_pub_mods() {
+    let src = r#"
+//! Crate docs
+#![forbid(unsafe_code)]
+
+pub mod alpha;
+pub(crate) mod governance_core;
+pub(super) mod internal_helper;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod desktop_host;
+#[cfg(test)]
+mod tests;
+pub mod tls_policy;
+#[cfg(test)]
+pub mod test_only_mod;
+#[cfg(test)]
+mod inline_tests {
+    pub mod nested_ignored;
+}
+pub mod omega;
+"#;
+    let mods = extract_pub_mod_names(src);
+    let expected: BTreeSet<String> = ["alpha", "desktop_host", "tls_policy", "omega"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(mods, expected);
+}
+
+#[test]
+fn extract_c_abi_symbols_ignores_comments_and_captures_declarations() {
+    let header = r#"
+/**
+ * Frees strings with browser_app_comment_only().
+ */
+// browser_app_line_comment_only()
+int32_t browser_app_create(uint32_t host, BrowserAppHandle **out);
+int32_t browser_app_destroy(BrowserAppHandle *handle);
+int32_t browser_app_dispatch_accessibility_action(
+    BrowserAppHandle *handle,
+    uint64_t node_id
+);
+"#;
+    let syms = extract_c_abi_symbols(header);
+    let expected: BTreeSet<String> = [
+        "browser_app_create",
+        "browser_app_destroy",
+        "browser_app_dispatch_accessibility_action",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(syms, expected);
+}
+
+#[test]
+fn crate_readme_parity_passes_for_aligned_fixture() {
+    let readme = r#"
+# `example-crate`
+
+Features: `net`, `wasmi`.
+Modules: `backend`, `tls_policy`.
+CLI: `--headless`, `--mcp-stdio`.
+FFI: `browser_app_create`, `browser_app_destroy`.
+"#;
+    let features: BTreeSet<String> = ["net", "wasmi"].into_iter().map(str::to_string).collect();
+    let pub_mods: BTreeSet<String> = ["backend", "tls_policy"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cli_flags: BTreeSet<String> = ["--headless", "--mcp-stdio"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let ffi_symbols: BTreeSet<String> = ["browser_app_create", "browser_app_destroy"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let mut errors = Vec::new();
+    validate_crate_readme_parity(
+        "example-crate",
+        "crates/example-crate/README.md",
+        readme,
+        &features,
+        &pub_mods,
+        &cli_flags,
+        &ffi_symbols,
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn crate_readme_parity_catches_missing_feature_pub_mod_cli_flag_and_ffi_symbol() {
+    let readme = "# `example-crate`\n\nOnly documents `net` and `backend`.\n";
+    let features: BTreeSet<String> = ["net", "wasmi"].into_iter().map(str::to_string).collect();
+    let pub_mods: BTreeSet<String> = ["backend", "tls_policy"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cli_flags: BTreeSet<String> = ["--headless"].into_iter().map(str::to_string).collect();
+    let ffi_symbols: BTreeSet<String> = ["browser_app_edit_captured_media_json"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let mut errors = Vec::new();
+    validate_crate_readme_parity(
+        "example-crate",
+        "crates/example-crate/README.md",
+        readme,
+        &features,
+        &pub_mods,
+        &cli_flags,
+        &ffi_symbols,
+        &mut errors,
+    );
+    assert_eq!(errors.len(), 4, "expected 4 errors, got: {errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("example-crate") && e.contains("wasmi"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("example-crate") && e.contains("tls_policy"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("example-crate") && e.contains("--headless"))
+    );
+    assert!(errors.iter().any(|e| {
+        e.contains("example-crate") && e.contains("browser_app_edit_captured_media_json")
+    }));
+}
+
+#[test]
+fn llms_txt_sync_passes_for_aligned_fixture() {
+    let llms = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main`.
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`, `devcontainer-ci.yml`, `docs.yml`.
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+    let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+    let adrs = vec!["docs/adr/0001-pure-rust-workspace-boundaries.md".to_string()];
+    let workflows = vec![
+        "ci.yml".to_string(),
+        "devcontainer-ci.yml".to_string(),
+        "docs.yml".to_string(),
+    ];
+    let mut errors = Vec::new();
+    validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn llms_txt_sync_catches_missing_links_workflows_and_stale_claims() {
+    let llms = "\
+# Rust-browser
+
+Strict 8-crate workspace; concrete network transports and live GPU/GUI chrome remain planned behind clean traits.
+
+- [GitHub Automation](./docs/github-automation.md): `devcontainer-ci.yml`, `docs.yml`.
+- [browser-core](./crates/browser-core/README.md)
+";
+    let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+    let adrs = vec![
+        "docs/adr/0001-pure-rust-workspace-boundaries.md".to_string(),
+        "docs/adr/0006-live-transport-and-orchestrator-contract.md".to_string(),
+    ];
+    let workflows = vec![
+        "ci.yml".to_string(),
+        "devcontainer-ci.yml".to_string(),
+        "docs.yml".to_string(),
+    ];
+    let mut errors = Vec::new();
+    validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+
+    assert!(
+        errors.iter().any(|e| e.contains("8-crate")),
+        "expected stale crate count error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("crates/web-engine/README.md")),
+        "expected missing crate link error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/pure-rust-web-compatibility.md")),
+        "expected missing web-compatibility link error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains(".devcontainer/devcontainer.json")),
+        "expected missing devcontainer link error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/adr/0001-pure-rust-workspace-boundaries.md")),
+        "expected missing ADR 0001 link error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/adr/0006-live-transport-and-orchestrator-contract.md")),
+        "expected missing ADR 0006 link error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("`ci.yml`")),
+        "expected missing ci.yml error (must not match devcontainer-ci.yml), got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("concrete network transports")),
+        "expected stale network transports claim error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("live gpu/gui chrome")),
+        "expected stale GPU/GUI chrome claim error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn llms_txt_directory_scanners_ignore_non_yaml_and_template_files() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_llms_scan_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let adr_dir = base.join("docs/adr");
+    let wf_dir = base.join(".github/workflows");
+    fs::create_dir_all(&adr_dir).unwrap();
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::create_dir_all(wf_dir.join("nested.yml")).unwrap();
+
+    fs::write(adr_dir.join("template.md"), "# template\n").unwrap();
+    fs::write(adr_dir.join("0001-first.md"), "# 1\n").unwrap();
+    fs::write(adr_dir.join("0002-second.md"), "# 2\n").unwrap();
+    fs::write(adr_dir.join("notes.txt"), "ignore\n").unwrap();
+
+    fs::write(wf_dir.join("ci.yml"), "name: CI\n").unwrap();
+    fs::write(wf_dir.join("docs.yaml"), "name: Docs\n").unwrap();
+    fs::write(wf_dir.join("README.md"), "ignore\n").unwrap();
+
+    assert_eq!(
+        collect_adr_rel_paths(&base),
+        vec![
+            "docs/adr/0001-first.md".to_string(),
+            "docs/adr/0002-second.md".to_string(),
+        ]
+    );
+    assert_eq!(
+        collect_workflow_filenames(&base),
+        vec!["ci.yml".to_string(), "docs.yaml".to_string()]
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn check_doc_readability_discovers_top_level_docs_and_skips_adr_subdirs() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_doc_readability_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let docs_dir = base.join("docs");
+    let adr_dir = docs_dir.join("adr");
+    fs::create_dir_all(&adr_dir).unwrap();
+
+    fs::write(base.join("AGENTS.md"), "# Agents\nConcise.\n").unwrap();
+    fs::write(base.join("CONTRIBUTING.md"), "# Contributing\nConcise.\n").unwrap();
+    fs::write(
+        base.join("CHANGELOG.md"),
+        "# Changelog\n- Entry (PR #1, PR #2, PR #3, PR #4).\n",
+    )
+    .unwrap();
+    fs::write(base.join("llms.txt"), "# Rust-browser\nConcise.\n").unwrap();
+    fs::write(docs_dir.join("roadmap.md"), "# Roadmap\nConcise.\n").unwrap();
+
+    // Top-level docs/*.md guide with an over-length line and 3 PR citations should fail.
+    let long_line = "x".repeat(crate::compliance_sync::MAX_DOC_LINE_CHARS + 1);
+    fs::write(
+        docs_dir.join("new-guide.md"),
+        format!("# New Guide\n{long_line}\nRefs: PR #10, PR #11, PR #12.\n"),
+    )
+    .unwrap();
+
+    // Historical ADR under docs/adr/*.md should NOT be checked by top-level docs/*.md scan.
+    fs::write(
+        adr_dir.join("0001-historical.md"),
+        format!("# ADR\n{long_line}\nRefs: PR #1, PR #2, PR #3, PR #4.\n"),
+    )
+    .unwrap();
+
+    let mut errors = Vec::new();
+    check_doc_readability(&base, "# README\nConcise.\n", &mut errors);
+
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/new-guide.md:2") && e.contains("exceeds max line length")),
+        "expected over-length error for docs/new-guide.md, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/new-guide.md") && e.contains("inline `PR #NNN` citations")),
+        "expected PR citation error for docs/new-guide.md, got: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("docs/adr/")),
+        "docs/adr/*.md must be excluded from top-level docs/*.md scan, got: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.starts_with("`CHANGELOG.md")),
+        "CHANGELOG.md should allow >2 PR citations when lines stay <= 500 chars, got: {errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn check_doc_readability_rejects_overlength_line_in_changelog() {
+    let base = std::env::temp_dir().join(format!(
+        "repo_tool_changelog_len_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let docs_dir = base.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    fs::write(base.join("AGENTS.md"), "# Agents\nConcise.\n").unwrap();
+    fs::write(base.join("CONTRIBUTING.md"), "# Contributing\nConcise.\n").unwrap();
+    fs::write(base.join("llms.txt"), "# Rust-browser\nConcise.\n").unwrap();
+    fs::write(docs_dir.join("roadmap.md"), "# Roadmap\nConcise.\n").unwrap();
+
+    let long_changelog = format!("# Changelog\n- {} (PR #1, PR #2, PR #3)\n", "a".repeat(510));
+    fs::write(base.join("CHANGELOG.md"), long_changelog).unwrap();
+
+    let mut errors = Vec::new();
+    check_doc_readability(&base, "# README\nConcise.\n", &mut errors);
+
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("CHANGELOG.md:2") && e.contains("exceeds max line length")),
+        "expected over-length line error for CHANGELOG.md, got: {errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("CHANGELOG.md") && e.contains("inline `PR #NNN` citations")),
+        "CHANGELOG.md must not enforce PR citation cap, got: {errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

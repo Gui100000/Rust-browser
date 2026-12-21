@@ -29,14 +29,14 @@ Finally, all graphics decisions must preserve the workspace's 100% Pure-Rust and
 
 ## Decision
 
-### 1. Standardize Future Phase 4 GPU/GUI Stack on `wgpu 30` + `winit 0.30` + `egui 0.38` + `blitz-dom`
+### 1. Standardize GPU/GUI Stack on `wgpu 30` + `winit 0.30` + `egui 0.38` + Planned `blitz-dom`
 
-When Phase 4 GPU chrome and rendering are wired into Cargo manifests:
+Across root [`Cargo.toml`](../../Cargo.toml) (`[workspace.package]` and `[workspace.dependencies]`) and opt-in `browser-ui/gui-wgpu`:
 
-1. **Browser Chrome (`browser-ui` optional GPU feature):** Standardize on `egui 0.38.0`, `egui-wgpu 0.38.0` (`wgpu 30.0`), and `egui-winit 0.38.0` (`winit 0.30.13`, `accesskit 0.25.2`). Drop `iced 0.14.0` (`wgpu 27.0`) from the Phase 4 plan and defer `wgpu 31.0.1` until both `vello` and `egui-wgpu` publish aligned releases.
-2. **Web Rendering (`web-engine`):** Replace the obsolete `blitz-renderer-vello 0.1.0-alpha.1` plan with embedded `blitz-dom 0.3.0-beta.7`, `anyrender_vello 0.17.0` (`wgpu 30` GPU path), and `anyrender_vello_cpu 0.20.0` (headless CPU path), omitting `blitz-shell`.
-3. **Zero-Copy Texture Composition:** Paint web viewport content from `anyrender_vello` onto an offscreen `wgpu 30` texture and register that texture directly with `egui-wgpu` via an opaque `TextureHandleId` rather than copying pixels through CPU RAM.
-4. **Pure-Rust & MSRV Discipline:** Keep `browser-core` free of `wgpu`, `winit`, `egui`, and `blitz`, keep default and `--no-default-features` mobile builds GPU-free and 100% Pure Rust under [`deny.toml`](../../deny.toml), and raise workspace `rust-version` to `1.96.0` only in the Phase 4 PR that introduces `blitz-dom 0.3.0-beta.7` / `egui 0.38.0`.
+1. **Browser Chrome (`browser-ui` optional `gui-wgpu` feature — Wired Now):** Standardized on `egui 0.38`, `egui-wgpu 0.38` (`wgpu 30.0`), and `egui-winit 0.38` (`winit 0.30.13`, `accesskit 0.25.2`). `iced 0.14.0` (`wgpu 27.0`) is retired from the stack, and `wgpu 31.0.1` remains deferred until both `vello` and `egui-wgpu` publish aligned releases.
+2. **Web Rendering (`web-engine` — Planned Phase 4):** Replace the obsolete `blitz-renderer-vello 0.1.0-alpha.1` plan with embedded `blitz-dom 0.3.0-beta.7`, `anyrender_vello 0.17.0` (`wgpu 30` GPU path), and `anyrender_vello_cpu 0.20.0` (headless CPU path), omitting `blitz-shell`.
+3. **Zero-Copy Texture Composition (Planned Phase 4):** Paint web viewport content from `anyrender_vello` onto an offscreen `wgpu 30` texture and register that texture directly with `egui-wgpu` via an opaque `TextureHandleId` rather than copying pixels through CPU RAM.
+4. **Pure-Rust & MSRV Discipline (Active Now):** Workspace MSRV is pinned at `rust-version = "1.100.1"` in [`Cargo.toml`](../../Cargo.toml) (exceeding the earlier `1.96.0` minimum for `egui 0.38`). `browser-core` stays free of `wgpu`, `winit`, `egui`, and `blitz`, and default / `--no-default-features` mobile builds stay GPU-free and 100% Pure Rust under [`deny.toml`](../../deny.toml).
 
 ### 2. Split `Send + Sync` State (`UiShell` / `HostBridgeState`) from Main-Thread `!Send + !Sync` `UiHost`
 

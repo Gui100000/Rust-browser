@@ -8,6 +8,10 @@ use crate::io_cancel_lint::check_cancellable_io_interrupted;
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
 
+use super::adr_sync::{
+    check_adr_0001_sync, check_adr_0003_integrity, check_adr_0004_msrv_sync,
+    check_adr_index_registration,
+};
 use super::ci_parity::{
     check_agent_mcp_transport_contract, check_ci_manifest_parity,
     check_workspace_dependency_inheritance,
@@ -290,6 +294,8 @@ pub fn validate_repo_state(
             errors.extend(check_workspace_dependency_inheritance(repo_root));
             errors.extend(check_agent_mcp_transport_contract(repo_root));
             errors.extend(check_cancellable_io_interrupted(repo_root));
+            errors.extend(check_adr_0001_sync(repo_root));
+            errors.extend(check_adr_0004_msrv_sync(repo_root));
         }
     }
 
@@ -318,6 +324,7 @@ pub fn validate_repo_state(
                     "ADR 0006 drift: {manifest_name} governance_files must include `{ADR_0006_REL_PATH}`"
                 ));
             }
+            errors.extend(check_adr_index_registration(repo_root, &files));
             for &required_path in REQUIRED_SECURITY_GOVERNANCE_FILES {
                 if !files.iter().any(|p| p == required_path) {
                     errors.push(format!(
@@ -607,6 +614,11 @@ pub fn validate_repo_state(
                     "ADR 0003 drift: deny.toml [bans].deny wrapper(s) {unregistered_wrap:?} lack a matching active row in {ADR_0003_REL_PATH}"
                 ));
             }
+            errors.extend(check_adr_0003_integrity(
+                repo_root,
+                &deny_license_pairs,
+                &deny_wrapper_pairs,
+            ));
         }
 
         if policy

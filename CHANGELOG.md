@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #530 (`ee52b9ce`, covering PRs #284–#539); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #540 (`5157397e`, covering PRs #284–#540); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -185,7 +185,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Canonicalized projected MIME types and escaped Markdown link/image attributes in `file-normalizer` (PR #515), filtered the `cookie:` prefix during atomic vault cleanup (`profile_store/browsing.rs`; PR #516), and canonicalized HTTP/HTTPS authorities in `browser-core` `RightsPolicyEvaluator` (PR #519).
 - Hardened `web-engine` with strict scheme equality in `ParsedHttpUrl::same_site` (PR #517), balanced stylesheet braces before wrapping `@media` CSS (PR #520), `SemanticGraph` `parent_links` rebuild on `Deserialize` (PR #521), and a fixed 8 MiB window cap in the Zstandard decoder (PR #522).
 - Enforced desktop loopback bridge deadlines and transactional detach rollback across `browser-app` and `browser-ui` (Wave 22C; PR #518).
-- Propagated `ancestor_hidden` in `document_order_ids` traversal (PR #536), wired live origin/page rights enforcement and `Agent-Disclosure` header (PR #526), and delegated `browser-app-ffi` C-ABI translation override state to `BrowserApp` (PR #530).
+- Propagated `ancestor_hidden` in `document_order_ids` traversal (PR #536), wired live origin/page rights enforcement and `Agent-Disclosure` header (PR #526), delegated `browser-app-ffi` C-ABI translation override state to `BrowserApp` (PR #530), and guarded idempotent viewport geometry updates in `browser-app-ffi` (PR #540).
 
 ### Security
 

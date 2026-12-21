@@ -19,10 +19,9 @@ use agent_mcp::{
 };
 use browser_core::{
     ActionLogFilter, ActionOutcome, ActorIdentity, ControlMode, CoreError, HandoffReason,
-    HandoffResolution, HandoffState, HookDecision, HumanAuthorizationDecision,
-    HumanAuthorizationResponse, LifecycleEvent, LifecycleHook, SandboxExecutionPolicy,
-    StoragePartitionId, TabId, TrustLevel, WasiExecutionRequest, WasiExecutionResult,
-    WasiResourceLimits, WasiSandbox,
+    HandoffResolution, HookDecision, HumanAuthorizationDecision, HumanAuthorizationResponse,
+    LifecycleEvent, LifecycleHook, SandboxExecutionPolicy, StoragePartitionId, TabId, TrustLevel,
+    WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits, WasiSandbox,
 };
 use serde_json::json;
 use web_engine::{AsyncMockWebEngineFactory, AsyncWebEngineBackend, MockWebEngine};
@@ -258,15 +257,10 @@ fn async_resolve_handoff_and_with_response_refresh_live_engine_state() {
     )
     .expect("direct async engine navigate should succeed");
 
-    let new_state =
+    let new_mode =
         block_on_ready(async_orch.resolve_handoff_async(tab, HandoffResolution::Approved, None))
             .expect("resolve_handoff_async should succeed");
-    assert_eq!(
-        new_state,
-        HandoffState::Active {
-            mode: ControlMode::AutonomousAgent
-        }
-    );
+    assert_eq!(new_mode, ControlMode::AutonomousAgent);
 
     let resumed1 = block_on_ready(async_orch.handle_tool_call(McpToolCall {
         tool_name: "resume_handoff".to_owned(),

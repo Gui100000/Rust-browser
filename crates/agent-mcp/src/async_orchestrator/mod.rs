@@ -19,8 +19,10 @@
 //! in reverse order. The `services.subscription_events` mutex is strictly a non-nested leaf lock
 //! and is never acquired while holding `core`, `registry`, or `session.state`.
 
+mod accessors;
 mod cdp_grounding;
 mod handoff;
+mod human_control;
 mod media_and_metadata;
 mod subsystems;
 mod tab_context;
@@ -36,14 +38,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use browser_core::{
-    ActorIdentity, AgentConfig, AuditEventKind, AuditOutcome, ControlMode, HandoffController,
-    HandoffReason, HandoffState, HookDecision, InMemoryHookBus, LifecycleEvent, LifecycleHook,
-    StoragePartitionId, TabId, TrustLevel,
+    ActorIdentity, AgentConfig, AuditEventKind, AuditOutcome, ControlMode, DefaultTaintFirewall,
+    HandoffController, HandoffReason, HandoffState, HookDecision, LifecycleEvent, NavigationPolicy,
+    StoragePartitionId, TabId, TaintFirewall, TrustLevel,
 };
 #[cfg(doc)]
 use browser_core::{
-    AuditSink, InMemorySkillRegistry, NavigationPolicy, RightsPolicyEvaluator, TaintFirewall,
-    VaultConfig,
+    AuditSink, InMemoryHookBus, InMemorySkillRegistry, RightsPolicyEvaluator, VaultConfig,
 };
 use web_engine::{AsyncWebEngineBackend, SemanticGraph, WebEngineFactory};
 
@@ -239,13 +240,13 @@ pub(super) struct TabRegistry<E: AsyncWebEngineBackend> {
 ///     other => panic!("expected Ready(Ok(_)), got {other:?}"),
 /// }
 ///
-/// // Emergency stop suspends Tab 1's HandoffWaitGate; resolve_handoff wakes it cleanly.
-/// orchestrator.emergency_stop(TabId(1));
+/// // Emergency stop halts all tabs and suspends Tab 1's HandoffWaitGate; resolve_handoff wakes it cleanly.
+/// orchestrator.emergency_stop();
 /// let mut wait_fut = orchestrator.await_handoff_resume(TabId(1));
 /// assert_eq!(wait_fut.as_mut().poll(&mut cx), Poll::Pending);
 ///
 /// orchestrator
-///     .resolve_handoff(TabId(1), HandoffResolution::Approved, Some("operator approved".to_owned()))
+///     .resolve_handoff(TabId(1), HandoffResolution::Approved, None)
 ///     .expect("resolve_handoff should succeed");
 /// assert_eq!(
 ///     wait_fut.as_mut().poll(&mut cx),
@@ -256,8 +257,6 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     factory: F,
     services: GovernanceServices,
     core: RwLock<GovernanceCore>,
-    base_hook_bus: Arc<InMemoryHookBus>,
-    extra_hooks: RwLock<Vec<Arc<dyn LifecycleHook>>>,
     initial_mode: ControlMode,
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
@@ -290,15 +289,45 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// [`AgentConfig::skills_enabled`].
     #[must_use]
     pub fn with_config(factory: F, config: AgentConfig) -> Self {
-        let base_hook_bus = Arc::new(InMemoryHookBus::with_enabled(config.hooks_enabled));
-        let core = GovernanceCore::with_default_policies(&config);
+        Self::with_policies_and_config(
+            factory,
+            DefaultTaintFirewall::new(true),
+            NavigationPolicy::default(),
+            config,
+        )
+    }
+
+    /// Creates a new [`AsyncSharedStateOrchestrator`] with explicit [`TaintFirewall`] and
+    /// [`NavigationPolicy`] and default [`AgentConfig`].
+    #[must_use]
+    pub fn with_policies<T: TaintFirewall + 'static>(
+        factory: F,
+        taint_firewall: T,
+        navigation_policy: NavigationPolicy,
+    ) -> Self {
+        Self::with_policies_and_config(
+            factory,
+            taint_firewall,
+            navigation_policy,
+            AgentConfig::default(),
+        )
+    }
+
+    /// Creates a new [`AsyncSharedStateOrchestrator`] with explicit [`TaintFirewall`],
+    /// [`NavigationPolicy`], and [`AgentConfig`].
+    #[must_use]
+    pub fn with_policies_and_config<T: TaintFirewall + 'static>(
+        factory: F,
+        taint_firewall: T,
+        navigation_policy: NavigationPolicy,
+        config: AgentConfig,
+    ) -> Self {
+        let core = GovernanceCore::new(taint_firewall, navigation_policy, &config);
         let services = GovernanceServices::new(config);
         Self {
             factory,
             services,
             core: RwLock::new(core),
-            base_hook_bus,
-            extra_hooks: RwLock::new(Vec::new()),
             initial_mode: ControlMode::AutonomousAgent,
             registry: RwLock::new(TabRegistry {
                 tabs: BTreeMap::new(),
@@ -325,26 +354,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 trigger_handoff: None,
             };
         }
-        let base_bus = Arc::clone(&self.base_hook_bus);
-        if !base_bus.is_enabled() || base_bus.is_paused() {
-            return GateOutcome::Proceed(());
-        }
-        let extra_hooks: Vec<Arc<dyn LifecycleHook>> = self
-            .extra_hooks
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        // Zero RwLock or Mutex guards held while invoking LifecycleHook::on_event.
-        let mut decision = base_bus.dispatch(&event);
-        if !decision.is_blocking() {
-            for hook in &extra_hooks {
-                let next = hook.on_event(&event);
-                if next.is_blocking() {
-                    decision = next;
-                    break;
-                }
-            }
-        }
+        // Clone the shared GovernanceCore::hook_bus handle under a short read lock, drop the
+        // core lock guard immediately, then dispatch outside all locks.
+        let hook_bus = self.read_core().hook_bus.clone();
+        let decision = hook_bus.dispatch(&event);
         match decision {
             HookDecision::Continue => GateOutcome::Proceed(()),
             HookDecision::Block { reason } => {

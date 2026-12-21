@@ -719,6 +719,7 @@ mod tests {
                 },
                 FfiStatus::Ok as i32
             );
+            assert!(!handle.is_null());
             let mut geom_ptr: *mut c_char = ptr::null_mut();
             assert_eq!(
                 unsafe {
@@ -757,7 +758,7 @@ mod tests {
             assert_eq!(geom["breakpoints"]["desktop_min_width_px"], 1024);
 
             // SAFETY: `handle` is live and non-null.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { handle.as_ref() }.expect("non-null handle");
             assert_eq!(handle_ref.app.device_class(), DeviceClass::Tablet);
 
             assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
@@ -778,6 +779,7 @@ mod tests {
             },
             FfiStatus::Ok as i32
         );
+        assert!(!phone_handle.is_null());
         let mut phone_geom_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -804,10 +806,9 @@ mod tests {
             "bottom_reachable_bar"
         );
         assert_eq!(phone_geom["sidebar_visible"], false);
-        assert_eq!(
-            unsafe { &*phone_handle }.app.device_class(),
-            DeviceClass::Phone
-        );
+        // SAFETY: `phone_handle` is live and non-null.
+        let phone_handle_ref = unsafe { phone_handle.as_ref() }.expect("non-null phone handle");
+        assert_eq!(phone_handle_ref.app.device_class(), DeviceClass::Phone);
         assert_eq!(
             unsafe { browser_app_destroy(phone_handle) },
             FfiStatus::Ok as i32

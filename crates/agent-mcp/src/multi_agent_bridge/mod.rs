@@ -30,6 +30,7 @@
 
 mod bridge;
 mod chat_controls;
+mod dispatch;
 mod intervention;
 mod moderation;
 mod persistence;

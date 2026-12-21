@@ -545,6 +545,15 @@ pub trait WebEngineBackend: Send + Sync {
     /// Extracts the current DOM/ARIA [`SemanticGraph`].
     fn extract_semantic_graph(&self) -> SemanticGraph;
 
+    /// Borrows the current DOM/ARIA [`SemanticGraph`] without cloning when the backend stores it
+    /// directly in memory.
+    ///
+    /// Defaults to `None` so external and mock backends remain source-compatible; callers should
+    /// fall back to [`Self::extract_semantic_graph`] when this returns `None`.
+    fn semantic_graph_ref(&self) -> Option<&SemanticGraph> {
+        None
+    }
+
     /// Evaluates a script snippet and returns a stringified result.
     fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError>;
 

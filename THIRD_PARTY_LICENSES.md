@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `699`
+- **Total Third-Party Crates:** `697`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,7 +48,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 298 |
+| `MIT OR Apache-2.0` | 296 |
 | `MIT` | 141 |
 | `Apache-2.0 OR MIT` | 86 |
 | `MIT/Apache-2.0` | 29 |
@@ -567,7 +567,6 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | [https://github.com/bluss/scopeguard](https://github.com/bluss/scopeguard) |
 | `seahash` | `4.1.0` | `MIT` | [https://gitlab.redox-os.org/redox-os/seahash](https://gitlab.redox-os.org/redox-os/seahash) |
 | `sec1` | `0.8.1` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
-| `secret-service` | `5.2.0` | `MIT OR Apache-2.0` | [https://github.com/hwchen/secret-service-rs.git](https://github.com/hwchen/secret-service-rs.git) |
 | `security-framework` | `3.7.0` | `MIT OR Apache-2.0` | [https://github.com/kornelski/rust-security-framework](https://github.com/kornelski/rust-security-framework) |
 | `security-framework-sys` | `2.17.0` | `MIT OR Apache-2.0` | [https://github.com/kornelski/rust-security-framework](https://github.com/kornelski/rust-security-framework) |
 | `self_cell` | `1.3.0` | `Apache-2.0 OR GPL-2.0-only` | [https://github.com/Voultapher/self_cell](https://github.com/Voultapher/self_cell) |
@@ -762,7 +761,6 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `zbus` | `6.6.0` | `MIT` | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus-lockstep` | `0.5.2` | `MIT` | [https://github.com/luukvanderduim/zbus-lockstep](https://github.com/luukvanderduim/zbus-lockstep) |
 | `zbus-lockstep-macros` | `0.5.2` | `MIT` | [https://github.com/luukvanderduim/zbus-lockstep](https://github.com/luukvanderduim/zbus-lockstep) |
-| `zbus-secret-service-keyring-store` | `1.0.1` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git](https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git) |
 | `zbus_macros` | `5.19.0` | `MIT` | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus_macros` | `6.6.0` | `MIT` | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus_names` | `4.3.5` | `MIT` | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |

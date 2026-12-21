@@ -1163,7 +1163,7 @@ fn os_keyring_rejects_empty_whitespace_and_control_char_service_names() {
     let valid = OsKeyringVault::new("pure-rust-test-service").expect("valid service name");
     assert_eq!(valid.service_name(), "pure-rust-test-service");
     #[cfg(target_os = "linux")]
-    assert!(valid.has_fallback());
+    assert!(!valid.has_fallback());
 }
 
 #[cfg(feature = "desktop-keyring")]

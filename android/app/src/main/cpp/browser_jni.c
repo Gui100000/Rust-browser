@@ -791,15 +791,37 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
     jobject thiz,
     jlong handle,
     jfloat delta_x,
-    jfloat delta_y
+    jfloat delta_y,
+    jfloatArray out_scroll_offsets
 ) {
-    (void)env;
     (void)thiz;
     BrowserAppHandle *ptr = handle_from_jlong(handle);
     if (ptr == NULL) {
         return BROWSER_APP_FFI_ERR_NULL_POINTER;
     }
-    return (jint)browser_app_scroll_viewport(ptr, (float)delta_x, (float)delta_y, NULL, NULL);
+    float scroll_x = 0.0f;
+    float scroll_y = 0.0f;
+    int32_t status = browser_app_scroll_viewport(
+        ptr,
+        (float)delta_x,
+        (float)delta_y,
+        &scroll_x,
+        &scroll_y
+    );
+    if (status == BROWSER_APP_FFI_OK && out_scroll_offsets != NULL) {
+        jsize arr_len = (*env)->GetArrayLength(env, out_scroll_offsets);
+        if ((*env)->ExceptionCheck(env)) {
+            return BROWSER_APP_FFI_ERR_INTERNAL;
+        }
+        if (arr_len >= 2) {
+            jfloat offsets[2] = { (jfloat)scroll_x, (jfloat)scroll_y };
+            (*env)->SetFloatArrayRegion(env, out_scroll_offsets, 0, 2, offsets);
+            if ((*env)->ExceptionCheck(env)) {
+                return BROWSER_APP_FFI_ERR_INTERNAL;
+            }
+        }
+    }
+    return (jint)status;
 }
 
 JNIEXPORT jfloat JNICALL

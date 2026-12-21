@@ -12,6 +12,7 @@ use browser_core::{ClearBrowsingDataScope, ControlMode, TabId};
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, FocusVisibleMode, ViewportBounds};
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
+use crate::layout::{ChromePlacement, LayoutMode};
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 use crate::settings::GranularSettingsModel;
 use crate::shell::{HeadlessUiShell, UiShell};
@@ -31,8 +32,12 @@ use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::theme::ChromePalette;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
 
+#[path = "nav_bar.rs"]
+mod nav_bar;
 #[path = "top_nav.rs"]
 mod top_nav;
+
+pub(crate) use self::nav_bar::responsive_min_target_px;
 
 /// Minimum WCAG 2.2 SC 2.5.8 target size in logical pixels.
 const MIN_TARGET_PX: f32 = 24.0;
@@ -197,19 +202,65 @@ pub fn render_desktop_chrome(
         ui.ctx().content_rect(),
     );
 
-    // 1. Top Navigation Bar (URL/omnibox, Back/Forward/Reload-Stop, Handoff switch, Emergency Stop, Drawers)
-    egui::Panel::top("rust_browser_top_bar")
-        .frame(top_bar_frame(ui, shell, &palette))
-        .show(ui, |ui| {
-            render_top_nav_bar(
-                ui,
-                shell,
-                &palette,
-                drawer_state,
-                &mut result,
-                keyboard_moved_focus,
+    let layout = shell.layout();
+    let font_scale = shell.settings().sanitized_font_scale().max(0.5);
+    let safe_left = nav_bar::safe_area_inset_i8(layout.safe_area.left, font_scale);
+    let safe_right = nav_bar::safe_area_inset_i8(layout.safe_area.right, font_scale);
+    let safe_top = nav_bar::safe_area_inset_i8(layout.safe_area.top, font_scale);
+    let safe_bottom = nav_bar::safe_area_inset_i8(layout.safe_area.bottom, font_scale);
+    let content_rect = ui.ctx().content_rect();
+    let was_tab_drawer_open = shell.is_tab_drawer_open();
+
+    // 1. Primary Navigation Bar (top on desktop/tablet, bottom-reachable on compact phone)
+    let mut tab_drawer_toggle_rect: Option<egui::Rect> = None;
+    match layout.chrome_placement {
+        ChromePlacement::TopAddressBar => {
+            let nav_frame = nav_bar::apply_safe_area_margins(
+                top_bar_frame(ui, shell, &palette),
+                safe_left,
+                safe_right,
+                safe_top,
+                0,
             );
-        });
+            egui::Panel::top("rust_browser_top_bar")
+                .frame(nav_frame)
+                .show(ui, |ui| {
+                    tab_drawer_toggle_rect = render_top_nav_bar(
+                        ui,
+                        shell,
+                        &palette,
+                        drawer_state,
+                        &mut result,
+                        keyboard_moved_focus,
+                    );
+                });
+        }
+        ChromePlacement::BottomReachableBar => {
+            let nav_frame = nav_bar::apply_safe_area_margins(
+                top_bar_frame(ui, shell, &palette),
+                safe_left,
+                safe_right,
+                0,
+                safe_bottom,
+            );
+            let default_bar_h = (layout.chrome_bar_rect.height as f32 / font_scale)
+                .max(48.0)
+                .min((content_rect.height() * 0.45).max(48.0));
+            egui::Panel::bottom("rust_browser_bottom_bar")
+                .default_size(default_bar_h)
+                .frame(nav_frame)
+                .show(ui, |ui| {
+                    tab_drawer_toggle_rect = render_top_nav_bar(
+                        ui,
+                        shell,
+                        &palette,
+                        drawer_state,
+                        &mut result,
+                        keyboard_moved_focus,
+                    );
+                });
+        }
+    }
 
     // 1b. Dedicated AI Agent / Headless Grounding / Waiting-for-Human mode banner
     result.active_mode_banner_visible =
@@ -218,12 +269,16 @@ pub fn render_desktop_chrome(
     // 2. Non-blocking CompatibilityNotice banners (never steal keyboard focus)
     if !shell.compatibility_notices().is_empty() {
         egui::Panel::top("rust_browser_compatibility_notices")
-            .frame(
+            .frame(nav_bar::apply_safe_area_margins(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(palette.notice_bg)
                     .stroke(egui::Stroke::new(1.0, palette.notice_border))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
+                safe_left,
+                safe_right,
+                0,
+                0,
+            ))
             .show(ui, |ui| {
                 for notice in shell.compatibility_notices() {
                     ui.horizontal_wrapped(|ui| {
@@ -236,12 +291,20 @@ pub fn render_desktop_chrome(
     }
 
     // 3. Bottom Status Bar (GPU/CPU surface status + Accessibility Tree status)
+    let status_bottom_inset = match layout.chrome_placement {
+        ChromePlacement::TopAddressBar => safe_bottom,
+        ChromePlacement::BottomReachableBar => 0,
+    };
     let status_panel = egui::Panel::bottom("rust_browser_status_bar")
-        .frame(
+        .frame(nav_bar::apply_safe_area_margins(
             egui::Frame::side_top_panel(ui.style())
                 .fill(palette.surface_container_low)
                 .inner_margin(egui::Margin::symmetric(12, 4)),
-        )
+            safe_left,
+            safe_right,
+            0,
+            status_bottom_inset,
+        ))
         .show(ui, |ui| {
             render_status_bar(ui, shell, &palette, attachment, viewport_binding);
         });
@@ -253,19 +316,29 @@ pub fn render_desktop_chrome(
         status_panel.response.rect,
     );
 
-    // 4. Left Vertical Tab Tree Sidebar (240px wide, matching Stitch mockup)
-    if shell.layout().show_tab_sidebar && !shell.is_tab_sidebar_collapsed() {
+    // 4. Left Vertical Tab Tree Sidebar (clamped from ResponsiveLayout::tab_sidebar_rect)
+    if layout.show_tab_sidebar && !shell.is_tab_sidebar_collapsed() {
+        let (default_w, min_w, max_w) =
+            nav_bar::clamped_sidebar_widths(content_rect.width(), &layout, font_scale);
+        let sidebar_top_inset = match layout.chrome_placement {
+            ChromePlacement::TopAddressBar => 0,
+            ChromePlacement::BottomReachableBar => safe_top,
+        };
         let tab_panel = egui::Panel::left("rust_browser_tab_tree_sidebar")
-            .default_size(240.0)
-            .min_size(180.0)
-            .max_size(360.0)
-            .frame(
+            .default_size(default_w)
+            .min_size(min_w)
+            .max_size(max_w)
+            .frame(nav_bar::apply_safe_area_margins(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(palette.surface_container_low)
                     .inner_margin(egui::Margin::same(8)),
-            )
+                safe_left,
+                0,
+                sidebar_top_inset,
+                0,
+            ))
             .show(ui, |ui| {
-                render_tab_tree_sidebar(ui, shell, &palette, &mut result);
+                let _ = render_tab_tree_contents(ui, shell, &palette, &mut result, false);
             });
         record_chrome_bounds(
             ui,
@@ -276,7 +349,7 @@ pub fn render_desktop_chrome(
         );
     }
 
-    // 5. Right Collapsible Drawer (Settings, Media Editor, Metadata Inspector, Dual Tab Context, OR utility drawer)
+    // 5. Collapsible Drawer (right pane on Desktop/Tablet, bottom sheet on PhoneCompactSinglePane)
     let active_drawer = shell.active_drawer();
     let tab_context_open = shell.is_tab_context_panel_open();
     if drawer_state.settings_open
@@ -287,28 +360,71 @@ pub fn render_desktop_chrome(
     {
         result.right_drawer_visible = true;
         drawer_state.begin_drawer_focus_frame();
-        let drawer_panel = egui::Panel::right("rust_browser_right_drawer")
-            .default_size(280.0)
-            .min_size(240.0)
-            .max_size(440.0)
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .fill(palette.surface_container_low)
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ui, |ui| {
-                if drawer_state.settings_open {
-                    render_settings_drawer(ui, shell, drawer_state, &mut result);
-                } else if drawer_state.media_editor_open {
-                    render_media_editor_drawer(ui, shell, drawer_state, &mut result);
-                } else if drawer_state.metadata_inspector_open {
-                    render_metadata_inspector_drawer(ui, shell, drawer_state, &mut result);
-                } else if tab_context_open {
-                    render_tab_context_drawer(ui, shell, drawer_state, &mut result);
-                } else if let Some(drawer) = active_drawer {
-                    render_utility_drawer(ui, shell, drawer, drawer_state, &mut result);
-                }
-            });
+        let drawer_rect = if layout.mode == LayoutMode::PhoneCompactSinglePane {
+            let (default_h, min_h, max_h) =
+                nav_bar::clamped_bottom_sheet_heights(content_rect.height(), &layout, font_scale);
+            egui::Panel::bottom("rust_browser_bottom_sheet_drawer")
+                .default_size(default_h)
+                .min_size(min_h)
+                .max_size(max_h)
+                .frame(nav_bar::apply_safe_area_margins(
+                    egui::Frame::side_top_panel(ui.style())
+                        .fill(palette.surface_container_low)
+                        .inner_margin(egui::Margin::same(10)),
+                    safe_left,
+                    safe_right,
+                    0,
+                    0,
+                ))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("rust_browser_bottom_sheet_scroll")
+                        .show(ui, |ui| {
+                            render_active_drawer_body(
+                                ui,
+                                shell,
+                                drawer_state,
+                                active_drawer,
+                                tab_context_open,
+                                &mut result,
+                            );
+                        });
+                })
+                .response
+                .rect
+        } else {
+            let (default_w, min_w, max_w) =
+                nav_bar::clamped_right_drawer_widths(content_rect.width(), &layout, font_scale);
+            let drawer_top_inset = match layout.chrome_placement {
+                ChromePlacement::TopAddressBar => 0,
+                ChromePlacement::BottomReachableBar => safe_top,
+            };
+            egui::Panel::right("rust_browser_right_drawer")
+                .default_size(default_w)
+                .min_size(min_w)
+                .max_size(max_w)
+                .frame(nav_bar::apply_safe_area_margins(
+                    egui::Frame::side_top_panel(ui.style())
+                        .fill(palette.surface_container_low)
+                        .inner_margin(egui::Margin::same(12)),
+                    0,
+                    safe_right,
+                    drawer_top_inset,
+                    0,
+                ))
+                .show(ui, |ui| {
+                    render_active_drawer_body(
+                        ui,
+                        shell,
+                        drawer_state,
+                        active_drawer,
+                        tab_context_open,
+                        &mut result,
+                    );
+                })
+                .response
+                .rect
+        };
         let drawer_node_id = if drawer_state.settings_open {
             Some(AccessKitBridge::SETTINGS_PANEL_NODE_ID)
         } else if drawer_state.media_editor_open {
@@ -327,15 +443,25 @@ pub fn render_desktop_chrome(
             })
         };
         if let Some(node_id) = drawer_node_id {
-            record_chrome_bounds(ui, shell, &mut result, node_id, drawer_panel.response.rect);
+            record_chrome_bounds(ui, shell, &mut result, node_id, drawer_rect);
         }
     } else {
         drawer_state.clear_drawer_focus_frame();
     }
 
     // 6. Central Web Content Viewport
+    let viewport_top_inset = match layout.chrome_placement {
+        ChromePlacement::TopAddressBar => 0,
+        ChromePlacement::BottomReachableBar => safe_top,
+    };
     egui::CentralPanel::default()
-        .frame(viewport_panel_frame(ui, shell, &palette))
+        .frame(nav_bar::apply_safe_area_margins(
+            viewport_panel_frame(ui, shell, &palette),
+            0,
+            0,
+            viewport_top_inset,
+            0,
+        ))
         .show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
             result.viewport_rect_points =
@@ -357,6 +483,16 @@ pub fn render_desktop_chrome(
             }
         });
 
+    // 6b. Compact Slide-Over Tab Drawer Overlay (when sidebar is hidden and drawer is open)
+    nav_bar::render_tab_drawer_overlay(
+        ui,
+        shell,
+        &palette,
+        &mut result,
+        was_tab_drawer_open,
+        tab_drawer_toggle_rect,
+    );
+
     // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)
     if shell.active_safety_prompt().is_some() {
         result.safety_prompt_visible = true;
@@ -370,6 +506,27 @@ pub fn render_desktop_chrome(
     result
 }
 
+fn render_active_drawer_body(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+    active_drawer: Option<BrowserDrawerKind>,
+    tab_context_open: bool,
+    result: &mut ChromeRenderResult,
+) {
+    if drawer_state.settings_open {
+        render_settings_drawer(ui, shell, drawer_state, result);
+    } else if drawer_state.media_editor_open {
+        render_media_editor_drawer(ui, shell, drawer_state, result);
+    } else if drawer_state.metadata_inspector_open {
+        render_metadata_inspector_drawer(ui, shell, drawer_state, result);
+    } else if tab_context_open {
+        render_tab_context_drawer(ui, shell, drawer_state, result);
+    } else if let Some(drawer) = active_drawer {
+        render_utility_drawer(ui, shell, drawer, drawer_state, result);
+    }
+}
+
 fn render_top_nav_bar(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
@@ -377,7 +534,7 @@ fn render_top_nav_bar(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
     keyboard_moved_focus: bool,
-) {
+) -> Option<egui::Rect> {
     top_nav::render_top_nav_bar(
         ui,
         shell,
@@ -385,19 +542,30 @@ fn render_top_nav_bar(
         drawer_state,
         result,
         keyboard_moved_focus,
-    );
+    )
 }
 
-fn render_tab_tree_sidebar(
+pub(super) fn render_tab_tree_contents(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     palette: &ChromePalette,
     result: &mut ChromeRenderResult,
-) {
+    show_close_button: bool,
+) -> bool {
+    let target_px = responsive_min_target_px(shell);
     let total_tabs = shell.tab_tree().nodes.len();
+    let mut close_drawer_clicked = false;
     let header_resp = ui.horizontal(|ui| {
         ui.strong("Tab Tree");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if show_close_button
+                && ui
+                    .add_sized([target_px, target_px], egui::Button::new("×"))
+                    .on_hover_text("Close Tab Drawer")
+                    .clicked()
+            {
+                close_drawer_clicked = true;
+            }
             let suffix = if total_tabs == 1 { "Tab" } else { "Tabs" };
             ui.weak(format!("{total_tabs} Open {suffix}"));
         });
@@ -419,7 +587,7 @@ fn render_tab_tree_sidebar(
         .collect();
 
     let mut close_tab_id: Option<TabId> = None;
-    let scroll_height = (ui.available_height() - 40.0).max(40.0);
+    let scroll_height = (ui.available_height() - (target_px + 16.0)).max(40.0);
     egui::ScrollArea::vertical()
         .max_height(scroll_height)
         .show(ui, |ui| {
@@ -432,11 +600,11 @@ fn render_tab_tree_sidebar(
                     } else {
                         title
                     };
-                    let tab_width = (ui.available_width() - MIN_TARGET_PX - 8.0).max(40.0);
+                    let tab_width = (ui.available_width() - target_px - 8.0).max(40.0);
                     let label = muted_selectable_text(&display_title, active, palette);
                     let tab_resp = ui
                         .add_sized(
-                            [tab_width, MIN_TARGET_PX],
+                            [tab_width, target_px],
                             egui::Button::selectable(active, label).truncate(),
                         )
                         .on_hover_text(&display_title);
@@ -459,7 +627,7 @@ fn render_tab_tree_sidebar(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_sized([MIN_TARGET_PX, MIN_TARGET_PX], egui::Button::new("×"))
+                            .add_sized([target_px, target_px], egui::Button::new("×"))
                             .on_hover_text("Close tab")
                             .clicked()
                         {
@@ -475,7 +643,10 @@ fn render_tab_tree_sidebar(
     }
 
     ui.separator();
-    let new_tab_resp = ui.add_sized([ui.available_width(), 32.0], egui::Button::new("+ New Tab"));
+    let new_tab_resp = ui.add_sized(
+        [ui.available_width(), target_px.max(32.0)],
+        egui::Button::new("+ New Tab"),
+    );
     record_chrome_bounds(
         ui,
         shell,
@@ -493,6 +664,7 @@ fn render_tab_tree_sidebar(
     if new_tab_resp.clicked() {
         let _ = shell.new_tab();
     }
+    close_drawer_clicked
 }
 
 fn render_central_viewport(

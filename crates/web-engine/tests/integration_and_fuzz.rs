@@ -183,6 +183,7 @@ fn feature_js_boa_runtime_evaluates_and_enforces_limits() {
     let ctx = JsPageContext {
         url: "https://app.example.org".to_owned(),
         title: "Tight".to_owned(),
+        ..JsPageContext::default()
     };
     assert!(matches!(
         tight.eval("while (true) {}", &ctx),
@@ -393,6 +394,7 @@ fn fuzz_boa_js_runtime_adversarial_scripts_no_panics() {
     let ctx = JsPageContext {
         url: "https://fuzz.example.org/?q=\"'\\\n".to_owned(),
         title: "Fuzz <script>".to_owned(),
+        ..JsPageContext::default()
     };
 
     for _ in 0..64 {

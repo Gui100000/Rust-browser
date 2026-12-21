@@ -195,13 +195,34 @@ impl Default for JsExecutionLimits {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Page metadata exposed to the JavaScript execution context.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsPageContext {
     /// Active document URL exposed via `location.href` and `document.URL`.
     pub url: String,
     /// Active document title exposed via `document.title`.
     pub title: String,
+    /// Active Global Privacy Control preference exposed via `navigator.globalPrivacyControl`.
+    #[serde(default = "default_true")]
+    pub global_privacy_control: bool,
+    /// Active Do Not Track preference exposed via `navigator.doNotTrack` (`"1"` or `null`).
+    #[serde(default)]
+    pub send_do_not_track: bool,
+}
+
+impl Default for JsPageContext {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            title: String::new(),
+            global_privacy_control: true,
+            send_do_not_track: false,
+        }
+    }
 }
 
 /// Modular JavaScript execution trait behind [`crate::WebEngineBackend`].

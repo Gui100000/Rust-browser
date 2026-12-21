@@ -1,3 +1,6 @@
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, MulDiv, PixelType, ResizeAlg, ResizeOptions, Resizer};
+
 use crate::converter::{ConversionError, ExtractedMediaFrame};
 
 use super::types::{
@@ -79,8 +82,19 @@ pub(super) fn crop_rgba(
     Ok((clamped_w, clamped_h, out))
 }
 
-/// Resamples an RGBA buffer from `src_w x src_h` to `dst_w x dst_h` using nearest-neighbor or
-/// bilinear interpolation.
+/// Maps [`ResampleFilter`] to the corresponding `fast_image_resize` [`ResizeAlg`].
+const fn to_resize_alg(filter: ResampleFilter) -> ResizeAlg {
+    match filter {
+        ResampleFilter::NearestNeighbor => ResizeAlg::Nearest,
+        ResampleFilter::Bilinear => ResizeAlg::Convolution(FilterType::Bilinear),
+        ResampleFilter::CatmullRom => ResizeAlg::Convolution(FilterType::CatmullRom),
+        ResampleFilter::Lanczos3 => ResizeAlg::Convolution(FilterType::Lanczos3),
+    }
+}
+
+/// Resamples an RGBA buffer from `src_w x src_h` to `dst_w x dst_h` using Pure-Rust SIMD
+/// acceleration via `fast_image_resize`, applying premultiplied alpha ([`MulDiv`]) for
+/// non-nearest convolution filters so transparent edges do not bleed dark halos.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resample_rgba(
     src_w: u32,
@@ -108,76 +122,64 @@ pub(super) fn resample_rgba(
         return Ok(rgba.to_vec());
     }
 
-    let mut out = vec![0u8; out_len];
-    match filter {
-        ResampleFilter::NearestNeighbor => {
-            for dy in 0..dst_h {
-                let sy = (((u64::from(dy) * 2 + 1) * u64::from(src_h)) / (u64::from(dst_h) * 2))
-                    .min(u64::from(src_h - 1)) as usize;
-                let dst_row_base = (dy as usize) * (dst_w as usize) * 4;
-                let src_row_base = sy * (src_w as usize) * 4;
-                for dx in 0..dst_w {
-                    let sx = (((u64::from(dx) * 2 + 1) * u64::from(src_w)) / (u64::from(dst_w) * 2))
-                        .min(u64::from(src_w - 1)) as usize;
-                    let s_off = src_row_base + sx * 4;
-                    let d_off = dst_row_base + (dx as usize) * 4;
-                    out[d_off..d_off + 4].copy_from_slice(&rgba[s_off..s_off + 4]);
-                }
-            }
-        }
-        ResampleFilter::Bilinear => {
-            let src_w_f = f64::from(src_w);
-            let src_h_f = f64::from(src_h);
-            let dst_w_f = f64::from(dst_w);
-            let dst_h_f = f64::from(dst_h);
-            let max_x = (src_w - 1) as usize;
-            let max_y = (src_h - 1) as usize;
-            let src_stride = (src_w as usize) * 4;
+    let src_image = ImageRef::new(src_w, src_h, rgba, PixelType::U8x4).map_err(|err| {
+        MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+            "invalid source RGBA image view ({src_w}x{src_h}): {err}"
+        )))
+    })?;
+    let mut dst_image = Image::from_vec_u8(dst_w, dst_h, vec![0u8; out_len], PixelType::U8x4)
+        .map_err(|err| {
+            MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                "invalid destination RGBA image buffer ({dst_w}x{dst_h}): {err}"
+            )))
+        })?;
 
-            for dy in 0..dst_h {
-                let gy = ((f64::from(dy) + 0.5) * src_h_f / dst_h_f - 0.5).clamp(0.0, max_y as f64);
-                let y0 = (gy.floor() as usize).min(max_y);
-                let y1 = (y0 + 1).min(max_y);
-                let fy = gy - (y0 as f64);
-                let wy0 = 1.0 - fy;
-                let wy1 = fy;
-                let row0 = y0 * src_stride;
-                let row1 = y1 * src_stride;
-                let dst_row = (dy as usize) * (dst_w as usize) * 4;
+    let alg = to_resize_alg(filter);
+    let options = ResizeOptions::new().resize_alg(alg).use_alpha(false);
+    let mut resizer = Resizer::new();
 
-                for dx in 0..dst_w {
-                    let gx =
-                        ((f64::from(dx) + 0.5) * src_w_f / dst_w_f - 0.5).clamp(0.0, max_x as f64);
-                    let x0 = (gx.floor() as usize).min(max_x);
-                    let x1 = (x0 + 1).min(max_x);
-                    let fx = gx - (x0 as f64);
-                    let wx0 = 1.0 - fx;
-                    let wx1 = fx;
-
-                    let p00 = row0 + x0 * 4;
-                    let p10 = row0 + x1 * 4;
-                    let p01 = row1 + x0 * 4;
-                    let p11 = row1 + x1 * 4;
-                    let d_off = dst_row + (dx as usize) * 4;
-
-                    let w00 = wx0 * wy0;
-                    let w10 = wx1 * wy0;
-                    let w01 = wx0 * wy1;
-                    let w11 = wx1 * wy1;
-
-                    for c in 0..4 {
-                        let val = f64::from(rgba[p00 + c]) * w00
-                            + f64::from(rgba[p10 + c]) * w10
-                            + f64::from(rgba[p01 + c]) * w01
-                            + f64::from(rgba[p11 + c]) * w11;
-                        out[d_off + c] = val.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
+    if matches!(filter, ResampleFilter::NearestNeighbor) {
+        resizer
+            .resize(&src_image, &mut dst_image, &options)
+            .map_err(|err| {
+                MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                    "nearest-neighbor RGBA resize failed: {err}"
+                )))
+            })?;
+    } else {
+        let alpha_mul_div = MulDiv::default();
+        let mut premultiplied_src =
+            Image::from_vec_u8(src_w, src_h, vec![0u8; expected_src], PixelType::U8x4).map_err(
+                |err| {
+                    MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                        "invalid premultiplied source RGBA buffer ({src_w}x{src_h}): {err}"
+                    )))
+                },
+            )?;
+        alpha_mul_div
+            .multiply_alpha(&src_image, &mut premultiplied_src)
+            .map_err(|err| {
+                MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                    "failed to premultiply source RGBA alpha: {err}"
+                )))
+            })?;
+        resizer
+            .resize(&premultiplied_src, &mut dst_image, &options)
+            .map_err(|err| {
+                MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                    "SIMD RGBA convolution resize failed: {err}"
+                )))
+            })?;
+        alpha_mul_div
+            .divide_alpha_inplace(&mut dst_image)
+            .map_err(|err| {
+                MediaEditError::Conversion(ConversionError::MalformedInput(format!(
+                    "failed to un-premultiply resized RGBA alpha: {err}"
+                )))
+            })?;
     }
 
-    Ok(out)
+    Ok(dst_image.into_vec())
 }
 
 /// Applies a [`ZoomAdjustment`] (zoom-in, zoom-out with letterboxing, or explicit pixel crop).

@@ -7,6 +7,7 @@ mod ci_parity;
 mod codeql;
 mod repo_state;
 mod templates;
+mod watermarks;
 mod workflow_policies;
 mod workflows;
 

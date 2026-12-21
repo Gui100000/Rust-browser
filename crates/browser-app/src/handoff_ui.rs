@@ -2,11 +2,10 @@
 //! DRM compatibility notices, and viewport/engine metric synchronization for [`BrowserApp`].
 
 use browser_core::{
-    AccessibilityConfig, ControlMode, CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState,
-    TabManager, TabState, ThemePreference, TrustLevel, ViewportSize,
+    AccessibilityConfig, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ControlMode,
+    CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState, TabManager, TabState,
+    ThemePreference, TrustLevel, ViewportSize,
 };
-#[cfg(not(feature = "adblock"))]
-use browser_core::{ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord};
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
     InputOutcome, PreAuthDecisionCommand, ResponsiveLayout, SafeAreaInsets, SafetyPromptActionKind,
@@ -18,13 +17,20 @@ use web_engine::{
     PreferredReducedMotion, PureRustWebEngine, WebEngineBackend, WebFeatureCategory,
 };
 
-use crate::{BrowserApp, DRM_NON_CIRCUMVENTION_DISCLOSURE};
+use crate::{AppStatusSummary, BrowserApp, DRM_NON_CIRCUMVENTION_DISCLOSURE};
 
 impl BrowserApp {
     /// Returns the active UI [`GranularSettingsModel`].
     #[must_use]
     pub fn settings(&self) -> &GranularSettingsModel {
         self.ui.settings()
+    }
+
+    /// Returns a cloned handle to the lock-free [`web_engine::SharedPrivacySignals`] shared across
+    /// the live HTTP fetcher and web engine JavaScript runtime.
+    #[must_use]
+    pub fn privacy_signals(&self) -> web_engine::SharedPrivacySignals {
+        self.privacy_signals.clone()
     }
 
     /// Atomically persists the active [`browser_core::BrowserConfig`] to the configured
@@ -65,7 +71,28 @@ impl BrowserApp {
         settings.apply_to_config(&mut candidate);
         candidate.validate()?;
 
+        let prev_gpc = self.config.privacy.global_privacy_control;
+        let prev_dnt = self.config.privacy.send_do_not_track;
         self.config = candidate;
+        self.privacy_signals.update(
+            self.config.privacy.global_privacy_control,
+            self.config.privacy.send_do_not_track,
+        );
+        if prev_gpc != self.config.privacy.global_privacy_control
+            || prev_dnt != self.config.privacy.send_do_not_track
+        {
+            self.orchestrator.audit_sink().record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                format!(
+                    "updated privacy signals (global_privacy_control={}, send_do_not_track={})",
+                    self.config.privacy.global_privacy_control,
+                    self.config.privacy.send_do_not_track,
+                ),
+            ));
+        }
         self.orchestrator
             .set_taint_firewall(DefaultTaintFirewall::new(
                 self.config.privacy.strict_taint_firewall,
@@ -608,5 +635,23 @@ impl BrowserApp {
             return;
         }
         self.sync_viewport_accessibility_if_needed();
+    }
+
+    /// Returns a structured status summary of the active browser instance.
+    #[must_use]
+    pub fn status_summary(&self) -> AppStatusSummary {
+        let adblock_available = cfg!(feature = "adblock");
+        AppStatusSummary {
+            host_target: self.host_target,
+            execution_mode: self.config.execution_mode,
+            layout_mode: self.ui.layout().mode,
+            active_tab_count: self.tabs.list_tabs().len(),
+            desktop_profiles_enabled: browser_migrator::DESKTOP_PROFILES_ENABLED,
+            handoff_badge: self.ui.handoff_switch().status_badge.clone(),
+            unsupported_drm_notice_count: self.ui.compatibility_notices().len(),
+            tls_provider_profile: self.tls_provider_profile,
+            adblock_available,
+            adblock_enabled: adblock_available && self.config.privacy.adblock_enabled,
+        }
     }
 }

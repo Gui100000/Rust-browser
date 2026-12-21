@@ -16,14 +16,13 @@ use super::ci_parity::{
     check_agent_mcp_transport_contract, check_ci_manifest_parity,
     check_workspace_dependency_inheritance,
 };
-use super::templates::{
-    check_human_centric_governance, check_issue_template_sync, check_milestone_freshness,
-};
+use super::templates::{check_human_centric_governance, check_issue_template_sync};
+use super::watermarks::check_watermark_accuracy;
 use super::workflows::audit_workflows;
 use super::{
     ADR_0003_REL_PATH, ADR_0006_REL_PATH, REQUIRED_BANNED_CRATES,
     REQUIRED_SECURITY_GOVERNANCE_FILES, ValidateOptions, check_doc_crate_counts,
-    extract_milestone_pr_commit, parse_workspace_crates,
+    parse_workspace_crates,
 };
 
 struct Adr0003Exceptions {
@@ -216,23 +215,7 @@ pub fn validate_repo_state(
         ));
     }
 
-    match manifest.get("milestone_phase").and_then(JsonValue::as_str) {
-        Some(mp) if !mp.trim().is_empty() => {
-            if opts.check_milestone_lag {
-                errors.extend(check_milestone_freshness(
-                    repo_root,
-                    mp,
-                    opts.max_commit_lag,
-                    opts.require_git_history,
-                ));
-            } else if extract_milestone_pr_commit(mp).is_none() {
-                errors.push(
-                    "Milestone metadata drift: manifest.milestone_phase must include a milestone PR number and commit SHA (e.g. 'PR #98 (46e585f6)')".into(),
-                );
-            }
-        }
-        _ => errors.push("manifest.milestone_phase must be a non-empty string".into()),
-    }
+    errors.extend(check_watermark_accuracy(repo_root, &manifest, opts));
 
     // 2. Workspace crates vs Cargo.toml, README.md, and AGENTS.md
     let cargo_toml_path = repo_root.join("Cargo.toml");

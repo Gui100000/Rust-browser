@@ -39,10 +39,11 @@ use browser_app_ffi::{
     browser_app_open_tab, browser_app_reload_active_tab, browser_app_render_viewport_rgba,
     browser_app_scroll_viewport, browser_app_selective_copy_to_agent,
     browser_app_set_agent_translation_override, browser_app_set_font_scale,
-    browser_app_set_media_preferences, browser_app_set_tab_context_mode,
-    browser_app_status_summary_json, browser_app_string_free, browser_app_submit_omnibox_url,
-    browser_app_submit_preauth_decision, browser_app_submit_preauth_decision_with_message,
-    browser_app_switch_tab, browser_app_tab_context_summary_json, browser_app_tab_count,
+    browser_app_set_media_preferences, browser_app_set_privacy_signals,
+    browser_app_set_tab_context_mode, browser_app_status_summary_json, browser_app_string_free,
+    browser_app_submit_omnibox_url, browser_app_submit_preauth_decision,
+    browser_app_submit_preauth_decision_with_message, browser_app_switch_tab,
+    browser_app_tab_context_summary_json, browser_app_tab_count,
     browser_app_update_viewport_geometry_json,
 };
 
@@ -72,6 +73,8 @@ fn c_header_declares_all_exported_symbols_and_constants() {
     let _destroy: unsafe extern "C" fn(*mut BrowserAppHandle) -> i32 = browser_app_destroy;
     let _hot_swap: unsafe extern "C" fn(*mut BrowserAppHandle, u32) -> i32 =
         browser_app_hot_swap_mode;
+    let _set_privacy_signals: unsafe extern "C" fn(*mut BrowserAppHandle, u32, u32) -> i32 =
+        browser_app_set_privacy_signals;
     let _resize: unsafe extern "C" fn(
         *mut BrowserAppHandle,
         u32,
@@ -282,6 +285,7 @@ fn c_header_declares_all_exported_symbols_and_constants() {
         "int32_t browser_app_render_viewport_rgba(",
         "int32_t browser_app_bytes_free(uint8_t *ptr, size_t len);",
         "int32_t browser_app_scroll_viewport(",
+        "int32_t browser_app_set_privacy_signals(",
         "int32_t browser_app_string_free(char *ptr);",
     ] {
         assert!(

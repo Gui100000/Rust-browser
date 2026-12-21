@@ -1,5 +1,6 @@
 use super::governance::*;
 use super::parity::*;
+use super::truth_guards::*;
 use super::*;
 use crate::compliance_sync::{check_markdown_readability, count_pr_citations, is_badge_line};
 
@@ -682,4 +683,265 @@ fn check_doc_readability_rejects_overlength_line_in_changelog() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn readme_license_badge_passes_when_matching_cargo_toml() {
+    let readme = "# Rust-browser\n[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)\n";
+    let mut errors = Vec::new();
+    validate_readme_license_badge(readme, "MIT", &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn readme_license_badge_catches_mismatch_and_missing_badge() {
+    let dual_badge = "# Rust-browser\n[![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE)\n";
+    let mut errors = Vec::new();
+    validate_readme_license_badge(dual_badge, "MIT", &mut errors);
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("README.md:2") && e.contains("MIT / Apache-2.0") && e.contains("MIT")
+        }),
+        "expected license mismatch error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("badge URL references Apache")),
+        "expected Apache URL error, got: {errors:?}"
+    );
+
+    let mut missing_errors = Vec::new();
+    validate_readme_license_badge(
+        "# Rust-browser\nNo badge here.\n",
+        "MIT",
+        &mut missing_errors,
+    );
+    assert!(
+        missing_errors
+            .iter()
+            .any(|e| e.contains("missing a License badge")),
+        "expected missing badge error, got: {missing_errors:?}"
+    );
+}
+
+#[test]
+fn readme_duplicate_cli_examples_passes_for_distinct_commands_and_separate_blocks() {
+    let readme = r#"
+```bash
+cargo run -p browser-app -- --mcp-stdio
+```
+
+```bash
+cargo run -p browser-app -- --mcp-stdio
+cargo run -p browser-app -- --version
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+```
+"#;
+    let mut errors = Vec::new();
+    validate_readme_no_duplicate_cli_examples(readme, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn readme_duplicate_cli_examples_catches_exact_and_reordered_feature_duplicates() {
+    let readme = r#"
+```bash
+cargo run -p browser-app -- --version
+cargo run -p browser-app --features updater,net -- --check-update --update-channel stable
+cargo run -p browser-app -- --version
+cargo run -p browser-app --features net,updater -- --check-update --update-channel stable
+```
+"#;
+    let mut errors = Vec::new();
+    validate_readme_no_duplicate_cli_examples(readme, &mut errors);
+    assert_eq!(
+        errors.len(),
+        2,
+        "expected 2 duplicate errors, got: {errors:?}"
+    );
+    assert!(errors.iter().any(|e| e.contains("--version")));
+    assert!(errors.iter().any(|e| e.contains("--check-update")));
+}
+
+fn sample_feature_specs() -> BTreeMap<String, CrateFeatureSpec> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "browser-app".to_string(),
+        CrateFeatureSpec {
+            default_features: ["desktop-profiles", "persistence"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            all_features: ["desktop-profiles", "persistence", "net", "gui-wgpu"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        },
+    );
+    map.insert(
+        "browser-app-ffi".to_string(),
+        CrateFeatureSpec {
+            default_features: BTreeSet::new(),
+            all_features: ["desktop-profiles", "net"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        },
+    );
+    map
+}
+
+#[test]
+fn cross_device_feature_matrix_passes_when_all_features_match() {
+    let md = r#"
+- **Android APK Shell (`android/`):** Implemented on `main`.
+
+| Crate | Default Features | Feature Gate(s) | Behavior |
+| --- | --- | --- | --- |
+| [`browser-app`](../crates/browser-app/Cargo.toml) | `["desktop-profiles", "persistence"]` | `desktop-profiles`, `persistence`, `net`, `gui-wgpu` | Portable |
+| [`browser-app-ffi`](../crates/browser-app-ffi/Cargo.toml) | `[]` | `desktop-profiles`, `net` | C-ABI |
+"#;
+    let mut errors = Vec::new();
+    validate_cross_device_feature_matrix(md, &sample_feature_specs(), true, &mut errors);
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn cross_device_feature_matrix_catches_missing_default_optional_and_android_deferral() {
+    let md = r#"
+- **Planned Mobile Host SDK Packaging:** Full Android (Kotlin/JNI AAR) and iOS (Swift/XCFramework) host shell packaging remains deferred to Phase 5.
+
+| Crate | Default Features | Feature Gate(s) | Behavior |
+| --- | --- | --- | --- |
+| [`browser-app`](../crates/browser-app/Cargo.toml) | `["desktop-profiles", "stale-feat"]` | `desktop-profiles`, `persistence` | Portable |
+"#;
+    let mut errors = Vec::new();
+    validate_cross_device_feature_matrix(md, &sample_feature_specs(), true, &mut errors);
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("browser-app")
+                && e.contains("missing=[\"persistence\"]")
+                && e.contains("extra=[\"stale-feat\"]")
+        }),
+        "expected default features drift error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("browser-app")
+                && e.contains("missing Cargo feature(s)")
+                && e.contains("gui-wgpu")
+                && e.contains("net")
+        }),
+        "expected missing optional features error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("missing a row for `browser-app-ffi`")),
+        "expected missing row error for browser-app-ffi, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("stale Android deferral claim")),
+        "expected stale Android deferral error, got: {errors:?}"
+    );
+}
+
+#[test]
+fn capability_truth_invariants_pass_when_docs_align_with_manifests() {
+    let security = "Opt-in `web-engine/net` HTTP/HTTPS and `epaint_default_fonts` scoped in `deny.toml`.\nSee `THIRD_PARTY_LICENSES.md` (`697` third-party crates).\n";
+    let arch = "Opt-in `gui-wgpu` uses `egui 0.38` with `default_fonts`.\n";
+    let llms = "Opt-in `net` HTTP/HTTPS and `gui-wgpu` desktop host are implemented on `main`.\n";
+    let changelog = "Enforced `THIRD_PARTY_LICENSES.md` freshness checks in CI.\n";
+    let readme = "Complete inventory in `THIRD_PARTY_LICENSES.md`.\n";
+
+    let mut errors = Vec::new();
+    validate_capability_truth_invariants(
+        true,
+        true,
+        true,
+        Some(697),
+        security,
+        arch,
+        llms,
+        changelog,
+        readme,
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    assert_eq!(
+        parse_third_party_licenses_crate_count("- **Total Third-Party Crates:** `697`\n"),
+        Some(697)
+    );
+}
+
+#[test]
+fn capability_truth_invariants_catch_default_fonts_net_gui_and_third_party_count_drift() {
+    let security = "No outbound network transport is implemented.\nRemoved egui `default_fonts`.\nAudited 653 third-party crates.\n";
+    let arch = "`egui 0.38` runs without `default_fonts`.\n";
+    let llms = "Concrete network transports and live GPU/GUI chrome remain planned.\n";
+    let changelog = "Freshness checks (653 third-party crates) in CI.\n";
+    let readme = "# README\n";
+
+    let mut errors = Vec::new();
+    validate_capability_truth_invariants(
+        true,
+        true,
+        true,
+        Some(697),
+        security,
+        arch,
+        llms,
+        changelog,
+        readme,
+        &mut errors,
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("docs/security.md:1") && e.contains("no outbound network transport")
+        }),
+        "expected outbound HTTP drift error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/security.md:2") && e.contains("default_fonts")),
+        "expected security.md default_fonts error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("docs/architecture.md:1") && e.contains("default_fonts")),
+        "expected architecture.md default_fonts error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("llms.txt:1") && e.contains("concrete network transports")),
+        "expected llms.txt net error, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("llms.txt:1") && e.contains("live gpu/gui chrome")),
+        "expected llms.txt gui-wgpu error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("docs/security.md:3")
+                && e.contains("653 third-party crates")
+                && e.contains("697")
+        }),
+        "expected security.md third-party count error, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| {
+            e.contains("CHANGELOG.md:1")
+                && e.contains("653 third-party crates")
+                && e.contains("697")
+        }),
+        "expected CHANGELOG.md third-party count error, got: {errors:?}"
+    );
 }

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::{ShortcutAction, ShortcutBinding, ShortcutMap};
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Granular user-facing settings model bridging `browser-ui` and `browser-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GranularSettingsModel {
@@ -13,6 +17,12 @@ pub struct GranularSettingsModel {
     pub adblock_enabled: bool,
     /// Whether the taint firewall operates in strict mode.
     pub strict_taint_firewall: bool,
+    /// Whether Global Privacy Control (`Sec-GPC: 1` / `navigator.globalPrivacyControl`) is enabled.
+    #[serde(default = "default_true")]
+    pub global_privacy_control: bool,
+    /// Whether Do Not Track (`DNT: 1` / `navigator.doNotTrack = "1"`) is enabled.
+    #[serde(default)]
+    pub send_do_not_track: bool,
     /// Whether Zero-Token Sleep suspends agent emissions during human handoff.
     pub zero_token_sleep_enabled: bool,
     /// Configured autonomous agent permission tier.
@@ -70,6 +80,8 @@ impl GranularSettingsModel {
         Self {
             adblock_enabled: config.privacy.adblock_enabled,
             strict_taint_firewall: config.privacy.strict_taint_firewall,
+            global_privacy_control: config.privacy.global_privacy_control,
+            send_do_not_track: config.privacy.send_do_not_track,
             zero_token_sleep_enabled: config.agent.zero_token_sleep_enabled,
             autonomy_level: config.agent.autonomy_level,
             high_contrast_mode: config.accessibility.high_contrast_mode,
@@ -85,6 +97,8 @@ impl GranularSettingsModel {
     pub fn apply_to_config(&self, config: &mut BrowserConfig) {
         config.privacy.adblock_enabled = self.adblock_enabled;
         config.privacy.strict_taint_firewall = self.strict_taint_firewall;
+        config.privacy.global_privacy_control = self.global_privacy_control;
+        config.privacy.send_do_not_track = self.send_do_not_track;
         config.agent.zero_token_sleep_enabled = self.zero_token_sleep_enabled;
         config.agent.autonomy_level = self.autonomy_level;
         config.accessibility.high_contrast_mode = self.high_contrast_mode;
@@ -348,5 +362,25 @@ mod tests {
             ui.shortcuts.resolve_combo("Escape"),
             Some(ShortcutAction::DismissOverlay)
         );
+    }
+
+    #[test]
+    fn privacy_signals_round_trip_through_granular_settings_and_config_toml() {
+        let mut cfg = BrowserConfig::default();
+        let mut ui = GranularSettingsModel::from_config(&cfg);
+        assert!(ui.global_privacy_control);
+        assert!(!ui.send_do_not_track);
+
+        ui.global_privacy_control = false;
+        ui.send_do_not_track = true;
+        ui.apply_to_config(&mut cfg);
+        assert!(!cfg.privacy.global_privacy_control);
+        assert!(cfg.privacy.send_do_not_track);
+
+        let toml = cfg.to_toml().expect("config should serialize to TOML");
+        let parsed = BrowserConfig::from_toml(&toml).expect("config should parse from TOML");
+        let reloaded = GranularSettingsModel::from_config(&parsed);
+        assert!(!reloaded.global_privacy_control);
+        assert!(reloaded.send_do_not_track);
     }
 }

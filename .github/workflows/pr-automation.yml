@@ -1672,10 +1672,17 @@ jobs:
               const mergeState = String(prNode.mergeStateStatus || "UNKNOWN");
               const prFiles = await fetchPrFiles(pr.number);
 
-              // Rule B: Conflicting generated-notices/sync bot PR
+              // Rule B: Obsolete bot PR with 0 changed files (empty diff) or conflicted regenerated sync artifacts
+              if (prFiles.length === 0) {
+                const body = [
+                  OBSOLETE_PR_MARKER,
+                  "Closing this bot PR because it has 0 changed files against `main` (empty diff — its changes have already been completely superseded by `main`).",
+                ].join("\n");
+                await closeObsoleteBotPr(pr.number, body, "Rule B: 0 changed files (superseded by main)");
+                continue;
+              }
               if (
                 mergeState === "DIRTY" &&
-                prFiles.length > 0 &&
                 prFiles.every((file) => REGENERATED_SYNC_ARTIFACTS.has(file))
               ) {
                 const fileList = prFiles.map((f) => `\`${f}\``).join(", ");

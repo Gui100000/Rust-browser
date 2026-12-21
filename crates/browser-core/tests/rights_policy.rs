@@ -223,3 +223,158 @@ fn url_origin_splitter_and_wildcard_matcher_edge_cases() {
     assert!(!wildcard_path_matches("/a*b*c$", "/a111b222cd"));
     assert!(!wildcard_path_matches("", "/anything"));
 }
+
+#[test]
+fn authority_canonicalization_prevents_robots_and_tdmrep_opt_out_bypass() {
+    let opt_out_bundle = OriginRightsBundle {
+        robots_txt: Some("User-agent: *\nDisallow: /secret\n".to_owned()),
+        tdmrep_json: Some(
+            r#"[{"location": "/tdm-protected/*", "tdm-reservation": 1, "tdm-policy": "https://example.com/tdm"}]"#
+                .to_owned(),
+        ),
+    };
+
+    let fetcher = OfflineRightsFetcher::new()
+        .with_origin("https://example.com", opt_out_bundle.clone())
+        .with_origin("http://example.com", opt_out_bundle.clone())
+        .with_origin("https://[::1]", opt_out_bundle);
+    let evaluator = RightsPolicyEvaluator::new("RustBrowser/1.0", Arc::new(fetcher));
+
+    let blocked_robots_urls = [
+        "https://example.com:443/secret",
+        "https://user:pass@example.com/secret",
+        "https://a@b@example.com:443/secret",
+        "http://example.com:80/secret",
+        "https://EXAMPLE.COM.:443/secret",
+        "https://example.com:/secret",
+        "https://[::1]:443/secret",
+        "https://[::1]:/secret",
+    ];
+    for target_url in blocked_robots_urls {
+        assert!(
+            evaluator
+                .evaluate_url(target_url, ControlMode::AutonomousAgent, None)
+                .is_blocked(),
+            "robots.txt opt-out must block canonical alias: {target_url}"
+        );
+        assert_eq!(
+            evaluator.evaluate_url(target_url, ControlMode::HumanGui, None),
+            RightsDecision::Allow
+        );
+    }
+
+    let blocked_tdm_urls = [
+        "https://example.com:443/tdm-protected/doc",
+        "https://user:pass@example.com/tdm-protected/doc",
+        "https://a@b@example.com:443/tdm-protected/doc",
+        "http://example.com:80/tdm-protected/doc",
+        "https://EXAMPLE.COM.:443/tdm-protected/doc",
+        "https://[::1]:443/tdm-protected/doc",
+    ];
+    for target_url in blocked_tdm_urls {
+        assert!(
+            evaluator
+                .evaluate_url(target_url, ControlMode::HeadlessGrounding, None)
+                .is_blocked(),
+            "tdmrep.json opt-out must block canonical alias: {target_url}"
+        );
+    }
+
+    // All canonical aliases for https://example.com, http://example.com, and https://[::1]
+    // must collapse to exactly 3 cache entries.
+    assert_eq!(evaluator.cache_len(), 3);
+
+    // Non-default ports remain distinct origins and are not conflated with default ports.
+    for distinct_url in [
+        "https://example.com:8443/secret",
+        "https://example.com:80/secret",
+        "http://example.com:443/secret",
+        "https://[::1]:8443/secret",
+    ] {
+        assert_eq!(
+            evaluator.evaluate_url(distinct_url, ControlMode::AutonomousAgent, None),
+            RightsDecision::Allow,
+            "non-default port origin must stay distinct: {distinct_url}"
+        );
+    }
+}
+
+#[test]
+fn offline_fetcher_and_splitter_canonicalize_authorities_and_reject_invalid_inputs() {
+    // Seeding OfflineRightsFetcher with non-canonical origin forms matches canonical lookups.
+    let fetcher = OfflineRightsFetcher::new()
+        .with_origin(
+            "HTTPS://user:pass@EXAMPLE.COM.:443/",
+            OriginRightsBundle {
+                robots_txt: Some("User-agent: *\nDisallow: /private/\n".to_owned()),
+                tdmrep_json: None,
+            },
+        )
+        .with_origin(
+            "HTTP://[::1]:80/",
+            OriginRightsBundle {
+                robots_txt: None,
+                tdmrep_json: Some(r#"[{"location": "/api/*", "tdm-reservation": 1}]"#.to_owned()),
+            },
+        );
+    let evaluator = RightsPolicyEvaluator::new("RustBrowser", Arc::new(fetcher));
+
+    assert!(
+        evaluator
+            .evaluate_url(
+                "https://example.com/private/item",
+                ControlMode::AutonomousAgent,
+                None,
+            )
+            .is_blocked()
+    );
+    assert!(
+        evaluator
+            .evaluate_url("http://[::1]/api/v1", ControlMode::HeadlessGrounding, None,)
+            .is_blocked()
+    );
+
+    // Direct splitter checks for canonicalization and edge cases.
+    assert_eq!(
+        split_http_origin_and_path("https://a@b@EXAMPLE.COM.:443/path?x=1#top"),
+        Some(("https://example.com".to_owned(), "/path?x=1".to_owned()))
+    );
+    assert_eq!(
+        split_http_origin_and_path("http://example.com:80/"),
+        Some(("http://example.com".to_owned(), "/".to_owned()))
+    );
+    assert_eq!(
+        split_http_origin_and_path("https://example.com:/path"),
+        Some(("https://example.com".to_owned(), "/path".to_owned()))
+    );
+    assert_eq!(
+        split_http_origin_and_path("https://[2001:DB8::1]:443/v6"),
+        Some(("https://[2001:db8::1]".to_owned(), "/v6".to_owned()))
+    );
+    assert_eq!(
+        split_http_origin_and_path("https://[::1]:8443/v6"),
+        Some(("https://[::1]:8443".to_owned(), "/v6".to_owned()))
+    );
+
+    // Malformed authorities return None.
+    for malformed in [
+        "https:///path",
+        "https://user@/path",
+        "https://:443/path",
+        "https://.:443/path",
+        "https://example.com:notaport/path",
+        "https://example.com:+443/path",
+        "https://example.com:99999/path",
+        "https://example.com:443:443/path",
+        "https://[::1/path",
+        "https://[]/path",
+        "https://[::1]junk/path",
+        "https://[::1]:bad/path",
+    ] {
+        assert_eq!(
+            split_http_origin_and_path(malformed),
+            None,
+            "malformed URL should return None: {malformed}"
+        );
+    }
+}

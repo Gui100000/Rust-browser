@@ -6,7 +6,8 @@ use browser_core::{
 use web_engine::{AsyncWebEngineBackend, RenderMode, WebEngineFactory};
 
 use crate::governance_core::{
-    GateOutcome, GovernanceCore, PreparedCdpCommand, TabTargetSnapshot, extract_origin,
+    GateOutcome, GovernanceCore, PreparedCdpCommand, TabTargetSnapshot,
+    evict_async_session_if_rights_blocked, extract_origin,
 };
 use crate::protocol::{AgentError, CdpCommand, CdpResponse, GroundingRequest, GroundingResponse};
 
@@ -383,7 +384,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             .unwrap_or_else(|| url_str.clone());
                         let loaded_document = engine.last_loaded_document().await;
                         let core_snapshot = self.read_core().snapshot_for_sans_io();
-                        core_snapshot.enforce_page_rights_after_navigation(
+                        if let Err(err) = core_snapshot.enforce_page_rights_after_navigation(
                             &self.services,
                             next_id,
                             mode,
@@ -393,7 +394,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             actor,
                             command.trust,
                             correlation_id,
-                        )?;
+                        ) {
+                            evict_async_session_if_rights_blocked(&new_session, &err).await;
+                            return Err(err);
+                        }
                         let graph = engine.extract_semantic_graph().await;
                         let origin = extract_origin(&loaded_url);
                         let mut st = new_session.lock_state();
@@ -499,7 +503,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         let stability_hash = current.stability_root_hash();
 
         let core_snapshot = self.read_core().snapshot_for_sans_io();
-        core_snapshot.enforce_page_rights_after_navigation(
+        if let Err(err) = core_snapshot.enforce_page_rights_after_navigation(
             &self.services,
             target_tab,
             mode,
@@ -509,7 +513,10 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             actor,
             trust,
             correlation_id,
-        )?;
+        ) {
+            evict_async_session_if_rights_blocked(session, &err).await;
+            return Err(err);
+        }
         let commit_res = {
             let mut state = session.lock_state();
             let can_emit = state.handoff.can_emit_agent_updates();
@@ -645,6 +652,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 error,
                 trigger_handoff,
             } => {
+                evict_async_session_if_rights_blocked(&session, &error).await;
                 if let Some(trigger) = trigger_handoff {
                     self.apply_handoff_trigger(&session, trigger);
                 }

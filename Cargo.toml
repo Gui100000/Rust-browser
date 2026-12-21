@@ -88,7 +88,8 @@ futures-lite = { version = "2.6", default-features = false, features = ["std"] }
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 
 # Pure-Rust file-normalizer converter & optional media decoding dependencies
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "pnm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "pnm", "bmp"] }
+zip = { version = "9.9.0", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = { version = "4.2", default-features = false }
 csv = { version = "1.4", default-features = false }

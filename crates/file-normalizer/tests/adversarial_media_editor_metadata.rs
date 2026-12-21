@@ -144,20 +144,17 @@ fn assert_no_leaks(entries: &[EmbeddedMetadataEntry], secrets: &[&str], bad_char
 }
 
 fn build_minimal_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
     let mut out = Vec::new();
-    for (name, payload) in entries {
-        let nb = name.as_bytes();
-        out.extend_from_slice(b"PK\x03\x04");
-        for v in [20u16, 0, 0] {
-            out.extend_from_slice(&v.to_le_bytes());
+    {
+        let mut writer = zip::ZipWriter::new(Cursor::new(&mut out));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, payload) in entries {
+            writer.start_file(*name, opts).expect("start zip entry");
+            writer.write_all(payload).expect("write zip entry");
         }
-        for v in [0u32, 0, payload.len() as u32, payload.len() as u32] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(nb);
-        out.extend_from_slice(payload);
+        writer.finish().expect("finish zip archive");
     }
     out
 }

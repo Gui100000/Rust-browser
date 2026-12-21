@@ -306,7 +306,10 @@ impl RecordingFixtureHttpFetcher {
 }
 
 impl web_engine::HttpFetcher for RecordingFixtureHttpFetcher {
-    fn fetch(&self, request: &web_engine::HttpRequest) -> Result<web_engine::HttpResponse, web_engine::HttpFetchError> {
+    fn fetch(
+        &self,
+        request: &web_engine::HttpRequest,
+    ) -> Result<web_engine::HttpResponse, web_engine::HttpFetchError> {
         let disclosure = request
             .headers
             .iter()
@@ -320,24 +323,36 @@ impl web_engine::HttpFetcher for RecordingFixtureHttpFetcher {
         let (headers, html) = match request.url.as_str() {
             "https://publisher.example/noai-header" => (
                 vec![
-                    ("content-type".to_owned(), "text/html; charset=utf-8".to_owned()),
+                    (
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    ),
                     ("x-robots-tag".to_owned(), "noai".to_owned()),
                 ],
                 "<!doctype html><html><head><title>Blocked Header Story</title></head><body><h1>SECRET_NOAI_HEADER_CONTENT</h1><script>globalThis.__blockedSecret = 'SECRET_NOAI_HEADER_CONTENT';</script></body></html>",
             ),
             "https://publisher.example/tdm-header" => (
                 vec![
-                    ("content-type".to_owned(), "text/html; charset=utf-8".to_owned()),
+                    (
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    ),
                     ("tdm-reservation".to_owned(), "1".to_owned()),
                 ],
                 "<!doctype html><html><head><title>Blocked TDM Header</title></head><body><h1>SECRET_TDM_HEADER_CONTENT</h1><script>globalThis.__blockedSecret = 'SECRET_TDM_HEADER_CONTENT';</script></body></html>",
             ),
             "https://publisher.example/tdm-meta" => (
-                vec![("content-type".to_owned(), "text/html; charset=utf-8".to_owned())],
+                vec![(
+                    "content-type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                )],
                 "<!doctype html><html><head><meta name=\"tdm-reservation\" content=\"1\"><title>Blocked TDM Meta</title></head><body><h1>SECRET_TDM_META_CONTENT</h1><script>globalThis.__blockedSecret = 'SECRET_TDM_META_CONTENT';</script></body></html>",
             ),
             _ => (
-                vec![("content-type".to_owned(), "text/html; charset=utf-8".to_owned())],
+                vec![(
+                    "content-type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                )],
                 "<!doctype html><html><head><title>Allowed Page</title></head><body><h1>PUBLIC_OPEN_CONTENT</h1></body></html>",
             ),
         };
@@ -575,10 +590,12 @@ fn async_mcp_navigate_enforces_disclosure_opt_out_and_post_rejection_eviction_ac
         .expect("register tab 1");
 
     // 1. Async MCP navigate sends Agent-Disclosure, clears it afterward, and allows open page.
-    let ok_resp = block_on(orch.handle_tool_call(
-        McpToolCall::navigate("https://publisher.example/open", TrustLevel::UserDirect)
-            .with_tab_id(TabId(1)),
-    ))
+    let ok_resp = block_on(
+        orch.handle_tool_call(
+            McpToolCall::navigate("https://publisher.example/open", TrustLevel::UserDirect)
+                .with_tab_id(TabId(1)),
+        ),
+    )
     .expect("async MCP navigate to open page should succeed");
     assert!(ok_resp.success);
     let disclosures = fetcher.disclosures();
@@ -593,8 +610,12 @@ fn async_mcp_navigate_enforces_disclosure_opt_out_and_post_rejection_eviction_ac
     );
     // Verify header was cleared to None afterward by running a direct engine navigate.
     let session1 = orch.tab_session(TabId(1)).expect("tab 1 session");
-    block_on(session1.engine().navigate("https://publisher.example/open-check"))
-        .expect("direct navigate should succeed");
+    block_on(
+        session1
+            .engine()
+            .navigate("https://publisher.example/open-check"),
+    )
+    .expect("direct navigate should succeed");
     let disclosures_after = fetcher.disclosures();
     assert_eq!(
         disclosures_after.last().and_then(|(_, h)| h.as_deref()),
@@ -625,10 +646,12 @@ fn async_mcp_navigate_enforces_disclosure_opt_out_and_post_rejection_eviction_ac
         assert_eq!(cap.payload["url"], "about:blank");
         assert!(!cap.payload.to_string().contains(secret_marker));
 
-        let trans = block_on(orch.handle_tool_call(
-            McpToolCall::translate_page(None, Some("fr".to_owned()), TrustLevel::UserDirect)
-                .with_tab_id(tab_id),
-        ))
+        let trans = block_on(
+            orch.handle_tool_call(
+                McpToolCall::translate_page(None, Some("fr".to_owned()), TrustLevel::UserDirect)
+                    .with_tab_id(tab_id),
+            ),
+        )
         .expect("async translate_page after eviction should succeed on about:blank");
         assert!(!trans.payload.to_string().contains(secret_marker));
 
@@ -666,7 +689,9 @@ fn async_mcp_navigate_enforces_disclosure_opt_out_and_post_rejection_eviction_ac
                     "async Runtime.evaluate error leaked blocked state: {err}"
                 );
             }
-            Err(other) => panic!("unexpected async Runtime.evaluate error after eviction: {other:?}"),
+            Err(other) => {
+                panic!("unexpected async Runtime.evaluate error after eviction: {other:?}")
+            }
         }
 
         let dom = block_on(orch.send_command(CdpCommand {
@@ -688,9 +713,18 @@ fn async_mcp_navigate_enforces_disclosure_opt_out_and_post_rejection_eviction_ac
 
     // 2. Async MCP navigate blocks X-Robots-Tag: noai, TDM-Reservation: 1, and <meta tdm-reservation=1>
     for (url, marker) in [
-        ("https://publisher.example/noai-header", "SECRET_NOAI_HEADER_CONTENT"),
-        ("https://publisher.example/tdm-header", "SECRET_TDM_HEADER_CONTENT"),
-        ("https://publisher.example/tdm-meta", "SECRET_TDM_META_CONTENT"),
+        (
+            "https://publisher.example/noai-header",
+            "SECRET_NOAI_HEADER_CONTENT",
+        ),
+        (
+            "https://publisher.example/tdm-header",
+            "SECRET_TDM_HEADER_CONTENT",
+        ),
+        (
+            "https://publisher.example/tdm-meta",
+            "SECRET_TDM_META_CONTENT",
+        ),
     ] {
         let err = block_on(orch.handle_tool_call(
             McpToolCall::navigate(url, TrustLevel::UserDirect).with_tab_id(TabId(1)),

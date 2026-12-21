@@ -36,6 +36,7 @@ runs:
         import os
         import pathlib
         import platform
+        import secrets
         import socket
         import subprocess
         import sys
@@ -197,10 +198,16 @@ runs:
             f"(protocolVersion={result['protocolVersion']}, server={server_name}, tools={len(tools)})"
         )
 
-        # 4. Verify live loopback --mcp-http (POST /mcp initialize + DELETE /mcp)
+        launch_secret = secrets.token_hex(32)
+        auth_header = f"Bearer {launch_secret}"
+        launch_env = os.environ.copy()
+        launch_env["RUST_BROWSER_LAUNCH_SECRET"] = launch_secret
+
+        # 4. Verify live loopback --mcp-http (unauthenticated 401 + authenticated POST /mcp initialize + DELETE /mcp)
         mcp_port = pick_free_port()
         mcp_proc = subprocess.Popen(
             [bin_path, "--mcp-http", f"127.0.0.1:{mcp_port}"],
+            env=launch_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -209,6 +216,26 @@ runs:
             wait_for_port(mcp_port, mcp_proc, "--mcp-http", timeout_s=10.0)
             origin = f"http://127.0.0.1:{mcp_port}"
 
+            unauth_mcp_conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
+            try:
+                unauth_mcp_conn.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps(init_payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": origin,
+                    },
+                )
+                unauth_mcp_resp = unauth_mcp_conn.getresponse()
+                unauth_mcp_body = unauth_mcp_resp.read().decode("utf-8")
+                if unauth_mcp_resp.status != 401:
+                    raise SystemExit(
+                        f"Unauthenticated POST /mcp expected HTTP 401, got {unauth_mcp_resp.status}: {unauth_mcp_body}"
+                    )
+            finally:
+                unauth_mcp_conn.close()
+
             conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=5)
             try:
                 conn.request(
@@ -216,6 +243,7 @@ runs:
                     "/mcp",
                     body=json.dumps(init_payload).encode("utf-8"),
                     headers={
+                        "Authorization": auth_header,
                         "Content-Type": "application/json",
                         "Origin": origin,
                     },
@@ -249,6 +277,7 @@ runs:
                     "DELETE",
                     "/mcp",
                     headers={
+                        "Authorization": auth_header,
                         "Origin": origin,
                         "MCP-Session-Id": session_id,
                     },
@@ -262,14 +291,18 @@ runs:
             finally:
                 del_conn.close()
 
-            print(f"PASS: --mcp-http initialize + DELETE (port={mcp_port}, status={del_resp.status})")
+            print(
+                f"PASS: --mcp-http fail-closed 401 + initialize + DELETE "
+                f"(port={mcp_port}, status={del_resp.status})"
+            )
         finally:
             stop_process(mcp_proc)
 
-        # 5. Verify live loopback --remote-debugging-port (/json/version + /json/list)
+        # 5. Verify live loopback --remote-debugging-port (unauthenticated 401 + authenticated /json/version + /json/list)
         cdp_port = pick_free_port()
         cdp_proc = subprocess.Popen(
             [bin_path, "--remote-debugging-port", str(cdp_port)],
+            env=launch_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -277,9 +310,25 @@ runs:
         try:
             wait_for_port(cdp_port, cdp_proc, "--remote-debugging-port", timeout_s=10.0)
 
+            unauth_ver_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
+            try:
+                unauth_ver_conn.request("GET", "/json/version")
+                unauth_ver_resp = unauth_ver_conn.getresponse()
+                unauth_ver_body = unauth_ver_resp.read().decode("utf-8")
+                if unauth_ver_resp.status != 401:
+                    raise SystemExit(
+                        f"Unauthenticated GET /json/version expected HTTP 401, got {unauth_ver_resp.status}: {unauth_ver_body}"
+                    )
+            finally:
+                unauth_ver_conn.close()
+
             ver_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
             try:
-                ver_conn.request("GET", "/json/version")
+                ver_conn.request(
+                    "GET",
+                    "/json/version",
+                    headers={"Authorization": auth_header},
+                )
                 ver_resp = ver_conn.getresponse()
                 ver_body = ver_resp.read().decode("utf-8")
                 if ver_resp.status != 200:
@@ -298,7 +347,11 @@ runs:
 
             list_conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=5)
             try:
-                list_conn.request("GET", "/json/list")
+                list_conn.request(
+                    "GET",
+                    "/json/list",
+                    headers={"Authorization": auth_header},
+                )
                 list_resp = list_conn.getresponse()
                 list_body = list_resp.read().decode("utf-8")
                 if list_resp.status != 200:
@@ -312,7 +365,7 @@ runs:
                 list_conn.close()
 
             print(
-                f"PASS: --remote-debugging-port /json/version + /json/list "
+                f"PASS: --remote-debugging-port fail-closed 401 + /json/version + /json/list "
                 f"(port={cdp_port}, browser={ver_json['Browser']}, targets={len(list_json)})"
             )
         finally:

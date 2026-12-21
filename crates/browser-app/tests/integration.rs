@@ -649,7 +649,7 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     let mut app = BrowserApp::new(
         AppHostTarget::Desktop,
         cfg,
-        ViewportSize::new(1280, 800, 2.0),
+        ViewportSize::new(1440, 900, 2.0),
     );
     assert_eq!(app.layout().mode, LayoutMode::DesktopMultiPane);
     assert!((app.layout().scale_metrics.scale_factor - 2.0).abs() < f32::EPSILON);
@@ -658,7 +658,7 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     assert_eq!(app.layout().scale_metrics.min_touch_target_physical_px, 128);
     assert_eq!(
         app.engine_viewport_metrics(),
-        LayoutViewport::new(1280, 800, 2.0, 2.0)
+        LayoutViewport::new(1440, 900, 2.0, 2.0)
     );
 
     // 2. Non-finite / out-of-range inputs are sanitized at every entry point.
@@ -669,13 +669,13 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     assert!((app.layout().scale_metrics.font_scale - 1.0).abs() < f32::EPSILON);
     assert_eq!(
         app.engine_viewport_metrics(),
-        LayoutViewport::new(1280, 800, 2.0, 1.0)
+        LayoutViewport::new(1440, 900, 2.0, 1.0)
     );
 
     app.handle_viewport_resize(
         ViewportSize {
-            width: 1280,
-            height: 800,
+            width: 1440,
+            height: 900,
             scale_factor: f32::INFINITY,
         },
         SafeAreaInsets::default(),
@@ -683,7 +683,7 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     assert!((app.layout().scale_metrics.scale_factor - 1.0).abs() < f32::EPSILON);
     assert_eq!(
         app.engine_viewport_metrics(),
-        LayoutViewport::new(1280, 800, 1.0, 1.0)
+        LayoutViewport::new(1440, 900, 1.0, 1.0)
     );
 
     // 3. Load an article page and verify 200% font zoom via update_settings updates both UI and engine
@@ -696,7 +696,7 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
             <button>Submit Feedback</button>
         </body></html>"#,
     );
-    let baseline_som = app.web_engine().capture_set_of_mark(1280, 800);
+    let baseline_som = app.web_engine().capture_set_of_mark(1440, 900);
     assert_eq!(baseline_som.items.len(), 1);
     let baseline_btn_h = baseline_som.items[0].bounds.height;
     let baseline_chrome_h = app.layout().scale_metrics.chrome_bar_height_px;
@@ -711,9 +711,9 @@ fn browser_app_propagates_hidpi_scale_and_200_percent_font_zoom_end_to_end() {
     assert!(app.layout().scale_metrics.chrome_font_size_px > baseline_chrome_font);
     assert_eq!(
         app.engine_viewport_metrics(),
-        LayoutViewport::new(1280, 800, 1.0, 2.0)
+        LayoutViewport::new(1440, 900, 1.0, 2.0)
     );
-    let zoomed_som = app.web_engine().capture_set_of_mark(1280, 800);
+    let zoomed_som = app.web_engine().capture_set_of_mark(1440, 900);
     assert_eq!(zoomed_som.items.len(), 1);
     assert!(zoomed_som.items[0].bounds.height > baseline_btn_h);
 

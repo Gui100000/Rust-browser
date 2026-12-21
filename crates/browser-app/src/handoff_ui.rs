@@ -228,6 +228,20 @@ impl BrowserApp {
                     self.ui.sync_tabs(&self.tabs.list_tabs());
                     self.sync_active_tab_navigation_state();
                 }
+                UiCommand::RequestControlMode { mode } => {
+                    if let HandoffState::WaitingForHuman { reason, .. } =
+                        self.orchestrator.handoff().state()
+                    {
+                        if *mode == ControlMode::HumanGui {
+                            self.ui
+                                .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+                        }
+                    } else {
+                        self.orchestrator.switch_control_mode(*mode);
+                    }
+                    let handoff_state = self.orchestrator.handoff().state();
+                    self.ui.sync_handoff(handoff_state);
+                }
                 UiCommand::SelectTab { tab_id } => {
                     let tab_id = *tab_id;
                     if self.tabs.activate_tab(tab_id).is_ok() {

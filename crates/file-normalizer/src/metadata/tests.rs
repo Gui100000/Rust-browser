@@ -1,4 +1,9 @@
+use std::io::{Cursor, Write};
+
 use browser_core::TrustLevel;
+use image::{ImageFormat, RgbImage, RgbaImage};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::converter::{
     BidirectionalFormatConverter, ConversionLimits, ConversionRequest, ExtractedMediaFrame,
@@ -134,10 +139,10 @@ fn detects_extension_spoofing_and_allows_legitimate_aliases() {
     assert!(!spoofed.warnings.is_empty());
 
     // JPEG header with .jpg extension -> legitimate alias (no mismatch).
-    let jpeg = vec![
-        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20, 0x03, 0x01, 0x11, 0x00,
-        0xFF, 0xD9,
-    ];
+    let mut jpeg = Vec::new();
+    RgbImage::new(32, 16)
+        .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+        .expect("jpeg encode");
     let jpg_report = inspector.inspect(&jpeg, Some("photo.jpg"), TrustLevel::UserDirect, "local");
     assert!(!jpg_report.extension_mismatch);
     assert_eq!(jpg_report.mime_type, "image/jpeg");
@@ -164,17 +169,11 @@ fn inspects_image_headers_ppm_webp_gif_bmp_svg_and_raw_rgba() {
         MediaProperties::Image(ref i) if i.width == Some(3) && i.height == Some(2) && i.has_alpha == Some(false)
     ));
 
-    // WebP VP8X (100x50 with alpha)
+    // WebP (100x50 with alpha)
     let mut webp = Vec::new();
-    webp.extend_from_slice(b"RIFF");
-    webp.extend_from_slice(&22u32.to_le_bytes());
-    webp.extend_from_slice(b"WEBP");
-    webp.extend_from_slice(b"VP8X");
-    webp.extend_from_slice(&10u32.to_le_bytes());
-    webp.push(0x10); // alpha flag
-    webp.extend_from_slice(&[0, 0, 0]);
-    webp.extend_from_slice(&[99, 0, 0]); // width - 1 = 99 -> 100
-    webp.extend_from_slice(&[49, 0, 0]); // height - 1 = 49 -> 50
+    RgbaImage::new(100, 50)
+        .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+        .expect("webp encode");
     let webp_rep = inspector.inspect(&webp, Some("a.webp"), TrustLevel::UserDirect, "test");
     assert!(matches!(
         webp_rep.properties,
@@ -182,25 +181,34 @@ fn inspects_image_headers_ppm_webp_gif_bmp_svg_and_raw_rgba() {
     ));
 
     // GIF89a (64x32)
-    let mut gif = b"GIF89a".to_vec();
-    gif.extend_from_slice(&64u16.to_le_bytes());
-    gif.extend_from_slice(&32u16.to_le_bytes());
+    let mut gif = Vec::new();
+    RgbaImage::new(64, 32)
+        .write_to(&mut Cursor::new(&mut gif), ImageFormat::Gif)
+        .expect("gif encode");
     let gif_rep = inspector.inspect(&gif, Some("a.gif"), TrustLevel::UserDirect, "test");
     assert!(matches!(
         gif_rep.properties,
-        MediaProperties::Image(ref i) if i.width == Some(64) && i.height == Some(32)
+        MediaProperties::Image(ref i)
+            if i.width == Some(64)
+                && i.height == Some(32)
+                && i.color_model.as_deref() == Some("Indexed")
+                && i.bit_depth == Some(8)
+                && i.has_alpha == Some(true)
     ));
 
     // BMP (16x8, 32bpp RGBA)
-    let mut bmp = vec![0u8; 30];
-    bmp[0..2].copy_from_slice(b"BM");
-    bmp[18..22].copy_from_slice(&16i32.to_le_bytes());
-    bmp[22..26].copy_from_slice(&(-8i32).to_le_bytes());
-    bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+    let mut bmp = Vec::new();
+    RgbaImage::new(16, 8)
+        .write_to(&mut Cursor::new(&mut bmp), ImageFormat::Bmp)
+        .expect("bmp encode");
     let bmp_rep = inspector.inspect(&bmp, Some("a.bmp"), TrustLevel::UserDirect, "test");
     assert!(matches!(
         bmp_rep.properties,
-        MediaProperties::Image(ref i) if i.width == Some(16) && i.height == Some(8) && i.has_alpha == Some(true)
+        MediaProperties::Image(ref i)
+            if i.width == Some(16)
+                && i.height == Some(8)
+                && i.has_alpha == Some(true)
+                && i.color_model.as_deref() == Some("RGBA")
     ));
 
     // SVG
@@ -331,17 +339,26 @@ fn inspects_video_audio_documents_and_archives() {
             .any(|e| e.key == "Title" && e.value == "Quarterly Report")
     );
 
-    // Minimal ZIP local file header
-    let mut zip = Vec::new();
-    zip.extend_from_slice(b"PK\x03\x04");
-    zip.extend_from_slice(&[0u8; 14]);
-    zip.extend_from_slice(&5u32.to_le_bytes()); // compressed
-    zip.extend_from_slice(&128u32.to_le_bytes()); // uncompressed
-    zip.extend_from_slice(&5u16.to_le_bytes()); // name len
-    zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    zip.extend_from_slice(b"a.txt");
-    zip.extend_from_slice(b"12345");
-    let zip_rep = inspector.inspect(&zip, Some("archive.zip"), TrustLevel::UserDirect, "local");
+    // Valid minimal ZIP archive with EOCD and central directory
+    let mut zip_buf = Vec::new();
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("a.txt", opts).expect("start zip entry");
+        writer.write_all(&[b'x'; 128]).expect("write zip entry");
+        writer.finish().expect("finish zip archive");
+    }
+    let zip_rep = inspector.inspect(
+        &zip_buf,
+        Some("archive.zip"),
+        TrustLevel::UserDirect,
+        "local",
+    );
+    assert!(
+        zip_rep.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        zip_rep.warnings
+    );
     assert!(matches!(
         zip_rep.properties,
         MediaProperties::Archive(ref a) if a.entry_count == Some(1) && a.estimated_uncompressed_bytes == Some(128)
@@ -467,4 +484,231 @@ fn inspects_native_image_and_audio_magic_bytes_without_external_drift() {
     assert_eq!(aac_rep.detected_format, Some(MediaFormat::Aac));
     assert!(!aac_rep.extension_mismatch);
     assert_eq!(aac_rep.mime_type, "audio/aac");
+}
+
+#[test]
+fn zip_inspection_rejects_payload_embedded_central_directory_spoofing() {
+    let mut spoof_payload = Vec::new();
+    // Embed 3 fake PK\x01\x02 central directory headers with huge spoofed uncompressed sizes
+    // and a fake PK\x03\x04 local header inside a legitimate stored entry's payload bytes.
+    for _ in 0..3 {
+        let mut fake_cd = vec![0u8; 46];
+        fake_cd[0..4].copy_from_slice(b"PK\x01\x02");
+        fake_cd[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        spoof_payload.extend_from_slice(&fake_cd);
+    }
+    let mut fake_lh = vec![0u8; 30];
+    fake_lh[0..4].copy_from_slice(b"PK\x03\x04");
+    fake_lh[22..26].copy_from_slice(&999_999u32.to_le_bytes());
+    spoof_payload.extend_from_slice(&fake_lh);
+
+    let mut archive_bytes = Vec::new();
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut archive_bytes));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer
+            .start_file("spoof.bin", opts)
+            .expect("start spoof entry");
+        writer
+            .write_all(&spoof_payload)
+            .expect("write spoof payload");
+        writer.finish().expect("finish archive");
+    }
+
+    let inspector = FileMetadataInspector::new();
+    let report = inspector.inspect(
+        &archive_bytes,
+        Some("spoof.zip"),
+        TrustLevel::UntrustedWebContent,
+        "web:download",
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "valid archive should not emit warnings: {:?}",
+        report.warnings
+    );
+    match report.properties {
+        MediaProperties::Archive(arch) => {
+            assert_eq!(arch.container, "zip");
+            assert_eq!(arch.entry_count, Some(1));
+            assert_eq!(
+                arch.estimated_uncompressed_bytes,
+                Some(spoof_payload.len() as u64)
+            );
+        }
+        other => panic!("expected Archive properties, got {other:?}"),
+    }
+}
+
+#[test]
+fn zip_inspection_parses_zip64_archives_accurately() {
+    let mut archive_bytes = Vec::new();
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut archive_bytes));
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .large_file(true);
+        writer
+            .start_file("alpha.txt", opts)
+            .expect("start zip64 entry 1");
+        writer.write_all(&[b'a'; 64]).expect("write zip64 entry 1");
+        writer
+            .start_file("beta.bin", opts)
+            .expect("start zip64 entry 2");
+        writer.write_all(&[b'b'; 192]).expect("write zip64 entry 2");
+        writer.finish().expect("finish zip64 archive");
+    }
+
+    let inspector = FileMetadataInspector::new();
+    let report = inspector.inspect(
+        &archive_bytes,
+        Some("big.zip"),
+        TrustLevel::UserDirect,
+        "local",
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "valid ZIP64 archive should not emit warnings: {:?}",
+        report.warnings
+    );
+    match report.properties {
+        MediaProperties::Archive(arch) => {
+            assert_eq!(arch.container, "zip");
+            assert_eq!(arch.entry_count, Some(2));
+            assert_eq!(arch.estimated_uncompressed_bytes, Some(256));
+        }
+        other => panic!("expected Archive properties, got {other:?}"),
+    }
+}
+
+#[test]
+fn zip_inspection_fails_closed_with_warning_on_malformed_or_truncated_archives() {
+    let inspector = FileMetadataInspector::new();
+
+    // Local file header only (no Central Directory / EOCD) must fail closed, not fall back to raw scanning.
+    let mut local_only = Vec::new();
+    local_only.extend_from_slice(b"PK\x03\x04");
+    local_only.extend_from_slice(&[0u8; 14]);
+    local_only.extend_from_slice(&5u32.to_le_bytes());
+    local_only.extend_from_slice(&128u32.to_le_bytes());
+    local_only.extend_from_slice(&5u16.to_le_bytes());
+    local_only.extend_from_slice(&0u16.to_le_bytes());
+    local_only.extend_from_slice(b"a.txt12345");
+
+    let local_rep = inspector.inspect(
+        &local_only,
+        Some("partial.zip"),
+        TrustLevel::UntrustedWebContent,
+        "web",
+    );
+    match local_rep.properties {
+        MediaProperties::Archive(arch) => {
+            assert_eq!(arch.entry_count, None);
+            assert_eq!(arch.estimated_uncompressed_bytes, None);
+        }
+        other => panic!("expected Archive properties, got {other:?}"),
+    }
+    assert!(
+        local_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unable to read ZIP archive directory")),
+        "expected plain-language ZIP failure warning, got {:?}",
+        local_rep.warnings
+    );
+
+    // Truncated real ZIP archive must also fail closed with a warning.
+    let mut valid_zip = Vec::new();
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut valid_zip));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("doc.txt", opts).expect("start entry");
+        writer.write_all(b"hello world").expect("write entry");
+        writer.finish().expect("finish archive");
+    }
+    let truncated = &valid_zip[..valid_zip.len() - 10];
+    let trunc_rep = inspector.inspect(
+        truncated,
+        Some("truncated.zip"),
+        TrustLevel::UntrustedWebContent,
+        "web",
+    );
+    match trunc_rep.properties {
+        MediaProperties::Archive(arch) => {
+            assert_eq!(arch.entry_count, None);
+            assert_eq!(arch.estimated_uncompressed_bytes, None);
+        }
+        other => panic!("expected Archive properties, got {other:?}"),
+    }
+    assert!(
+        trunc_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unable to read ZIP archive directory")),
+        "expected plain-language warning for truncated ZIP, got {:?}",
+        trunc_rep.warnings
+    );
+}
+
+#[test]
+fn inspects_apng_frame_count_and_bmp_webp_alpha_variants() {
+    let inspector = FileMetadataInspector::new();
+
+    // APNG with acTL chunk declaring 4 frames.
+    let mut actl_data = Vec::with_capacity(8);
+    actl_data.extend_from_slice(&4u32.to_be_bytes()); // num_frames = 4
+    actl_data.extend_from_slice(&0u32.to_be_bytes()); // num_plays = infinite
+    let apng = build_png_with_text_chunks(&[(b"acTL", &actl_data)]);
+    let apng_rep = inspector.inspect(&apng, Some("anim.png"), TrustLevel::UserDirect, "test");
+    match apng_rep.properties {
+        MediaProperties::Image(img) => {
+            assert_eq!(img.width, Some(2));
+            assert_eq!(img.height, Some(2));
+            assert_eq!(img.color_model.as_deref(), Some("RGBA"));
+            assert_eq!(img.bit_depth, Some(8));
+            assert_eq!(img.has_alpha, Some(true));
+            assert_eq!(img.frame_count, Some(4));
+            assert_eq!(img.format_detail, "png");
+        }
+        other => panic!("expected APNG image properties, got {other:?}"),
+    }
+
+    // 24-bit RGB BMP (no alpha).
+    let mut rgb_bmp = Vec::new();
+    RgbImage::new(12, 6)
+        .write_to(&mut Cursor::new(&mut rgb_bmp), ImageFormat::Bmp)
+        .expect("rgb bmp encode");
+    let rgb_bmp_rep = inspector.inspect(&rgb_bmp, Some("rgb.bmp"), TrustLevel::UserDirect, "test");
+    match rgb_bmp_rep.properties {
+        MediaProperties::Image(img) => {
+            assert_eq!(img.width, Some(12));
+            assert_eq!(img.height, Some(6));
+            assert_eq!(img.color_model.as_deref(), Some("RGB"));
+            assert_eq!(img.bit_depth, Some(8));
+            assert_eq!(img.has_alpha, Some(false));
+            assert_eq!(img.frame_count, Some(1));
+            assert_eq!(img.format_detail, "bmp");
+        }
+        other => panic!("expected RGB BMP image properties, got {other:?}"),
+    }
+
+    // RGB WebP (no alpha).
+    let mut rgb_webp = Vec::new();
+    RgbImage::new(20, 10)
+        .write_to(&mut Cursor::new(&mut rgb_webp), ImageFormat::WebP)
+        .expect("rgb webp encode");
+    let rgb_webp_rep =
+        inspector.inspect(&rgb_webp, Some("rgb.webp"), TrustLevel::UserDirect, "test");
+    match rgb_webp_rep.properties {
+        MediaProperties::Image(img) => {
+            assert_eq!(img.width, Some(20));
+            assert_eq!(img.height, Some(10));
+            assert_eq!(img.color_model.as_deref(), Some("RGB"));
+            assert_eq!(img.bit_depth, Some(8));
+            assert_eq!(img.has_alpha, Some(false));
+            assert_eq!(img.frame_count, Some(1));
+            assert_eq!(img.format_detail, "webp");
+        }
+        other => panic!("expected RGB WebP image properties, got {other:?}"),
+    }
 }

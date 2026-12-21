@@ -16,7 +16,7 @@ use browser_core::{ControlMode, ExecutionMode, HandoffState, ViewportSize};
 use browser_ui::wgpu_host::loopback_bridge::LoopbackBridgeSecret;
 use browser_ui::{
     GraphicsStackProfile, HeadlessUiShell, LoopbackControlBridge, SafetyPromptModel, UiHostCommand,
-    UiHostEvent, UiShell, WgpuHostProxy,
+    UiHostError, UiHostEvent, UiShell, WgpuHostProxy,
 };
 
 use crate::desktop_host::{record_redacted_desktop_error, send_active_page_frame};
@@ -105,10 +105,13 @@ pub fn bind_authenticated_loopback_bridge_in_dir(
 
 /// Handles [`browser_ui::ChromeRenderAction::DetachToBackground`]:
 /// 1. Refuses detach while [`HandoffState::WaitingForHuman`] is active (opening the safety prompt).
-/// 2. Switches to [`ControlMode::HeadlessGrounding`] and syncs handoff state.
-/// 3. Binds a fresh per-detach authenticated [`ActiveLoopbackBridge`] (writing its `0600` token
-///    file and printing only the bound address and token file path to stderr — never raw secrets).
-/// 4. Dispatches [`UiHostCommand::DetachSurface`] to the desktop host proxy.
+/// 2. Binds a fresh per-detach authenticated [`ActiveLoopbackBridge`] (writing its `0600` token
+///    file) and dispatches [`UiHostCommand::DetachSurface`] to the desktop host proxy first.
+/// 3. Commits [`ControlMode::HeadlessGrounding`], persists the bridge handle, and prints only the
+///    bound address and token file path to stderr — never raw secrets — only after both succeed.
+/// 4. On any error, stops and drops any newly bound bridge (removing its token file), leaves
+///    `loopback_bridge` cleared, keeps the prior [`ControlMode`] synced to `app.ui_mut()`, and
+///    records a redacted error.
 pub(crate) fn detach_to_background(
     app: &mut BrowserApp,
     host_proxy: Option<&WgpuHostProxy>,
@@ -124,28 +127,54 @@ pub(crate) fn detach_to_background(
     )
 }
 
-pub(crate) fn detach_to_background_in_dir(
+/// Transactionally detaches the desktop window to background mode using `secret_dir` for the
+/// owner-only (`0600`) loopback bridge token file.
+///
+/// Captures the prior [`ControlMode`], binds the loopback bridge and sends
+/// [`UiHostCommand::DetachSurface`] before committing [`ControlMode::HeadlessGrounding`], and
+/// rolls back any newly bound bridge and token file on error.
+pub fn detach_to_background_in_dir(
     app: &mut BrowserApp,
     host_proxy: Option<&WgpuHostProxy>,
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     secret_dir: &Path,
     errors: &mut Vec<String>,
 ) -> bool {
-    if let HandoffState::WaitingForHuman { reason, .. } = app.orchestrator().handoff().state() {
+    detach_to_background_in_dir_with_sender(
+        app,
+        host_proxy,
+        loopback_bridge,
+        secret_dir,
+        errors,
+        |proxy, cmd| proxy.send_command(cmd),
+    )
+}
+
+/// Transactional detach implementation accepting a custom `send_command` closure so integration
+/// tests can deterministically exercise [`UiHostCommand::DetachSurface`] send failures and verify
+/// full rollback of bridge, token file, and [`ControlMode`].
+pub fn detach_to_background_in_dir_with_sender<F>(
+    app: &mut BrowserApp,
+    host_proxy: Option<&WgpuHostProxy>,
+    mut loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+    secret_dir: &Path,
+    errors: &mut Vec<String>,
+    send_command: F,
+) -> bool
+where
+    F: FnOnce(&WgpuHostProxy, UiHostCommand) -> Result<(), UiHostError>,
+{
+    let prior_state = app.orchestrator().handoff().state();
+    if let HandoffState::WaitingForHuman { reason, .. } = prior_state {
         app.ui_mut()
             .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
-        let handoff_state = app.orchestrator().handoff().state();
-        app.ui_mut().sync_handoff(handoff_state);
+        app.ui_mut().sync_handoff(prior_state);
         return false;
     }
 
-    app.orchestrator_mut()
-        .switch_control_mode(ControlMode::HeadlessGrounding);
-    let handoff_state = app.orchestrator().handoff().state();
-    app.ui_mut().sync_handoff(handoff_state);
-
     if let Some(proxy) = host_proxy {
-        if let Some(bridge_slot) = loopback_bridge
+        let mut newly_bound_bridge: Option<ActiveLoopbackBridge> = None;
+        if let Some(bridge_slot) = loopback_bridge.as_deref()
             && bridge_slot.is_none()
         {
             match bind_authenticated_loopback_bridge_in_dir(
@@ -155,15 +184,10 @@ pub(crate) fn detach_to_background_in_dir(
                 secret_dir,
             ) {
                 Ok(active) => {
-                    let addr = active.local_addr();
-                    let token_path = active.token_file_path().to_path_buf();
-                    eprintln!(
-                        "Rust-browser detached to background mode. Authenticated local recovery bridge listening on {addr}; token file written to '{}' (send 'ATTACH <token>' to re-open window or 'SHUTDOWN <token>' to exit).",
-                        token_path.display()
-                    );
-                    *bridge_slot = Some(active);
+                    newly_bound_bridge = Some(active);
                 }
                 Err(err) => {
+                    app.ui_mut().sync_handoff(prior_state);
                     errors.push(record_redacted_desktop_error(
                         app,
                         "desktop.detach_background_bridge",
@@ -173,14 +197,38 @@ pub(crate) fn detach_to_background_in_dir(
                 }
             }
         }
-        if let Err(err) = proxy.send_command(UiHostCommand::DetachSurface) {
+
+        if let Err(err) = send_command(proxy, UiHostCommand::DetachSurface) {
+            if let Some(mut active) = newly_bound_bridge.take() {
+                active.stop();
+                drop(active);
+            }
+            app.ui_mut().sync_handoff(prior_state);
             errors.push(record_redacted_desktop_error(
                 app,
                 "desktop.detach_to_background",
                 &err.to_string(),
             ));
+            return false;
+        }
+
+        if let Some(active) = newly_bound_bridge {
+            let addr = active.local_addr();
+            let token_path = active.token_file_path().to_path_buf();
+            eprintln!(
+                "Rust-browser detached to background mode. Authenticated local recovery bridge listening on {addr}; token file written to '{}' (send 'ATTACH <token>' to re-open window or 'SHUTDOWN <token>' to exit).",
+                token_path.display()
+            );
+            if let Some(bridge_slot) = loopback_bridge.as_deref_mut() {
+                *bridge_slot = Some(active);
+            }
         }
     }
+
+    app.orchestrator_mut()
+        .switch_control_mode(ControlMode::HeadlessGrounding);
+    let handoff_state = app.orchestrator().handoff().state();
+    app.ui_mut().sync_handoff(handoff_state);
     false
 }
 

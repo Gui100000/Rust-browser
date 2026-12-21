@@ -1214,3 +1214,128 @@ jobs:
         "expected missing setup-rust error, got: {errors:?}"
     );
 }
+
+#[test]
+fn reusable_workflow_permission_parity_passes_when_caller_covers_all_callee_jobs() {
+    let (root, _guard) = make_synthetic_workflow_repo("reusable_perm_pass");
+    let _ = fs::write(
+        root.join(".github/workflows/callee.yml"),
+        "name: Callee\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  preflight:\n    timeout-minutes: 10\n    permissions:\n      contents: read\n      actions: read\n    steps:\n      - uses: actions/checkout@v7\n  backfill:\n    if: github.event_name == 'workflow_dispatch'\n    timeout-minutes: 10\n    permissions:\n      contents: read\n      issues: write\n      pull-requests: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/caller.yml"),
+        "name: Caller\npermissions:\n  contents: read\njobs:\n  invoke:\n    permissions:\n      contents: read\n      actions: read\n      issues: write\n      pull-requests: write\n    uses: ./.github/workflows/callee.yml\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report.errors.is_empty(),
+        "expected matching reusable workflow permissions to pass, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn reusable_workflow_permission_parity_rejects_omitted_scope_and_read_write_downgrade() {
+    let (root, _guard) = make_synthetic_workflow_repo("reusable_perm_mismatch");
+    let _ = fs::write(
+        root.join(".github/workflows/callee.yml"),
+        "name: Callee\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  backfill:\n    if: github.event_name == 'workflow_dispatch'\n    timeout-minutes: 10\n    permissions:\n      contents: read\n      issues: write\n      pull-requests: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/caller.yml"),
+        "name: Caller\npermissions:\n  contents: read\njobs:\n  invoke:\n    permissions:\n      contents: read\n      issues: read\n    uses: ./.github/workflows/callee.yml\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/caller.yml")
+                && e.contains("invoke")
+                && e.contains("pull-requests: write")
+                && e.contains("pull-requests: none")),
+        "expected omitted pull-requests: write error, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/caller.yml")
+                && e.contains("invoke")
+                && e.contains("issues: write")
+                && e.contains("issues: read")),
+        "expected downgraded issues: read vs write error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn reusable_workflow_permission_parity_supports_top_level_inheritance_and_shorthands() {
+    let (root, _guard) = make_synthetic_workflow_repo("reusable_perm_inherit_shorthand");
+    let _ = fs::write(
+        root.join(".github/workflows/callee-read.yml"),
+        "name: Callee Read\non:\n  workflow_call:\npermissions:\n  contents: read\n  actions: read\njobs:\n  check:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/callee-write.yml"),
+        "name: Callee Write\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  sync:\n    timeout-minutes: 10\n    permissions:\n      contents: read\n      pull-requests: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/caller-inherit.yml"),
+        "name: Caller Inherit\npermissions:\n  contents: read\n  actions: read\njobs:\n  invoke-ok:\n    uses: ./.github/workflows/callee-read.yml\n  invoke-read-all:\n    permissions: read-all\n    uses: ./.github/workflows/callee-read.yml\n  invoke-write-all:\n    permissions: write-all\n    uses: ./.github/workflows/callee-write.yml\n  invoke-read-all-insufficient:\n    permissions: read-all\n    uses: ./.github/workflows/callee-write.yml\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        !report.errors.iter().any(|e| e.contains("invoke-ok")),
+        "expected top-level inherited permissions to pass, got: {:?}",
+        report.errors
+    );
+    assert!(
+        !report.errors.iter().any(|e| e.contains("invoke-read-all`")),
+        "expected read-all shorthand to satisfy read scopes, got: {:?}",
+        report.errors
+    );
+    assert!(
+        !report.errors.iter().any(|e| e.contains("invoke-write-all")),
+        "expected write-all shorthand to satisfy write scopes, got: {:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("invoke-read-all-insufficient")
+                && e.contains("pull-requests: write")
+                && e.contains("pull-requests: read")),
+        "expected read-all to fail against pull-requests: write, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn reusable_workflow_permission_parity_checks_callee_read_all_shorthand() {
+    let (root, _guard) = make_synthetic_workflow_repo("reusable_perm_callee_read_all");
+    let _ = fs::write(
+        root.join(".github/workflows/callee-all.yml"),
+        "name: Callee All\non:\n  workflow_call:\npermissions: read-all\njobs:\n  check:\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/caller-scoped.yml"),
+        "name: Caller Scoped\npermissions:\n  contents: read\njobs:\n  invoke-scoped:\n    permissions:\n      contents: read\n    uses: ./.github/workflows/callee-all.yml\n  invoke-read-all:\n    permissions: read-all\n    uses: ./.github/workflows/callee-all.yml\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("invoke-scoped") && e.contains("permissions: read-all")),
+        "expected scoped caller to fail against callee read-all, got: {:?}",
+        report.errors
+    );
+    assert!(
+        !report.errors.iter().any(|e| e.contains("invoke-read-all")),
+        "expected read-all caller to satisfy callee read-all, got: {:?}",
+        report.errors
+    );
+}

@@ -519,3 +519,314 @@ pub(super) fn check_release_dual_ffi_sboms(rel_path: &str, text: &str, errors: &
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PermissionLevel {
+    None,
+    Read,
+    Write,
+}
+
+impl PermissionLevel {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("none") {
+            Some(Self::None)
+        } else if raw.eq_ignore_ascii_case("read") {
+            Some(Self::Read)
+        } else if raw.eq_ignore_ascii_case("write") {
+            Some(Self::Write)
+        } else {
+            None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkflowPermissions {
+    ReadAll,
+    WriteAll,
+    Scoped(BTreeMap<String, PermissionLevel>),
+}
+
+impl WorkflowPermissions {
+    fn empty() -> Self {
+        Self::Scoped(BTreeMap::new())
+    }
+
+    fn level_for(&self, scope: &str) -> PermissionLevel {
+        match self {
+            Self::WriteAll => PermissionLevel::Write,
+            Self::ReadAll => PermissionLevel::Read,
+            Self::Scoped(map) => map.get(scope).copied().unwrap_or(PermissionLevel::None),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RequiredPermissions {
+    all_min_level: Option<PermissionLevel>,
+    scopes: BTreeMap<String, PermissionLevel>,
+}
+
+impl RequiredPermissions {
+    fn merge(&mut self, perms: &WorkflowPermissions) {
+        match perms {
+            WorkflowPermissions::ReadAll => {
+                self.all_min_level = Some(
+                    self.all_min_level
+                        .map_or(PermissionLevel::Read, |cur| cur.max(PermissionLevel::Read)),
+                );
+            }
+            WorkflowPermissions::WriteAll => {
+                self.all_min_level = Some(PermissionLevel::Write);
+            }
+            WorkflowPermissions::Scoped(map) => {
+                for (scope, &level) in map {
+                    if level > PermissionLevel::None {
+                        self.scopes
+                            .entry(scope.clone())
+                            .and_modify(|cur| *cur = (*cur).max(level))
+                            .or_insert(level);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedJobPermissions {
+    name: String,
+    permissions: Option<WorkflowPermissions>,
+    local_workflow_call: Option<(usize, String)>,
+}
+
+#[derive(Debug, Default)]
+struct ParsedWorkflowPermissions {
+    top_level: Option<WorkflowPermissions>,
+    jobs: Vec<ParsedJobPermissions>,
+}
+
+fn parse_inline_permissions(inline_val: &str) -> Option<WorkflowPermissions> {
+    if inline_val.eq_ignore_ascii_case("read-all") {
+        return Some(WorkflowPermissions::ReadAll);
+    }
+    if inline_val.eq_ignore_ascii_case("write-all") {
+        return Some(WorkflowPermissions::WriteAll);
+    }
+    if let Some(inner) = inline_val
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+    {
+        let mut map = BTreeMap::new();
+        for entry in inner.split(',') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((scope, val)) = parse_yaml_kv(trimmed) {
+                let level_raw = strip_yaml_inline_comment_and_unquote(val);
+                if let Some(level) = PermissionLevel::parse(&level_raw) {
+                    map.insert(scope.to_ascii_lowercase(), level);
+                }
+            }
+        }
+        return Some(WorkflowPermissions::Scoped(map));
+    }
+    None
+}
+
+fn parse_workflow_permissions_summary(text: &str) -> ParsedWorkflowPermissions {
+    let mut summary = ParsedWorkflowPermissions::default();
+    let mut in_top_permissions = false;
+    let mut in_jobs = false;
+    let mut in_job_permissions = false;
+    let mut job_permissions_indent = 0usize;
+
+    for (lineno, raw_line) in iter_non_block_raw_lines(text) {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+
+        if indent == 0 {
+            in_top_permissions = false;
+            in_job_permissions = false;
+            if let Some((key, val)) = parse_yaml_kv(raw_line) {
+                let inline_val = strip_yaml_inline_comment_and_unquote(val);
+                if key == "permissions" {
+                    if inline_val.is_empty() {
+                        summary.top_level = Some(WorkflowPermissions::empty());
+                        in_top_permissions = true;
+                    } else if let Some(parsed) = parse_inline_permissions(&inline_val) {
+                        summary.top_level = Some(parsed);
+                    }
+                    in_jobs = false;
+                } else {
+                    in_jobs = key == "jobs" && inline_val.is_empty();
+                }
+            } else {
+                in_jobs = false;
+            }
+            continue;
+        }
+
+        if in_top_permissions {
+            if let Some((scope, val)) = parse_yaml_kv(trimmed) {
+                let level_raw = strip_yaml_inline_comment_and_unquote(val);
+                if let Some(level) = PermissionLevel::parse(&level_raw)
+                    && let Some(WorkflowPermissions::Scoped(map)) = summary.top_level.as_mut()
+                {
+                    map.insert(scope.to_ascii_lowercase(), level);
+                }
+            }
+            continue;
+        }
+
+        if !in_jobs {
+            continue;
+        }
+
+        if let Some(job_name) = parse_job_header_key(raw_line) {
+            in_job_permissions = false;
+            summary.jobs.push(ParsedJobPermissions {
+                name: job_name.to_string(),
+                permissions: None,
+                local_workflow_call: None,
+            });
+            continue;
+        }
+
+        let Some(current_job) = summary.jobs.last_mut() else {
+            continue;
+        };
+
+        if in_job_permissions && indent <= job_permissions_indent {
+            in_job_permissions = false;
+        }
+
+        if in_job_permissions {
+            if let Some((scope, val)) = parse_yaml_kv(trimmed) {
+                let level_raw = strip_yaml_inline_comment_and_unquote(val);
+                if let Some(level) = PermissionLevel::parse(&level_raw)
+                    && let Some(WorkflowPermissions::Scoped(map)) = current_job.permissions.as_mut()
+                {
+                    map.insert(scope.to_ascii_lowercase(), level);
+                }
+            }
+            continue;
+        }
+
+        if indent == 4 {
+            if let Some((key, val)) = parse_yaml_kv(trimmed)
+                && key == "permissions"
+            {
+                let inline_val = strip_yaml_inline_comment_and_unquote(val);
+                if inline_val.is_empty() {
+                    current_job.permissions = Some(WorkflowPermissions::empty());
+                    in_job_permissions = true;
+                    job_permissions_indent = indent;
+                } else if let Some(parsed) = parse_inline_permissions(&inline_val) {
+                    current_job.permissions = Some(parsed);
+                }
+                continue;
+            }
+
+            if let Some(uses_ref) = extract_uses_ref(trimmed)
+                && let Some(rest) = uses_ref.strip_prefix("./.github/workflows/")
+            {
+                let callee_name = rest.split('@').next().unwrap_or(rest);
+                if !callee_name.is_empty() {
+                    current_job.local_workflow_call = Some((lineno, callee_name.to_string()));
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+pub(super) fn check_reusable_workflow_permission_parity(
+    workflow_texts: &BTreeMap<String, String>,
+    errors: &mut Vec<String>,
+) {
+    let parsed: BTreeMap<&str, ParsedWorkflowPermissions> = workflow_texts
+        .iter()
+        .map(|(name, text)| (name.as_str(), parse_workflow_permissions_summary(text)))
+        .collect();
+
+    for (caller_name, caller_wf) in &parsed {
+        let caller_rel = format!(".github/workflows/{caller_name}");
+        let caller_top = caller_wf
+            .top_level
+            .clone()
+            .unwrap_or_else(WorkflowPermissions::empty);
+
+        for job in &caller_wf.jobs {
+            let Some((lineno, callee_name)) = &job.local_workflow_call else {
+                continue;
+            };
+            let callee_rel = format!(".github/workflows/{callee_name}");
+            let Some(callee_wf) = parsed.get(callee_name.as_str()) else {
+                errors.push(format!(
+                    "{caller_rel}:{lineno}: caller job `{}` references missing local reusable workflow `{callee_rel}`.",
+                    job.name
+                ));
+                continue;
+            };
+
+            let caller_effective = job.permissions.as_ref().unwrap_or(&caller_top);
+            let mut required = RequiredPermissions::default();
+            if let Some(callee_top) = &callee_wf.top_level {
+                required.merge(callee_top);
+            }
+            for callee_job in &callee_wf.jobs {
+                if let Some(callee_job_perms) = &callee_job.permissions {
+                    required.merge(callee_job_perms);
+                }
+            }
+
+            if let Some(all_min) = required.all_min_level {
+                let satisfied = match all_min {
+                    PermissionLevel::None => true,
+                    PermissionLevel::Read => matches!(
+                        caller_effective,
+                        WorkflowPermissions::ReadAll | WorkflowPermissions::WriteAll
+                    ),
+                    PermissionLevel::Write => {
+                        matches!(caller_effective, WorkflowPermissions::WriteAll)
+                    }
+                };
+                if !satisfied {
+                    let needed = if all_min == PermissionLevel::Write {
+                        "write-all"
+                    } else {
+                        "read-all"
+                    };
+                    errors.push(format!(
+                        "{caller_rel}:{lineno}: caller job `{}` invokes `{callee_rel}`, which requires `permissions: {needed}`, but the caller does not grant `{needed}`.",
+                        job.name
+                    ));
+                }
+            }
+
+            for (scope, &req_level) in &required.scopes {
+                let granted = caller_effective.level_for(scope);
+                if granted < req_level {
+                    errors.push(format!(
+                        "{caller_rel}:{lineno}: caller job `{}` invokes `{callee_rel}`, which requires `{scope}: {}`, but caller only grants `{scope}: {}`.",
+                        job.name,
+                        req_level.as_str(),
+                        granted.as_str()
+                    ));
+                }
+            }
+        }
+    }
+}

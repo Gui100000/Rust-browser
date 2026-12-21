@@ -5,6 +5,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Hard cap on inbound HTTP header section bytes (16 KiB) to prevent header-flood OOM.
@@ -104,9 +105,65 @@ pub fn read_http_request_with_timeout(
     max_body_bytes: usize,
     total_timeout: Duration,
 ) -> Result<HttpRequest, HttpReadError> {
+    let mut carry = Vec::new();
+    read_http_request_with_timeout_buffered(stream, &mut carry, max_body_bytes, total_timeout)
+}
+
+/// Reads and parses a single HTTP/1.1 request from a [`TcpStream`] with a strict cumulative
+/// `total_timeout`, preserving any already-read bytes beyond the end of the request body in
+/// `carry` for subsequent keep-alive requests on the same connection.
+///
+/// # Errors
+/// Returns [`HttpReadError::Timeout`] when `total_timeout` elapses, or other [`HttpReadError`]
+/// variants on I/O failure, EOF, malformed syntax, or limit violations.
+pub(crate) fn read_http_request_with_timeout_buffered(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    max_body_bytes: usize,
+    total_timeout: Duration,
+) -> Result<HttpRequest, HttpReadError> {
     let deadline = Instant::now() + total_timeout.max(Duration::from_millis(1));
     let mut reader = DeadlineTcpReader { stream, deadline };
-    read_http_request_with_deadline(&mut reader, max_body_bytes, Some(deadline))
+    read_http_request_inner(&mut reader, carry, max_body_bytes, Some(deadline))
+}
+
+/// Waits up to `idle_timeout` for the first byte of the next HTTP/1.1 keep-alive request,
+/// returning `true` when bytes were buffered into `carry` or `false` on EOF, idle expiry,
+/// shutdown, or socket error.
+pub(crate) fn wait_for_next_keep_alive_bytes(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    idle_timeout: Duration,
+    shutdown: &AtomicBool,
+) -> bool {
+    let deadline = Instant::now() + idle_timeout;
+    let mut buf = [0u8; 512];
+    while !shutdown.load(Ordering::SeqCst) {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return false;
+        };
+        let slice = remaining
+            .min(Duration::from_millis(250))
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                carry.extend_from_slice(&buf[..n]);
+                return true;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 struct DeadlineTcpReader<'a> {
@@ -143,12 +200,28 @@ pub fn read_http_request_with_deadline<R: Read>(
     max_body_bytes: usize,
     deadline: Option<Instant>,
 ) -> Result<HttpRequest, HttpReadError> {
-    let mut header_buf = Vec::with_capacity(512);
+    let mut carry = Vec::new();
+    read_http_request_inner(stream, &mut carry, max_body_bytes, deadline)
+}
+
+fn read_http_request_inner<R: Read>(
+    stream: &mut R,
+    carry: &mut Vec<u8>,
+    max_body_bytes: usize,
+    deadline: Option<Instant>,
+) -> Result<HttpRequest, HttpReadError> {
+    let mut header_buf = std::mem::take(carry);
+    if header_buf.capacity() < 512 {
+        header_buf.reserve(512 - header_buf.len());
+    }
     let mut chunk = [0u8; 512];
     let header_end;
 
     loop {
         if let Some(pos) = find_header_end(&header_buf) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpReadError::HeadersTooLarge);
+            }
             header_end = pos;
             break;
         }
@@ -303,7 +376,7 @@ pub fn read_http_request_with_deadline<R: Read>(
         if codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
             return Err(HttpReadError::UnsupportedTransferEncoding);
         }
-        read_chunked_body(stream, body_prefix, max_body_bytes, deadline)?
+        read_chunked_body(stream, body_prefix, carry, max_body_bytes, deadline)?
     } else {
         let content_length = match headers
             .iter()
@@ -358,6 +431,9 @@ pub fn read_http_request_with_deadline<R: Read>(
                 }
             }
         }
+        if body_prefix.len() > content_length {
+            carry.extend_from_slice(&body_prefix[content_length..]);
+        }
         body
     };
 
@@ -377,6 +453,7 @@ const MAX_CHUNK_TRAILER_BYTES: usize = 4096;
 fn read_chunked_body<R: Read>(
     stream: &mut R,
     prefix: &[u8],
+    carry: &mut Vec<u8>,
     max_body_bytes: usize,
     deadline: Option<Instant>,
 ) -> Result<Vec<u8>, HttpReadError> {
@@ -447,6 +524,9 @@ fn read_chunked_body<R: Read>(
         compact_buffer(&mut buf, &mut cursor);
     }
 
+    if cursor < buf.len() {
+        carry.extend_from_slice(&buf[cursor..]);
+    }
     Ok(decoded)
 }
 
@@ -549,10 +629,30 @@ fn read_crlf_line<R: Read>(
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some(pos);
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n"))
+}
+
+/// Returns `true` if `req` permits persistent HTTP keep-alive reuse under RFC 9112 §9.3.
+///
+/// Any `Connection` token matching `close` (case-insensitive) opts out fail-closed.
+/// `HTTP/1.1` defaults to persistent; `HTTP/1.0` requires an explicit `keep-alive` token.
+#[must_use]
+pub fn request_wants_keep_alive(req: &HttpRequest) -> bool {
+    let mut has_keep_alive = false;
+    for token in req
+        .header_values("connection")
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+    {
+        if token.eq_ignore_ascii_case("close") {
+            return false;
+        }
+        has_keep_alive |= token.eq_ignore_ascii_case("keep-alive");
     }
-    buf.windows(2).position(|w| w == b"\n\n")
+    req.version.eq_ignore_ascii_case("HTTP/1.1")
+        || (req.version.eq_ignore_ascii_case("HTTP/1.0") && has_keep_alive)
 }
 
 /// Writes a complete HTTP/1.1 response with `Content-Length` and `Connection: close`.
@@ -567,8 +667,34 @@ pub fn write_http_response<W: Write>(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_http_response_with_keep_alive(
+        stream,
+        status,
+        reason,
+        extra_headers,
+        content_type,
+        body,
+        false,
+    )
+}
+
+/// Writes a complete HTTP/1.1 response with `Content-Length` and either
+/// `Connection: keep-alive` (when `keep_alive` is `true`) or `Connection: close`.
+///
+/// # Errors
+/// Returns any underlying [`io::Error`].
+pub fn write_http_response_with_keep_alive<W: Write>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         body.len()
     );
     for (name, value) in extra_headers {
@@ -616,17 +742,9 @@ pub(crate) fn close_http_with_linger(stream: &mut TcpStream, linger: Duration) {
 }
 
 fn append_sanitized_header(head: &mut String, name: &str, value: &str) {
-    for ch in name.chars() {
-        if !matches!(ch, '\r' | '\n' | '\0') {
-            head.push(ch);
-        }
-    }
+    head.extend(name.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\0')));
     head.push_str(": ");
-    for ch in value.chars() {
-        if !matches!(ch, '\r' | '\n' | '\0') {
-            head.push(ch);
-        }
-    }
+    head.extend(value.chars().filter(|&c| !matches!(c, '\r' | '\n' | '\0')));
     head.push_str("\r\n");
 }
 
@@ -681,8 +799,7 @@ pub fn write_sse_comment<W: Write>(stream: &mut W, comment: &str) -> io::Result<
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n'))
         .collect();
-    let frame = format!(": {sanitized}\n\n");
-    stream.write_all(frame.as_bytes())?;
+    stream.write_all(format!(": {sanitized}\n\n").as_bytes())?;
     stream.flush()
 }
 
@@ -707,10 +824,7 @@ pub fn validate_loopback_origin(origin: Option<&str>) -> bool {
 /// - Cross-port loopback origins and all non-loopback origins are rejected fail-closed (`false`).
 #[must_use]
 pub fn validate_loopback_origin_for_port(origin: Option<&str>, expected_port: u16) -> bool {
-    if origin.is_none() {
-        return true;
-    }
-    parse_loopback_origin_port(origin) == Some(Some(expected_port))
+    origin.is_none() || parse_loopback_origin_port(origin) == Some(Some(expected_port))
 }
 
 /// Parses a loopback `Origin` header, returning:
@@ -747,11 +861,7 @@ pub fn validate_loopback_host_header(host: Option<&str>) -> bool {
     let Some(raw) = host else {
         return true;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return false;
-    }
-    parse_loopback_authority_port(trimmed).is_some()
+    parse_trimmed_loopback_host(raw).is_some()
 }
 
 /// Fail-closed DNS-rebinding and bound-port pinning defense for `Host` headers on loopback
@@ -765,15 +875,19 @@ pub fn validate_loopback_host_header_for_port(host: Option<&str>, expected_port:
     let Some(raw) = host else {
         return true;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return false;
-    }
-    match parse_loopback_authority_port(trimmed) {
+    match parse_trimmed_loopback_host(raw) {
         Some(Some(port)) => port == expected_port,
         Some(None) => expected_port == 80,
         None => false,
     }
+}
+
+fn parse_trimmed_loopback_host(raw: &str) -> Option<Option<u16>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    parse_loopback_authority_port(trimmed)
 }
 
 fn parse_loopback_authority_port(authority: &str) -> Option<Option<u16>> {
@@ -799,11 +913,10 @@ fn parse_loopback_authority_port(authority: &str) -> Option<Option<u16>> {
 }
 
 fn parse_port_suffix(rest: &str) -> Option<u16> {
-    let port_str = rest.strip_prefix(':')?;
-    if port_str.is_empty() {
-        return None;
-    }
-    port_str.parse::<u16>().ok()
+    rest.strip_prefix(':')
+        .filter(|s| !s.is_empty())?
+        .parse::<u16>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -812,24 +925,29 @@ mod tests {
 
     #[test]
     fn loopback_origin_validation_accepts_strict_loopback_and_rejects_rebinding() {
-        assert!(validate_loopback_origin(None));
-        assert!(validate_loopback_origin(Some("http://127.0.0.1")));
-        assert!(validate_loopback_origin(Some("http://127.0.0.1:8080")));
-        assert!(validate_loopback_origin(Some("http://localhost:3000")));
-        assert!(validate_loopback_origin(Some("https://localhost")));
-        assert!(validate_loopback_origin(Some("http://[::1]")));
-        assert!(validate_loopback_origin(Some("http://[::1]:9222")));
-
-        assert!(!validate_loopback_origin(Some("null")));
-        assert!(!validate_loopback_origin(Some("file:///etc/passwd")));
-        assert!(!validate_loopback_origin(Some("http://evil.example")));
-        assert!(!validate_loopback_origin(Some("http://localhost.evil.com")));
-        assert!(!validate_loopback_origin(Some("http://127.0.0.1.evil.com")));
-        assert!(!validate_loopback_origin(Some(
-            "http://127.0.0.1@evil.example"
-        )));
-        assert!(!validate_loopback_origin(Some("http://127.0.0.1/path")));
-        assert!(!validate_loopback_origin(Some("http://127.0.0.1:99999")));
+        for origin in [
+            None,
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:8080"),
+            Some("http://localhost:3000"),
+            Some("https://localhost"),
+            Some("http://[::1]"),
+            Some("http://[::1]:9222"),
+        ] {
+            assert!(validate_loopback_origin(origin));
+        }
+        for origin in [
+            "null",
+            "file:///etc/passwd",
+            "http://evil.example",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.example",
+            "http://127.0.0.1/path",
+            "http://127.0.0.1:99999",
+        ] {
+            assert!(!validate_loopback_origin(Some(origin)));
+        }
     }
 
     #[test]
@@ -845,52 +963,26 @@ mod tests {
 
     #[test]
     fn loopback_origin_for_port_rejects_cross_port_and_allows_exact_port_or_omitted() {
-        assert!(validate_loopback_origin_for_port(None, 8787));
-        assert!(validate_loopback_origin_for_port(
-            Some("http://127.0.0.1:8787"),
-            8787
-        ));
-        assert!(validate_loopback_origin_for_port(
-            Some("http://localhost:8787"),
-            8787
-        ));
-        assert!(validate_loopback_origin_for_port(
-            Some("http://[::1]:8787"),
-            8787
-        ));
-        assert!(validate_loopback_origin_for_port(
-            Some("https://127.0.0.1:8787"),
-            8787
-        ));
-        assert!(validate_loopback_origin_for_port(
-            Some("http://127.0.0.1"),
-            80
-        ));
-        assert!(validate_loopback_origin_for_port(
-            Some("https://localhost"),
-            443
-        ));
-
-        assert!(!validate_loopback_origin_for_port(
-            Some("http://127.0.0.1:3000"),
-            8787
-        ));
-        assert!(!validate_loopback_origin_for_port(
-            Some("http://localhost:9222"),
-            8787
-        ));
-        assert!(!validate_loopback_origin_for_port(
-            Some("http://[::1]:8080"),
-            8787
-        ));
-        assert!(!validate_loopback_origin_for_port(
-            Some("http://127.0.0.1"),
-            8787
-        ));
-        assert!(!validate_loopback_origin_for_port(
-            Some("http://evil.example:8787"),
-            8787
-        ));
+        for (origin, port) in [
+            (None, 8787),
+            (Some("http://127.0.0.1:8787"), 8787),
+            (Some("http://localhost:8787"), 8787),
+            (Some("http://[::1]:8787"), 8787),
+            (Some("https://127.0.0.1:8787"), 8787),
+            (Some("http://127.0.0.1"), 80),
+            (Some("https://localhost"), 443),
+        ] {
+            assert!(validate_loopback_origin_for_port(origin, port));
+        }
+        for origin in [
+            "http://127.0.0.1:3000",
+            "http://localhost:9222",
+            "http://[::1]:8080",
+            "http://127.0.0.1",
+            "http://evil.example:8787",
+        ] {
+            assert!(!validate_loopback_origin_for_port(Some(origin), 8787));
+        }
     }
 
     #[test]

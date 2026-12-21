@@ -1335,6 +1335,7 @@ jobs:
             const MAX_SWEEP_PRS = 25;
             const MAX_SWEEP_ISSUES = 50;
             const STALE_BLOCKED_MINUTES = 30;
+            const EMPTY_DIFF_MIN_AGE_MINUTES = 5;
             const DEPENDABOT_REBASE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
             const UNKNOWN_RETRY_DELAYS_MS = [2000, 4000, 6000];
             const TRUSTED_AUTHORS = new Set([
@@ -1662,27 +1663,39 @@ jobs:
             };
 
             for (const pr of botSameRepoPrs) {
+              if (pr.draft === true) {
+                continue;
+              }
               if (hasAnyLabel(pr.labels, PROTECTED_PR_LABELS)) {
                 continue;
               }
               const prNode = await fetchPrState(pr.number);
-              if (!prNode || prNode.state !== "OPEN") {
+              if (!prNode || prNode.state !== "OPEN" || prNode.isDraft === true) {
                 continue;
               }
               const mergeState = String(prNode.mergeStateStatus || "UNKNOWN");
               const prFiles = await fetchPrFiles(pr.number);
+              const createdAtMs = Date.parse(pr.created_at || prNode.createdAt || "");
+              const ageMinutes = Number.isFinite(createdAtMs)
+                ? (Date.now() - createdAtMs) / 60000
+                : 0;
 
-              // Rule B: Obsolete bot PR with 0 changed files (empty diff) or conflicted regenerated sync artifacts
-              if (prFiles.length === 0) {
+              // Rule B: Obsolete bot PR with 0 changed files (>= 5m old) or conflicted regenerated sync artifacts
+              if (prFiles.length === 0 && ageMinutes >= EMPTY_DIFF_MIN_AGE_MINUTES) {
                 const body = [
                   OBSOLETE_PR_MARKER,
-                  "Closing this bot PR because it has 0 changed files against `main` (empty diff — its changes have already been completely superseded by `main`).",
+                  "Closing this bot PR because it has 0 changed files against the base branch (`main`) — its changes have already been superseded/absorbed into `main`.",
                 ].join("\n");
-                await closeObsoleteBotPr(pr.number, body, "Rule B: 0 changed files (superseded by main)");
+                await closeObsoleteBotPr(
+                  pr.number,
+                  body,
+                  `Rule B: 0 changed files (age ${Math.round(ageMinutes)}m, superseded by main)`
+                );
                 continue;
               }
               if (
                 mergeState === "DIRTY" &&
+                prFiles.length > 0 &&
                 prFiles.every((file) => REGENERATED_SYNC_ARTIFACTS.has(file))
               ) {
                 const fileList = prFiles.map((f) => `\`${f}\``).join(", ");

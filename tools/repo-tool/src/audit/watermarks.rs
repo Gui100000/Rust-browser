@@ -74,12 +74,19 @@ pub(super) fn check_watermark_accuracy(
         return errors;
     };
 
-    if let Some(latest_pr) = manifest.get("latest_merged_pr").and_then(JsonValue::as_i64)
-        && latest_pr.to_string() != manifest_pr
-    {
-        errors.push(format!(
-            "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` is {latest_pr}, but `milestone_phase` references PR #{manifest_pr} (`{manifest_sha}`)."
-        ));
+    match manifest.get("latest_merged_pr").and_then(JsonValue::as_i64) {
+        Some(latest_pr) if latest_pr > 0 => {
+            if latest_pr.to_string() != manifest_pr {
+                errors.push(format!(
+                    "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` is {latest_pr}, but `milestone_phase` references PR #{manifest_pr} (`{manifest_sha}`)."
+                ));
+            }
+        }
+        other => {
+            errors.push(format!(
+                "Milestone watermark drift in `repo-state.json`: `latest_merged_pr` must be a positive integer matching `milestone_phase` PR #{manifest_pr}, found `{other:?}`."
+            ));
+        }
     }
 
     if !opts.check_milestone_lag {

@@ -2,6 +2,7 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
@@ -17,6 +18,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -259,7 +261,7 @@ class MainActivity : Activity() {
             isNightModeActive = nightNow
             applyModeChromeStyling(isAiMode = isAiModeActive)
         }
-        syncSystemMediaPreferences()
+        syncSystemMediaPreferences(newConfig)
         reportViewportGeometry()
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             "Landscape"
@@ -402,6 +404,15 @@ class MainActivity : Activity() {
             setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             isClickable = true
             isFocusable = true
+            accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: View,
+                    info: AccessibilityNodeInfo
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
+                }
+            }
             setOnClickListener {
                 toggleControlMode()
             }
@@ -494,7 +505,6 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            contentDescription = "Browser status and AI handoff state"
             visibility = View.GONE
         }
         rootLayout.addView(
@@ -517,7 +527,6 @@ class MainActivity : Activity() {
         }
         agentModeStatusText = TextView(this).apply {
             text = formatAgentModeStatus("headless", isLiveTlsActive)
-            contentDescription = "AI Agent automation status"
             textSize = 11f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setSingleLine(true)
@@ -531,7 +540,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -546,7 +555,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -564,7 +573,7 @@ class MainActivity : Activity() {
             agentRefreshButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             ).apply {
                 marginEnd = dpToPx(6)
             }
@@ -573,7 +582,7 @@ class MainActivity : Activity() {
             agentTakeControlButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -590,7 +599,6 @@ class MainActivity : Activity() {
         }
         agentSemanticSummaryText = TextView(this).apply {
             text = formatAgentSemanticSummary(0, 0)
-            contentDescription = "AI Agent live semantic snapshot summary"
             textSize = 11f
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
@@ -603,7 +611,7 @@ class MainActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             isAllCaps = false
             setSingleLine(true)
-            minHeight = dpToPx(36)
+            minHeight = touchMinPx
             minWidth = dpToPx(60)
             setPadding(dpToPx(10), 0, dpToPx(10), 0)
             stateListAnimator = null
@@ -621,7 +629,7 @@ class MainActivity : Activity() {
             agentInspectButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dpToPx(36)
+                touchMinPx
             )
         )
         agentModePanel.addView(
@@ -950,6 +958,11 @@ class MainActivity : Activity() {
 
     private fun showStatusBanner(message: String, isError: Boolean) {
         lastStatusBannerIsError = isError
+        statusBanner.accessibilityLiveRegion = if (isError) {
+            View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+        } else {
+            View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         statusBanner.text = message
         statusBanner.visibility = View.VISIBLE
         applyStatusBannerColors(AndroidChromePalette.forNightMode(isNightModeActive), isError)
@@ -1061,14 +1074,40 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun syncSystemMediaPreferences() {
+    private fun resolveSystemContrastPreference(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val contrast = try {
+                uiModeManager?.contrast
+            } catch (_: Throwable) {
+                null
+            }
+            if (contrast != null && contrast.isFinite()) {
+                if (contrast > 0f) return BrowserFfiBridge.CONTRAST_MORE
+                if (contrast < 0f) return BrowserFfiBridge.CONTRAST_LESS
+            }
+        }
+        val highTextContrast = try {
+            Settings.Secure.getInt(contentResolver, "high_text_contrast_enabled", 0)
+        } catch (_: Throwable) {
+            0
+        }
+        return if (highTextContrast == 1) {
+            BrowserFfiBridge.CONTRAST_MORE
+        } else {
+            BrowserFfiBridge.CONTRAST_NO_PREFERENCE
+        }
+    }
+
+    internal fun syncSystemMediaPreferences(config: Configuration = resources.configuration) {
         if (!bridge.isInitialized) return
-        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightMask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
         val colorScheme = when (nightMask) {
             Configuration.UI_MODE_NIGHT_YES -> BrowserFfiBridge.COLOR_SCHEME_DARK
             Configuration.UI_MODE_NIGHT_NO -> BrowserFfiBridge.COLOR_SCHEME_LIGHT
             else -> BrowserFfiBridge.COLOR_SCHEME_NO_PREFERENCE
         }
+        val contrast = resolveSystemContrastPreference()
         val animScale = try {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         } catch (_: Throwable) {
@@ -1079,13 +1118,19 @@ class MainActivity : Activity() {
         } else {
             BrowserFfiBridge.REDUCED_MOTION_NO_PREFERENCE
         }
+        val fontScale = if (config.fontScale.isFinite() && config.fontScale > 0f) {
+            config.fontScale
+        } else {
+            1.0f
+        }
         runOnFfiThread {
             if (!bridge.isInitialized) return@runOnFfiThread
             bridge.setMediaPreferences(
                 colorScheme = colorScheme,
-                contrast = BrowserFfiBridge.CONTRAST_NO_PREFERENCE,
+                contrast = contrast,
                 reducedMotion = reducedMotion
             )
+            bridge.setFontScale(fontScale)
         }
     }
 
@@ -1434,7 +1479,6 @@ class MainActivity : Activity() {
                     showBanner = true,
                     isError = banner.isError
                 )
-                statusBanner.announceForAccessibility(banner.message)
             }
         }
     }

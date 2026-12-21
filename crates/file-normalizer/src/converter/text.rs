@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use crate::bundle::ChannelSelection;
 use crate::html::HtmlNormalizer;
+use crate::normalizer::{DocumentNormalizer, NormalizationInput};
 
 use super::types::{ConversionError, MediaMetadata};
 
@@ -75,18 +77,18 @@ pub(super) fn sanitize_html(html: &str) -> String {
 
 pub(super) fn html_to_markdown(
     html: &str,
-    provenance: &str,
+    _provenance: &str,
     preserve_code_indentation: bool,
 ) -> Result<String, ConversionError> {
-    let prov = if provenance.is_empty() {
-        INTERNAL_CONVERTER_URI.to_owned()
-    } else {
-        provenance.to_owned()
+    let input = NormalizationInput {
+        source_uri: INTERNAL_CONVERTER_URI.to_owned(),
+        mime_type: "text/html".to_owned(),
+        content: html.to_owned(),
     };
-    let four_channel = HtmlNormalizer
-        .normalize_four_channel_with_provenance(prov, "text/html", html)
+    let projected = HtmlNormalizer
+        .normalize_projected(&input, ChannelSelection::llm_compact())
         .map_err(|e| ConversionError::MalformedInput(e.to_string()))?;
-    let md = normalize_line_endings(&four_channel.bundle.markdown);
+    let md = normalize_line_endings(projected.markdown.as_deref().unwrap_or_default());
     if preserve_code_indentation {
         Ok(md)
     } else {

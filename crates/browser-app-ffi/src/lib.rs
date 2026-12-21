@@ -96,7 +96,7 @@ mod tests;
 
 pub use accessibility::{
     browser_app_accessibility_snapshot_json, browser_app_dispatch_accessibility_action,
-    browser_app_set_media_preferences,
+    browser_app_set_font_scale, browser_app_set_media_preferences,
 };
 pub use action_log::{
     browser_app_action_log_clear_all, browser_app_action_log_delete_ids,

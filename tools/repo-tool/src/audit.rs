@@ -3098,11 +3098,9 @@ fn check_release_publish_only_contents_write(rel_path: &str, text: &str, errors:
     }
 }
 
-fn validate_release_step_caching(
-    rel_path: &str,
+fn parse_step_uses_and_with(
     step_lines: &[(usize, &str)],
-    errors: &mut Vec<String>,
-) {
+) -> (Option<(usize, String)>, BTreeMap<String, String>) {
     let mut uses_entry: Option<(usize, String)> = None;
     let mut with_map: BTreeMap<String, String> = BTreeMap::new();
     let mut in_with = false;
@@ -3145,6 +3143,16 @@ fn validate_release_step_caching(
             with_indent = effective_indent;
         }
     }
+
+    (uses_entry, with_map)
+}
+
+fn validate_release_step_caching(
+    rel_path: &str,
+    step_lines: &[(usize, &str)],
+    errors: &mut Vec<String>,
+) {
+    let (uses_entry, with_map) = parse_step_uses_and_with(step_lines);
 
     let Some((lineno, action_ref)) = uses_entry else {
         return;
@@ -3232,6 +3240,129 @@ fn check_release_workflow_caches_disabled(rel_path: &str, text: &str, errors: &m
 
     if !current_step.is_empty() {
         validate_release_step_caching(rel_path, &current_step, errors);
+    }
+}
+
+const PREVIEW_NET_FORBIDDEN_TLS_CRATES: &[&str] =
+    &["aws-lc-sys", "ring", "openssl-sys", "native-tls"];
+
+fn check_release_dual_ffi_sboms(rel_path: &str, text: &str, errors: &mut Vec<String>) {
+    let mut in_steps = false;
+    let mut steps_indent = 0usize;
+    let mut step_dash_indent: Option<usize> = None;
+    let mut current_step: Vec<(usize, &str)> = Vec::new();
+    let mut offline_sbom_count = 0usize;
+    let mut preview_net_sbom_count = 0usize;
+
+    let mut inspect_step = |step: &[(usize, &str)]| {
+        let (Some((lineno, action_ref)), with_map) = parse_step_uses_and_with(step) else {
+            return;
+        };
+        if action_ref != "./.github/actions/generate-compliance-bundle" {
+            return;
+        }
+        let sbom_path = with_map.get("sbom-path").map(String::as_str).unwrap_or("");
+        let expected = parse_feature_set(
+            with_map
+                .get("expected-crates")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+        let forbidden = parse_feature_set(
+            with_map
+                .get("forbidden-crates")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+
+        if sbom_path.ends_with("-preview-net.cdx.json") {
+            preview_net_sbom_count += 1;
+            if !expected.contains("rustls") {
+                errors.push(format!(
+                    "{rel_path}:{lineno}: preview-net SBOM `{sbom_path}` must require `rustls` in `expected-crates`."
+                ));
+            }
+            for banned in PREVIEW_NET_FORBIDDEN_TLS_CRATES {
+                if !forbidden.contains(*banned) {
+                    errors.push(format!(
+                        "{rel_path}:{lineno}: preview-net SBOM `{sbom_path}` must forbid `{banned}` in `forbidden-crates`."
+                    ));
+                }
+            }
+        } else {
+            if sbom_path.ends_with("-offline.cdx.json") {
+                offline_sbom_count += 1;
+            }
+            if !forbidden.contains("rustls-rustcrypto") {
+                errors.push(format!(
+                    "{rel_path}:{lineno}: offline/production SBOM `{sbom_path}` must forbid `rustls-rustcrypto` in `forbidden-crates` (ADR 0005)."
+                ));
+            }
+        }
+    };
+
+    for (lineno, raw_line) in iter_non_block_raw_lines(text) {
+        let indent = leading_spaces(raw_line);
+        let trimmed = raw_line.trim();
+
+        if in_steps && indent <= steps_indent {
+            if !current_step.is_empty() {
+                inspect_step(&current_step);
+                current_step.clear();
+            }
+            in_steps = false;
+            step_dash_indent = None;
+        }
+
+        if !in_steps {
+            if let Some((key, val)) = parse_yaml_kv(trimmed)
+                && key == "steps"
+                && strip_yaml_inline_comment_and_unquote(val).is_empty()
+            {
+                in_steps = true;
+                steps_indent = indent;
+                step_dash_indent = None;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("- ") {
+            let target_dash_indent = *step_dash_indent.get_or_insert(indent);
+            if indent == target_dash_indent {
+                if !current_step.is_empty() {
+                    inspect_step(&current_step);
+                    current_step.clear();
+                }
+                current_step.push((lineno, raw_line));
+                continue;
+            }
+        }
+
+        if !current_step.is_empty() {
+            current_step.push((lineno, raw_line));
+        }
+    }
+
+    if !current_step.is_empty() {
+        inspect_step(&current_step);
+    }
+
+    if offline_sbom_count == 0 {
+        errors.push(format!(
+            "{rel_path}: missing `-offline.cdx.json` compliance bundle step for ADR-0005-strict offline FFI lane."
+        ));
+    }
+    if preview_net_sbom_count == 0 {
+        errors.push(format!(
+            "{rel_path}: missing `-preview-net.cdx.json` compliance bundle step for live-networking preview-net FFI lane."
+        ));
+    }
+    for required_apk_lane in ["android-arm64-apk-offline", "android-arm64-apk-preview-net"] {
+        if !text.contains(required_apk_lane) {
+            errors.push(format!(
+                "{rel_path}: missing `{required_apk_lane}` Android APK release lane packaging."
+            ));
+        }
     }
 }
 
@@ -4102,7 +4233,7 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
     );
     if release_mobile_ffi.contains("net") || release_desktop_ffi.contains("net") {
         errors.push(
-            ".github/workflows/release.yml: ADR 0005 violation — `net` must not be enabled in tagged production FFI builds."
+            ".github/workflows/release.yml: ADR 0005 violation — `net` must not be enabled in tagged offline FFI feature lists (`MOBILE_FFI_FEATURES` / `DESKTOP_FFI_FEATURES`)."
                 .to_string(),
         );
     }
@@ -4116,6 +4247,64 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
                 ".github/workflows/release.yml: MOBILE_FFI_FEATURES ({got:?}) must match non-production MOBILE_FFI_FEATURES without `net` ({expected:?})."
             ));
         }
+    }
+
+    let release_mobile_preview_net = parse_feature_set(
+        release_env
+            .get("MOBILE_FFI_PREVIEW_NET_FEATURES")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    let release_desktop_preview_net = parse_feature_set(
+        release_env
+            .get("DESKTOP_FFI_PREVIEW_NET_FEATURES")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    if release_mobile_preview_net.is_empty() {
+        errors.push(
+            ".github/workflows/release.yml: missing top-level env `MOBILE_FFI_PREVIEW_NET_FEATURES`."
+                .to_string(),
+        );
+    } else if !release_mobile_preview_net.contains("net") {
+        errors.push(
+            ".github/workflows/release.yml: MOBILE_FFI_PREVIEW_NET_FEATURES must include `net`."
+                .to_string(),
+        );
+    } else if let Some(build_mobile) = nonprod_mobile_sets.get("build-artifacts.yml")
+        && &release_mobile_preview_net != build_mobile
+    {
+        let got: Vec<&String> = release_mobile_preview_net.iter().collect();
+        let expected: Vec<&String> = build_mobile.iter().collect();
+        errors.push(format!(
+            ".github/workflows/release.yml: MOBILE_FFI_PREVIEW_NET_FEATURES ({got:?}) must match non-production MOBILE_FFI_FEATURES ({expected:?})."
+        ));
+    }
+
+    if release_desktop_preview_net.is_empty() {
+        errors.push(
+            ".github/workflows/release.yml: missing top-level env `DESKTOP_FFI_PREVIEW_NET_FEATURES`."
+                .to_string(),
+        );
+    } else if !release_desktop_preview_net.contains("net") {
+        errors.push(
+            ".github/workflows/release.yml: DESKTOP_FFI_PREVIEW_NET_FEATURES must include `net`."
+                .to_string(),
+        );
+    } else if !release_desktop_ffi.is_empty() {
+        let mut expected_desktop_preview_net = release_desktop_ffi.clone();
+        expected_desktop_preview_net.insert("net".to_string());
+        if release_desktop_preview_net != expected_desktop_preview_net {
+            let got: Vec<&String> = release_desktop_preview_net.iter().collect();
+            let expected: Vec<&String> = expected_desktop_preview_net.iter().collect();
+            errors.push(format!(
+                ".github/workflows/release.yml: DESKTOP_FFI_PREVIEW_NET_FEATURES ({got:?}) must match DESKTOP_FFI_FEATURES plus `net` ({expected:?})."
+            ));
+        }
+    }
+
+    if let Some(release_text) = workflow_texts.get("release.yml") {
+        check_release_dual_ffi_sboms(".github/workflows/release.yml", release_text, &mut errors);
     }
 
     // Combined-feature CI coverage checks
@@ -4464,7 +4653,7 @@ jobs:
         );
         let _ = fs::write(
             root.join(".github/workflows/release.yml"),
-            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - uses: ./.github/actions/smoke-test-desktop\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
         );
         let _ = fs::write(
             root.join(".github/workflows/build-artifacts.yml"),
@@ -4786,7 +4975,7 @@ jobs:
         let (root, _guard) = make_synthetic_workflow_repo("release_clean_caches");
         let _ = fs::write(
             root.join(".github/workflows/release.yml"),
-            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n          echo android-arm64-apk-offline android-arm64-apk-preview-net\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
         );
         let report = audit_workflows(&root);
         assert!(
@@ -4953,6 +5142,72 @@ jobs:
                 "expected security governance drift error when `{required_path}` is omitted, got: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_hygiene_enforces_dual_offline_and_preview_net_release_lanes() {
+        let (root, _guard) = make_synthetic_workflow_repo("release_dual_lanes_bad");
+        let _ = fs::write(
+            root.join(".github/workflows/release.yml"),
+            "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: net,vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: ring\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: openssl-sys\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        );
+        let report = audit_workflows(&root);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("ADR 0005 violation")),
+            "expected ADR 0005 offline net error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("MOBILE_FFI_PREVIEW_NET_FEATURES must include `net`")),
+            "expected preview-net mobile net error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("DESKTOP_FFI_PREVIEW_NET_FEATURES must include `net`")),
+            "expected preview-net desktop net error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("must forbid `rustls-rustcrypto`")),
+            "expected offline rustls-rustcrypto ban error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("must require `rustls`")),
+            "expected preview-net rustls requirement error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("must forbid `aws-lc-sys`")),
+            "expected preview-net aws-lc-sys ban error, got: {:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("android-arm64-apk-preview-net")),
+            "expected missing preview-net APK lane error, got: {:?}",
+            report.errors
+        );
     }
 
     #[test]

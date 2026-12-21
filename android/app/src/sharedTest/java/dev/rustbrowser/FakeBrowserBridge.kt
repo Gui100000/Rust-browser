@@ -72,8 +72,23 @@ internal class FakeBrowserBridge : BrowserBridge {
     fun seedRestoredTab(url: String) {
         preseededRestoredTabs.add(url)
     }
+    data class MediaPreferencesCall(
+        val colorScheme: Int,
+        val contrast: Int,
+        val reducedMotion: Int
+    )
+
+    data class AccessibilityActionCall(
+        val targetNodeId: Long,
+        val action: Int,
+        val value: String?
+    )
+
     val recordedTaps = CopyOnWriteArrayList<TapEvent>()
     val recordedZoomRequests = CopyOnWriteArrayList<Float>()
+    val setMediaPreferencesCalls = CopyOnWriteArrayList<MediaPreferencesCall>()
+    val setFontScaleCalls = CopyOnWriteArrayList<Float>()
+    val dispatchedAccessibilityActions = CopyOnWriteArrayList<AccessibilityActionCall>()
     val reloadedTabIds = CopyOnWriteArrayList<Long>()
     val switchedTabIds = CopyOnWriteArrayList<Long>()
     val closedTabIds = CopyOnWriteArrayList<Long>()
@@ -426,10 +441,23 @@ internal class FakeBrowserBridge : BrowserBridge {
         targetNodeId: Long,
         action: Int,
         value: String?
-    ): String = "{}"
+    ): String {
+        dispatchedAccessibilityActions.add(AccessibilityActionCall(targetNodeId, action, value))
+        return "{}"
+    }
 
-    override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int =
-        BrowserFfiBridge.FFI_OK
+    override fun setMediaPreferences(colorScheme: Int, contrast: Int, reducedMotion: Int): Int {
+        if (!isInitialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        setMediaPreferencesCalls.add(MediaPreferencesCall(colorScheme, contrast, reducedMotion))
+        return BrowserFfiBridge.FFI_OK
+    }
+
+    override fun setFontScale(fontScale: Float): Int {
+        if (!isInitialized) return BrowserFfiBridge.FFI_ERR_NULL_POINTER
+        if (!fontScale.isFinite() || fontScale <= 0f) return BrowserFfiBridge.FFI_ERR_INVALID_ARGUMENT
+        setFontScaleCalls.add(fontScale)
+        return BrowserFfiBridge.FFI_OK
+    }
 
     override fun statusSummaryJson(): String = synchronized(lock) {
         JSONObject()

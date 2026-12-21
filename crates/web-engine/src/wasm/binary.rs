@@ -18,6 +18,9 @@ const MAX_SCANNED_SECTIONS: usize = 4_096;
 /// Hard cap on import entries scanned inside an Import section.
 const MAX_SCANNED_IMPORTS: usize = 4_096;
 
+/// WASI Preview 1 import module names flagged as unsupported under the Pure-Rust interpreter.
+const UNSUPPORTED_WASI_PREVIEW1_MODULES: [&str; 2] = ["wasi_snapshot_preview1", "wasi_unstable"];
+
 /// WASI Preview 2 import namespace prefix flagged as unsupported under the Pure-Rust interpreter
 /// (covers `wasi:cli/*`, `wasi:http/*`, `wasi:filesystem/*`, and all other `wasi:*` interfaces).
 const UNSUPPORTED_WASI_PREFIX: &str = "wasi:";
@@ -56,6 +59,19 @@ pub(super) fn component_model_diagnostic() -> CompatibilityDiagnostic {
     }
 }
 
+/// Builds the structured unsupported diagnostic for Core Wasm modules with WASI Preview 1 imports.
+pub(super) fn wasi_preview1_diagnostic(wasi_imports: &[String]) -> CompatibilityDiagnostic {
+    CompatibilityDiagnostic {
+        category: WebFeatureCategory::WebAssembly,
+        severity: CompatibilitySeverity::Unsupported,
+        feature: "WebAssembly.WasiPreview1".to_owned(),
+        message: format!(
+            "Core WebAssembly module imports unsupported WASI Preview 1 interface(s) ({}); iOS W^X-safe Pure-Rust interpreter degrades gracefully.",
+            wasi_imports.join(", ")
+        ),
+    }
+}
+
 /// Builds the structured unsupported diagnostic for Core Wasm modules with `wasi:*` imports.
 pub(super) fn wasi_preview2_diagnostic(wasi_imports: &[String]) -> CompatibilityDiagnostic {
     CompatibilityDiagnostic {
@@ -69,16 +85,63 @@ pub(super) fn wasi_preview2_diagnostic(wasi_imports: &[String]) -> Compatibility
     }
 }
 
+/// Returns `true` if a Wasm import module name targets an unsupported WASI Preview 1 module.
+pub(super) fn is_unsupported_wasi_preview1_import(module_name: &str) -> bool {
+    UNSUPPORTED_WASI_PREVIEW1_MODULES.contains(&module_name)
+}
+
 /// Returns `true` if a Wasm import module name targets an unsupported `wasi:*` namespace.
 pub(super) fn is_unsupported_wasi_preview2_import(module_name: &str) -> bool {
     module_name.starts_with(UNSUPPORTED_WASI_PREFIX)
 }
 
+/// Deduplicated unsupported WASI Preview 1 and Preview 2 import module names in encounter order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ScannedWasiImports {
+    preview1: Vec<String>,
+    preview2: Vec<String>,
+}
+
+impl ScannedWasiImports {
+    /// Records `module_name` if it matches an unsupported WASI Preview 1 or Preview 2 namespace,
+    /// deduplicating entries while preserving first-encounter order within each category.
+    pub(super) fn push_if_unsupported(&mut self, module_name: &str) {
+        if is_unsupported_wasi_preview1_import(module_name) {
+            if !self.preview1.iter().any(|existing| existing == module_name) {
+                self.preview1.push(module_name.to_owned());
+            }
+        } else if is_unsupported_wasi_preview2_import(module_name)
+            && !self.preview2.iter().any(|existing| existing == module_name)
+        {
+            self.preview2.push(module_name.to_owned());
+        }
+    }
+
+    /// Returns `true` when no unsupported WASI Preview 1 or Preview 2 imports were detected.
+    #[cfg(feature = "wasmi")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.preview1.is_empty() && self.preview2.is_empty()
+    }
+
+    /// Converts detected WASI imports into deduplicated [`CompatibilityDiagnostic`] entries in
+    /// deterministic order (`WebAssembly.WasiPreview1` before `WebAssembly.WasiPreview2`).
+    pub(super) fn into_diagnostics(self) -> Vec<CompatibilityDiagnostic> {
+        let mut diagnostics = Vec::new();
+        if !self.preview1.is_empty() {
+            diagnostics.push(wasi_preview1_diagnostic(&self.preview1));
+        }
+        if !self.preview2.is_empty() {
+            diagnostics.push(wasi_preview2_diagnostic(&self.preview2));
+        }
+        diagnostics
+    }
+}
+
 /// Scans a Core WebAssembly binary's Import section (section ID `2`) in Pure Rust without
-/// panicking on malformed or truncated payloads, returning deduplicated WASI Preview 2 import
-/// module names in encounter order.
-pub(super) fn scan_core_wasi_preview2_imports(wasm_bytes: &[u8]) -> Vec<String> {
-    let mut found = Vec::new();
+/// panicking on malformed or truncated payloads, returning deduplicated WASI Preview 1 and
+/// Preview 2 import module names in encounter order.
+pub(super) fn scan_core_wasi_imports(wasm_bytes: &[u8]) -> ScannedWasiImports {
+    let mut found = ScannedWasiImports::default();
     let mut cursor = BinaryCursor::new(wasm_bytes);
     if cursor.skip(8).is_none() {
         return found;
@@ -104,7 +167,7 @@ pub(super) fn scan_core_wasi_preview2_imports(wasm_bytes: &[u8]) -> Vec<String> 
     found
 }
 
-fn parse_import_section(payload: &[u8], out: &mut Vec<String>) {
+fn parse_import_section(payload: &[u8], out: &mut ScannedWasiImports) {
     let mut cursor = BinaryCursor::new(payload);
     let Some(import_count) = cursor.read_leb_u32() else {
         return;
@@ -119,11 +182,7 @@ fn parse_import_section(payload: &[u8], out: &mut Vec<String>) {
             break;
         }
 
-        if is_unsupported_wasi_preview2_import(module_name)
-            && !out.iter().any(|existing| existing == module_name)
-        {
-            out.push(module_name.to_owned());
-        }
+        out.push_if_unsupported(module_name);
 
         // Skip the import descriptor so subsequent imports in the section are parsed accurately.
         let Some(kind) = cursor.read_u8() else {

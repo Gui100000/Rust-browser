@@ -120,6 +120,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("robots.txt disallow must block GroundingEndpoint::ground");
     assert!(matches!(ground_err, AgentError::RightsOptOutBlocked { .. }));
@@ -154,6 +156,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("tdmrep.json reservation must block GroundingEndpoint::ground");
     assert!(matches!(ground_tdm, AgentError::RightsOptOutBlocked { .. }));
@@ -167,6 +171,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("HTML <meta name=\"robots\" content=\"noai\"> must block grounding");
     assert!(
@@ -183,6 +189,8 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("HTML <meta name=\"tdm-reservation\" content=\"1\"> must block grounding");
     assert!(
@@ -223,12 +231,15 @@ fn integration_rights_policy_gate_enforces_robots_tdmrep_and_html_meta_opt_outs(
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect("permitted URL should succeed via GroundingEndpoint");
     assert_eq!(ground_ok.url, "https://news.example/open/allowed-story");
+    assert!(ground_ok.normalized_bundle.is_none());
     let bundle = ground_ok
-        .normalized_bundle
-        .expect("normalized bundle should be present");
+        .projected_bundle
+        .expect("projected bundle should be present");
     assert_eq!(
         bundle
             .rights_metadata
@@ -265,6 +276,8 @@ fn integration_human_gui_browsing_is_not_blocked_while_automated_modes_fail_clos
             viewport_height: 720,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("automated grounding must fail closed when origin rights fetch fails");
     assert!(matches!(err, AgentError::RightsOptOutBlocked { .. }));

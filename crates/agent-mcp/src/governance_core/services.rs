@@ -14,7 +14,9 @@ use browser_core::{
     RightsPolicyEvaluator, SandboxExecutionPolicy, TabContextRegistry, TabId, TaintFirewall,
     TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
 };
-use file_normalizer::{DocumentNormalizer, NormalizedBundle};
+use file_normalizer::{
+    ChannelSelection, DocumentNormalizer, NormalizedBundle, ProjectedNormalizedBundle,
+};
 use web_engine::{
     AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph, WebPageTranslationEngine,
 };
@@ -789,6 +791,8 @@ pub(crate) struct PreparedGround {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub mode: ControlMode,
+    pub channel_selection: Option<ChannelSelection>,
+    pub include_full_bundle: bool,
 }
 
 /// Post-navigation state computed during grounding before optional SoM/diagnostics capture.
@@ -796,6 +800,7 @@ pub(crate) struct CommittedGroundNav {
     pub current_url: String,
     pub diff: SemanticDiff,
     pub normalized_bundle: Option<NormalizedBundle>,
+    pub projected_bundle: Option<ProjectedNormalizedBundle>,
 }
 
 /// Outcome of executing a sans-I/O MCP tool through [`GovernanceCore`].

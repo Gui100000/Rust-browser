@@ -856,6 +856,8 @@ fn capture_page_viewport_region_full_page_and_som_sync_async_parity() {
         viewport_width: 800,
         viewport_height: 450,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     };
     let sync_ground = sync_orch.ground(req.clone()).expect("sync ground");
     let async_ground = block_on_ready(async_orch.ground(req)).expect("async ground");

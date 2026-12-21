@@ -91,6 +91,8 @@ fn audit_sink_records_mcp_cdp_grounding_and_taint_with_explicit_attribution() {
         viewport_height: 720,
         trust: TrustLevel::UserDirect,
         tab_id: None,
+        channel_selection: None,
+        include_full_bundle: false,
     }
     .with_attribution(Some(ground_actor.clone()), Some("corr-ground-1".to_owned()));
     let ground_resp = orch
@@ -195,6 +197,8 @@ fn audit_sink_continues_recording_when_hook_bus_is_paused_or_disabled_during_zer
             viewport_height: 600,
             trust: TrustLevel::UserDirect,
             tab_id: None,
+            channel_selection: None,
+            include_full_bundle: false,
         })
         .expect_err("grounding must reject during Zero-Token Sleep");
     assert_eq!(ground_err, AgentError::ZeroTokenSleepActive);

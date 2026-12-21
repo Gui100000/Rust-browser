@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #540 (`5157397e`, covering PRs #284–#540); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #548 (`15b93d9c`, covering PRs #284–#555); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added a Pure-Rust bidirectional media format converter (`converter/`; PR #95), zero-new-dep `PostCaptureMediaEditor` (`media_editor/` — zoom/crop, resize, FPS retiming & universal format export), and `FileMetadataInspector` (`metadata/` — magic-byte format spoofing detection, SHA-256 digests, and bounded/redacted embedded metadata extraction) in `file-normalizer` (PR #185).
   - Added functional and visual site text description alongside async `MediaDescriber` and `MetadataFallbackDescriber` in `media-describer` (PR #91).
   - Wired feature-gated Pure-Rust `Symphonia 0.6` audio decoding (`file-normalizer/media`) and Pure-Rust crate codecs (`image`, `hound`, `ammonia`, `csv`) in `file-normalizer` (PR #219).
-  - Added dual-field projected grounding and `UniversalNormalizer` projection across `file-normalizer`, `web-engine`, and `agent-mcp` (PR #498), and wired locked `zip 9.9.0` and `image` BMP readers in `file-normalizer` (PR #538).
+  - Added dual-field projected grounding and `UniversalNormalizer` projection across `file-normalizer`, `web-engine`, and `agent-mcp` (PR #498), wired locked `zip 9.9.0` and `image` BMP readers in `file-normalizer` (PR #538), and integrated Pure-Rust `fast_image_resize 6.2.0` SIMD and quality resampling filters across `file-normalizer` and `agent-mcp` (PR #541).
 - **MCP/CDP Orchestration, Sans-I/O Governance, Rollback & Multi-Agent Bridge (`agent-mcp`):**
   - Implemented triple-mode shared-state orchestration (`SharedStateOrchestrator`, runtime-agnostic per-tab `AsyncSharedStateOrchestrator` with `WebEngineFactory` isolation), MCP `2026-07-28` non-blocking handoff tickets, Zero-Token Sleep `HandoffWaitGate`, 3-action `MerkleCircuitBreaker`, `CdpBridge`, and headless LLM `GroundingEndpoint`.
   - Extracted sans-I/O `GovernanceCore` (`governance_core.rs`) bringing `AsyncSharedStateOrchestrator` to 100% governance parity with `SharedStateOrchestrator`, added consolidation accessors, seeded default built-in Modern Web Guidance skills, and eliminated all production `.expect()` panics (PR #109, #112).
@@ -68,7 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Unified profile persistence into `profile.redb` (`browser-core/src/persistence/profile_store.rs`) with two-phase swap, shared `profile_init` bootstrap, and FFI/Android wiring (`browser-app-ffi`, `android/`; PR #458).
   - Added fallible `try_clear_session_data`/`try_rotate_session`/`BrowserApp::try_clear_browsing_data`, `AuditOutcome::Error`, `RedbTabManager` `HISTORY_TABLE` fix + `compact(CompactionMode::Maximum)`, shared `open_and_migrate_redb_store`, atomic `attach_redb_stores_with_retry`/`attach_all_redb_stores`, and `<1,000`-LOC `tab_store/` modularization (`browser-core`, `browser-app`; PR #460).
   - Added Wave 18 encrypted OAuth vault & governance tables in unified `profile.redb` (`profile_store/{mod,browsing,governance}.rs`, `profile_vault.rs`), mandatory `GovernanceCore` pre-auth gate (`pre_auth_gate.rs`), and live BYOK vault verification (`browser-core`, `browser-migrator`, `agent-mcp`, `browser-app`; PR #463).
-  - Added startup URL acceptance via `--url` flag and positional CLI arguments in `browser-app` (PR #504), and added a Pure-Rust Ed25519 update-manifest signer CLI wired into release and prerelease signing across `browser-core` and CI (PR #508).
+  - Added startup URL acceptance via `--url` flag and positional CLI arguments in `browser-app` (PR #504), added a Pure-Rust Ed25519 update-manifest signer CLI wired into release and prerelease signing across `browser-core` and CI (PR #508), and shared lock-free GPC/DNT privacy signals across HTTP, JS, UI, and FFI (`browser-core`, `web-engine`, `browser-ui`, `browser-app`, `browser-app-ffi`; PR #543).
 - **UI, Accessibility, Mobile FFI & Migration Foundations (`browser-ui`, `browser-app-ffi`, `browser-migrator`):**
   - Added responsive Desktop/Tablet/Phone layout breakpoints (`DeviceFormFactor`), unified input routing, opt-in AccessKit `0.25.2` chrome+viewport bridge (`AccessKitBridge`), WCAG 2.2 preferences (`prefers_reduced_motion`, `font_scale`, BCP 47 `lang`), HiDPI `scale_factor` propagation, and main-thread `UiHost` boundary (ADR 0004).
   - Added human browser UX/UI controls (`browsing.rs`), granular pre-auth prompts (`safety_prompt/`), live AI inspector/rollback (`ai_inspector.rs`), segmented action log viewer (`action_log_ui.rs`), and Landscape/Portrait responsive ergonomics in `browser-ui` (PR #99, #166).
@@ -108,6 +108,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added an authorized PR Check Control workflow (`.github/workflows/pr-check-control.yml`) for Stitch and operators with `docs/github-automation.md` and `llms.txt` parity (PR #447).
   - Added hot-surface lease registry (`hot-surfaces.json`) and PR serialization gate in `.github/workflows/pr-automation.yml` (PR #490), and shipped dual `-offline` and `-preview-net` FFI/APK release lanes with a refined offline notice (`release`, `audit`, `web-engine`; PR #500).
   - Added the `check-module-size` ratchet gate in `tools/repo-tool` (wired into `ci.yml` and `alignment-audit.yml`) and split oversized `repo-tool` modules (`audit/`, `audit_spec/`, `docs_sync/`, `wiki/`; PR #528), reconciled ADRs 0001–0005, authored ADRs 0007–0009, and added `repo-tool` ADR sync checks (PR #539).
+  - Added automated core-doc drift guards (`tools/repo-tool`; PR #542), unified Docs CI checks into the Pure-Rust `repo-tool` `check-docs-gate` and `build-docs-pages` commands (`.github/workflows/docs.yml`; PR #549), and added `UNKNOWN` mergeability backoff retries, health-aware hot-surface arbitration, and a re-evaluation sweep to `.github/workflows/pr-automation.yml` (PR #555).
 
 ### Changed
 
@@ -135,7 +136,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #400 (PR #404), extracted SAST-sensitive inline tests into sibling `*_tests.rs` files (PR #402), fixed feature-gated rustdoc links and expanded the Docs CI matrix (PR #405), and indexed `CookieJar` by registrable domain with batched `Set-Cookie` ingestion in `web-engine` (PR #409).
 - Synced `repo-state.json`/`CHANGELOG.md` to PR #414 (PR #415), refreshed all 9 crate READMEs, rustdoc examples, and CI parity gates (PR #417), synced `AGENTS.md` rules and built-in `v3.0.0` `SKILL.md` CLI flags (PR #423), refreshed `llms.txt` with `docs_sync` coverage checks (PR #426), and refreshed `README.md` above-the-fold with hero visual, downloads, Codespaces, and MCP config (PR #428).
 - Expanded auto-labeler path rules with an Android release category (PR #425), refreshed `repo-state.json`/`CHANGELOG.md` to PR #428 (PR #430), expanded label validator and post-merge orchestrator watched paths in CI workflows (PR #429), and hardened `repo-metadata-sync` with a URL reachability guard and drift summary (PR #435).
-- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` (PR #438), `main@6eb722da` (PR #443), `main@b1a9db81` (PR #446), `main@8592e883` (PR #454), `main@a04ea67f` (PR #461), `main@56fcbede` (PR #464), `main@6389d5e0` (PR #468), `main@4a639555` (PR #491), `main@442338dd` (PR #505), `main@8c50a934` (PR #523), and `main@81d117b3` (PR #537).
+- Refreshed `repo-state.json` and `CHANGELOG.md` to `main@a9669a98` (PR #438), `main@6eb722da` (PR #443), `main@b1a9db81` (PR #446), `main@8592e883` (PR #454), `main@a04ea67f` (PR #461), `main@56fcbede` (PR #464), `main@6389d5e0` (PR #468), `main@4a639555` (PR #491), `main@442338dd` (PR #505), `main@8c50a934` (PR #523), `main@81d117b3` (PR #537), and `main@5157397e` (PR #542).
 - Refactored core docs readability (`docs/{architecture,cross-device,github-automation,pure-rust-web-compatibility,security}.md`), expanded `tools/repo-tool` `docs_sync` guards, and synced GitHub automation parity (`.github/release.yml`, `.github/workflows/pr-automation.yml`; PR #448).
 - Optimized UI, transport, and engine hot paths: modularized and virtualized `browser-ui` utility drawers with borrowed lists and `BTreeSet` selection (PR #449), wired `AsyncOrchestratorHost`, single-pass JSON-RPC parsing (`protocol/jsonrpc_parse.rs`), and blocking accept loops across `agent-mcp` and `browser-app` (PR #452), and implemented single-parse page load (`backend/page_load.rs`), concurrent subresource loading, and batched JS IPC across `web-engine` and `browser-app` (PR #453).
 - Fingerprint-gated accessibility sync and implemented single-pass live session reconciliation in `browser-app` (`crates/browser-app/src/{accessibility_bridge,live_session}.rs`; PR #455).
@@ -145,7 +146,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Set explicit `weak_text_color` contrast and reflowed the desktop top bar at 200% zoom in `browser-ui` (`wgpu_host/{chrome,theme,top_nav}.rs`; PR #476).
 - Preserved translation guards in extraction and source hints in cache in `web-engine` (PR #488).
 - Borrowed `SemanticGraph` via trait and pruned FFI hit-test work across `web-engine`, `browser-app`, and `browser-app-ffi` (PR #507).
-- Adopted Pure-Rust `oo7` as the sole Linux keyring backend and scoped `keyring` to macOS/Windows across `browser-core`, `Cargo.toml`, and `deny.toml` (PR #525), and synced GitHub automation guides (`AGENTS.md`, `CONTRIBUTING.md`, `docs/github-automation.md`) while adding `tools/repo-tool/README.md` (PR #533).
+- Adopted Pure-Rust `oo7` as the sole Linux keyring backend and scoped `keyring` to macOS/Windows across `browser-core`, `Cargo.toml`, and `deny.toml` (PR #525), synced GitHub automation guides (`AGENTS.md`, `CONTRIBUTING.md`, `docs/github-automation.md`) while adding `tools/repo-tool/README.md` (PR #533), and authenticated loopback HTTP checks in `.github/actions/smoke-test-desktop` (PR #552).
+- Upgraded Android shell, accessibility views/tests, and CI/release workflows to Android API 36 with JDK 21 Robolectric (`android/`, `.github/workflows/{ci,build-artifacts,prerelease-windows-android,release}.yml`; PR #548).
 
 ### Fixed
 
@@ -186,6 +188,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Hardened `web-engine` with strict scheme equality in `ParsedHttpUrl::same_site` (PR #517), balanced stylesheet braces before wrapping `@media` CSS (PR #520), `SemanticGraph` `parent_links` rebuild on `Deserialize` (PR #521), and a fixed 8 MiB window cap in the Zstandard decoder (PR #522).
 - Enforced desktop loopback bridge deadlines and transactional detach rollback across `browser-app` and `browser-ui` (Wave 22C; PR #518).
 - Propagated `ancestor_hidden` in `document_order_ids` traversal (PR #536), wired live origin/page rights enforcement and `Agent-Disclosure` header (PR #526), delegated `browser-app-ffi` C-ABI translation override state to `BrowserApp` (PR #530), and guarded idempotent viewport geometry updates in `browser-app-ffi` (PR #540).
+- Eliminated Android tab-switch double-load and added tap feedback, per-tab close, and 48dp AI targets (`android/`; PR #529), and replaced remaining CLI/UI debug labels while simplifying GitHub issue forms (`browser-app`, `browser-ui`, `.github/ISSUE_TEMPLATE/`; PR #550).
+- Restored post-merge orchestrator permission parity and added a reusable-workflow guard in `tools/repo-tool` (`.github/workflows/post-merge-orchestrator.yml`, `tools/repo-tool/src/audit/`; PR #554).
 
 ### Security
 
@@ -217,3 +221,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Enforced fail-closed behavior on missing OAuth vault keys while keeping non-keyring secrets ephemeral in `browser-app` (`profile_init.rs`, `profile_vault.rs`, `vault.rs`, `main.rs`; PR #479).
 - Authenticated the loopback bridge, synced `SurfaceAttached`, and wired headless GUI attach across `browser-ui` and `browser-app` (PR #495).
 - Isolated the profile master key in a dedicated internal keyring namespace and rejected reserved `profile/` BYOK handles in `browser-app` (PR #511, #512).
+- Hardened WASI resource limits, timeout interruption, WASI Preview 1 bindings, and terminal process-tree cleanup across `web-engine`, `agent-mcp`, and `browser-app` (PR #553).

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use browser_core::{ClearBrowsingDataScope, ControlMode, TabId};
 
-use crate::accessibility::{AccessKitBridge, ViewportBounds};
+use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, FocusVisibleMode, ViewportBounds};
 use crate::browsing::BrowserDrawerKind;
 use crate::host::SurfaceAttachmentState;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
@@ -114,6 +114,36 @@ pub fn apply_desktop_theme(ctx: &egui::Context, shell: &HeadlessUiShell) -> Chro
     ctx.set_visuals(palette.to_egui_visuals());
     ctx.set_zoom_factor(shell.settings().sanitized_font_scale());
     palette
+}
+
+/// Paints a high-contrast WCAG 2.2 SC 2.4.7 keyboard focus ring outside `rect` using the
+/// active [`ChromePalette`] focus ring token (`>= 3.0:1` across light, dark, and high-contrast).
+pub(crate) fn paint_focus_ring(ui: &egui::Ui, palette: &ChromePalette, rect: egui::Rect) {
+    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let ring_rect = rect.expand(2.0);
+    ui.painter().rect_stroke(
+        ring_rect,
+        egui::CornerRadius::same(4),
+        palette.focus_ring_stroke(),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Paints a high-contrast keyboard focus ring around `rect` when `shell.focus_state()` is in
+/// [`FocusVisibleMode::Keyboard`] and its active target matches `target`.
+pub(crate) fn paint_focus_ring_if_focused(
+    ui: &egui::Ui,
+    shell: &HeadlessUiShell,
+    palette: &ChromePalette,
+    target: ChromeFocusTarget,
+    rect: egui::Rect,
+) {
+    let focus = shell.focus_state();
+    if focus.focus_visible == FocusVisibleMode::Keyboard && focus.active_target == target {
+        paint_focus_ring(ui, palette, rect);
+    }
 }
 
 /// Returns high-contrast button text whose color never collides with `selection.bg_fill`.
@@ -256,6 +286,7 @@ pub fn render_desktop_chrome(
         || active_drawer.is_some()
     {
         result.right_drawer_visible = true;
+        drawer_state.begin_drawer_focus_frame();
         let drawer_panel = egui::Panel::right("rust_browser_right_drawer")
             .default_size(280.0)
             .min_size(240.0)
@@ -273,7 +304,7 @@ pub fn render_desktop_chrome(
                 } else if drawer_state.metadata_inspector_open {
                     render_metadata_inspector_drawer(ui, shell, drawer_state, &mut result);
                 } else if tab_context_open {
-                    render_tab_context_drawer(ui, shell, &mut result);
+                    render_tab_context_drawer(ui, shell, drawer_state, &mut result);
                 } else if let Some(drawer) = active_drawer {
                     render_utility_drawer(ui, shell, drawer, drawer_state, &mut result);
                 }
@@ -298,6 +329,8 @@ pub fn render_desktop_chrome(
         if let Some(node_id) = drawer_node_id {
             record_chrome_bounds(ui, shell, &mut result, node_id, drawer_panel.response.rect);
         }
+    } else {
+        drawer_state.clear_drawer_focus_frame();
     }
 
     // 6. Central Web Content Viewport
@@ -315,6 +348,13 @@ pub fn render_desktop_chrome(
                 rect,
             );
             render_central_viewport(ui, shell, viewport_binding, &mut result);
+            if shell.focus_state().focus_visible == FocusVisibleMode::Keyboard
+                && shell.focus_state().active_target == ChromeFocusTarget::WebViewport
+                && rect.width() > 8.0
+                && rect.height() > 8.0
+            {
+                paint_focus_ring(ui, &palette, rect.shrink(4.0));
+            }
         });
 
     // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)
@@ -324,7 +364,7 @@ pub fn render_desktop_chrome(
     }
 
     if keyboard_moved_focus {
-        sync_egui_focus_from_shell(ui.ctx(), shell);
+        sync_egui_focus_from_shell(ui.ctx(), shell, drawer_state);
     }
 
     result
@@ -355,13 +395,20 @@ fn render_tab_tree_sidebar(
     result: &mut ChromeRenderResult,
 ) {
     let total_tabs = shell.tab_tree().nodes.len();
-    ui.horizontal(|ui| {
+    let header_resp = ui.horizontal(|ui| {
         ui.strong("Tab Tree");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let suffix = if total_tabs == 1 { "Tab" } else { "Tabs" };
             ui.weak(format!("{total_tabs} Open {suffix}"));
         });
     });
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::TabTree,
+        header_resp.response.rect,
+    );
     ui.separator();
 
     let visible_tabs: Vec<(TabId, String, usize, bool)> = shell
@@ -400,6 +447,13 @@ fn render_tab_tree_sidebar(
                         AccessKitBridge::tab_node_id(tab_id),
                         tab_resp.rect,
                     );
+                    paint_focus_ring_if_focused(
+                        ui,
+                        shell,
+                        palette,
+                        ChromeFocusTarget::TabItem(tab_id),
+                        tab_resp.rect,
+                    );
                     if tab_resp.clicked() {
                         result.actions.push(ChromeRenderAction::SelectTab(tab_id));
                     }
@@ -427,6 +481,13 @@ fn render_tab_tree_sidebar(
         shell,
         result,
         AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
+        new_tab_resp.rect,
+    );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::NewTabButton,
         new_tab_resp.rect,
     );
     if new_tab_resp.clicked() {

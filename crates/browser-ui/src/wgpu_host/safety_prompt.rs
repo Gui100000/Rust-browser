@@ -6,7 +6,9 @@ use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
 use crate::host::SurfaceAttachmentState;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 use crate::shell::HeadlessUiShell;
-use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
+use crate::wgpu_host::chrome::{
+    ChromeRenderAction, ChromeRenderResult, paint_focus_ring_if_focused,
+};
 use crate::wgpu_host::keyboard::{record_chrome_bounds, safety_prompt_message_egui_id};
 use crate::wgpu_host::mode_chrome::render_mode_status_pill;
 use crate::wgpu_host::theme::ChromePalette;
@@ -116,6 +118,13 @@ pub(crate) fn render_safety_prompt_modal(
                         AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
                         msg_resp.rect,
                     );
+                    paint_focus_ring_if_focused(
+                        ui,
+                        shell,
+                        palette,
+                        ChromeFocusTarget::SafetyPromptMessageInput,
+                        msg_resp.rect,
+                    );
                     if msg_resp.gained_focus()
                         && ui
                             .ctx()
@@ -154,6 +163,13 @@ pub(crate) fn render_safety_prompt_modal(
                         shell,
                         result,
                         AccessKitBridge::safety_prompt_action_node_id(action_idx),
+                        btn_resp.rect,
+                    );
+                    paint_focus_ring_if_focused(
+                        ui,
+                        shell,
+                        palette,
+                        ChromeFocusTarget::SafetyPromptAction(action_idx),
                         btn_resp.rect,
                     );
                     if btn_resp.clicked() {

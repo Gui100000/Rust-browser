@@ -217,7 +217,7 @@ fn parity_hooks_enabled_dispatch_order_block_and_escalation() {
 
     // 5. Verify `with_hook_bus` builder replaces the hook bus cleanly.
     let custom_events = Arc::new(Mutex::new(Vec::new()));
-    let mut bus = InMemoryHookBus::with_enabled(true);
+    let bus = InMemoryHookBus::with_enabled(true);
     bus.register(RecordingHook::new(Arc::clone(&custom_events)));
     let async_with_bus =
         AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new()).with_hook_bus(bus);
@@ -463,11 +463,7 @@ fn parity_mcp_v2_handoff_tickets_capabilities_and_subscriptions() {
         .resolve_handoff(HandoffResolution::Approved, None)
         .unwrap();
     async_orch
-        .resolve_handoff(
-            TabId(1),
-            HandoffResolution::Approved,
-            Some("2FA done".to_owned()),
-        )
+        .resolve_handoff(TabId(1), HandoffResolution::Approved, None)
         .unwrap();
 
     let sync_drained = sync_orch.drain_subscription_events(&all_filter);

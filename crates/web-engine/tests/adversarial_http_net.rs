@@ -59,7 +59,7 @@ fn loopback_fetcher() -> PureRustHttpFetcher {
         })
 }
 
-fn read_mock_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+fn read_mock_http_request<R: Read>(stream: &mut R) -> Vec<u8> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let n = stream.read(&mut chunk).unwrap_or(0);
@@ -1249,14 +1249,15 @@ mod net_tls_adversarial_tests {
                 let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
                 let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
                 let mut tls_stream = StreamOwned::new(conn, tcp);
-                let mut req_buf = [0u8; 4096];
-                let _ = tls_stream.read(&mut req_buf);
+                let _ = read_mock_http_request(&mut tls_stream);
                 let resp = format!(
                     "HTTP/1.1 {status}\r\n\
                      Location: http://127.0.0.1:{plain_port}/plain?secret=DOWNGRADE_LEAK\r\n\
+                     Connection: close\r\n\
                      Content-Length: 0\r\n\r\n"
                 );
                 let _ = tls_stream.write_all(resp.as_bytes());
+                tls_stream.conn.send_close_notify();
                 let _ = tls_stream.flush();
             }
         });

@@ -17,7 +17,7 @@ use crate::wgpu_host::theme::ChromePalette;
 
 use super::{
     ChromeRenderAction, ChromeRenderResult, MIN_TARGET_PX, muted_selectable_text,
-    selectable_button_text,
+    paint_focus_ring_if_focused, selectable_button_text,
 };
 
 /// Minimum logical width (in `egui` points) required to render all 19 top navigation bar
@@ -92,6 +92,13 @@ fn render_nav_and_url_controls(
         AccessKitBridge::BACK_BUTTON_NODE_ID,
         back_resp.rect,
     );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::BackButton,
+        back_resp.rect,
+    );
     if back_resp.clicked() {
         let _ = shell.navigate_back();
     }
@@ -107,6 +114,13 @@ fn render_nav_and_url_controls(
         shell,
         result,
         AccessKitBridge::FORWARD_BUTTON_NODE_ID,
+        fwd_resp.rect,
+    );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::ForwardButton,
         fwd_resp.rect,
     );
     if fwd_resp.clicked() {
@@ -127,6 +141,13 @@ fn render_nav_and_url_controls(
         shell,
         result,
         AccessKitBridge::RELOAD_STOP_BUTTON_NODE_ID,
+        reload_resp.rect,
+    );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::ReloadStopButton,
         reload_resp.rect,
     );
     if reload_resp.clicked() {
@@ -171,6 +192,7 @@ fn render_nav_and_url_controls(
         AccessKitBridge::URL_BAR_NODE_ID,
         url_resp.rect,
     );
+    paint_focus_ring_if_focused(ui, shell, palette, ChromeFocusTarget::UrlBar, url_resp.rect);
     if !keyboard_moved_focus && url_resp.gained_focus() {
         shell.set_focus(ChromeFocusTarget::UrlBar);
     }
@@ -374,6 +396,13 @@ fn render_emergency_stop_button(
         AccessKitBridge::EMERGENCY_STOP_NODE_ID,
         stop_resp.rect,
     );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::EmergencyStopButton,
+        stop_resp.rect,
+    );
     if stop_resp.clicked() {
         let _ = shell.handle_input_command(InputEvent::EmergencyStopHotkey);
         result.actions.push(ChromeRenderAction::EmergencyStop);
@@ -440,6 +469,13 @@ fn render_handoff_switch(
         shell,
         result,
         AccessKitBridge::HANDOFF_SWITCH_NODE_ID,
+        handoff_union,
+    );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::HandoffSwitch,
         handoff_union,
     );
 }

@@ -8,7 +8,8 @@ use browser_core::{
     HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent,
     LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision, RightsMetadata,
     RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision, TaintFirewall,
-    TerminalBackend, TrustLevel, ValidatedUrl, VaultConfig, WasiSandbox,
+    TerminalBackend, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
+    WasiResourceLimits, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, PlainTextNormalizer};
 use serde_json::json;
@@ -22,8 +23,8 @@ use crate::protocol::{
 use super::{
     ActiveHandoffEntry, CompletedHandoffRecord, DEFAULT_AGENT_DISCLOSURE_NAME, GateOutcome,
     GovernanceCore, GovernanceServices, HandoffTriggerRequest, MAX_ACTIVE_HANDOFF_TICKETS,
-    TabGovernanceState, bounded_semantic_diff_json, handoff_reason_slug, parse_capped_wait_secs,
-    parse_max_diff_nodes,
+    PendingTerminalHandoff, TabGovernanceState, bounded_semantic_diff_json, handoff_reason_slug,
+    parse_capped_wait_secs, parse_max_diff_nodes,
 };
 
 impl GovernanceCore {
@@ -47,6 +48,7 @@ impl GovernanceCore {
             vault_config: VaultConfig::default(),
             device_form_factor: DeviceFormFactor::Desktop,
             sandbox_policy: SandboxExecutionPolicy::default(),
+            wasi_limits: WasiResourceLimits::default(),
             wasi_sandbox: Arc::new(PolicyCheckingWasiSandbox::with_noop(
                 DeviceFormFactor::Desktop,
                 SandboxExecutionPolicy::default(),
@@ -77,6 +79,7 @@ impl GovernanceCore {
             vault_config: self.vault_config.clone(),
             device_form_factor: self.device_form_factor,
             sandbox_policy: self.sandbox_policy,
+            wasi_limits: self.wasi_limits.clone(),
             wasi_sandbox: Arc::clone(&self.wasi_sandbox),
             custom_wasi_sandbox: self.custom_wasi_sandbox,
             terminal_backend: Arc::clone(&self.terminal_backend),
@@ -110,6 +113,10 @@ impl GovernanceCore {
 
     pub(crate) fn set_normalizer_arc(&mut self, normalizer: Arc<dyn DocumentNormalizer>) {
         self.normalizer = normalizer;
+    }
+
+    pub(crate) fn set_wasi_limits(&mut self, limits: WasiResourceLimits) {
+        self.wasi_limits = limits;
     }
 
     pub(crate) fn set_wasi_sandbox<W: WasiSandbox + 'static>(&mut self, sandbox: W) {
@@ -279,6 +286,7 @@ impl GovernanceCore {
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
                         agent_message: None,
+                        pending_terminal: None,
                     }),
                 }
             }
@@ -340,6 +348,7 @@ impl GovernanceCore {
                         actor: Some(actor.clone()),
                         correlation_id: correlation_id.map(str::to_owned),
                         agent_message: None,
+                        pending_terminal: None,
                     }),
                 }
             }
@@ -389,6 +398,7 @@ impl GovernanceCore {
                     actor: Some(actor.clone()),
                     correlation_id: correlation_id.map(str::to_owned),
                     agent_message: None,
+                    pending_terminal: None,
                 }),
             };
         }
@@ -421,6 +431,28 @@ impl GovernanceCore {
         fallback_origin: String,
         fallback_graph: SemanticGraph,
         agent_message: Option<String>,
+    ) -> HandoffTicket {
+        self.issue_handoff_ticket_with_context(
+            tab_id,
+            reason,
+            local_ui_notice,
+            fallback_origin,
+            fallback_graph,
+            agent_message,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn issue_handoff_ticket_with_context(
+        &mut self,
+        tab_id: TabId,
+        reason: HandoffReason,
+        local_ui_notice: &str,
+        fallback_origin: String,
+        fallback_graph: SemanticGraph,
+        agent_message: Option<String>,
+        pending_terminal: Option<PendingTerminalHandoff>,
     ) -> HandoffTicket {
         let id = self.next_handoff_id;
         self.next_handoff_id = self.next_handoff_id.saturating_add(1);
@@ -458,9 +490,31 @@ impl GovernanceCore {
                 ticket: ticket.clone(),
                 pre_handoff_origin,
                 pre_handoff_graph,
+                pending_terminal,
             },
         );
         ticket
+    }
+
+    pub(crate) fn take_pending_terminal_for_tab(
+        &mut self,
+        tab_id: TabId,
+    ) -> Option<PendingTerminalHandoff> {
+        self.active_handoff_tickets
+            .get_mut(&tab_id)
+            .and_then(|entry| entry.pending_terminal.take())
+    }
+
+    pub(crate) fn record_completed_handoff_terminal_outcome(
+        &mut self,
+        handoff_id: &str,
+        terminal_result: Option<TerminalCommandResult>,
+        terminal_error: Option<String>,
+    ) {
+        if let Some(record) = self.completed_handoffs.get_mut(handoff_id) {
+            record.terminal_result = terminal_result;
+            record.terminal_error = terminal_error;
+        }
     }
 
     pub(crate) fn build_handoff_outcome(&self, ticket: HandoffTicket) -> McpToolOutcome {
@@ -519,6 +573,8 @@ impl GovernanceCore {
                 semantic_diff: post_diff.clone(),
                 human_decision,
                 human_message,
+                terminal_result: None,
+                terminal_error: None,
             },
         );
         can_emit.then_some(SubscriptionEvent::HandoffResumed {
@@ -677,6 +733,8 @@ impl GovernanceCore {
                 "agent_message": record.ticket.agent_message,
                 "human_decision": record.human_decision,
                 "human_message": record.human_message,
+                "terminal_result": record.terminal_result,
+                "terminal_error": record.terminal_error,
             }),
         }))
     }
@@ -714,6 +772,8 @@ impl GovernanceCore {
                 "agent_message": record.ticket.agent_message,
                 "human_decision": record.human_decision,
                 "human_message": record.human_message,
+                "terminal_result": record.terminal_result,
+                "terminal_error": record.terminal_error,
                 "wait_cap_secs": MAX_HANDOFF_WAIT_CAP_SECS,
             }));
         }

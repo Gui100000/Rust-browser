@@ -15,7 +15,7 @@ import kotlin.math.floor
  * `invalid`, `current`, `level`, `live`, `lang`, and `viewport_subtree.lang`).
  *
  * Mirrors desktop `ViewportAccessibilityNode` token validation rules in
- * `crates/browser-ui/src/accessibility/viewport.rs` and preserves `minSdk = 26` / `targetSdk = 35`
+ * `crates/browser-ui/src/accessibility/viewport.rs` and preserves `minSdk = 26` / `targetSdk = 36`
  * compatibility using only Android framework APIs.
  */
 internal object ViewportAriaMetadata {

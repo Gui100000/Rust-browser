@@ -183,4 +183,129 @@ class MainActivityAccessibilityTest {
             assertEquals(1.75f, harness.bridge.setFontScaleCalls.last(), 0.001f)
         }
     }
+
+    @Test
+    @Config(sdk = [36])
+    fun modeBadgeToggleUsesPoliteLiveRegionWithoutDeprecatedAnnouncementOnApi36() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val shadowManager = shadowOf(manager)
+        shadowManager.setEnabled(true)
+
+        AndroidBrowserE2EHarness.launch(
+            profile = AndroidBrowserE2EHarness.DeviceProfile.PHONE_PORTRAIT
+        ).use { harness ->
+            val activity = harness.activity
+            assertEquals(
+                "modeBadge must expose polite live region on API 36",
+                View.ACCESSIBILITY_LIVE_REGION_POLITE,
+                activity.modeBadge.accessibilityLiveRegion
+            )
+
+            val eventsBeforeToggle = shadowManager.sentAccessibilityEvents.size
+            harness.tapModeBadge()
+
+            val eventsAfterToggle = shadowManager.sentAccessibilityEvents.drop(eventsBeforeToggle)
+            @Suppress("DEPRECATION")
+            assertEquals(
+                "Mode toggle must not emit deprecated TYPE_ANNOUNCEMENT on API 36",
+                0,
+                eventsAfterToggle.count { it.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT }
+            )
+            val stateChangeEvents = eventsAfterToggle.filter {
+                it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                    (it.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION) != 0
+            }
+            assertTrue(
+                "Mode toggle must emit TYPE_WINDOW_CONTENT_CHANGED with STATE_DESCRIPTION on API 36",
+                stateChangeEvents.any { event ->
+                    event.text.any { it.toString().contains("AI Agent mode enabled.") }
+                }
+            )
+
+            // Repeated identical error banners must still leave statusBanner visible and assertive.
+            harness.enterUrlAndSubmit("javascript:alert(1)")
+            val firstText = activity.statusBanner.text.toString()
+            harness.enterUrlAndSubmit("javascript:alert(1)")
+            assertEquals(View.VISIBLE, activity.statusBanner.visibility)
+            assertEquals(firstText, activity.statusBanner.text.toString())
+            assertEquals(
+                View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE,
+                activity.statusBanner.accessibilityLiveRegion
+            )
+        }
+    }
+
+    @Test
+    @Config(sdk = [36])
+    fun systemBarColorAssignmentsAreGuardedOnApi36() {
+        AndroidBrowserE2EHarness.launch(
+            profile = AndroidBrowserE2EHarness.DeviceProfile.PHONE_PORTRAIT
+        ).use { harness ->
+            val window = harness.activity.window
+            val palette = AndroidChromePalette.forNightMode(false)
+
+            @Suppress("DEPRECATION")
+            run {
+                assertTrue(
+                    "API 36 edge-to-edge must not apply legacy statusBarColor",
+                    window.statusBarColor != palette.humanTopBg
+                )
+                assertTrue(
+                    "API 36 edge-to-edge must not apply legacy navigationBarColor",
+                    window.navigationBarColor != palette.bottomBarBg
+                )
+            }
+
+            val controller = window.insetsController
+            assertNotNull("API 36 window must expose WindowInsetsController", controller)
+            assertTrue(
+                "Human light mode must request light status bar icons on API 36",
+                (controller!!.systemBarsAppearance and
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0
+            )
+
+            // Toggling to AI Agent mode updates icon polarity without touching deprecated bar colors.
+            harness.tapModeBadge()
+
+            @Suppress("DEPRECATION")
+            run {
+                assertTrue(
+                    "API 36 AI mode must not apply legacy statusBarColor",
+                    window.statusBarColor != palette.aiTopBg
+                )
+            }
+            assertEquals(
+                "AI dark top bar must clear light status bar icon appearance on API 36",
+                0,
+                controller.systemBarsAppearance and
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            )
+        }
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun systemBarColorAssignmentsStillApplyBelowApi35() {
+        AndroidBrowserE2EHarness.launch(
+            profile = AndroidBrowserE2EHarness.DeviceProfile.PHONE_PORTRAIT
+        ).use { harness ->
+            val window = harness.activity.window
+            val palette = AndroidChromePalette.forNightMode(false)
+
+            @Suppress("DEPRECATION")
+            run {
+                assertEquals(palette.humanTopBg, window.statusBarColor)
+                assertEquals(palette.bottomBarBg, window.navigationBarColor)
+            }
+
+            harness.tapModeBadge()
+
+            @Suppress("DEPRECATION")
+            run {
+                assertEquals(palette.aiTopBg, window.statusBarColor)
+                assertEquals(palette.bottomBarBg, window.navigationBarColor)
+            }
+        }
+    }
 }

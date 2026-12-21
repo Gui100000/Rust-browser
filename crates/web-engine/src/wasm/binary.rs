@@ -135,6 +135,162 @@ impl ScannedWasiImports {
         }
         diagnostics
     }
+
+    /// Converts only imports unsupported by the Pure-Rust `wasi_snapshot_preview1` host
+    /// (`wasi_unstable` and `wasi:*` Preview 2 namespaces) into [`CompatibilityDiagnostic`]
+    /// entries, allowing `wasi_snapshot_preview1` modules to execute with host bindings.
+    #[cfg(feature = "wasmi")]
+    pub(super) fn into_unsupported_for_wasi_p1_diagnostics(self) -> Vec<CompatibilityDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let unsupported_p1: Vec<String> = self
+            .preview1
+            .into_iter()
+            .filter(|name| name != "wasi_snapshot_preview1")
+            .collect();
+        if !unsupported_p1.is_empty() {
+            diagnostics.push(wasi_preview1_diagnostic(&unsupported_p1));
+        }
+        if !self.preview2.is_empty() {
+            diagnostics.push(wasi_preview2_diagnostic(&self.preview2));
+        }
+        diagnostics
+    }
+}
+
+/// Hard pre-compilation structural ceiling on declared entity counts (types, functions, globals,
+/// exports, elements, data segments) to prevent pathological compilation memory spikes before
+/// `wasmi::Module::new` runs.
+#[cfg(feature = "wasmi")]
+const MAX_PRECOMPILE_SECTION_ENTITIES: u32 = 65_536;
+
+/// Size of one standard WebAssembly linear memory page (`64 KiB`).
+#[cfg(feature = "wasmi")]
+const WASM_PAGE_BYTES: u64 = 65_536;
+
+/// Performs lightweight Pure-Rust pre-compilation structural size checks on a Core WebAssembly
+/// binary before passing it to `wasmi::Module::new`.
+///
+/// Rejects truncated/out-of-bounds section headers, excessive section counts, oversized declared
+/// entity counts, and memory/table declarations that exceed [`super::WasmExecutionLimits`].
+#[cfg(feature = "wasmi")]
+pub(super) fn validate_core_module_structure(
+    wasm_bytes: &[u8],
+    limits: &super::WasmExecutionLimits,
+) -> Result<(), EngineError> {
+    let mut cursor = BinaryCursor::new(wasm_bytes);
+    if cursor.skip(8).is_none() {
+        return Err(EngineError::WasmError(
+            "WebAssembly module is truncated before the 8-byte header".to_owned(),
+        ));
+    }
+
+    let max_memories = limits
+        .max_memories
+        .min(super::WasmExecutionLimits::MAX_MEMORIES_CAP);
+    let max_tables = limits
+        .max_tables
+        .min(super::WasmExecutionLimits::MAX_TABLES_CAP);
+    let max_memory_bytes = limits
+        .max_memory_bytes
+        .min(super::WasmExecutionLimits::MAX_MEMORY_BYTES_CAP) as u64;
+    let max_table_elements = limits
+        .max_table_elements
+        .min(super::WasmExecutionLimits::MAX_TABLE_ELEMENTS_CAP)
+        as u64;
+
+    let mut sections_seen = 0usize;
+    let mut total_memories = 0usize;
+    let mut total_tables = 0usize;
+    let mut total_initial_memory_bytes = 0u64;
+    let mut total_initial_table_elements = 0u64;
+
+    while cursor.pos < wasm_bytes.len() {
+        sections_seen += 1;
+        if sections_seen > MAX_SCANNED_SECTIONS {
+            return Err(EngineError::WasmError(format!(
+                "WebAssembly module contains too many sections (exceeds limit of {MAX_SCANNED_SECTIONS})"
+            )));
+        }
+        let section_id = cursor.read_u8().ok_or_else(|| {
+            EngineError::WasmError("WebAssembly module has a truncated section header".to_owned())
+        })?;
+        let section_size = cursor.read_leb_u32().ok_or_else(|| {
+            EngineError::WasmError("WebAssembly module has an invalid section length".to_owned())
+        })?;
+        let payload = cursor.read_bytes(section_size as usize).ok_or_else(|| {
+            EngineError::WasmError(
+                "WebAssembly module section extends beyond the end of the binary".to_owned(),
+            )
+        })?;
+
+        let mut sec = BinaryCursor::new(payload);
+        match section_id {
+            // Type (1), Function (3), Global (6), Export (7), Element (9), Code (10), Data (11)
+            1 | 3 | 6 | 7 | 9 | 10 | 11 => {
+                if let Some(count) = sec.read_leb_u32()
+                    && count > MAX_PRECOMPILE_SECTION_ENTITIES
+                {
+                    return Err(EngineError::WasmError(format!(
+                        "WebAssembly module section {section_id} declares {count} entries, exceeding pre-compilation limit of {MAX_PRECOMPILE_SECTION_ENTITIES}"
+                    )));
+                }
+            }
+            // Table section (4)
+            4 => {
+                let count = sec.read_leb_u32().ok_or_else(|| {
+                    EngineError::WasmError("invalid WebAssembly table section count".to_owned())
+                })?;
+                total_tables = total_tables.saturating_add(count as usize);
+                if total_tables > max_tables {
+                    return Err(EngineError::WasmError(format!(
+                        "WebAssembly module declares {total_tables} tables, exceeding limit of {max_tables}"
+                    )));
+                }
+                for _ in 0..count {
+                    // elemtype (u8) + limits
+                    if sec.read_u8().is_none() {
+                        break;
+                    }
+                    if let Some(min_elems) = sec.read_limits_min() {
+                        total_initial_table_elements =
+                            total_initial_table_elements.saturating_add(min_elems);
+                        if total_initial_table_elements > max_table_elements {
+                            return Err(EngineError::WasmError(format!(
+                                "WebAssembly module initial table size ({total_initial_table_elements} elements) exceeds limit of {max_table_elements}"
+                            )));
+                        }
+                    }
+                }
+            }
+            // Memory section (5)
+            5 => {
+                let count = sec.read_leb_u32().ok_or_else(|| {
+                    EngineError::WasmError("invalid WebAssembly memory section count".to_owned())
+                })?;
+                total_memories = total_memories.saturating_add(count as usize);
+                if total_memories > max_memories {
+                    return Err(EngineError::WasmError(format!(
+                        "WebAssembly module declares {total_memories} linear memories, exceeding limit of {max_memories}"
+                    )));
+                }
+                for _ in 0..count {
+                    if let Some(min_pages) = sec.read_limits_min() {
+                        let initial_bytes = min_pages.saturating_mul(WASM_PAGE_BYTES);
+                        total_initial_memory_bytes =
+                            total_initial_memory_bytes.saturating_add(initial_bytes);
+                        if total_initial_memory_bytes > max_memory_bytes {
+                            return Err(EngineError::WasmError(format!(
+                                "WebAssembly module initial linear memory ({total_initial_memory_bytes} bytes) exceeds limit of {max_memory_bytes} bytes"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }
 
 /// Scans a Core WebAssembly binary's Import section (section ID `2`) in Pure Rust without
@@ -283,27 +439,25 @@ impl<'a> BinaryCursor<'a> {
     }
 
     fn skip_limits(&mut self) -> bool {
-        let Some(flags) = self.read_u8() else {
-            return false;
-        };
+        self.read_limits_min().is_some()
+    }
+
+    fn read_limits_min(&mut self) -> Option<u64> {
+        let flags = self.read_u8()?;
         let is_mem64 = (flags & 0x04) != 0;
         let has_max = (flags & 0x01) != 0;
-        let min_ok = if is_mem64 {
-            self.read_leb_u64().is_some()
+        let min = if is_mem64 {
+            self.read_leb_u64()?
         } else {
-            self.read_leb_u32().is_some()
+            u64::from(self.read_leb_u32()?)
         };
-        if !min_ok {
-            return false;
-        }
         if has_max {
             if is_mem64 {
-                self.read_leb_u64().is_some()
+                self.read_leb_u64()?;
             } else {
-                self.read_leb_u32().is_some()
+                self.read_leb_u32()?;
             }
-        } else {
-            true
         }
+        Some(min)
     }
 }

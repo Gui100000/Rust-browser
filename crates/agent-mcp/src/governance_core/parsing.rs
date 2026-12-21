@@ -621,6 +621,41 @@ pub(crate) fn parse_wasi_tool_arguments(
     Ok((request, limits))
 }
 
+/// Clamps caller-supplied [`WasiResourceLimits`] against host-configured ceilings so callers
+/// can only narrow `fuel_budget`, `max_memory_bytes`, `timeout_ms`, and `allowed_virtual_dirs`.
+pub(crate) fn clamp_wasi_limits_to_host(
+    requested: WasiResourceLimits,
+    host: &WasiResourceLimits,
+) -> Result<WasiResourceLimits, AgentError> {
+    host.validate().map_err(AgentError::Core)?;
+    requested.validate().map_err(AgentError::Core)?;
+
+    let mut clamped_dirs = Vec::new();
+    for dir in requested.allowed_virtual_dirs {
+        let trimmed = dir.trim();
+        let allowed_by_host = host
+            .allowed_virtual_dirs
+            .iter()
+            .any(|allowed| allowed.trim() == trimmed);
+        if allowed_by_host
+            && !clamped_dirs
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+        {
+            clamped_dirs.push(trimmed.to_owned());
+        }
+    }
+
+    let clamped = WasiResourceLimits {
+        fuel_budget: requested.fuel_budget.min(host.fuel_budget),
+        max_memory_bytes: requested.max_memory_bytes.min(host.max_memory_bytes),
+        timeout_ms: requested.timeout_ms.min(host.timeout_ms),
+        allowed_virtual_dirs: clamped_dirs,
+    };
+    clamped.validate().map_err(AgentError::Core)?;
+    Ok(clamped)
+}
+
 pub(crate) fn parse_terminal_command_arguments(
     arguments: &serde_json::Value,
     trust: TrustLevel,

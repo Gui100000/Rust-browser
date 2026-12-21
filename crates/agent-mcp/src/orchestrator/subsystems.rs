@@ -9,7 +9,7 @@ use browser_core::{
     LlmProviderId, NavigationPolicy, PreAuthorizationStore, RightsDecision, RightsMetadata,
     RightsPolicyEvaluator, SandboxExecutionPolicy, SkillManifest, SkillRegistry, TabId,
     TaintFirewall, TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel,
-    VaultConfig, WasiSandbox, redact_sensitive_text,
+    VaultConfig, WasiResourceLimits, WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::DocumentNormalizer;
 use web_engine::{CompatibilityDiagnostic, WebEngineBackend};
@@ -587,6 +587,25 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         self.core.set_wasi_sandbox_arc(Arc::from(sandbox));
     }
 
+    /// Configures host-enforced [`WasiResourceLimits`] ceilings for MCP `run_wasi_tool`.
+    /// Callers can only narrow limits below these host ceilings.
+    #[must_use]
+    pub fn with_wasi_limits(mut self, limits: WasiResourceLimits) -> Self {
+        self.set_wasi_limits(limits);
+        self
+    }
+
+    /// Replaces host-enforced [`WasiResourceLimits`] ceilings at runtime.
+    pub fn set_wasi_limits(&mut self, limits: WasiResourceLimits) {
+        self.core.set_wasi_limits(limits);
+    }
+
+    /// Returns the host-enforced [`WasiResourceLimits`] ceilings.
+    #[must_use]
+    pub const fn wasi_limits(&self) -> &WasiResourceLimits {
+        &self.core.wasi_limits
+    }
+
     /// Returns a shared reference to the configured [`WasiSandbox`].
     #[must_use]
     pub fn wasi_sandbox(&self) -> &dyn WasiSandbox {
@@ -661,6 +680,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             },
         );
         if let Some(res) = pending_resolution {
+            let _ = self.core.take_pending_terminal_for_tab(tab_id);
             let _ = self.resolve_handoff(res, None);
         }
         result

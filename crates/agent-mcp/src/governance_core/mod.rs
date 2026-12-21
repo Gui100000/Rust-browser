@@ -42,15 +42,15 @@ pub(crate) use media_and_metadata::{
 };
 pub(crate) use parsing::{
     ActionLogDeleteTarget, CapturePageMode, CapturePageRequest, PreAuthRevokeTarget,
-    RollbackTarget, parse_action_log_analyze_arguments, parse_action_log_delete_arguments,
-    parse_action_log_export_arguments, parse_action_log_filter, parse_bridge_inspect_arguments,
-    parse_bridge_intervene_arguments, parse_bridge_register_arguments, parse_bridge_send_arguments,
-    parse_capped_wait_secs, parse_capture_page_arguments, parse_handoff_delete_arguments,
-    parse_handoff_list_arguments, parse_handoff_load_arguments, parse_handoff_save_arguments,
-    parse_list_checkpoints_arguments, parse_max_diff_nodes, parse_optional_bool,
-    parse_pre_auth_check_arguments, parse_pre_auth_grant_arguments,
-    parse_pre_auth_revoke_arguments, parse_rollback_arguments, parse_terminal_command_arguments,
-    parse_wasi_tool_arguments,
+    RollbackTarget, clamp_wasi_limits_to_host, parse_action_log_analyze_arguments,
+    parse_action_log_delete_arguments, parse_action_log_export_arguments, parse_action_log_filter,
+    parse_bridge_inspect_arguments, parse_bridge_intervene_arguments,
+    parse_bridge_register_arguments, parse_bridge_send_arguments, parse_capped_wait_secs,
+    parse_capture_page_arguments, parse_handoff_delete_arguments, parse_handoff_list_arguments,
+    parse_handoff_load_arguments, parse_handoff_save_arguments, parse_list_checkpoints_arguments,
+    parse_max_diff_nodes, parse_optional_bool, parse_pre_auth_check_arguments,
+    parse_pre_auth_grant_arguments, parse_pre_auth_revoke_arguments, parse_rollback_arguments,
+    parse_terminal_command_arguments, parse_wasi_tool_arguments,
 };
 pub(crate) use policy::{
     attach_rollback_notice, bounded_semantic_diff_json, build_page_text_for_normalization,
@@ -60,8 +60,8 @@ pub(crate) use policy::{
 };
 pub(crate) use services::{
     ActiveHandoffEntry, CommittedGroundNav, CompletedHandoffRecord, GateOutcome, GovernanceCore,
-    GovernanceServices, HandoffTriggerRequest, PreparedGround, PreparedNavigate,
-    PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
+    GovernanceServices, HandoffTriggerRequest, PendingTerminalHandoff, PreparedGround,
+    PreparedNavigate, PreparedSemanticDiff, SansIoToolOutcome, TabGovernanceState,
 };
 pub(crate) use tab_context::{
     apply_human_authorization_response_inner, execute_pre_auth_respond,

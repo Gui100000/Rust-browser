@@ -22,11 +22,7 @@ pub const WATCHLIST_MIN_LINES: usize = 950;
 /// - If a listed file drops below 1,000 production lines (or is split/deleted),
 ///   the gate fails until its stale entry is removed from this table.
 pub const LEGACY_MODULE_CEILINGS: &[(&str, usize)] = &[
-    ("crates/browser-app/src/updater.rs", 1620),
-    ("crates/file-normalizer/src/audio.rs", 1021),
     ("crates/web-engine/src/dom/css.rs", 1226),
-    ("crates/web-engine/src/net/client.rs", 1382),
-    ("crates/web-engine/src/net/codec.rs", 1221),
     ("crates/web-engine/src/net/cookies.rs", 1187),
 ];
 

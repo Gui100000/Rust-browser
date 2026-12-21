@@ -121,6 +121,6 @@ pub use translation::{
 #[cfg(feature = "wasmi")]
 pub use wasm::WasmiRuntime;
 pub use wasm::{
-    ValidatingWasmRuntime, WasmBinaryKind, WasmExecutionLimits, WasmExecutionReport, WasmRuntime,
-    WasmRuntimeKind, detect_wasm_binary_kind,
+    ValidatingWasmRuntime, WasiHostConfig, WasiModuleReport, WasmBinaryKind, WasmExecutionLimits,
+    WasmExecutionReport, WasmRuntime, WasmRuntimeKind, detect_wasm_binary_kind,
 };

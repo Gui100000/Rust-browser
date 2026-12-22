@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.UiModeManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -272,14 +273,18 @@ class MainActivity : Activity() {
 
         syncSystemMediaPreferences()
         reportViewportGeometry()
-        val explicitStartupUrl = resolveExplicitStartupUrl()
+        val explicitOverrideUrl = resolveExplicitTestOrExtraStartupUrl()
+        val explicitStartupUrl = explicitOverrideUrl ?: resolveExplicitStartupUrl()
         val initialTabCount = bridge.tabCount()
         val restoredActiveUrl = if (initialTabCount > 0L) activeTabUrlFromBridge() else null
-        val isSingleDefaultBlankTab = initialTabCount == 1L &&
-            (restoredActiveUrl == null || restoredActiveUrl.equals("about:blank", ignoreCase = true))
+        val isSingleDefaultBlankTab = isSingleDefaultBlankTab(initialTabCount, restoredActiveUrl)
 
         if (explicitStartupUrl != null) {
-            loadInitialStartupTab(explicitStartupUrl)
+            if (explicitOverrideUrl == null && initialTabCount > 0L && !isSingleDefaultBlankTab) {
+                openNewTab(explicitStartupUrl)
+            } else {
+                loadInitialStartupTab(explicitStartupUrl)
+            }
         } else if (initialTabCount > 0L && !isSingleDefaultBlankTab) {
             if (isLiveTlsActive) {
                 performReloadActiveTab()
@@ -290,6 +295,14 @@ class MainActivity : Activity() {
             val defaultUrl = if (isOfflineStartEnabled(this)) "about:blank" else DEFAULT_HOME_URL
             loadInitialStartupTab(defaultUrl)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!bridge.isInitialized) return
+        val validatedUrl = ExternalIntentUrlValidator.extractValidExternalUrl(intent) ?: return
+        openExternalIntentUrl(validatedUrl)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1417,7 +1430,7 @@ class MainActivity : Activity() {
         urlInput.clearFocus()
     }
 
-    private fun resolveExplicitStartupUrl(): String? {
+    private fun resolveExplicitTestOrExtraStartupUrl(): String? {
         val testOverride = testStartupUrlOverride?.trim()
         if (!testOverride.isNullOrEmpty()) {
             return testOverride
@@ -1426,11 +1439,27 @@ class MainActivity : Activity() {
         if (!intentExtra.isNullOrEmpty()) {
             return intentExtra
         }
-        val intentData = intent?.dataString?.trim()
-        if (!intentData.isNullOrEmpty()) {
-            return intentData
-        }
         return null
+    }
+
+    private fun resolveExplicitStartupUrl(): String? {
+        return resolveExplicitTestOrExtraStartupUrl()
+            ?: ExternalIntentUrlValidator.extractValidExternalUrl(intent)
+    }
+
+    private fun isSingleDefaultBlankTab(tabCount: Long, activeUrl: String?): Boolean {
+        return tabCount == 1L &&
+            (activeUrl == null || activeUrl.equals("about:blank", ignoreCase = true))
+    }
+
+    private fun openExternalIntentUrl(url: String) {
+        val currentTabCount = bridge.tabCount()
+        val currentActiveUrl = if (currentTabCount > 0L) activeTabUrlFromBridge() else null
+        if (currentTabCount == 0L || isSingleDefaultBlankTab(currentTabCount, currentActiveUrl)) {
+            submitOmniboxInput(url)
+        } else {
+            openNewTab(url)
+        }
     }
 
     private fun activeTabUrlFromBridge(): String? {

@@ -87,9 +87,9 @@ pub const REQUIRED_BANNED_CRATES: &[&str] = &[
 
 // Optional in one workspace crate but already an unconditional (direct or transitive)
 // dependency of another workspace crate's `--no-default-features` graph (e.g. `url` via
-// `file-normalizer -> ammonia`). Per-crate exclusion for `web-engine` is still enforced
-// separately in `.github/workflows/ci.yml`.
-pub(super) const MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES: &[&str] = &["serde_json", "url"];
+// `file-normalizer -> ammonia`, `base64` via `browser-migrator`). Per-crate exclusion for
+// `web-engine` is still enforced separately in `.github/workflows/ci.yml`.
+pub(super) const MINIMAL_GRAPH_EXCLUDED_OPTIONAL_CRATES: &[&str] = &["serde_json", "url", "base64"];
 
 #[derive(Debug, Clone)]
 pub struct AuditOptions {

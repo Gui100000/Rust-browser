@@ -15,6 +15,8 @@ mod protocol;
 mod subprocess;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "js")]
+mod web_apis;
 
 use serde::{Deserialize, Serialize};
 

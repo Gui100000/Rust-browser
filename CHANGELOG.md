@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #627 (`060d42bc`, covering PRs #284–#628, 320 PRs merged); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #630 (`cf53e9c5`, covering PRs #284–#630, 322 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Registered WHATWG `URL`, `TextEncoder`/`TextDecoder`, and Base64 globals in Boa (PR #585) and enabled native `taffy` CSS Grid and `calc()` layout support in `web-engine` (PR #593).
   - Added partition-keyed `CookieJar` with CHIPS and per-tab/agent isolation (PR #612), an opt-in Pure-Rust WebAuthn passkey provider with a taint-gated JS bridge in `web-engine` (PR #607), and end-to-end Pure-Rust WebAuthn wiring across bootstrap, IPC, FFI, and releases (PR #628).
   - Migrated opt-in `web-engine` TLS to `rustls-pq-rustcrypto` with a PQC policy gate (PR #621).
+  - Adopted Pure-Rust `anyrender 0.15.1` scene recording with dual opt-in `gpu-vello` (`anyrender_vello`/`vello`) and CPU (`anyrender_vello_cpu`) backends across `web-engine`, `browser-ui`, and `browser-app` (Wave 33P; PR #630).
 - **4-Channel Document Normalization & Media Converter (`file-normalizer`, `media-describer`):**
   - Implemented two-layer 4-channel document normalization (`PlainTextNormalizer`, `HtmlNormalizer`, optional `yolowdoc`/`yolowpdf`/`ocrs`, and `tantivy` `Bm25ChunkIndex`) preserving 100% code indentation across fenced Markdown, `<pre>`, `<code>`, CSS `white-space`, and monospace web editors.
   - Added `exact_copy.rs` in `file-normalizer` for exact copy/selection extraction with 100% indentation preservation, explicit non-rendering character markers (`annotate_non_rendering_chars`), and automatic untruncated artifact export above 10,000 characters (`MAX_INLINE_AGENT_COPY_CHARS`, `AgentCopyPayload`; PR #163).

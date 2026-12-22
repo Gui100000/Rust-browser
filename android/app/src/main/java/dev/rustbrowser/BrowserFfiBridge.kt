@@ -205,6 +205,14 @@ class BrowserFfiBridge : BrowserBridge {
         decodeUtf8(nativeDispatchTouchTap(handle, x, y, fingerId))
     }
 
+    override fun dispatchViewportTextInput(text: String, backspaceCount: Int): String? =
+        synchronized(ffiLock) {
+            val handle = nativeHandle
+            if (handle == 0L || backspaceCount < 0) return null
+            val bytes = if (text.isEmpty()) null else text.toByteArray(Charsets.UTF_8)
+            decodeUtf8(nativeDispatchViewportTextInput(handle, bytes, backspaceCount))
+        }
+
     override fun dispatchTouchSwipe(direction: Int, distancePx: Float): String? = synchronized(ffiLock) {
         val handle = nativeHandle
         if (handle == 0L) return null
@@ -659,6 +667,11 @@ class BrowserFfiBridge : BrowserBridge {
         expectedSizeBytes: Long,
         destPathUtf8: ByteArray,
         outStatus: IntArray
+    ): ByteArray?
+    private external fun nativeDispatchViewportTextInput(
+        handle: Long,
+        textUtf8: ByteArray?,
+        backspaceCount: Int
     ): ByteArray?
 
     private object NativeLibraries {

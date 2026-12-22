@@ -31,6 +31,9 @@ use crate::desktop_host_sync::{
     format_desktop_host_startup_error, format_display_preflight_error, prepare_desktop_live_shell,
     sync_media_editor_reset_state,
 };
+use crate::desktop_host_viewport::{
+    handle_desktop_viewport_click, handle_desktop_viewport_text_input,
+};
 use crate::desktop_hotswap::{ActiveLoopbackBridge, detach_to_background, handle_host_event};
 use crate::live_session::AsyncHandoffResolutionRequest;
 use crate::{BrowserApp, BrowserAppSession};
@@ -651,6 +654,18 @@ fn apply_chrome_action_internal(
                 false
             }
         }
+        ChromeRenderAction::ClickViewport { local_x, local_y } => handle_desktop_viewport_click(
+            app,
+            *local_x,
+            *local_y,
+            host_proxy,
+            nav_coordinator,
+            errors,
+        ),
+        ChromeRenderAction::ViewportTextInput {
+            text,
+            backspace_count,
+        } => handle_desktop_viewport_text_input(app, text, *backspace_count),
     }
 }
 

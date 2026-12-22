@@ -28,7 +28,7 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 
 ## Exported C-ABI Entrypoints
 
-All 70 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+All 71 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
 
 | Symbol | Responsibility |
 | --- | --- |
@@ -50,6 +50,7 @@ All 70 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_reload_active_tab` | Reloads the active tab and synchronizes engine/UI loading state. |
 | `browser_app_active_tab_json` | Serializes active tab metadata, navigation flags (`can_go_back`, `can_go_forward`, `is_loading`), and open tab list as JSON. |
 | `browser_app_dispatch_touch_tap` | Dispatches a bounds/finiteness-validated touch tap event and returns outcome JSON. |
+| `browser_app_dispatch_viewport_text_input` | Dispatches UTF-8 IME/keyboard text commits and backspace deletions to the focused editable webpage `ViewportNode` and returns outcome JSON. |
 | `browser_app_dispatch_touch_swipe` | Dispatches a directional touch swipe/scroll gesture and returns outcome JSON. |
 | `browser_app_dispatch_pointer_click` | Dispatches a bounds/finiteness-validated pointer click event and returns outcome JSON. |
 | `browser_app_dismiss_overlay` | Dismisses an active modal safety prompt or open phone tab drawer (backdrop dismissal). |

@@ -570,6 +570,32 @@ int32_t browser_app_dispatch_touch_tap(
     *out_outcome_json = alloc_mock_json();
     return g_json_status;
 }
+
+static int g_viewport_text_input_calls = 0;
+static uint32_t g_last_viewport_backspace_count = 0;
+static int g_last_viewport_text_was_null = 0;
+static char g_last_viewport_text[128] = {0};
+
+int32_t browser_app_dispatch_viewport_text_input(
+    BrowserAppHandle *handle,
+    const char *text_utf8,
+    uint32_t backspace_count,
+    char **out_outcome_json
+) {
+    (void)handle;
+    g_viewport_text_input_calls++;
+    g_last_viewport_backspace_count = backspace_count;
+    if (text_utf8 == NULL) {
+        g_last_viewport_text_was_null = 1;
+        g_last_viewport_text[0] = '\0';
+    } else {
+        g_last_viewport_text_was_null = 0;
+        strncpy(g_last_viewport_text, text_utf8, sizeof(g_last_viewport_text) - 1u);
+        g_last_viewport_text[sizeof(g_last_viewport_text) - 1u] = '\0';
+    }
+    *out_outcome_json = alloc_mock_json();
+    return g_json_status;
+}
 int32_t browser_app_dispatch_touch_swipe(
     BrowserAppHandle *handle, uint32_t direction, float distance_px, char **out_outcome_json
 ) {
@@ -1471,6 +1497,47 @@ static void test_updater_jni_marshalling(JNIEnv *env, jlong handle) {
     assert(memcmp(g_copied_bytes, "{\"status\":\"verified\"", 20) == 0);
 }
 
+static void test_viewport_text_input_jni(JNIEnv *env, jlong handle) {
+    extern JNIEXPORT jbyteArray JNICALL
+    Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchViewportTextInput(
+        JNIEnv *env, jobject thiz, jlong handle, jbyteArray text_utf8, jint backspace_count);
+    jbyteArray text_arr = (jbyteArray)&g_fake_input_byte_array_token;
+    const char *hello = "hello";
+
+    /* 1. Null handle or negative backspace_count rejected fail-closed. */
+    reset_mocks();
+    g_viewport_text_input_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchViewportTextInput(
+               env, NULL, 0, text_arr, 0) == NULL);
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchViewportTextInput(
+               env, NULL, handle, text_arr, -1) == NULL);
+    assert(g_viewport_text_input_calls == 0);
+
+    /* 2. UTF-8 text commit path. */
+    reset_mocks();
+    g_viewport_text_input_calls = 0;
+    set_mock_input_bytes(hello, strlen(hello));
+    set_mock_json_payload("{\"consumed\":true,\"node_id\":7,\"value\":\"hello\"}");
+    jbyteArray res = Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchViewportTextInput(
+        env, NULL, handle, text_arr, 0);
+    assert(res != NULL);
+    assert(g_viewport_text_input_calls == 1);
+    assert(g_last_viewport_text_was_null == 0);
+    assert(g_last_viewport_backspace_count == 0u);
+    assert(strcmp(g_last_viewport_text, hello) == 0);
+
+    /* 3. Pure backspace with NULL text_utf8. */
+    reset_mocks();
+    g_viewport_text_input_calls = 0;
+    set_mock_json_payload("{\"consumed\":true,\"node_id\":7,\"value\":\"hell\"}");
+    jbyteArray del_res = Java_dev_rustbrowser_BrowserFfiBridge_nativeDispatchViewportTextInput(
+        env, NULL, handle, NULL, 1);
+    assert(del_res != NULL);
+    assert(g_viewport_text_input_calls == 1);
+    assert(g_last_viewport_text_was_null == 1);
+    assert(g_last_viewport_backspace_count == 1u);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1503,6 +1570,7 @@ int main(void) {
     test_scroll_viewport_clamped_offsets(env, handle);
     test_oversight_action_log_and_browsing_jni(env, handle);
     test_updater_jni_marshalling(env, handle);
+    test_viewport_text_input_jni(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

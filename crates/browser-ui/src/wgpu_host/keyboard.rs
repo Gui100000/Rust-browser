@@ -1,7 +1,7 @@
 //! Desktop `egui` keyboard router, deterministic widget `egui::Id` registry, live chrome
 //! bounding-box capture, and bidirectional `egui` <-> [`HeadlessUiShell`] focus synchronization.
 
-use crate::accessibility::{ChromeFocusTarget, ViewportBounds};
+use crate::accessibility::{ChromeFocusTarget, ViewportBounds, ViewportNodeRole};
 use crate::browsing::BrowserDrawerKind;
 use crate::input::{
     ArrowDirection, InputEvent, InputOutcome, ShellActionCommand, ShortcutAction, UiCommand,
@@ -164,12 +164,40 @@ pub(crate) fn sync_egui_focus_from_shell(
     });
 }
 
+/// Returns `(is_editable, is_multiline)` when `shell.focus_state().active_target` is a
+/// [`ChromeFocusTarget::ViewportNode`] backed by an enabled, visible, non-read-only editable
+/// text control in the mounted viewport accessibility subtree.
+fn focused_viewport_editable_state(shell: &HeadlessUiShell) -> (bool, bool) {
+    let ChromeFocusTarget::ViewportNode(node_id) = shell.focus_state().active_target else {
+        return (false, false);
+    };
+    let Some(node) = shell
+        .viewport_accessibility()
+        .and_then(|sub| sub.nodes.get(&node_id))
+    else {
+        return (false, false);
+    };
+    let editable = !node.disabled
+        && !node.hidden
+        && !node.read_only
+        && matches!(
+            node.role,
+            ViewportNodeRole::TextBox
+                | ViewportNodeRole::Search
+                | ViewportNodeRole::ComboBox
+                | ViewportNodeRole::SpinButton
+        );
+    (editable, editable && node.multiline)
+}
+
 /// Frame-level desktop keyboard router invoked at the start of `render_desktop_chrome`.
 ///
-/// Inspects pressed `egui::Event::Key` events, translates them into [`InputEvent`]s for
-/// [`HeadlessUiShell::handle_input_command`], consumes intercepted shortcuts, `Tab`, `Shift+Tab`,
-/// and `Escape` from `egui::InputState` before widget rendering, and routes any resulting
-/// [`UiCommand`]s into `result.actions` or `shell.push_shell_command(...)`.
+/// Inspects pressed `egui::Event::Key` and `egui::Event::Text` events, translates them into
+/// [`InputEvent`]s for [`HeadlessUiShell::handle_input_command`] or
+/// [`ChromeRenderAction::ViewportTextInput`] when an editable webpage node owns focus, consumes
+/// intercepted shortcuts, `Tab`, `Shift+Tab`, `Escape`, and viewport text events from
+/// `egui::InputState` before widget rendering, and routes any resulting [`UiCommand`]s into
+/// `result.actions` or `shell.push_shell_command(...)`.
 pub(crate) fn route_desktop_keyboard_events(
     ui: &egui::Ui,
     shell: &mut HeadlessUiShell,
@@ -182,6 +210,26 @@ pub(crate) fn route_desktop_keyboard_events(
     let mut focus_changed = false;
 
     for (idx, event) in events.iter().enumerate() {
+        let (viewport_node_editable, viewport_node_multiline) =
+            focused_viewport_editable_state(shell);
+        let can_route_viewport_text = viewport_node_editable
+            && !wants_kb
+            && shell.active_safety_prompt().is_none()
+            && !is_focus_in_open_drawer(shell, drawer_state)
+            && !(!shell.layout().show_tab_sidebar
+                && (shell.is_tab_drawer_open() || shell.active_drawer().is_some()));
+
+        if let egui::Event::Text(text) = event {
+            if can_route_viewport_text && !text.is_empty() {
+                result.actions.push(ChromeRenderAction::ViewportTextInput {
+                    text: text.clone(),
+                    backspace_count: 0,
+                });
+                consumed_indices.push(idx);
+            }
+            continue;
+        }
+
         let egui::Event::Key {
             key,
             pressed: true,
@@ -291,9 +339,10 @@ pub(crate) fn route_desktop_keyboard_events(
             continue;
         }
 
-        // 3. Shortcut lookup: modifier shortcuts always route (even when TextEdit has focus);
-        //    unmodified named shortcuts route only when no TextEdit wants keyboard input.
-        if (has_non_shift_modifier || !wants_kb)
+        // 3. Shortcut lookup: modifier shortcuts always route (even when TextEdit or a webpage
+        //    input has focus); unmodified named shortcuts route only when neither a chrome
+        //    TextEdit nor an editable webpage ViewportNode owns keyboard input.
+        if (has_non_shift_modifier || (!wants_kb && !can_route_viewport_text))
             && let Some(combo) = format_egui_shortcut_combo(*key, *modifiers)
             && let Some(action) = shell.settings().shortcuts.resolve_combo(&combo)
         {
@@ -310,6 +359,31 @@ pub(crate) fn route_desktop_keyboard_events(
                 focus_changed = true;
             }
             continue;
+        }
+
+        // 3b. Editable webpage ViewportNode key handling: Backspace deletes the trailing scalar
+        //     value, multiline Enter inserts a newline, and Space is left for `egui::Event::Text`
+        //     instead of triggering `ActivateFocused`.
+        if can_route_viewport_text && !has_non_shift_modifier {
+            if *key == egui::Key::Backspace && !modifiers.shift {
+                result.actions.push(ChromeRenderAction::ViewportTextInput {
+                    text: String::new(),
+                    backspace_count: 1,
+                });
+                consumed_indices.push(idx);
+                continue;
+            }
+            if *key == egui::Key::Enter && !modifiers.shift && viewport_node_multiline {
+                result.actions.push(ChromeRenderAction::ViewportTextInput {
+                    text: "\n".to_owned(),
+                    backspace_count: 0,
+                });
+                consumed_indices.push(idx);
+                continue;
+            }
+            if *key == egui::Key::Space && !modifiers.shift {
+                continue;
+            }
         }
 
         // 4. Unmodified arrow keys and Enter/Space when no TextEdit wants keyboard input

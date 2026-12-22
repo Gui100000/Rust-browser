@@ -10,14 +10,20 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -48,7 +54,8 @@ internal class AccessibleViewportView(
     private val onViewportScrolled: (deltaXDp: Float, deltaYDp: Float) -> Unit = { _, _ -> },
     private val onViewportZoomed: (zoomFactor: Float, focusXDp: Float, focusYDp: Float) -> Unit = { _, _, _ -> },
     private val onViewportTapped: (xDp: Float, yDp: Float) -> Unit = { _, _ -> },
-    private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> }
+    private val onViewportResized: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> },
+    private val onViewportTextInput: (text: String, backspaceCount: Int) -> Unit = { _, _ -> }
 ) : View(context) {
 
     internal data class LogicalBounds(
@@ -919,6 +926,79 @@ internal class AccessibleViewportView(
     override fun performClick(): Boolean {
         super.performClick()
         return true
+    }
+
+    @Volatile
+    private var imeEditingActive: Boolean = false
+
+    @Volatile
+    private var imeFocusedNodeId: Long? = null
+
+    /**
+     * Marks an editable webpage node as active for Android soft-keyboard (IME) input,
+     * requests view focus, and opens the soft keyboard.
+     */
+    fun requestImeFocusForEditableNode(nodeId: Long) {
+        imeEditingActive = true
+        imeFocusedNodeId = nodeId
+        isFocusable = true
+        isFocusableInTouchMode = true
+        requestFocus()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.restartInput(this)
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    /**
+     * Clears the active webpage IME editing target when focus leaves an editable field.
+     */
+    fun clearImeEditableTarget() {
+        imeEditingActive = false
+        imeFocusedNodeId = null
+    }
+
+    internal fun currentImeFocusedNodeId(): Long? = imeFocusedNodeId
+
+    override fun onCheckIsTextEditor(): Boolean = imeEditingActive
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (!imeEditingActive) {
+            return null
+        }
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_NORMAL
+        outAttrs.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        return object : BaseInputConnection(this, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val committed = text?.toString().orEmpty()
+                if (committed.isNotEmpty()) {
+                    onViewportTextInput(committed, 0)
+                }
+                return true
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength > 0) {
+                    onViewportTextInput("", beforeLength)
+                }
+                return true
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_DEL -> {
+                            onViewportTextInput("", 1)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_ENTER -> {
+                            onViewportTextInput("\n", 0)
+                            return true
+                        }
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {

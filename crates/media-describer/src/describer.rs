@@ -285,8 +285,8 @@ impl MediaDescriber for OcrsMediaDescriber {
 /// Opt-in Pure-Rust `candle-core` local multimodal captioning seam reserved for Phase 6 models.
 ///
 /// Validates URIs via [`NavigationPolicy`], enforces [`crate::MAX_MEDIA_PAYLOAD_BYTES`], prepares
-/// normalized `[height, width, 3]` CPU `F32` tensors via `candle-core`, and preserves
-/// [`TrustLevel::UntrustedWebContent`] taint provenance on every returned description.
+/// normalized `[height, width, 3]` CPU `F32` tensors via `candle-core`, and fails closed with
+/// [`MediaError::CaptioningFailed`] when asked to caption an image payload without a loaded model.
 #[cfg(feature = "candle")]
 #[derive(Debug, Clone)]
 pub struct CandleCaptioningSeam {
@@ -371,6 +371,10 @@ impl MediaDescriber for CandleCaptioningSeam {
                 media_payload.validate()?;
                 if metadata.kind == MediaKind::Image {
                     let _tensor = self.prepare_rgb8_tensor(media_payload)?;
+                    return Err(MediaError::CaptioningFailed(
+                        "no local captioning model is loaded; image captioning is unavailable"
+                            .to_owned(),
+                    ));
                 }
             }
             Ok(description)
@@ -641,5 +645,60 @@ mod tests {
             assert!(!err_msg.contains("Video"));
             assert!(!err_msg.contains("Audio"));
         }
+    }
+
+    #[cfg(feature = "candle")]
+    #[test]
+    fn candle_captioning_seam_validates_uri_and_payload_then_fails_closed_on_images() {
+        let seam = CandleCaptioningSeam::new_cpu();
+        let valid_rgb = MediaPayload::rgb8(2, 2, vec![128; 2 * 2 * 3]).expect("valid 2x2 rgb8");
+
+        // 1. URI validation runs before payload/tensor validation.
+        let bad_uri_meta = MediaMetadata {
+            uri: "http://127.0.0.1/internal.png".to_owned(),
+            kind: MediaKind::Image,
+            mime_type: "image/png".to_owned(),
+            width: Some(2),
+            height: Some(2),
+            duration_ms: None,
+            alt_text: None,
+        };
+        let uri_err = block_on(seam.describe_with_payload(&bad_uri_meta, Some(&valid_rgb)))
+            .expect_err("disallowed URI must fail before tensor preparation");
+        assert!(matches!(uri_err, MediaError::InvalidUri(_)));
+
+        // 2. Payload / tensor format validation runs before the unloaded-model error.
+        let valid_meta = MediaMetadata {
+            uri: "https://example.org/photo.png".to_owned(),
+            kind: MediaKind::Image,
+            mime_type: "image/png".to_owned(),
+            width: Some(2),
+            height: Some(2),
+            duration_ms: None,
+            alt_text: Some("Sample photo".to_owned()),
+        };
+        let encoded = MediaPayload::encoded(vec![0x89, b'P', b'N', b'G']).expect("valid encoded");
+        let payload_err = block_on(seam.describe_with_payload(&valid_meta, Some(&encoded)))
+            .expect_err("non-RGB8 image payload must fail with InvalidPayload");
+        assert!(matches!(payload_err, MediaError::InvalidPayload(_)));
+
+        // 3. Valid image payload fails closed with a plain-language CaptioningFailed error.
+        let cap_err = block_on(seam.describe_with_payload(&valid_meta, Some(&valid_rgb)))
+            .expect_err("image payload without loaded model must fail closed");
+        match cap_err {
+            MediaError::CaptioningFailed(msg) => {
+                assert!(
+                    msg.contains("no local captioning model is loaded"),
+                    "unexpected plain-language error: {msg}"
+                );
+            }
+            other => panic!("expected MediaError::CaptioningFailed, got {other:?}"),
+        }
+
+        // 4. Metadata-only describe (and describe_with_payload with None) still succeeds.
+        let meta_desc = block_on(seam.describe_with_payload(&valid_meta, None))
+            .expect("metadata-only describe_with_payload should succeed");
+        assert_eq!(meta_desc.summary, "Sample photo");
+        assert_eq!(meta_desc.trust, TrustLevel::UntrustedWebContent);
     }
 }

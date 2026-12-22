@@ -35,7 +35,7 @@ use crate::governance_core::CDP_PROTOCOL_VERSION;
 pub use crate::http_transport::OrchestratorHost;
 use crate::http_transport::{
     HttpReadError, HttpRequest, LaunchSecret, read_http_request_with_timeout,
-    validate_loopback_host_header, validate_loopback_origin_for_port, write_http_response,
+    validate_loopback_host_header_for_port, validate_loopback_origin_for_port, write_http_response,
 };
 use crate::orchestrator::SharedStateOrchestrator;
 use crate::protocol::{
@@ -418,12 +418,18 @@ fn handle_cdp_connection(
         }
     };
 
-    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin against the exact
-    // bound port, and validate Host against loopback authorities.
+    // Fail-closed DNS-rebinding & cross-port defense: validate every Origin and single Host
+    // header against the exact bound loopback port.
     let origins_valid = req
         .header_values("origin")
         .all(|origin| validate_loopback_origin_for_port(Some(origin), local_addr.port()));
-    if !origins_valid || !validate_loopback_host_header(req.header("host")) {
+    let mut host_headers = req.header_values("host");
+    let host_valid = match (host_headers.next(), host_headers.next()) {
+        (None, _) => true,
+        (Some(host), None) => validate_loopback_host_header_for_port(Some(host), local_addr.port()),
+        (Some(_), Some(_)) => false,
+    };
+    if !origins_valid || !host_valid {
         let _ = write_http_response(
             &mut stream,
             403,

@@ -829,7 +829,7 @@ fn render_safety_prompt_modal(
 
 fn render_status_bar(
     ui: &mut egui::Ui,
-    shell: &HeadlessUiShell,
+    shell: &mut HeadlessUiShell,
     palette: &ChromePalette,
     attachment: SurfaceAttachmentState,
     viewport_binding: Option<ViewportSurfaceBinding>,

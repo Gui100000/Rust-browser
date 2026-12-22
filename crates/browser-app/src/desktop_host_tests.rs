@@ -353,22 +353,27 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
     });
     process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
-    // 7. FileMetadataInspect (load invalid ref -> surfaces redacted error cleanly)
+    // 7. FileMetadataInspect (load invalid ref -> surfaces plain-language error cleanly)
     live_shell.push_metadata_inspector_command(FileMetadataInspectorCommand::InspectFile {
         file_ref: "nonexistent-file-id".to_owned(),
         intended_trust: TrustLevel::UserDirect,
     });
     process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let meta_announcement = live_shell.latest_announcement();
+    assert_eq!(
+        meta_announcement.severity,
+        browser_ui::AnnouncementSeverity::Error
+    );
     assert!(
-        live_shell
-            .latest_announcement()
+        meta_announcement
             .message
-            .contains("desktop.metadata_inspector"),
-        "expected metadata inspector error announcement, got: {}",
-        live_shell.latest_announcement().message
+            .contains("Could not inspect that file")
+            && !meta_announcement.message.contains("desktop."),
+        "expected plain-language metadata inspector error announcement, got: {}",
+        meta_announcement.message
     );
 
-    // 8. TranslationOverride invalid language code surfaces redacted error cleanly
+    // 8. TranslationOverride invalid language code surfaces plain-language error cleanly
     live_shell.push_translation_override_command(
         TranslationOverrideCommand::SetAgentTranslationOverride {
             override_mode: AgentTranslationOverrideMode::UserRequestedLanguage(
@@ -378,13 +383,18 @@ fn desktop_drawer_shell_commands_drain_and_route_to_browser_app_handlers() {
         },
     );
     process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let trans_announcement = live_shell.latest_announcement();
+    assert_eq!(
+        trans_announcement.severity,
+        browser_ui::AnnouncementSeverity::Error
+    );
     assert!(
-        live_shell
-            .latest_announcement()
+        trans_announcement
             .message
-            .contains("desktop.translation_override"),
-        "expected translation override error announcement, got: {}",
-        live_shell.latest_announcement().message
+            .contains("Could not update the translation language")
+            && !trans_announcement.message.contains("desktop."),
+        "expected plain-language translation override error announcement, got: {}",
+        trans_announcement.message
     );
 }
 
@@ -400,14 +410,32 @@ fn desktop_errors_are_redacted_announced_and_logged_without_panicking() {
     ));
     process_desktop_frame(&mut app, &mut live_shell, &[], None);
 
-    let announcement = &live_shell.latest_announcement().message;
-    assert!(
-        announcement.contains("desktop.browser_control"),
-        "expected desktop.browser_control error announcement, got: {announcement}"
+    let announcement = live_shell.latest_announcement();
+    assert_eq!(
+        announcement.severity,
+        browser_ui::AnnouncementSeverity::Error
+    );
+    assert_eq!(announcement.role, browser_ui::AccessibleRole::Alert);
+    assert_eq!(
+        announcement.politeness,
+        browser_ui::LivePoliteness::Assertive
     );
     assert!(
-        !announcement.contains("supersecret123"),
-        "secret token leaked into status announcement: {announcement}"
+        announcement
+            .message
+            .contains("Navigation blocked by security policy"),
+        "expected plain-language blocked-navigation announcement, got: {}",
+        announcement.message
+    );
+    assert!(
+        !announcement.message.contains("desktop.")
+            && !announcement.message.contains("Desktop action '"),
+        "announcement must not expose raw desktop action keys: {}",
+        announcement.message
+    );
+    assert!(
+        !announcement.message.contains("supersecret123"),
+        "query credential must not leak into status announcement"
     );
 
     let failed_entries = app.query_action_logs(&ActionLogFilter::all());
@@ -3605,13 +3633,27 @@ mod background_navigation_tests {
             app.tabs().get_tab(active_tab_id).map(|t| t.state.clone()),
             Some(TabState::Ready)
         );
-        let announcement = live_shell.latest_announcement().message.clone();
-        assert!(
-            announcement.contains("desktop.viewport_link"),
-            "policy block must announce viewport link error, got: {announcement}"
+        let announcement = live_shell.latest_announcement();
+        assert_eq!(
+            announcement.severity,
+            browser_ui::AnnouncementSeverity::Error
+        );
+        assert_eq!(announcement.role, browser_ui::AccessibleRole::Alert);
+        assert_eq!(
+            announcement.politeness,
+            browser_ui::LivePoliteness::Assertive
         );
         assert!(
-            !announcement.contains("rawcred99"),
+            announcement
+                .message
+                .contains("Navigation blocked by security policy")
+                && !announcement.message.contains("desktop.")
+                && !announcement.message.contains("Desktop action '"),
+            "policy block must announce plain-language navigation error, got: {}",
+            announcement.message
+        );
+        assert!(
+            !announcement.message.contains("rawcred99"),
             "sensitive query credential must be redacted from status announcement"
         );
 
@@ -4695,4 +4737,145 @@ fn wave_33k_present_active_page_frame_with_buffer_reuses_rgba_allocation() {
         .expect("second pooled desktop frame should present");
     assert_eq!(rgba_pool.as_ptr(), ptr1);
     assert_eq!(rgba_pool.capacity(), cap1);
+}
+
+#[test]
+fn desktop_error_formatter_maps_all_core_error_variants_to_plain_language_and_logs_details() {
+    use browser_core::{CoreError, TabId};
+
+    let (mut app, _) = make_desktop_app_and_shell();
+    let variants = [
+        CoreError::TabNotFound(TabId(7)),
+        CoreError::ConfigError("invalid setting value".to_owned()),
+        CoreError::WaitingForHuman,
+        CoreError::TaintBlocked("untrusted click".to_owned()),
+        CoreError::InvalidTransition("cannot resume".to_owned()),
+        CoreError::NavigationBlocked("http://127.0.0.1/?token=leaked_core_99".to_owned()),
+        CoreError::NavigationFailed("DNS NXDOMAIN".to_owned()),
+        CoreError::SkillParseError("bad frontmatter".to_owned()),
+        CoreError::HookBlocked("policy denied".to_owned()),
+    ];
+
+    for (idx, err) in variants.iter().enumerate() {
+        let action_kind = format!("desktop.core_case_{idx}");
+        let msg = super::record_desktop_core_error(&mut app, &action_kind, err);
+        assert!(!msg.trim().is_empty(), "empty copy for {err:?}");
+        assert!(
+            !msg.contains("Desktop action '")
+                && !msg.contains("desktop.")
+                && !msg.contains("leaked_core_99")
+                && !msg.contains("NXDOMAIN"),
+            "user copy leaked internal prefix or detail: {msg}"
+        );
+
+        let entries = app.query_action_logs(&ActionLogFilter::all());
+        assert!(
+            entries.iter().any(|entry| {
+                entry.action_kind == action_kind
+                    && entry.severity == ActionSeverity::Error
+                    && entry.outcome == ActionOutcome::Failed
+                    && entry.error_code.as_deref() == Some("DESKTOP_GUI_ACTION_FAILED")
+                    && !entry.summary.contains("leaked_core_99")
+            }),
+            "structured action log must preserve raw action_kind '{action_kind}' and redact secrets"
+        );
+    }
+}
+
+#[test]
+fn desktop_error_formatter_maps_all_action_contexts_to_plain_language_and_separates_logs() {
+    let (mut app, _) = make_desktop_app_and_shell();
+    let contexts = [
+        "desktop.browser_control",
+        "desktop.select_tab",
+        "desktop.toggle_tab_expanded",
+        "desktop.viewport_link",
+        "desktop.viewport_frame",
+        "desktop.host_bridge",
+        "desktop.resolve_safety_prompt",
+        "desktop.take_manual_control",
+        "desktop.resume_agent",
+        "desktop.resolve_async_handoff",
+        "desktop.pre_auth_decision",
+        "desktop.pre_auth_decision_with_message",
+        "desktop.update_settings",
+        "desktop.toggle_bookmark",
+        "desktop.remove_bookmark",
+        "desktop.remove_history_entry",
+        "desktop.cancel_download",
+        "desktop.remove_download",
+        "desktop.revoke_pre_authorization",
+        "desktop.tab_context",
+        "desktop.ai_inspector",
+        "desktop.translation_override",
+        "desktop.multi_agent_chat_moderation",
+        "desktop.action_log",
+        "desktop.media_editor",
+        "desktop.metadata_inspector",
+        "desktop.select_recent_inspected_file",
+        "desktop.detach_background_bridge",
+        "desktop.detach_to_background",
+        "desktop.unknown_future_action",
+    ];
+
+    for action_kind in contexts {
+        let msg = super::record_redacted_desktop_error(
+            &mut app,
+            action_kind,
+            "internal failure https://example.org/?api_key=redacted_val_42",
+        );
+        assert!(!msg.trim().is_empty(), "empty copy for {action_kind}");
+        assert!(
+            !msg.contains("Desktop action '")
+                && !msg.contains("desktop.")
+                && !msg.contains("redacted_val_42"),
+            "user copy leaked internal prefix or detail for {action_kind}: {msg}"
+        );
+
+        let entries = app.query_action_logs(&ActionLogFilter::all());
+        assert!(
+            entries.iter().any(|entry| {
+                entry.action_kind == action_kind
+                    && entry.severity == ActionSeverity::Error
+                    && entry.outcome == ActionOutcome::Failed
+                    && entry.summary.contains(action_kind)
+                    && !entry.summary.contains("redacted_val_42")
+            }),
+            "action log must preserve raw action_kind '{action_kind}' and redacted technical detail"
+        );
+    }
+}
+
+#[test]
+fn desktop_frame_announces_errors_assertively_and_routine_status_politely_without_stealing_focus() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    live_shell.set_focus(browser_ui::ChromeFocusTarget::UrlBar);
+    let focus_before = live_shell.focus_state().clone();
+
+    // Error path emits assertive Alert with AnnouncementSeverity::Error and preserves focus.
+    live_shell.push_shell_command(ShellActionCommand::BrowserControl(
+        BrowserControlCommand::NavigateToUrl {
+            url: "http://127.0.0.1/blocked".to_owned(),
+        },
+    ));
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let err_ann = live_shell.latest_announcement();
+    assert_eq!(err_ann.severity, browser_ui::AnnouncementSeverity::Error);
+    assert_eq!(err_ann.role, browser_ui::AccessibleRole::Alert);
+    assert_eq!(err_ann.politeness, browser_ui::LivePoliteness::Assertive);
+    assert_eq!(
+        live_shell.focus_state().active_target,
+        focus_before.active_target
+    );
+
+    // Routine status announcement remains polite Info.
+    live_shell.push_action_log_command(ActionLogCommand::Export {
+        format: ActionLogFileFormat::Json,
+        filter: ActionLogFilter::all(),
+    });
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    let info_ann = live_shell.latest_announcement();
+    assert_eq!(info_ann.severity, browser_ui::AnnouncementSeverity::Info);
+    assert_eq!(info_ann.role, browser_ui::AccessibleRole::Status);
+    assert_eq!(info_ann.politeness, browser_ui::LivePoliteness::Polite);
 }

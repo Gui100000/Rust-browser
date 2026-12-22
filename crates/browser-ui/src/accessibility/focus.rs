@@ -31,6 +31,19 @@ pub enum LivePoliteness {
     Assertive,
 }
 
+/// Visual and semantic severity of a live-region status announcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnouncementSeverity {
+    /// Routine informational status update.
+    #[default]
+    Info,
+    /// Non-fatal cautionary notice.
+    Warning,
+    /// Actionable error rendered as a high-contrast dismissible status pill.
+    Error,
+}
+
 /// Live-region status announcement payload emitted without moving keyboard focus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusAnnouncement {
@@ -38,6 +51,9 @@ pub struct StatusAnnouncement {
     pub role: AccessibleRole,
     /// Screen-reader announcement urgency (polite vs. assertive).
     pub politeness: LivePoliteness,
+    /// Visual and semantic severity of this announcement.
+    #[serde(default)]
+    pub severity: AnnouncementSeverity,
     /// Human-readable message spoken or displayed by assistive technologies.
     pub message: String,
     /// Monotonically increasing sequence identifier used to detect new announcements.
@@ -60,6 +76,7 @@ impl StatusAnnouncement {
         Self {
             role: AccessibleRole::Status,
             politeness: LivePoliteness::Polite,
+            severity: AnnouncementSeverity::Info,
             message: message.into(),
             sequence,
             lang: default_ui_language(),
@@ -72,10 +89,31 @@ impl StatusAnnouncement {
         Self {
             role: AccessibleRole::Alert,
             politeness: LivePoliteness::Assertive,
+            severity: AnnouncementSeverity::Info,
             message: message.into(),
             sequence,
             lang: default_ui_language(),
         }
+    }
+
+    /// Creates an assertive `Alert` error announcement with [`AnnouncementSeverity::Error`].
+    #[must_use]
+    pub fn error(message: impl Into<String>, sequence: u64) -> Self {
+        Self {
+            role: AccessibleRole::Alert,
+            politeness: LivePoliteness::Assertive,
+            severity: AnnouncementSeverity::Error,
+            message: message.into(),
+            sequence,
+            lang: default_ui_language(),
+        }
+    }
+
+    /// Returns this announcement with its [`AnnouncementSeverity`] set to `severity`.
+    #[must_use]
+    pub const fn with_severity(mut self, severity: AnnouncementSeverity) -> Self {
+        self.severity = severity;
+        self
     }
 
     /// Returns this announcement with its BCP 47 `lang` tag set to `lang`.

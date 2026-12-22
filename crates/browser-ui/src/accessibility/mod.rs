@@ -27,8 +27,8 @@ pub use self::bridge::{
     RecordingAccessibilityBridge,
 };
 pub use self::focus::{
-    AccessibleRole, ChromeFocusTarget, FocusState, FocusVisibleMode, LivePoliteness,
-    StatusAnnouncement,
+    AccessibleRole, AnnouncementSeverity, ChromeFocusTarget, FocusState, FocusVisibleMode,
+    LivePoliteness, StatusAnnouncement,
 };
 pub use self::tab_tree::{TabTreeModel, TabTreeNode, UrlBarModel};
 pub use self::viewport::{

@@ -501,13 +501,35 @@ impl HeadlessUiShell {
         &self.latest_announcement
     }
 
-    /// Publishes a polite live-region status or redacted error announcement on the shell without
+    /// Publishes a polite live-region status announcement on the shell without
     /// stealing keyboard focus or detaching the active [`AccessibilityBridge`].
     pub fn announce_polite_status(&mut self, message: impl Into<String>) {
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
         let lang = self.settings.sanitized_ui_language();
         self.latest_announcement =
             StatusAnnouncement::polite(message, self.announcement_sequence).with_lang(lang);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Publishes an assertive live-region error alert ([`crate::accessibility::AccessibleRole::Alert`],
+    /// [`crate::accessibility::LivePoliteness::Assertive`],
+    /// [`crate::accessibility::AnnouncementSeverity::Error`]) without stealing keyboard
+    /// focus or detaching the active [`AccessibilityBridge`].
+    pub fn announce_error_status(&mut self, message: impl Into<String>) {
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement =
+            StatusAnnouncement::error(message, self.announcement_sequence).with_lang(lang);
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Clears the current status announcement and restores a neutral polite state without
+    /// stealing keyboard focus or detaching the active [`AccessibilityBridge`].
+    pub fn dismiss_status_announcement(&mut self) {
+        self.announcement_sequence = self.announcement_sequence.saturating_add(1);
+        let lang = self.settings.sanitized_ui_language();
+        self.latest_announcement =
+            StatusAnnouncement::polite("", self.announcement_sequence).with_lang(lang);
         self.publish_accessibility_snapshot();
     }
 

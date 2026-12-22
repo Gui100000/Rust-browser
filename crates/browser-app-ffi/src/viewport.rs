@@ -1222,9 +1222,15 @@ mod tests {
             },
             FfiStatus::Ok as i32
         );
+        assert!(
+            !handle.is_null(),
+            "browser_app_create must initialize non-null handle"
+        );
         {
-            // SAFETY: `handle` is live and exclusively borrowed in this single-threaded test.
-            let handle_ref = unsafe { &mut *handle };
+            // SAFETY: `handle` was verified non-null, is live, and is exclusively borrowed in this
+            // single-threaded test.
+            let handle_ref =
+                unsafe { handle.as_mut() }.expect("browser_app_create returned null handle");
             handle_ref.load_html_for_testing(
                 "https://example.test/pooled-ffi",
                 r#"<html><body><main style="height: 800px;"><button style="width: 100px; height: 32px;">Go</button></main></body></html>"#,
@@ -1355,6 +1361,12 @@ mod tests {
             FfiStatus::Ok as i32
         );
         assert_eq!((legacy_w, legacy_h, legacy_len), (out_w, out_h, out_len));
+        assert!(
+            !legacy_ptr.is_null(),
+            "browser_app_render_viewport_rgba must initialize non-null buffer"
+        );
+        // SAFETY: `legacy_ptr` was verified non-null and initialized with `legacy_len` bytes by
+        // `browser_app_render_viewport_rgba`.
         let legacy_slice = unsafe { std::slice::from_raw_parts(legacy_ptr, legacy_len) };
         assert_eq!(caller_buf.as_slice(), legacy_slice);
         assert_eq!(

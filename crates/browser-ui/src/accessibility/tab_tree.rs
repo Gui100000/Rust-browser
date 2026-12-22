@@ -304,6 +304,10 @@ pub struct UrlBarModel {
     pub active_tab_id: Option<TabId>,
     /// Whether the address bar currently holds keyboard focus.
     pub is_focused: bool,
+    /// Whether the address bar contains an unsaved user edit draft that must not be
+    /// overwritten by same-tab background state syncs.
+    #[serde(default)]
+    pub has_unsaved_draft: bool,
     /// Whether the displayed URL uses the `https://` scheme.
     pub is_secure: bool,
     /// Whether the active tab can navigate backward in history.
@@ -328,6 +332,7 @@ impl Default for UrlBarModel {
             value: String::new(),
             active_tab_id: None,
             is_focused: false,
+            has_unsaved_draft: false,
             is_secure: false,
             can_go_back: false,
             can_go_forward: false,
@@ -346,15 +351,29 @@ impl UrlBarModel {
     }
 
     /// Synchronizes URL bar text, active tab ID, loading state, and TLS indicator from the active [`TabSummary`].
+    ///
+    /// During same-tab background syncs, preserves `self.value` whenever the user has an unsaved
+    /// edit draft (`has_unsaved_draft`). When there is no unsaved draft (including when `UrlBar`
+    /// holds default startup focus), committed tab navigations update `self.value` so programmatic,
+    /// omnibox, and MCP navigations never leave a stale URL displayed. Switching tabs or clearing
+    /// the active tab always resets `has_unsaved_draft` and synchronizes `self.value` to the newly
+    /// active tab.
     pub fn sync_from_active_tab(&mut self, active_tab: Option<&TabSummary>) {
         if let Some(tab) = active_tab {
+            let same_tab = self.active_tab_id == Some(tab.id);
             self.active_tab_id = Some(tab.id);
-            self.value.clone_from(&tab.url);
             self.is_secure = tab.url.starts_with("https://");
             self.is_loading = matches!(tab.state, TabState::Loading);
+            if !same_tab {
+                self.has_unsaved_draft = false;
+                self.value.clone_from(&tab.url);
+            } else if !self.has_unsaved_draft {
+                self.value.clone_from(&tab.url);
+            }
         } else {
             self.active_tab_id = None;
             self.value.clear();
+            self.has_unsaved_draft = false;
             self.is_secure = false;
             self.is_loading = false;
         }

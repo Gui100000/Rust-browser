@@ -367,7 +367,10 @@ impl HeadlessUiShell {
     /// Synchronizes the accessible [`TabTreeModel`] and [`UrlBarModel`] from core [`TabSummary`] records.
     ///
     /// Guarantees that if the currently focused tab is hidden by a collapsed ancestor or closed,
-    /// keyboard focus falls back to the nearest visible ancestor or active tab.
+    /// keyboard focus falls back to the nearest visible ancestor or active tab. During same-tab
+    /// background syncs, preserves any unsaved URL bar draft (`has_unsaved_draft`); when there is
+    /// no unsaved draft, committed same-tab navigations update `url_bar.value`; switching tabs
+    /// clears `has_unsaved_draft` and syncs the newly active tab's URL.
     pub fn sync_tabs(&mut self, tabs: &[TabSummary]) {
         let lang = self.settings.sanitized_ui_language();
         self.tab_tree = TabTreeModel::from_tabs_with_lang(tabs, lang.clone());

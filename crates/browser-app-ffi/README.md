@@ -25,6 +25,7 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 | `adblock` | No | Opts into `browser-app/adblock` (isolated `MPL-2.0` content blocker). |
 | `wasmi` | No | Opts into `browser-app/wasmi` (`wasmi 2.0` W^X-safe Pure-Rust WebAssembly runtime). |
 | `updater` | No | Opts into `browser-app/updater` for Ed25519 signed self-update manifest checks and verified APK downloads (returns `FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` when omitted under `--no-default-features`). |
+| `webauthn` | No | Opts into `browser-app/webauthn` (`passkey 0.6.0` Pure-Rust `rust-crypto`) for taint-gated Passkeys and WebAuthn authentication. |
 
 ## Exported C-ABI Entrypoints
 

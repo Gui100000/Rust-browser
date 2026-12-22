@@ -17,11 +17,11 @@ env:
   CARGO_ABOUT_VERSION: "0.9.3"
   CARGO_CYCLONEDX_VERSION: "0.5.10"
   RUST_BROWSER_BUILD_CHANNEL: "production"
-  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,persistence,desktop-keyring,media,vector-render,updater,adblock"
-  DESKTOP_FFI_FEATURES: "desktop-profiles,vector-render,layout,js,persistence,adblock,wasmi,updater"
-  DESKTOP_FFI_PREVIEW_NET_FEATURES: "desktop-profiles,net,vector-render,layout,js,persistence,adblock,wasmi,updater"
-  MOBILE_FFI_FEATURES: "updater,vector-render,layout,js,persistence,adblock,wasmi"
-  MOBILE_FFI_PREVIEW_NET_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
+  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,persistence,desktop-keyring,media,vector-render,updater,adblock,webauthn"
+  DESKTOP_FFI_FEATURES: "desktop-profiles,vector-render,layout,js,persistence,adblock,wasmi,updater,webauthn"
+  DESKTOP_FFI_PREVIEW_NET_FEATURES: "desktop-profiles,net,vector-render,layout,js,persistence,adblock,wasmi,updater,webauthn"
+  MOBILE_FFI_FEATURES: "updater,vector-render,layout,js,persistence,adblock,wasmi,webauthn"
+  MOBILE_FFI_PREVIEW_NET_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi,webauthn"
 
 jobs:
   build:

@@ -69,6 +69,7 @@ pub struct PureRustWebEngine {
     pub(super) node_id_registry: NodeIdRegistry,
     pub(super) mutation_journal: InMemoryMutationJournal,
     pub(super) diagnostics: Vec<CompatibilityDiagnostic>,
+    pub(super) webauthn_slot: Arc<super::page_load::SwappableWebAuthnHost>,
     pub(super) js_runtime: Box<dyn JsRuntime>,
     wasm_runtime: Box<dyn WasmRuntime>,
     wasm_limits: WasmExecutionLimits,
@@ -99,8 +100,12 @@ impl PureRustWebEngine {
     /// Creates a new [`PureRustWebEngine`] positioned at `about:blank` with a 1280x720 viewport.
     #[must_use]
     pub fn new() -> Self {
+        let webauthn_slot = Arc::new(super::page_load::SwappableWebAuthnHost::new(None));
         #[cfg(feature = "js")]
-        let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::BoaJsRuntime::new());
+        let js_runtime: Box<dyn JsRuntime> =
+            Box::new(crate::js::BoaJsRuntime::new().with_webauthn_host(
+                Arc::clone(&webauthn_slot) as Arc<dyn crate::js::JsWebAuthnHost>
+            ));
         #[cfg(not(feature = "js"))]
         let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
 
@@ -136,6 +141,7 @@ impl PureRustWebEngine {
             node_id_registry,
             mutation_journal: InMemoryMutationJournal::new(),
             diagnostics: Vec::new(),
+            webauthn_slot,
             js_runtime,
             wasm_runtime,
             wasm_limits: WasmExecutionLimits::default(),
@@ -817,7 +823,9 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
         let ctx = self.js_page_context(self.graph.title.clone());
-        for diag in CompatibilityAnalyzer::analyze_script(script) {
+        let webauthn_available = self.webauthn_available();
+        for diag in CompatibilityAnalyzer::analyze_script_with_webauthn(script, webauthn_available)
+        {
             push_diagnostic_dedup(&mut self.diagnostics, diag);
         }
         let result = self

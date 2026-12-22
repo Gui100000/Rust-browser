@@ -81,6 +81,20 @@ impl ProfileBootstrapOptions {
 }
 
 impl BrowserApp {
+    /// Replaces or clears the active [`web_engine::js::JsWebAuthnHost`] on the web engine.
+    pub fn set_webauthn_host(
+        &mut self,
+        host: Option<std::sync::Arc<dyn web_engine::js::JsWebAuthnHost>>,
+    ) {
+        self.orchestrator.engine_mut().set_webauthn_host(host);
+    }
+
+    /// Returns `true` when a live WebAuthn / Passkeys host is active on the web engine.
+    #[must_use]
+    pub fn webauthn_available(&self) -> bool {
+        self.orchestrator.engine().webauthn_available()
+    }
+
     /// Bootstraps a [`BrowserApp`] backed by `profile_dir` using an explicit zeroizing
     /// caller-provided or platform-keystore-backed OAuth vault master key (for mobile FFI
     /// keystores or deterministic tests).
@@ -341,6 +355,27 @@ fn open_with_profile_internal(
     }
 
     let mut warnings = Vec::new();
+
+    #[cfg(feature = "webauthn")]
+    {
+        let passkeys_path = profile_dir.join("passkeys.redb");
+        match crate::open_persistent_webauthn_provider(&passkeys_path) {
+            Ok(provider) => {
+                let host: std::sync::Arc<dyn web_engine::js::JsWebAuthnHost> =
+                    std::sync::Arc::new(crate::BrowserWebAuthnHost::new(
+                        provider,
+                        browser_core::TrustLevel::UntrustedWebContent,
+                    ));
+                app.set_webauthn_host(Some(host));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "persistent WebAuthn passkey store '{}' could not be opened ({err}); continuing with ephemeral passkey store",
+                    passkeys_path.display()
+                ));
+            }
+        }
+    }
 
     #[cfg(feature = "persistence")]
     let (store_backups, persistence_attached) = {

@@ -26,7 +26,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi,webauthn"
 
 jobs:
   workspace-matrix:
@@ -193,6 +193,7 @@ jobs:
               browser-app-ffi adblock
               browser-app-ffi wasmi
               browser-app-ffi updater
+              browser-app-ffi webauthn
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

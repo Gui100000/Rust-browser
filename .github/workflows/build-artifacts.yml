@@ -35,9 +35,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_ABOUT_VERSION: "0.9.3"
   CARGO_CYCLONEDX_VERSION: "0.5.10"
-  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"
-  DESKTOP_HEADLESS_FEATURES: "desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"
-  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
+  DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock,webauthn"
+  DESKTOP_HEADLESS_FEATURES: "desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock,webauthn"
+  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi,webauthn"
 
 jobs:
   desktop-artifacts:

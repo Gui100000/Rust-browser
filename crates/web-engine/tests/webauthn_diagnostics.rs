@@ -131,3 +131,61 @@ fn pure_rust_web_engine_surfaces_webauthn_diagnostics_on_load_html() {
         "expected PureRustWebEngine to expose WebAuthn diagnostic, got {diags:?}"
     );
 }
+
+#[test]
+fn pure_rust_web_engine_reflects_live_webauthn_host_in_diagnostics() {
+    use std::sync::Arc;
+    use web_engine::js::{
+        DisabledJsWebAuthnHost, JsWebAuthnAssertionRequest, JsWebAuthnAssertionResponse,
+        JsWebAuthnCreationRequest, JsWebAuthnCreationResponse, JsWebAuthnError, JsWebAuthnHost,
+    };
+
+    struct LiveStubHost;
+    impl JsWebAuthnHost for LiveStubHost {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn create_credential(
+            &self,
+            _req: &JsWebAuthnCreationRequest,
+        ) -> Result<JsWebAuthnCreationResponse, JsWebAuthnError> {
+            Err(JsWebAuthnError::not_allowed("stub"))
+        }
+        fn get_assertion(
+            &self,
+            _req: &JsWebAuthnAssertionRequest,
+        ) -> Result<JsWebAuthnAssertionResponse, JsWebAuthnError> {
+            Err(JsWebAuthnError::not_allowed("stub"))
+        }
+    }
+
+    let html = r#"<html><body>
+        <script>navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } });</script>
+    </body></html>"#;
+
+    let mut engine = PureRustWebEngine::new().with_webauthn_host(Arc::new(LiveStubHost));
+    assert!(engine.webauthn_available());
+    engine.load_html("https://auth.example.com/login", html);
+    assert!(
+        engine.diagnostics().iter().any(|d| {
+            d.category == WebFeatureCategory::WebAuthn
+                && d.severity == CompatibilitySeverity::Info
+                && d.feature == "navigator.credentials"
+        }),
+        "expected Info diagnostic when live WebAuthn host is attached, got {:?}",
+        engine.diagnostics()
+    );
+
+    engine.set_webauthn_host(Some(Arc::new(DisabledJsWebAuthnHost)));
+    assert!(!engine.webauthn_available());
+    engine.load_html("https://auth.example.com/login", html);
+    assert!(
+        engine.diagnostics().iter().any(|d| {
+            d.category == WebFeatureCategory::WebAuthn
+                && d.severity == CompatibilitySeverity::Unsupported
+                && d.feature == "navigator.credentials"
+        }),
+        "expected Unsupported diagnostic when disabled host is attached, got {:?}",
+        engine.diagnostics()
+    );
+}

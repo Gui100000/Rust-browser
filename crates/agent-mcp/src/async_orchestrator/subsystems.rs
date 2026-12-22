@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use browser_core::{
-    ActorIdentity, AgentConfig, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord,
-    AuditSink, BrowserActionLogStore, ByokProviderRef, ControlMode, CoreError, DeviceFormFactor,
-    HandoffResolution, HandoffState, InMemoryHookBus, InMemorySkillRegistry, LifecycleHook,
-    LlmProviderId, NavigationPolicy, PreAuthorizationStore, RightsDecision, RightsMetadata,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, SkillManifest, SkillRegistry,
-    StoragePartitionId, TabId, TaintFirewall, TerminalBackend, TerminalCommandRequest,
-    TerminalCommandResult, TrustLevel, VaultConfig, WasiSandbox,
+    ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker, AuditEventKind,
+    AuditOutcome, AuditRecord, AuditSink, BrowserActionLogStore, ByokProviderRef,
+    CircuitBreakerStatus, ControlMode, CoreError, DeviceFormFactor, HandoffResolution,
+    HandoffState, InMemoryHookBus, InMemorySkillRegistry, LifecycleHook, LlmProviderId,
+    NavigationPolicy, PreAuthorizationStore, RightsDecision, RightsMetadata, RightsPolicyEvaluator,
+    SandboxExecutionPolicy, SkillManifest, SkillRegistry, StoragePartitionId, TabId, TaintFirewall,
+    TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel, VaultConfig,
+    WasiSandbox,
 };
 use file_normalizer::DocumentNormalizer;
 use web_engine::{AsyncWebEngineBackend, CompatibilityDiagnostic, WebEngineFactory};
@@ -551,6 +552,26 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     #[must_use]
     pub fn active_tab_id(&self) -> Option<TabId> {
         self.read_registry().active_tab_id
+    }
+
+    /// Returns a read-only anti-loop [`CircuitBreakerStatus`] snapshot for `tab_id` (or the
+    /// currently active tab when `tab_id` is `None`), or `None` if the tab is not registered.
+    #[must_use]
+    pub fn circuit_breaker_status(&self, tab_id: Option<TabId>) -> Option<CircuitBreakerStatus> {
+        let session = {
+            let reg = self.read_registry();
+            let target_id = tab_id.or(reg.active_tab_id)?;
+            reg.tabs.get(&target_id).cloned()?
+        };
+        if session.lock_state().gov.circuit_breaker.is_tripped() {
+            Some(CircuitBreakerStatus::Tripped {
+                consecutive_no_op_actions: self.services.config.circuit_breaker_max_repeats,
+            })
+        } else {
+            Some(CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0,
+            })
+        }
     }
 
     pub(super) fn active_control_mode(&self) -> ControlMode {

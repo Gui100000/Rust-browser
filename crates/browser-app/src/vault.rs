@@ -236,7 +236,8 @@ impl BrowserApp {
     }
 
     /// Configures an explicit zeroizing caller-provided or platform-keystore-backed master key
-    /// for encrypting and decrypting `profile.redb` OAuth client secrets and authorized cookies.
+    /// in place for encrypting and decrypting `profile.redb` OAuth client secrets and authorized
+    /// cookies.
     ///
     /// When a persistent `profile.redb` store is already attached, this immediately hydrates
     /// persisted OAuth and cookie records using the supplied key (skipping legacy unreadable
@@ -246,20 +247,34 @@ impl BrowserApp {
     /// Returns [`CoreError::ConfigError`] if `master_key` is empty or whitespace-only, or if
     /// reading persisted records from `profile.redb` fails.
     #[cfg(feature = "persistence")]
-    pub fn with_oauth_vault_master_key(
-        mut self,
+    pub fn configure_oauth_vault_master_key(
+        &mut self,
         master_key: browser_migrator::ZeroizingVaultPayload,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<(), CoreError> {
         let cipher = crate::profile_vault::OAuthVaultCipher::from_explicit_master_key(master_key)?;
         if let Some(store) = self.profile_store.as_ref().map(Arc::clone) {
             crate::profile_vault::rehydrate_oauth_vault_for_attached_store(
-                &mut self,
+                self,
                 store,
                 Some(cipher),
             )?;
         } else {
             self.oauth_vault_cipher = Some(cipher);
         }
+        Ok(())
+    }
+
+    /// Consuming builder wrapper around [`Self::configure_oauth_vault_master_key`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `master_key` is empty or whitespace-only, or if
+    /// reading persisted records from `profile.redb` fails.
+    #[cfg(feature = "persistence")]
+    pub fn with_oauth_vault_master_key(
+        mut self,
+        master_key: browser_migrator::ZeroizingVaultPayload,
+    ) -> Result<Self, CoreError> {
+        self.configure_oauth_vault_master_key(master_key)?;
         Ok(self)
     }
 
@@ -624,5 +639,68 @@ mod tests {
         let isolated = profile_master_keyring_service_name("pure-rust-ai-hybrid-browser");
         assert_eq!(isolated, "pure-rust-ai-hybrid-browser.profile-master");
         assert_ne!(isolated, "pure-rust-ai-hybrid-browser");
+    }
+
+    #[cfg(feature = "persistence")]
+    #[test]
+    fn configure_and_builder_oauth_vault_master_key_preserve_behavior_and_status_redaction() {
+        let mut app = BrowserApp::new(
+            crate::AppHostTarget::Desktop,
+            browser_core::BrowserConfig::default(),
+            browser_core::ViewportSize::new(1280, 720, 1.0),
+        );
+
+        let empty_err = app
+            .configure_oauth_vault_master_key(browser_migrator::ZeroizingVaultPayload::new(
+                String::new(),
+            ))
+            .expect_err("empty key must be rejected");
+        assert!(matches!(empty_err, CoreError::ConfigError(_)));
+
+        let whitespace_err = app
+            .configure_oauth_vault_master_key(browser_migrator::ZeroizingVaultPayload::new(
+                "   \t\n ".to_owned(),
+            ))
+            .expect_err("whitespace-only key must be rejected");
+        assert!(matches!(whitespace_err, CoreError::ConfigError(_)));
+        assert!(app.oauth_vault_cipher.is_none());
+
+        let sample_vault_material = "test-vault-material-9f8e7d6c5b4a";
+        app.configure_oauth_vault_master_key(browser_migrator::ZeroizingVaultPayload::new(
+            sample_vault_material.to_owned(),
+        ))
+        .expect("in-place vault configuration should succeed");
+        assert!(
+            app.oauth_vault_cipher
+                .as_ref()
+                .is_some_and(crate::profile_vault::OAuthVaultCipher::is_active)
+        );
+
+        let summary_debug = format!("{:?}", app.status_summary());
+        assert!(
+            !summary_debug.contains(sample_vault_material),
+            "status_summary must never expose vault material"
+        );
+
+        let builder_app = BrowserApp::new(
+            crate::AppHostTarget::Desktop,
+            browser_core::BrowserConfig::default(),
+            browser_core::ViewportSize::new(1280, 720, 1.0),
+        )
+        .with_oauth_vault_master_key(browser_migrator::ZeroizingVaultPayload::new(
+            sample_vault_material.to_owned(),
+        ))
+        .expect("builder compatibility wrapper should succeed");
+        assert!(
+            builder_app
+                .oauth_vault_cipher
+                .as_ref()
+                .is_some_and(crate::profile_vault::OAuthVaultCipher::is_active)
+        );
+        let builder_summary_debug = format!("{:?}", builder_app.status_summary());
+        assert!(
+            !builder_summary_debug.contains(sample_vault_material),
+            "builder status_summary must never expose vault material"
+        );
     }
 }

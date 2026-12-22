@@ -138,7 +138,72 @@ class AndroidThemePaletteTest {
                 "$tag: aiOmniboxBorder on aiTopBg",
                 contrastRatio(palette.aiOmniboxBorder, palette.aiTopBg) >= 3.0
             )
+
+            // Sheet, rail, warning, success, and risk-badge tokens: WCAG 2.2 AA
+            assertTrue(
+                "$tag: inkPrimary on sheetSurface",
+                contrastRatio(palette.inkPrimary, palette.sheetSurface) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkMuted on sheetSurface",
+                contrastRatio(palette.inkMuted, palette.sheetSurface) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkPrimary on sheetSurfaceElevated",
+                contrastRatio(palette.inkPrimary, palette.sheetSurfaceElevated) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkMuted on sheetSurfaceElevated",
+                contrastRatio(palette.inkMuted, palette.sheetSurfaceElevated) >= 4.5
+            )
+            assertTrue(
+                "$tag: inkPrimary on sheetHeaderSurface",
+                contrastRatio(palette.inkPrimary, palette.sheetHeaderSurface) >= 4.5
+            )
+            assertTrue(
+                "$tag: sheetButtonSecondaryText on sheetButtonSecondaryBg",
+                contrastRatio(palette.sheetButtonSecondaryText, palette.sheetButtonSecondaryBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: sheetWarningText on sheetWarningBg",
+                contrastRatio(palette.sheetWarningText, palette.sheetWarningBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: statusSuccessText on sheetSurface",
+                contrastRatio(palette.statusSuccessText, palette.sheetSurface) >= 4.5
+            )
+            assertTrue(
+                "$tag: statusErrorText on sheetSurface",
+                contrastRatio(palette.statusErrorText, palette.sheetSurface) >= 4.5
+            )
+            assertTrue(
+                "$tag: riskBadgeText on riskCriticalBg",
+                contrastRatio(palette.riskBadgeText, palette.riskCriticalBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: riskBadgeText on crimsonStopBg",
+                contrastRatio(palette.riskBadgeText, palette.crimsonStopBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: riskBadgeText on riskMediumBg",
+                contrastRatio(palette.riskBadgeText, palette.riskMediumBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: sheetBorder on sheetSurface",
+                contrastRatio(palette.sheetBorder, palette.sheetSurface) >= 3.0
+            )
+            assertTrue(
+                "$tag: sheetBorder on sheetSurfaceElevated",
+                contrastRatio(palette.sheetBorder, palette.sheetSurfaceElevated) >= 3.0
+            )
         }
+
+        // Light vs dark sheet surface distinction
+        assertNotEquals(AndroidChromePalette.LIGHT.sheetSurface, AndroidChromePalette.DARK.sheetSurface)
+        assertNotEquals(AndroidChromePalette.LIGHT.sheetSurfaceElevated, AndroidChromePalette.DARK.sheetSurfaceElevated)
+        assertNotEquals(AndroidChromePalette.LIGHT.sheetHeaderSurface, AndroidChromePalette.DARK.sheetHeaderSurface)
+        assertNotEquals(AndroidChromePalette.LIGHT.sheetButtonSecondaryBg, AndroidChromePalette.DARK.sheetButtonSecondaryBg)
+        assertNotEquals(AndroidChromePalette.LIGHT.sheetWarningBg, AndroidChromePalette.DARK.sheetWarningBg)
     }
 
     @Test
@@ -229,6 +294,54 @@ class AndroidThemePaletteTest {
             assertTrue(
                 "$tag: navPillBorder on navPillBg >= 7.0",
                 contrastRatio(palette.navPillBorder, palette.navPillBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: inkPrimary on sheetSurface >= 7.0",
+                contrastRatio(palette.inkPrimary, palette.sheetSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: inkMuted on sheetSurface >= 7.0",
+                contrastRatio(palette.inkMuted, palette.sheetSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: inkPrimary on sheetSurfaceElevated >= 7.0",
+                contrastRatio(palette.inkPrimary, palette.sheetSurfaceElevated) >= 7.0
+            )
+            assertTrue(
+                "$tag: inkPrimary on sheetHeaderSurface >= 7.0",
+                contrastRatio(palette.inkPrimary, palette.sheetHeaderSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: sheetButtonSecondaryText on sheetButtonSecondaryBg >= 7.0",
+                contrastRatio(palette.sheetButtonSecondaryText, palette.sheetButtonSecondaryBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: sheetWarningText on sheetWarningBg >= 7.0",
+                contrastRatio(palette.sheetWarningText, palette.sheetWarningBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: statusSuccessText on sheetSurface >= 7.0",
+                contrastRatio(palette.statusSuccessText, palette.sheetSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: statusErrorText on sheetSurface >= 7.0",
+                contrastRatio(palette.statusErrorText, palette.sheetSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: riskBadgeText on riskCriticalBg >= 7.0",
+                contrastRatio(palette.riskBadgeText, palette.riskCriticalBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: riskBadgeText on riskMediumBg >= 7.0",
+                contrastRatio(palette.riskBadgeText, palette.riskMediumBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: sheetBorder on sheetSurface >= 7.0",
+                contrastRatio(palette.sheetBorder, palette.sheetSurface) >= 7.0
+            )
+            assertTrue(
+                "$tag: sheetBorder on sheetSurfaceElevated >= 7.0",
+                contrastRatio(palette.sheetBorder, palette.sheetSurfaceElevated) >= 7.0
             )
         }
 

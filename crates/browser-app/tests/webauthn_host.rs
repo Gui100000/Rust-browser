@@ -359,27 +359,203 @@ mod live_js_passkey_tests {
             "expected Info WebAuthn diagnostic when feature=webauthn is enabled, got {diags:?}"
         );
 
-        // Persistent profile bootstrap opens `passkeys.redb` and attaches a live host.
+        // Keyless profile bootstrap must NOT silently create passkeys.redb with an unrecoverable
+        // random ephemeral key; it stays ephemeral and emits a clear warning.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let keyless_dir =
+            std::env::temp_dir().join(format!("rust-browser-webauthn-keyless-{unique}"));
+        let (keyless_app, keyless_report) = BrowserApp::open_with_profile(
+            AppHostTarget::Desktop,
+            &keyless_dir,
+            ViewportSize::new(1280, 720, 1.0),
+            &ProfileBootstrapOptions::default(),
+        )
+        .expect("keyless profile bootstrap should succeed");
+        assert!(keyless_app.webauthn_available());
+        assert!(
+            !keyless_dir.join("passkeys.redb").exists(),
+            "keyless profile bootstrap must not create passkeys.redb with a random ephemeral key"
+        );
+        assert!(
+            keyless_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("ephemeral memory mode")),
+            "expected ephemeral passkey warning in report.warnings, got: {:?}",
+            keyless_report.warnings
+        );
+        drop(keyless_app);
+        let _ = std::fs::remove_dir_all(&keyless_dir);
+
+        // Profile bootstrap with an explicit vault master key initializes hardened `passkeys.redb`.
+        let profile_dir =
+            std::env::temp_dir().join(format!("rust-browser-webauthn-profile-{unique}"));
+        let (profile_app, _report) = BrowserApp::open_with_profile_and_vault_key(
+            AppHostTarget::Android,
+            &profile_dir,
+            ViewportSize::new(390, 844, 3.0),
+            &ProfileBootstrapOptions::default(),
+            browser_migrator::ZeroizingVaultPayload::new("android-keystore-master-01".to_owned()),
+        )
+        .expect("profile bootstrap with explicit master key should succeed");
+        assert!(profile_app.webauthn_available());
+        assert!(
+            profile_dir.join("passkeys.redb").is_file(),
+            "profile bootstrap with explicit master key must initialize passkeys.redb"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(profile_dir.join("passkeys.redb"))
+                .expect("passkeys.redb metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "passkeys.redb must be created with 0600 mode");
+        }
+        drop(profile_app);
+        let _ = std::fs::remove_dir_all(&profile_dir);
+    }
+}
+
+#[cfg(feature = "webauthn")]
+mod profile_passkey_tests {
+    #[test]
+    fn profile_init_explicit_master_key_persists_passkeys_and_preserves_rollback_backups() {
+        use browser_app::{AppHostTarget, BrowserApp, ProfileBootstrapOptions};
+        use browser_core::authorization::PasskeyWebAuthnProvider;
+        use browser_core::{
+            TrustLevel, ViewportSize, WebAuthnAssertionRequest, WebAuthnCreationRequest,
+            WebAuthnProvider, WebAuthnUserVerification,
+        };
+
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
         let profile_dir =
-            std::env::temp_dir().join(format!("rust-browser-webauthn-profile-{unique}"));
-        let (profile_app, _report) = BrowserApp::open_with_profile(
-            AppHostTarget::Desktop,
-            &profile_dir,
-            ViewportSize::new(1280, 720, 1.0),
-            &ProfileBootstrapOptions::default(),
-        )
-        .expect("profile bootstrap should succeed");
-        assert!(profile_app.webauthn_available());
-        assert!(
-            profile_dir.join("passkeys.redb").is_file(),
-            "profile bootstrap under webauthn should initialize passkeys.redb"
-        );
-        drop(profile_app);
+            std::env::temp_dir().join(format!("rust-browser-webauthn-restart-{unique}"));
         let _ = std::fs::remove_dir_all(&profile_dir);
+
+        let master_key_text = "android-keystore-stable-key-material-42";
+
+        // First launch via profile_init initializes passkeys.redb under ExplicitMasterKey.
+        {
+            let (app, _report) = BrowserApp::open_with_profile_and_vault_key(
+                AppHostTarget::Android,
+                &profile_dir,
+                ViewportSize::new(390, 844, 3.0),
+                &ProfileBootstrapOptions::default(),
+                browser_migrator::ZeroizingVaultPayload::new(master_key_text.to_owned()),
+            )
+            .expect("first launch should succeed");
+            assert!(app.webauthn_available());
+        }
+
+        // Register a passkey in that profile's passkeys.redb using the same master key.
+        let passkeys_path = profile_dir.join("passkeys.redb");
+        let created_id = {
+            let provider = PasskeyWebAuthnProvider::open_redb_with_master_key(
+                &passkeys_path,
+                master_key_text.as_bytes(),
+            )
+            .expect("open profile passkeys.redb with same master key");
+            let create_req = WebAuthnCreationRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"PROFILE_RESTART_CREATE_0123456789".to_vec(),
+                b"user-android-01".to_vec(),
+                "alice@example.com",
+                "Alice",
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid creation request");
+            provider
+                .create_credential(TrustLevel::UserDirect, &create_req)
+                .expect("create passkey")
+                .credential_id()
+                .to_vec()
+        };
+
+        // Simulated restart via profile_init must reopen passkeys.redb without corrupting it.
+        {
+            let (app2, _report2) = BrowserApp::open_with_profile_and_vault_key(
+                AppHostTarget::Android,
+                &profile_dir,
+                ViewportSize::new(390, 844, 3.0),
+                &ProfileBootstrapOptions::default(),
+                browser_migrator::ZeroizingVaultPayload::new(master_key_text.to_owned()),
+            )
+            .expect("second launch should succeed");
+            assert!(app2.webauthn_available());
+        }
+
+        // Verify the passkey survived the restart intact.
+        {
+            let provider = PasskeyWebAuthnProvider::open_redb_with_master_key(
+                &passkeys_path,
+                master_key_text.as_bytes(),
+            )
+            .expect("reopen passkeys.redb after profile_init restart");
+            let assert_req = WebAuthnAssertionRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"PROFILE_RESTART_ASSERT_0123456789".to_vec(),
+                vec![created_id.clone()],
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid assertion request");
+            let asserted = provider
+                .get_assertion(TrustLevel::UserDirect, &assert_req)
+                .expect("saved passkey must survive restart");
+            assert_eq!(asserted.credential_id(), created_id.as_slice());
+        }
+
+        // Verify rollback backup preservation when passkeys.redb fails to open mid-bootstrap.
+        let rollback_dir =
+            std::env::temp_dir().join(format!("rust-browser-webauthn-rollback-{unique}"));
+        let _ = std::fs::remove_dir_all(&rollback_dir);
+        std::fs::create_dir_all(&rollback_dir).expect("create rollback dir");
+
+        let config_path = rollback_dir.join("config.toml");
+        let config_backup = browser_core::versioned_backup_path_for(&config_path, 0);
+        std::fs::write(
+            &config_path,
+            "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n",
+        )
+        .expect("seed legacy v0 config.toml");
+
+        // Corrupt passkeys.redb triggers fail-closed bootstrap error after config.toml migrated.
+        std::fs::write(rollback_dir.join("passkeys.redb"), b"corrupt-passkey-db")
+            .expect("seed corrupt passkeys.redb");
+
+        let bootstrap_err = match BrowserApp::open_with_profile_and_vault_key(
+            AppHostTarget::Android,
+            &rollback_dir,
+            ViewportSize::new(390, 844, 3.0),
+            &ProfileBootstrapOptions::default(),
+            browser_migrator::ZeroizingVaultPayload::new(master_key_text.to_owned()),
+        ) {
+            Ok(_) => panic!("corrupt passkeys.redb must fail closed in profile_init"),
+            Err(err) => err,
+        };
+        assert!(
+            config_backup.is_file(),
+            "config.toml.v0.bak must exist for rollback"
+        );
+        assert!(
+            bootstrap_err
+                .migrated_backups
+                .contains(&(config_path, config_backup)),
+            "ProfileBootstrapError must preserve earlier migration backups when passkeys.redb fails: {:?}",
+            bootstrap_err.migrated_backups
+        );
+
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        let _ = std::fs::remove_dir_all(&rollback_dir);
     }
 }
 

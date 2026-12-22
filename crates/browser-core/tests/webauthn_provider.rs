@@ -451,4 +451,267 @@ mod passkey_provider_tests {
         assert!(dbg.contains("PasskeyWebAuthnProvider"));
         assert!(dbg.contains("available: true"));
     }
+
+    #[test]
+    fn passkey_provider_persists_across_restarts_with_explicit_master_key() {
+        let db_path = unique_temp_db_path("master-key-persist");
+        let master_material = b"android-keystore-stable-master-material-v1";
+
+        let created_id = {
+            let provider =
+                PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+                    .expect("open redb passkey store with explicit master key");
+            assert!(provider.is_persistent());
+            assert!(!provider.is_keyring_backed());
+
+            let create_req = sample_creation_request();
+            let created = provider
+                .create_credential(TrustLevel::UserDirect, &create_req)
+                .expect("create passkey under explicit master key");
+            created.credential_id().to_vec()
+        };
+
+        // Simulated restart with the same master material must decrypt and authenticate.
+        {
+            let reopened =
+                PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+                    .expect("reopen redb passkey store with same master key");
+            assert!(reopened.is_persistent());
+            let assert_req = WebAuthnAssertionRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"MASTER_KEY_REOPEN_CHALLENGE_01234".to_vec(),
+                vec![created_id.clone()],
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid assertion request");
+            let asserted = reopened
+                .get_assertion(TrustLevel::UserDirect, &assert_req)
+                .expect("authenticate after restart with same master key");
+            assert_eq!(asserted.credential_id(), created_id.as_slice());
+        }
+
+        // Different master material must fail to decrypt the persisted passkey.
+        {
+            let wrong = PasskeyWebAuthnProvider::open_redb_with_master_key(
+                &db_path,
+                b"different-master-material-v2",
+            )
+            .expect("open redb with different master material");
+            let assert_req = WebAuthnAssertionRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"MASTER_KEY_WRONG_CHALLENGE_012345".to_vec(),
+                vec![created_id],
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid assertion request");
+            assert!(
+                wrong
+                    .get_assertion(TrustLevel::UserDirect, &assert_req)
+                    .is_err(),
+                "different master material must not decrypt persisted passkeys"
+            );
+        }
+
+        // Empty or whitespace-only master material must fail closed.
+        assert!(PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, b"").is_err());
+        assert!(PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, b"   \t\n").is_err());
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(not(feature = "desktop-keyring"))]
+    #[test]
+    fn passkey_provider_or_ephemeral_never_writes_unrecoverable_disk_db_without_keyring() {
+        let db_path = unique_temp_db_path("no-silent-ephemeral-disk");
+        let _ = std::fs::remove_file(&db_path);
+
+        let provider = PasskeyWebAuthnProvider::open_redb_or_ephemeral(&db_path)
+            .expect("ephemeral fallback must succeed without desktop-keyring");
+        assert!(
+            !provider.is_persistent(),
+            "without desktop-keyring, open_redb_or_ephemeral must remain in-memory"
+        );
+        assert!(!provider.is_keyring_backed());
+        assert!(
+            !db_path.exists(),
+            "open_redb_or_ephemeral must never create passkeys.redb with a random ephemeral key"
+        );
+
+        let create_req = sample_creation_request();
+        let created = provider
+            .create_credential(TrustLevel::UserDirect, &create_req)
+            .expect("ephemeral fallback still registers passkeys in memory");
+        let assert_req = WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://auth.example.com",
+            b"EPHEMERAL_FALLBACK_CHALLENGE_0123".to_vec(),
+            vec![created.credential_id().to_vec()],
+            WebAuthnUserVerification::Preferred,
+        )
+        .expect("valid assertion request");
+        assert!(
+            provider
+                .get_assertion(TrustLevel::UserDirect, &assert_req)
+                .is_ok()
+        );
+        assert!(
+            !db_path.exists(),
+            "registering/authenticating in ephemeral fallback must not create passkeys.redb"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passkey_provider_enforces_0600_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let db_path = unique_temp_db_path("unix-hardening");
+        let master_material = b"unix-hardening-master-material-01";
+        let _ = std::fs::remove_file(&db_path);
+
+        let provider =
+            PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+                .expect("open hardened passkey store");
+        let mode = std::fs::symlink_metadata(&db_path)
+            .expect("metadata for passkeys.redb")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "passkeys.redb must have owner-only 0600 mode");
+        drop(provider);
+
+        let link_path = unique_temp_db_path("unix-symlink");
+        let _ = std::fs::remove_file(&link_path);
+        symlink(&db_path, &link_path).expect("create symlink");
+        let err = PasskeyWebAuthnProvider::open_redb_with_master_key(&link_path, master_material)
+            .expect_err("symlinked passkey store path must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("symlink")
+                || err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("symbolic link"),
+            "expected symlink rejection error, got: {err}"
+        );
+
+        let _ = std::fs::remove_file(&link_path);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn passkey_provider_migrates_legacy_v0_with_backup_and_fails_closed_on_future_schema() {
+        use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+
+        const META_TABLE: TableDefinition<'_, &str, u64> =
+            TableDefinition::new("passkey_store_meta");
+
+        let db_path = unique_temp_db_path("schema-migration");
+        let backup_v0 = browser_core::versioned_backup_path_for(&db_path, 0);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&backup_v0);
+
+        let master_material = b"schema-migration-master-material-01";
+
+        // 1. Create a v1 store with a saved passkey.
+        let created_id = {
+            let provider =
+                PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+                    .expect("create initial passkey store");
+            let created = provider
+                .create_credential(TrustLevel::UserDirect, &sample_creation_request())
+                .expect("create passkey");
+            created.credential_id().to_vec()
+        };
+
+        // 2. Downgrade on disk to a legacy v0 store by deleting the metadata table.
+        {
+            let db = Database::open(&db_path).expect("open raw redb");
+            let txn = db.begin_write().expect("begin write");
+            let deleted = txn.delete_table(META_TABLE).expect("delete meta table");
+            assert!(
+                deleted,
+                "passkey_store_meta must exist on newly created v1 store"
+            );
+            txn.commit().expect("commit v0 downgrade");
+        }
+
+        // 3. Reopen through PasskeyWebAuthnProvider; must create .v0.bak, upgrade to v1, and keep passkey.
+        #[cfg(feature = "persistence")]
+        let (reopened_res, captured_backups) =
+            browser_core::persistence::capture_migration_backups(|| {
+                PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+            });
+        #[cfg(not(feature = "persistence"))]
+        let reopened_res =
+            PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material);
+
+        let reopened = reopened_res.expect("legacy v0 passkey store must migrate to v1");
+        assert!(
+            backup_v0.is_file(),
+            "legacy v0 migration must create versioned backup at {}",
+            backup_v0.display()
+        );
+        #[cfg(feature = "persistence")]
+        assert!(
+            captured_backups
+                .iter()
+                .any(|b| b.target_path == db_path && b.backup_path == backup_v0),
+            "capture_migration_backups must record passkeys.redb.v0.bak, got {captured_backups:?}"
+        );
+
+        let assert_req = WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://auth.example.com",
+            b"MIGRATED_V0_CHALLENGE_BYTES_01234".to_vec(),
+            vec![created_id],
+            WebAuthnUserVerification::Preferred,
+        )
+        .expect("valid assertion request");
+        reopened
+            .get_assertion(TrustLevel::UserDirect, &assert_req)
+            .expect("migrated passkey must still authenticate");
+        drop(reopened);
+
+        // Verify schema_version is now persisted as PasskeyWebAuthnProvider::SCHEMA_VERSION.
+        {
+            let ro = redb::ReadOnlyDatabase::open(&db_path).expect("open read-only");
+            let read_txn = ro.begin_read().expect("begin read");
+            let meta = read_txn.open_table(META_TABLE).expect("open meta table");
+            let ver = meta
+                .get("schema_version")
+                .expect("read schema_version")
+                .expect("schema_version present")
+                .value();
+            assert_eq!(ver, u64::from(PasskeyWebAuthnProvider::SCHEMA_VERSION));
+        }
+
+        // 4. Write future schema_version = 99 and verify fail-closed without mutating bytes on disk.
+        {
+            let db = Database::open(&db_path).expect("open raw redb");
+            let txn = db.begin_write().expect("begin write");
+            {
+                let mut meta = txn.open_table(META_TABLE).expect("open meta table");
+                meta.insert("schema_version", 99u64)
+                    .expect("write future schema_version");
+            }
+            txn.commit().expect("commit future schema_version");
+        }
+        let bytes_before = std::fs::read(&db_path).expect("read raw bytes before future open");
+        let err = PasskeyWebAuthnProvider::open_redb_with_master_key(&db_path, master_material)
+            .expect_err("future schema_version 99 must fail closed");
+        assert!(
+            err.to_string().contains("schema_version 99"),
+            "error should report unsupported future schema_version 99, got: {err}"
+        );
+        let bytes_after = std::fs::read(&db_path).expect("read raw bytes after future open");
+        assert_eq!(
+            bytes_before, bytes_after,
+            "future schema rejection must not mutate a single byte on disk"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&backup_v0);
+    }
 }

@@ -32,6 +32,8 @@ mod store;
 mod webauthn;
 #[cfg(feature = "webauthn")]
 mod webauthn_passkey;
+#[cfg(feature = "webauthn")]
+mod webauthn_passkey_store;
 
 #[cfg(test)]
 mod tests;

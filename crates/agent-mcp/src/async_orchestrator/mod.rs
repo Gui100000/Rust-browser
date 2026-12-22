@@ -22,8 +22,10 @@
 mod accessors;
 mod cdp_grounding;
 mod handoff;
+mod handoff_resolution;
 mod human_control;
 mod media_and_metadata;
+mod rollback;
 pub(crate) mod shared_wrappers;
 mod subsystems;
 mod tab_context;

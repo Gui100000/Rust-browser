@@ -11,8 +11,11 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
+#[cfg(feature = "js")]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use agent_mcp::async_orchestrator::RuntimeSettingsSync;
 use agent_mcp::{
     AgentError, AsyncOrchestratorHost, AsyncSharedStateOrchestrator, CdpCommand, CdpResponse,
     JsonRpcRequest, JsonRpcResponse, McpJsonRpcDispatcher, OrchestratorHost, StdioMcpServer,
@@ -20,9 +23,9 @@ use agent_mcp::{
     TabTargetSnapshot, serve_stdio_with_handler,
 };
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ControlMode, DefaultTaintFirewall,
-    HandoffReason, HandoffResolution, HandoffState, HumanAuthorizationDecision,
-    HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry, SandboxExecutionPolicy,
+    ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ByokCredentialVerifier, ControlMode,
+    DefaultTaintFirewall, HandoffReason, HandoffResolution, HandoffState,
+    HumanAuthorizationDecision, HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry,
     StoragePartitionId, TabId, TabManager, TabState, TrustLevel, ViewportSize,
     redact_sensitive_text, register_builtin_modern_web_guidance,
 };
@@ -31,11 +34,12 @@ use browser_ui::{
 };
 use file_normalizer::UniversalNormalizer;
 use web_engine::{
-    AsyncPureRustWebEngineFactory, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
-    WebEngineBackend,
+    AsyncPureRustWebEngineFactory, PreferredContrast, PreferredReducedMotion, WebEngineBackend,
 };
 
-use crate::{AppHostTarget, BrowserApp};
+#[cfg(feature = "js")]
+use crate::AppHostTarget;
+use crate::BrowserApp;
 
 /// Notification payload emitted after a background transport mutates [`BrowserAppSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,20 +105,61 @@ pub struct BrowserAppSession {
     shutdown_callback: Arc<Mutex<Option<ShutdownCallback>>>,
 }
 
+#[cfg(feature = "js")]
+fn resolve_default_desktop_js_worker_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    (stem.eq_ignore_ascii_case("browser-app") && exe.is_file()).then_some(exe)
+}
+
+fn apply_runtime_settings_to_async_orchestrator(
+    async_orchestrator: &AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>,
+    settings: &RuntimeSettingsSync,
+) {
+    async_orchestrator
+        .set_taint_firewall(DefaultTaintFirewall::new(settings.strict_taint_firewall));
+    async_orchestrator.set_device_form_factor(settings.device_form_factor);
+    async_orchestrator.set_sandbox_policy(settings.sandbox_policy);
+
+    let factory = async_orchestrator.factory();
+    factory.set_adblock(settings.adblock_enabled);
+    factory.set_viewport_metrics(
+        settings.viewport_width,
+        settings.viewport_height,
+        settings.scale_factor,
+        settings.font_scale,
+    );
+    factory.set_media_preferences(
+        settings.color_scheme,
+        settings.contrast,
+        settings.reduced_motion,
+    );
+
+    let snapshot = *settings;
+    async_orchestrator.for_each_tab_engine(|engine| {
+        engine.apply_inner_nonblocking(move |inner| {
+            inner.set_adblock_enabled(snapshot.adblock_enabled);
+            inner.set_viewport_metrics(
+                snapshot.viewport_width,
+                snapshot.viewport_height,
+                snapshot.scale_factor,
+                snapshot.font_scale,
+            );
+            inner.set_media_preferences(
+                snapshot.color_scheme,
+                snapshot.contrast,
+                snapshot.reduced_motion,
+            );
+        });
+    });
+}
+
 fn build_async_orchestrator_from_app(
     app: &BrowserApp,
 ) -> Arc<AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>> {
     let layout = app.ui.layout();
-    let color_scheme = if app
-        .config
-        .accessibility
-        .theme_preference
-        .resolves_to_dark(None)
-    {
-        PreferredColorScheme::Dark
-    } else {
-        PreferredColorScheme::Light
-    };
+    let media = app.orchestrator.engine().media_query_context();
+    let color_scheme = media.prefers_color_scheme;
     let contrast = if app.config.accessibility.high_contrast_mode {
         PreferredContrast::More
     } else {
@@ -143,6 +188,15 @@ fn build_async_orchestrator_from_app(
         factory = factory.with_http_fetcher(Arc::clone(fetcher));
     }
 
+    #[cfg(feature = "js")]
+    if app.host_target == AppHostTarget::Desktop {
+        let worker_exe = app
+            .js_worker_executable
+            .clone()
+            .or_else(resolve_default_desktop_js_worker_executable);
+        factory = factory.with_js_worker_executable(worker_exe);
+    }
+
     let initial_mode = match app.orchestrator.handoff().state() {
         HandoffState::Active { mode } => mode,
         HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
@@ -164,11 +218,8 @@ fn build_async_orchestrator_from_app(
         }
     }
 
-    let desktop_terminal_enabled =
-        cfg!(feature = "desktop-profiles") && app.host_target == AppHostTarget::Desktop;
-    let sandbox_policy = SandboxExecutionPolicy::new(app.config.privacy.strict_taint_firewall)
-        .with_desktop_terminal(desktop_terminal_enabled);
-
+    let byok_vault: Arc<dyn ByokCredentialVerifier> =
+        Arc::clone(&app.byok_vault) as Arc<dyn ByokCredentialVerifier>;
     let orchestrator = AsyncSharedStateOrchestrator::with_config(factory, app.config.agent.clone())
         .with_initial_mode(initial_mode)
         .with_navigation_policy(app.config.navigation.clone())
@@ -182,8 +233,15 @@ fn build_async_orchestrator_from_app(
         .with_skill_registry(skill_registry)
         .with_normalizer(UniversalNormalizer::new())
         .with_audit_sink_arc(app.orchestrator.audit_sink_arc())
+        .with_pre_authorization_store_arc(app.orchestrator.pre_authorization_store_arc())
+        .with_session_id_arc(app.orchestrator.session_id_arc())
+        .with_session_id(app.tabs.session_id().0.clone())
+        .with_vault_config(app.config.vault.clone())
+        .with_byok_vault(byok_vault)
+        .with_terminal_backend_arc(app.orchestrator.terminal_backend_arc())
+        .with_translation_engine(Arc::clone(&app.translation_engine))
         .with_device_form_factor(layout.form_factor)
-        .with_sandbox_policy(sandbox_policy);
+        .with_sandbox_policy(*app.orchestrator.sandbox_policy());
 
     orchestrator.set_wasi_sandbox_boxed(agent_mcp::default_wasi_sandbox());
 
@@ -195,7 +253,15 @@ fn build_async_orchestrator_from_app(
         let _ = orchestrator.set_active_tab(active.id);
     }
 
-    Arc::new(orchestrator)
+    let async_orchestrator = Arc::new(orchestrator);
+    let weak_async = Arc::downgrade(&async_orchestrator);
+    app.orchestrator
+        .set_runtime_settings_sync_hook(Some(Arc::new(move |settings| {
+            if let Some(target) = weak_async.upgrade() {
+                apply_runtime_settings_to_async_orchestrator(&target, settings);
+            }
+        })));
+    async_orchestrator
 }
 
 impl BrowserAppSession {
@@ -252,6 +318,19 @@ impl BrowserAppSession {
         &self,
     ) -> &Arc<AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>> {
         &self.async_orchestrator
+    }
+
+    /// Snapshots runtime settings from [`BrowserApp`] under a brief lock, releases the mutex, and
+    /// applies them to [`Self::async_orchestrator`] and its tab factory.
+    pub fn sync_settings_from_app(&self) {
+        let snapshot = self
+            .app
+            .lock()
+            .ok()
+            .map(|app| app.runtime_settings_sync_snapshot());
+        if let Some(settings) = snapshot {
+            apply_runtime_settings_to_async_orchestrator(&self.async_orchestrator, &settings);
+        }
     }
 
     fn active_async_handoff_state(&self) -> HandoffState {

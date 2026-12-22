@@ -33,6 +33,8 @@ mod tools;
 mod traits;
 mod translation_and_copy;
 
+pub use accessors::{RuntimeSettingsSync, RuntimeSettingsSyncHook};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::AtomicU64;

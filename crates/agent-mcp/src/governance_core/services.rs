@@ -22,6 +22,7 @@ use web_engine::{
     AuthorizedAgentTranslationOverride, SemanticDiff, SemanticGraph, WebPageTranslationEngine,
 };
 
+use crate::async_orchestrator::RuntimeSettingsSyncHook;
 use crate::multi_agent_bridge::{HumanInspectionPolicy, MultiAgentBridge};
 use crate::protocol::{
     AgentError, ClientCapabilities, HandoffTicket, McpToolResponse, SubscriptionEvent,
@@ -291,13 +292,14 @@ pub(crate) struct GovernanceServices {
     pub multi_agent_bridge: MultiAgentBridge,
     pub session_handoff_workspace: SessionHandoffWorkspace,
     pub action_log: BrowserActionLogStore,
-    pub pre_auth_store: PreAuthorizationStore,
+    pub pre_auth_store: Arc<PreAuthorizationStore>,
     pub tab_context_registry: TabContextRegistry,
     pub agent_translation_overrides: RwLock<BTreeMap<TabId, AuthorizedAgentTranslationOverride>>,
     pub translation_engine: RwLock<Arc<WebPageTranslationEngine>>,
     pub exact_copy_export_dir: RwLock<Option<PathBuf>>,
     pub byok_vault: RwLock<Option<Arc<dyn ByokCredentialVerifier>>>,
-    pub session_id: RwLock<Option<String>>,
+    pub session_id: Arc<RwLock<Option<String>>>,
+    pub runtime_settings_sync_hook: RwLock<Option<RuntimeSettingsSyncHook>>,
     pub subscription_events: Mutex<SubscriptionEventLog>,
     pub subscription_notifier: Arc<SubscriptionEventNotifier>,
 }
@@ -315,7 +317,7 @@ impl GovernanceServices {
             multi_agent_bridge,
             session_handoff_workspace: SessionHandoffWorkspace::new(),
             action_log: BrowserActionLogStore::new(),
-            pre_auth_store: PreAuthorizationStore::new(),
+            pre_auth_store: Arc::new(PreAuthorizationStore::new()),
             tab_context_registry: TabContextRegistry::new(),
             agent_translation_overrides: RwLock::new(BTreeMap::new()),
             translation_engine: RwLock::new(Arc::new(
@@ -323,7 +325,8 @@ impl GovernanceServices {
             )),
             exact_copy_export_dir: RwLock::new(None),
             byok_vault: RwLock::new(None),
-            session_id: RwLock::new(None),
+            session_id: Arc::new(RwLock::new(None)),
+            runtime_settings_sync_hook: RwLock::new(None),
             subscription_events: Mutex::new(SubscriptionEventLog::default()),
             subscription_notifier: Arc::new(SubscriptionEventNotifier::new()),
         }

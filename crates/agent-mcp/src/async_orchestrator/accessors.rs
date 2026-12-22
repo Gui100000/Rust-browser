@@ -1,17 +1,106 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use browser_core::{
-    AuditSink, HandoffResolution, InMemoryHookBus, InMemorySkillRegistry, NavigationPolicy, TabId,
-    TaintFirewall, WasiResourceLimits,
+    AuditSink, DeviceFormFactor, HandoffResolution, InMemoryHookBus, InMemorySkillRegistry,
+    NavigationPolicy, PreAuthorizationStore, SandboxExecutionPolicy, TabId, TaintFirewall,
+    TerminalBackend, WasiResourceLimits,
 };
-use web_engine::WebEngineFactory;
+use web_engine::{
+    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, WebEngineFactory,
+};
 
 use crate::governance_core::{GovernanceCore, PendingTerminalHandoff};
 use crate::protocol::SubscriptionEvent;
 
 use super::AsyncSharedStateOrchestrator;
 
+/// Snapshot of runtime browser settings synchronized from a host [`crate::SharedStateOrchestrator`]
+/// into an attached [`AsyncSharedStateOrchestrator`] and its tab engine factory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuntimeSettingsSync {
+    /// Whether the strict taint firewall is enabled.
+    pub strict_taint_firewall: bool,
+    /// Active responsive [`DeviceFormFactor`].
+    pub device_form_factor: DeviceFormFactor,
+    /// Active [`SandboxExecutionPolicy`].
+    pub sandbox_policy: SandboxExecutionPolicy,
+    /// Whether ad and tracker blocking is enabled.
+    pub adblock_enabled: bool,
+    /// Logical viewport width in pixels.
+    pub viewport_width: u32,
+    /// Logical viewport height in pixels.
+    pub viewport_height: u32,
+    /// Display scale factor (`devicePixelRatio`).
+    pub scale_factor: f32,
+    /// Accessibility font scaling factor.
+    pub font_scale: f32,
+    /// Active WCAG 2.2 `prefers-color-scheme` preference.
+    pub color_scheme: PreferredColorScheme,
+    /// Active WCAG 2.2 `prefers-contrast` preference.
+    pub contrast: PreferredContrast,
+    /// Active WCAG 2.2 `prefers-reduced-motion` preference.
+    pub reduced_motion: PreferredReducedMotion,
+}
+
+/// Callback invoked when host runtime settings change so an attached
+/// [`AsyncSharedStateOrchestrator`] can stay synchronized.
+pub type RuntimeSettingsSyncHook = Arc<dyn Fn(&RuntimeSettingsSync) + Send + Sync>;
+
 impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
+    /// Replaces the human [`PreAuthorizationStore`] with a shared `Arc` handle so synchronous and
+    /// asynchronous orchestrators evaluate and mutate one authoritative grant table.
+    #[must_use]
+    pub fn with_pre_authorization_store_arc(mut self, store: Arc<PreAuthorizationStore>) -> Self {
+        self.services.pre_auth_store = store;
+        self
+    }
+
+    /// Returns a cloned `Arc` handle to the human [`PreAuthorizationStore`].
+    #[must_use]
+    pub fn pre_authorization_store_arc(&self) -> Arc<PreAuthorizationStore> {
+        Arc::clone(&self.services.pre_auth_store)
+    }
+
+    /// Replaces the active session identifier cell with a shared `Arc<RwLock<Option<String>>>`
+    /// handle so session rotations on a host orchestrator immediately apply to this orchestrator.
+    #[must_use]
+    pub fn with_session_id_arc(mut self, session_id: Arc<RwLock<Option<String>>>) -> Self {
+        self.services.session_id = session_id;
+        self
+    }
+
+    /// Overrides the configured desktop [`TerminalBackend`] implementation with a shared `Arc`
+    /// handle.
+    #[must_use]
+    pub fn with_terminal_backend_arc(self, backend: Arc<dyn TerminalBackend>) -> Self {
+        self.set_terminal_backend_arc(backend);
+        self
+    }
+
+    /// Replaces the configured desktop [`TerminalBackend`] implementation at runtime with a shared
+    /// `Arc` handle.
+    pub fn set_terminal_backend_arc(&self, backend: Arc<dyn TerminalBackend>) {
+        self.write_core().set_terminal_backend_arc(backend);
+    }
+
+    /// Returns a shared reference to the underlying [`WebEngineFactory`].
+    #[must_use]
+    pub const fn factory(&self) -> &F {
+        &self.factory
+    }
+
+    /// Invokes `f` for each currently registered tab's engine after releasing the tab registry
+    /// read lock.
+    pub fn for_each_tab_engine(&self, mut f: impl FnMut(&F::Engine)) {
+        let engines: Vec<Arc<F::Engine>> = {
+            let reg = self.read_registry();
+            reg.tabs.values().map(|session| session.engine()).collect()
+        };
+        for engine in &engines {
+            f(engine.as_ref());
+        }
+    }
+
     /// Returns a cloned handle to the shared [`InMemoryHookBus`] owned by `GovernanceCore`.
     ///
     /// Mutations such as [`InMemoryHookBus::set_paused`], [`InMemoryHookBus::set_enabled`],

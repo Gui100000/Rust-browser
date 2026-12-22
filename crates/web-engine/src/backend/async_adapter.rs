@@ -254,6 +254,21 @@ impl<E: WebEngineBackend + 'static> SyncToAsyncEngine<E> {
         f(&mut guard)
     }
 
+    /// Applies `op` to the wrapped [`WebEngineBackend`] immediately when uncontended, or offloads
+    /// it onto the configured [`BlockingSpawner`] if another thread is currently holding the
+    /// engine lock (for example, during a blocking HTTP fetch or script evaluation).
+    pub fn apply_inner_nonblocking(&self, op: impl FnOnce(&mut E) + Send + 'static) {
+        if let Some(mut guard) = try_lock_unpoisoned(&self.inner) {
+            op(&mut guard);
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        self.spawner.spawn_blocking(Box::new(move || {
+            let mut guard = lock_unpoisoned(&inner);
+            op(&mut guard);
+        }));
+    }
+
     fn run_or_offload<R: Send + 'static>(
         &self,
         op: impl FnOnce(&mut E) -> R + Send + 'static,

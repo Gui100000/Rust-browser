@@ -68,15 +68,22 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     if shell.emergency_stop_triggered() != app_emergency_stop {
         shell.set_emergency_stop_triggered(app_emergency_stop);
     }
-    match app.ui().active_safety_prompt().cloned() {
-        Some(prompt) => {
-            if shell.active_safety_prompt() != Some(&prompt) {
-                shell.open_safety_prompt(prompt);
+    let mut prompt_dismissed = false;
+    match app.ui().active_safety_prompt() {
+        Some(app_prompt) => {
+            let same_identity = shell
+                .active_safety_prompt()
+                .is_some_and(|live_prompt| live_prompt.same_prompt_identity(app_prompt));
+            if same_identity {
+                shell.sync_active_safety_prompt_lang(&app_prompt.lang);
+            } else {
+                shell.open_safety_prompt(app_prompt.clone());
             }
         }
         None => {
             if shell.active_safety_prompt().is_some() {
                 shell.dismiss_safety_prompt();
+                prompt_dismissed = true;
             }
         }
     }
@@ -88,9 +95,16 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     {
         shell.open_drawer(drawer);
     }
-    let app_focus_target = app.ui().focus_state().active_target;
-    if shell.focus_state().active_target != app_focus_target {
-        shell.set_focus(app_focus_target);
+    let app_focus_revision = app.ui().focus_revision();
+    let app_focus_advanced = shell
+        .last_synced_app_focus_revision()
+        .is_none_or(|synced| app_focus_revision > synced);
+    if app_focus_advanced {
+        let app_focus_target = app.ui().focus_state().active_target;
+        if !prompt_dismissed && shell.focus_state().active_target != app_focus_target {
+            shell.set_focus(app_focus_target);
+        }
+        shell.set_last_synced_app_focus_revision(app_focus_revision);
     }
 
     // 5. Browsing drawers: Bookmarks, History, Downloads (preserve active filter queries)

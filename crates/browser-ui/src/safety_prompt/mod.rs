@@ -777,6 +777,24 @@ impl SafetyPromptModel {
         self.actions.get(self.focused_action_index)
     }
 
+    /// Returns `true` when two prompts represent the same underlying confirmation dialog,
+    /// comparing immutable origin, content, actions, and metadata while ignoring mutable local
+    /// interaction state (`focused_action_index`, `human_message_draft`), BCP 47 `lang`, and
+    /// live-region `announcement.sequence`.
+    #[must_use]
+    pub fn same_prompt_identity(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.title == other.title
+            && self.description == other.description
+            && self.provenance_or_reason == other.provenance_or_reason
+            && self.source == other.source
+            && self.actions == other.actions
+            && self.announcement.politeness == other.announcement.politeness
+            && self.announcement.message == other.announcement.message
+            && self.pre_auth_details == other.pre_auth_details
+            && self.agent_message == other.agent_message
+    }
+
     /// Returns the default safe action option (such as `Deny` or `Take Manual Control`).
     #[must_use]
     pub fn default_safe_action(&self) -> Option<&SafetyPromptAction> {

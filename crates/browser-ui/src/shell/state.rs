@@ -113,6 +113,8 @@ impl HeadlessUiShell {
             tab_tree: TabTreeModel::default().with_lang(lang),
             url_bar,
             focus_state: FocusState::new(initial_focus),
+            focus_revision: 0,
+            last_synced_app_focus_revision: None,
             active_safety_prompt: None,
             pre_auth_grants: Vec::new(),
             compatibility_notices: Vec::new(),
@@ -202,6 +204,7 @@ impl HeadlessUiShell {
         };
         self.focus_state
             .move_to(resolved, FocusVisibleMode::Keyboard);
+        self.bump_focus_revision();
         self.sync_focus_derived_state();
         self.publish_accessibility_snapshot();
     }
@@ -319,6 +322,9 @@ impl HeadlessUiShell {
                 self.focus_state.previous_target = Some(ChromeFocusTarget::WebViewport);
             }
         }
+        if self.focus_state.active_target != before.active_target {
+            self.bump_focus_revision();
+        }
         self.focus_state != before
     }
 
@@ -382,6 +388,7 @@ impl HeadlessUiShell {
             .set_active_tab(active_tab.map(|tab| tab.id));
 
         if let ChromeFocusTarget::TabItem(focused_id) = self.focus_state.active_target {
+            let previous_target = self.focus_state.active_target;
             if let Some(node) = self.tab_tree.node(focused_id) {
                 if !node.visible {
                     let fallback = self
@@ -400,6 +407,9 @@ impl HeadlessUiShell {
                     .map_or(ChromeFocusTarget::TabTree, ChromeFocusTarget::TabItem);
                 self.focus_state
                     .move_to(fallback, self.focus_state.focus_visible);
+            }
+            if self.focus_state.active_target != previous_target {
+                self.bump_focus_revision();
             }
         }
 
@@ -422,6 +432,44 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn focus_state(&self) -> &FocusState {
         &self.focus_state
+    }
+
+    /// Returns the monotonic revision counter incremented whenever [`Self::set_focus`],
+    /// overlay entry, overlay dismissal, or focus reconciliation updates focus.
+    #[must_use]
+    pub const fn focus_revision(&self) -> u64 {
+        self.focus_revision
+    }
+
+    /// Returns the last authoritative application [`Self::focus_revision`] applied to this
+    /// live shell during desktop synchronization, if any.
+    #[must_use]
+    pub const fn last_synced_app_focus_revision(&self) -> Option<u64> {
+        self.last_synced_app_focus_revision
+    }
+
+    /// Records the authoritative application [`Self::focus_revision`] that has been applied
+    /// to this live shell.
+    pub fn set_last_synced_app_focus_revision(&mut self, revision: u64) {
+        self.last_synced_app_focus_revision = Some(revision);
+    }
+
+    pub(super) fn bump_focus_revision(&mut self) {
+        self.focus_revision = self.focus_revision.saturating_add(1);
+    }
+
+    /// Updates the BCP 47 `lang` tag on the active [`SafetyPromptModel`] in place without
+    /// resetting `human_message_draft`, `focused_action_index`, or `announcement_sequence`.
+    pub fn sync_active_safety_prompt_lang(&mut self, lang: &str) {
+        let Some(prompt) = self.active_safety_prompt.as_mut() else {
+            return;
+        };
+        if prompt.lang == lang && prompt.announcement.lang == lang {
+            return;
+        }
+        prompt.set_lang(lang);
+        self.latest_announcement.lang = lang.to_owned();
+        self.publish_accessibility_snapshot();
     }
 
     /// Returns the active blocking [`SafetyPromptModel`], if one is open.
@@ -515,6 +563,7 @@ impl HeadlessUiShell {
         self.url_bar.is_focused = false;
         self.focus_state
             .enter_overlay(ChromeFocusTarget::SafetyPromptAction(initial_action));
+        self.bump_focus_revision();
         self.publish_accessibility_snapshot();
     }
 
@@ -527,6 +576,7 @@ impl HeadlessUiShell {
         self.active_safety_prompt = None;
         self.focus_state.dismiss_overlay();
         self.focus_state.focus_visible = visible;
+        self.bump_focus_revision();
         self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
         self.publish_accessibility_snapshot();
     }

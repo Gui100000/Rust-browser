@@ -464,3 +464,60 @@ fn safety_prompt_strips_bidi_zero_width_and_newline_spoofing_in_pre_auth_and_tai
         other => panic!("expected TaintApproval source, got {other:?}"),
     }
 }
+
+#[test]
+fn same_prompt_identity_ignores_local_interaction_state_and_detects_semantic_changes() {
+    let base = SafetyPromptModel::from_pre_authorization_with_agent_message(
+        &sample_assessment(),
+        "Submit wire transfer form",
+        Some("dom:form#wire".to_owned()),
+        5,
+        Some("Need approval before submitting wire transfer."),
+    )
+    .expect("pre-auth prompt with agent message");
+
+    // Local interaction state, language tag, and live-region sequence must not break identity.
+    let mut locally_mutated = base.clone();
+    locally_mutated.focus_next_action();
+    locally_mutated.focus_next_action();
+    locally_mutated
+        .set_human_message_draft("Approved for invoice #42 only")
+        .expect("valid draft");
+    locally_mutated.set_lang("fr-FR");
+    locally_mutated.announcement.sequence = 99;
+    assert_ne!(base, locally_mutated);
+    assert!(
+        base.same_prompt_identity(&locally_mutated),
+        "local draft, action focus, lang, and announcement sequence must preserve prompt identity"
+    );
+
+    // Changing any immutable semantic field must produce a different prompt identity.
+    let different_agent_msg = SafetyPromptModel::from_pre_authorization_with_agent_message(
+        &sample_assessment(),
+        "Submit wire transfer form",
+        Some("dom:form#wire".to_owned()),
+        5,
+        Some("Updated explanation for a different action."),
+    )
+    .expect("different agent message prompt");
+    assert!(!base.same_prompt_identity(&different_agent_msg));
+
+    let different_origin = SafetyPromptModel::from_pre_authorization(
+        &AuthorizationRiskAssessment {
+            origin: "https://other.example".to_owned(),
+            ..sample_assessment()
+        },
+        "Submit wire transfer form",
+        Some("dom:form#wire".to_owned()),
+        5,
+    );
+    assert!(!base.same_prompt_identity(&different_origin));
+
+    let taint_prompt = sample_taint_prompt();
+    assert!(!base.same_prompt_identity(&taint_prompt));
+
+    let handoff_a = SafetyPromptModel::from_handoff_reason(HandoffReason::CaptchaDetected);
+    let handoff_b = SafetyPromptModel::from_handoff_reason(HandoffReason::TwoFactorAuth);
+    assert!(handoff_a.same_prompt_identity(&handoff_a.clone().with_lang("de-DE")));
+    assert!(!handoff_a.same_prompt_identity(&handoff_b));
+}

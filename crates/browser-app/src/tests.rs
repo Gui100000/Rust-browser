@@ -2841,3 +2841,95 @@ fn update_settings_toggles_live_adblock_and_fails_closed_on_invalid_config() {
     assert!(!app.web_engine().adblock_enabled());
     assert!(!app.config().privacy.adblock_enabled);
 }
+
+#[test]
+fn terminal_approval_prompt_formats_plain_language_preview_without_debug_dumps() {
+    use crate::sandbox_terminal::format_terminal_approval_prompt;
+
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Zero arguments and zero environment variables.
+    let no_args = format_terminal_approval_prompt("ls", &[], 0, digest);
+    assert_eq!(
+        no_args,
+        "Approve desktop terminal command `ls` (0 environment variables, fingerprint 0123456789ab)?"
+    );
+    assert!(!no_args.contains("args="));
+    assert!(!no_args.contains("sha256="));
+    assert!(!no_args.contains("env_vars="));
+    assert!(!no_args.contains("[]"));
+
+    // Arguments with spaces, empty argument, redacted value, and singular env var.
+    let with_args = format_terminal_approval_prompt(
+        "cargo",
+        &[
+            "test".to_owned(),
+            "--message".to_owned(),
+            "hello world".to_owned(),
+            "".to_owned(),
+            "[REDACTED]".to_owned(),
+        ],
+        1,
+        digest,
+    );
+    assert_eq!(
+        with_args,
+        "Approve desktop terminal command `cargo test --message \"hello world\" \"\" [REDACTED]` (1 environment variable, fingerprint 0123456789ab)?"
+    );
+    assert!(!with_args.contains("args="));
+    assert!(!with_args.contains("sha256="));
+    assert!(!with_args.contains("env_vars="));
+
+    #[cfg(feature = "desktop-profiles")]
+    {
+        use agent_mcp::McpServerInterface as _;
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Headless,
+                ..BrowserConfig::default()
+            },
+            ViewportSize::new(1440, 900, 1.0),
+        );
+        let tab_id = app.tabs().active_tab().expect("initial tab").id;
+        let mut req = TerminalCommandRequest::new(
+            "cargo",
+            vec![
+                "test".to_owned(),
+                "--label".to_owned(),
+                "plain language check".to_owned(),
+                "Authorization: Bearer example-credential-value".to_owned(),
+            ],
+            TrustLevel::ExternalToolOutput,
+        );
+        req.env
+            .insert("CUSTOM_FLAG".to_owned(), "example-env-value".to_owned());
+
+        app.request_terminal_approval(tab_id, &req)
+            .expect("desktop terminal approval request should enter WaitingForHuman");
+
+        let prompt = &app
+            .orchestrator()
+            .pending_elicitation()
+            .expect("pending elicitation recorded")
+            .prompt;
+        assert!(prompt.starts_with(
+            "Approve desktop terminal command `cargo test --label \"plain language check\" "
+        ));
+        assert!(prompt.contains("(1 environment variable, fingerprint "));
+        assert!(!prompt.contains("args="));
+        assert!(!prompt.contains("sha256="));
+        assert!(!prompt.contains("env_vars="));
+        assert!(!prompt.contains("example-credential-value"));
+        assert!(!prompt.contains("example-env-value"));
+
+        // Structured AuditRecord remains intact for diagnostic logging.
+        let records = app.audit_sink().snapshot();
+        let last = records.last().expect("audit record recorded");
+        assert!(last.summary.contains("terminal_approval_requested"));
+        assert!(last.summary.contains("program=cargo"));
+        assert!(last.summary.contains("args=["));
+        assert!(!last.summary.contains("example-credential-value"));
+    }
+}

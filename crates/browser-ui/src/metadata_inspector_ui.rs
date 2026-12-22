@@ -384,7 +384,7 @@ impl FileMetadataInspectorModel {
                 )
             } else {
                 format!(
-                    "{} — {} ({}, {} bytes, trust {:?})",
+                    "{} — {} ({}, {} bytes, trust {})",
                     active.file_name,
                     active.detected_format,
                     active.mime_type,
@@ -599,5 +599,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn accessibility_summary_uses_plain_language_trust_label_for_all_variants() {
+        let cases = [
+            (
+                TrustLevel::UntrustedWebContent,
+                "trust untrusted web content",
+                "UntrustedWebContent",
+            ),
+            (
+                TrustLevel::ExternalToolOutput,
+                "trust external tool output",
+                "ExternalToolOutput",
+            ),
+            (TrustLevel::UserDirect, "trust user direct", "UserDirect"),
+            (
+                TrustLevel::TrustedSystem,
+                "trust trusted system",
+                "TrustedSystem",
+            ),
+        ];
+
+        for (level, expected_fragment, debug_name) in cases {
+            let mut model = FileMetadataInspectorModel::default();
+            let mut file = sample_summary("report.png", false);
+            file.trust_level = level;
+            model.set_active_inspection(file);
+
+            let summary = model.accessibility_summary();
+            assert!(
+                summary.status_summary.contains(expected_fragment),
+                "expected plain-language trust fragment '{expected_fragment}' in '{}'",
+                summary.status_summary
+            );
+            assert!(
+                !summary.status_summary.contains(debug_name),
+                "accessibility summary leaked raw Debug variant: {}",
+                summary.status_summary
+            );
+        }
+
+        // Preserve extension-mismatch warning branch unchanged.
+        let mut mismatch_model = FileMetadataInspectorModel::default();
+        mismatch_model.set_active_inspection(sample_summary("invoice.pdf", true));
+        let mismatch_summary = mismatch_model.accessibility_summary();
+        assert!(
+            mismatch_summary
+                .status_summary
+                .starts_with(EXTENSION_MISMATCH_WARNING_BADGE)
+        );
     }
 }

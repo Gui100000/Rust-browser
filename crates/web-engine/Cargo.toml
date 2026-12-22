@@ -16,7 +16,7 @@ categories = ["web-programming", "parser-implementations", "gui"]
 
 [features]
 default = ["js", "layout", "wasmi", "vector-render"]
-js = ["dep:boa_engine", "dep:serde_json", "dep:url", "dep:encoding_rs", "dep:base64"]
+js = ["dep:boa_engine", "dep:url", "dep:encoding_rs", "dep:base64"]
 layout = ["dep:taffy"]
 wasmi = ["dep:wasmi"]
 # Opt-in Pure-Rust anti-aliased vector & shaped text rasterizer (excluded from --no-default-features).
@@ -52,7 +52,7 @@ whatlang.workspace = true
 miniz_oxide.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 base64 = { workspace = true, optional = true }
 boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }

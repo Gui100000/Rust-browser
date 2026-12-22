@@ -1,7 +1,8 @@
-//! Zero-dependency, bounded-depth Pure-Rust RFC 8259 JSON encoder & parser for live translation
-//! providers (`crates/web-engine/src/translation`).
+//! Bounded-depth Pure-Rust RFC 8259 JSON parser wrapper backed by `serde_json` for live
+//! translation providers (`crates/web-engine/src/translation`).
 //!
-//! Kept strictly dependency-free so [`super::ByokLlmPageTranslator`] and
+//! Enforces an explicit nesting depth cap ([`MAX_JSON_DEPTH`] = 32) on top of `serde_json`'s
+//! strict RFC 8259 parser so [`super::ByokLlmPageTranslator`] and
 //! [`super::HttpTranslationApiProvider`] compile and run identically under
 //! `--no-default-features`, default features, and `--all-features`.
 
@@ -59,28 +60,6 @@ impl JsonValue {
     }
 }
 
-/// Appends a JSON-escaped quoted string literal to `out`.
-pub(crate) fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 /// Parses an RFC 8259 JSON document with bounded recursion depth.
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, WebEngineError> {
     parse_json_bytes(input.as_bytes())
@@ -90,270 +69,69 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, WebEngineError> {
 pub(crate) fn parse_json_bytes(input: &[u8]) -> Result<JsonValue, WebEngineError> {
     let source = std::str::from_utf8(input)
         .map_err(|_| EngineError::TranslationError("invalid UTF-8 in JSON response".to_owned()))?;
-    let mut parser = JsonParser {
-        source,
-        bytes: source.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(EngineError::TranslationError(
-            "unexpected trailing characters in JSON response".to_owned(),
-        ));
-    }
-    Ok(value)
+    let parsed: serde_json::Value = serde_json::from_str(source).map_err(map_serde_json_error)?;
+    convert_value(parsed, 0)
 }
 
-struct JsonParser<'a> {
-    source: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, WebEngineError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(EngineError::TranslationError(
-                "JSON response exceeded maximum nesting depth".to_owned(),
-            ));
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
-            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err(EngineError::TranslationError(
-                "malformed JSON value in translation provider response".to_owned(),
-            )),
-        }
-    }
-
-    fn parse_literal(
-        &mut self,
-        expected: &[u8],
-        value: JsonValue,
-    ) -> Result<JsonValue, WebEngineError> {
-        if self.bytes[self.pos..].starts_with(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err(EngineError::TranslationError(
-                "malformed JSON literal in translation provider response".to_owned(),
-            ))
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, WebEngineError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let slice = self.source.get(start..self.pos).ok_or_else(|| {
-            EngineError::TranslationError("invalid UTF-8 in JSON number".to_owned())
-        })?;
-        let parsed = slice.parse::<f64>().map_err(|_| {
-            EngineError::TranslationError("invalid JSON number in provider response".to_owned())
-        })?;
-        Ok(JsonValue::Number(parsed))
-    }
-
-    fn parse_string(&mut self) -> Result<String, WebEngineError> {
-        if self.peek() != Some(b'"') {
-            return Err(EngineError::TranslationError(
-                "expected '\"' at start of JSON string".to_owned(),
-            ));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| {
-                        EngineError::TranslationError("unterminated JSON escape".to_owned())
-                    })?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code_unit = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code_unit) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(EngineError::TranslationError(
-                                        "unpaired UTF-16 high surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(EngineError::TranslationError(
-                                        "invalid UTF-16 low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                let combined = 0x10000
-                                    + ((u32::from(code_unit - 0xD800) << 10)
-                                        | u32::from(low - 0xDC00));
-                                let ch = char::from_u32(combined).ok_or_else(|| {
-                                    EngineError::TranslationError(
-                                        "invalid Unicode scalar in JSON surrogate pair".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(u32::from(code_unit)).ok_or_else(|| {
-                                    EngineError::TranslationError(
-                                        "invalid Unicode code point in JSON string".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => {
-                            return Err(EngineError::TranslationError(
-                                "unsupported JSON escape sequence".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(EngineError::TranslationError(
-                        "unescaped control character in JSON string".to_owned(),
-                    ));
-                }
-                _ => {
-                    let chunk_start = self.pos;
-                    while self.pos < self.bytes.len() {
-                        let byte = self.bytes[self.pos];
-                        if byte == b'"' || byte == b'\\' || byte < 0x20 {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    let chunk = self.source.get(chunk_start..self.pos).ok_or_else(|| {
-                        EngineError::TranslationError("invalid UTF-8 in JSON string".to_owned())
-                    })?;
-                    out.push_str(chunk);
-                }
-            }
-        }
-        Err(EngineError::TranslationError(
-            "unterminated JSON string in provider response".to_owned(),
+fn map_serde_json_error(err: serde_json::Error) -> WebEngineError {
+    let message = err.to_string();
+    if message.contains("recursion limit exceeded") {
+        EngineError::TranslationError("JSON response exceeded maximum nesting depth".to_owned())
+    } else if message.contains("control character") {
+        EngineError::TranslationError(format!(
+            "unescaped control character in JSON response: {message}"
+        ))
+    } else {
+        EngineError::TranslationError(format!(
+            "invalid JSON in translation provider response: {message}"
         ))
     }
+}
 
-    fn parse_hex4(&mut self) -> Result<u16, WebEngineError> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-            EngineError::TranslationError("truncated \\uXXXX escape in JSON string".to_owned())
-        })?;
-        self.pos += 4;
-        let hex = std::str::from_utf8(slice).map_err(|_| {
-            EngineError::TranslationError("invalid \\uXXXX escape in JSON string".to_owned())
-        })?;
-        u16::from_str_radix(hex, 16).map_err(|_| {
-            EngineError::TranslationError("invalid hex digits in \\uXXXX escape".to_owned())
-        })
+fn convert_value(value: serde_json::Value, depth: usize) -> Result<JsonValue, WebEngineError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(EngineError::TranslationError(
+            "JSON response exceeded maximum nesting depth".to_owned(),
+        ));
     }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, WebEngineError> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => {
-                    return Err(EngineError::TranslationError(
-                        "expected ',' or ']' in JSON array".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, WebEngineError> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
+    match value {
+        serde_json::Value::Null => Ok(JsonValue::Null),
+        serde_json::Value::Bool(b) => Ok(JsonValue::Bool(b)),
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64().ok_or_else(|| {
+                EngineError::TranslationError("invalid JSON number in provider response".to_owned())
+            })?;
+            if !f.is_finite() {
                 return Err(EngineError::TranslationError(
-                    "expected ':' after JSON object key".to_owned(),
+                    "invalid JSON number in provider response".to_owned(),
                 ));
             }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
-                    return Err(EngineError::TranslationError(
-                        "expected ',' or '}' in JSON object".to_owned(),
-                    ));
-                }
+            Ok(JsonValue::Number(f))
+        }
+        serde_json::Value::String(s) => Ok(JsonValue::String(s)),
+        serde_json::Value::Array(items) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(EngineError::TranslationError(
+                    "JSON response exceeded maximum nesting depth".to_owned(),
+                ));
             }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_value(item, depth + 1)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(EngineError::TranslationError(
+                    "JSON response exceeded maximum nesting depth".to_owned(),
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k, convert_value(v, depth + 1)?);
+            }
+            Ok(JsonValue::Object(out))
         }
     }
 }
@@ -362,7 +140,7 @@ impl<'a> JsonParser<'a> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{JsonValue, parse_json, parse_json_bytes};
+    use super::{JsonValue, MAX_JSON_DEPTH, parse_json, parse_json_bytes};
 
     #[test]
     fn parses_256kib_json_string_in_linear_time() {
@@ -423,5 +201,63 @@ mod tests {
         assert!(parse_json(r#""\uD83D\u0041""#).is_err());
         assert!(parse_json(r#""\u12""#).is_err());
         assert!(parse_json(r#""\uZZZZ""#).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_rfc8259_numbers() {
+        for invalid in ["01", "-01", ".5", "1.", "1e999", "+1", "1e", "1e+"] {
+            assert!(
+                parse_json(invalid).is_err(),
+                "expected invalid RFC 8259 number `{invalid}` to be rejected"
+            );
+            let wrapped = format!(r#"{{"id":{invalid}}}"#);
+            assert!(
+                parse_json(&wrapped).is_err(),
+                "expected invalid RFC 8259 number in object `{wrapped}` to be rejected"
+            );
+        }
+        // Valid RFC 8259 numbers still parse.
+        assert_eq!(parse_json("0").expect("0"), JsonValue::Number(0.0));
+        assert_eq!(parse_json("-0.5").expect("-0.5"), JsonValue::Number(-0.5));
+        assert_eq!(parse_json("42").expect("42").as_u64(), Some(42));
+    }
+
+    #[test]
+    fn enforces_explicit_max_json_depth_cap() {
+        let ok_payload = format!(
+            "{}1{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(
+            parse_json(&ok_payload).is_ok(),
+            "nesting at MAX_JSON_DEPTH ({MAX_JSON_DEPTH}) should succeed"
+        );
+
+        let too_deep = format!(
+            "{}1{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err = parse_json(&too_deep).expect_err("nesting above MAX_JSON_DEPTH must fail");
+        assert!(
+            err.to_string().contains("maximum nesting depth"),
+            "unexpected depth error: {err}"
+        );
+
+        // Also reject empty arrays exceeding MAX_JSON_DEPTH and payloads exceeding serde_json's 128 cap.
+        let too_deep_empty = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(parse_json(&too_deep_empty).is_err());
+
+        let very_deep = format!("{}1{}", "[".repeat(160), "]".repeat(160));
+        let deep_err = parse_json(&very_deep).expect_err("160-deep nesting must fail");
+        assert!(
+            deep_err.to_string().contains("maximum nesting depth"),
+            "unexpected very-deep error: {deep_err}"
+        );
     }
 }

@@ -4899,3 +4899,142 @@ fn desktop_frame_announces_errors_assertively_and_routine_status_politely_withou
     assert_eq!(info_ann.role, browser_ui::AccessibleRole::Status);
     assert_eq!(info_ann.politeness, browser_ui::LivePoliteness::Polite);
 }
+
+#[test]
+fn desktop_waiting_for_human_all_four_mode_clicks_reopen_safety_prompt_with_polite_status() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    app.orchestrator_mut()
+        .switch_control_mode(ControlMode::AutonomousAgent);
+    sync_shell_from_app(&app, &mut live_shell);
+
+    // Enter WaitingForHuman via EmergencyStop and dismiss the modal with Escape.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::EmergencyStop],
+        None,
+    );
+    assert!(matches!(
+        app.orchestrator().handoff().state(),
+        HandoffState::WaitingForHuman { .. }
+    ));
+
+    for mode in [
+        ControlMode::HumanGui,
+        ControlMode::Collaborative,
+        ControlMode::AutonomousAgent,
+        ControlMode::HeadlessGrounding,
+    ] {
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::DismissSafetyPrompt],
+            None,
+        );
+        assert!(live_shell.active_safety_prompt().is_none());
+
+        process_desktop_frame(
+            &mut app,
+            &mut live_shell,
+            &[ChromeRenderAction::RequestControlMode(mode)],
+            None,
+        );
+
+        assert!(
+            matches!(
+                app.orchestrator().handoff().state(),
+                HandoffState::WaitingForHuman { .. }
+            ),
+            "clicking {mode:?} during WaitingForHuman must never bypass WaitingForHuman"
+        );
+        assert!(
+            live_shell.active_safety_prompt().is_some(),
+            "clicking {mode:?} during WaitingForHuman must reopen SafetyPromptModel"
+        );
+        let ann = live_shell.latest_announcement();
+        assert_eq!(
+            ann.politeness,
+            browser_ui::LivePoliteness::Polite,
+            "mode switch gate announcement for {mode:?} must be polite"
+        );
+        assert!(
+            !ann.message.trim().is_empty()
+                && ann.message.contains("paused")
+                && ann.message.contains("safety prompt"),
+            "expected clear paused mode gate status for {mode:?}, got: {}",
+            ann.message
+        );
+    }
+}
+
+#[test]
+fn desktop_toggle_tab_expanded_and_sidebar_collapse_round_trip() {
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    let root_id = app.tabs().active_tab().expect("root tab").id;
+    let child_id = app
+        .tabs
+        .create_child_tab(root_id, "https://doc.rust-lang.org/book/")
+        .expect("child tab");
+    let tabs = app.tabs().list_tabs();
+    app.ui_mut().sync_tabs(&tabs);
+    sync_shell_from_app(&app, &mut live_shell);
+    assert_eq!(live_shell.tab_tree().visible_nodes().len(), 2);
+
+    // 1. Collapse parent tab via ChromeRenderAction::ToggleTabExpanded.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ToggleTabExpanded {
+            tab_id: root_id,
+            expanded: false,
+        }],
+        None,
+    );
+    let collapsed_visible = live_shell.tab_tree().visible_nodes();
+    assert_eq!(collapsed_visible.len(), 1);
+    assert_eq!(collapsed_visible[0].tab_id, root_id);
+    assert!(collapsed_visible[0].has_children);
+    assert!(!collapsed_visible[0].expanded);
+
+    // 2. Re-expand parent tab via ChromeRenderAction::ToggleTabExpanded.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ToggleTabExpanded {
+            tab_id: root_id,
+            expanded: true,
+        }],
+        None,
+    );
+    let expanded_visible = live_shell.tab_tree().visible_nodes();
+    assert_eq!(expanded_visible.len(), 2);
+    assert!(expanded_visible.iter().any(|n| n.tab_id == child_id));
+    assert!(expanded_visible[0].expanded);
+
+    // 3. Invalid tab ID records a redacted error without panicking.
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ToggleTabExpanded {
+            tab_id: browser_core::TabId(999_999),
+            expanded: false,
+        }],
+        None,
+    );
+    assert_eq!(
+        live_shell.latest_announcement().severity,
+        browser_ui::AnnouncementSeverity::Error
+    );
+
+    // 4. Docked sidebar collapse via live_shell.toggle_tab_sidebar_collapsed() persists across sync.
+    assert!(!live_shell.is_tab_sidebar_collapsed());
+    live_shell.toggle_tab_sidebar_collapsed();
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    assert!(app.ui().is_tab_sidebar_collapsed());
+    assert!(live_shell.is_tab_sidebar_collapsed());
+
+    live_shell.toggle_tab_sidebar_collapsed();
+    process_desktop_frame(&mut app, &mut live_shell, &[], None);
+    assert!(!app.ui().is_tab_sidebar_collapsed());
+    assert!(!live_shell.is_tab_sidebar_collapsed());
+}

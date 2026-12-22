@@ -3751,3 +3751,228 @@ fn desktop_status_bar_renders_high_contrast_error_pill_and_dismisses_without_ste
     assert!(find_text_center_in_shapes(&after_out.shapes, "Dismiss").is_none());
     after_out.textures_delta.clear();
 }
+
+fn click_point_in_viewport(
+    host: &mut WgpuEguiUiHost,
+    shell: &mut HeadlessUiShell,
+    width: f32,
+    height: f32,
+    pos: egui::Pos2,
+) -> super::ChromeRenderResult {
+    let mut down = desktop_raw_input(width, height);
+    down.events.push(egui::Event::PointerMoved(pos));
+    down.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut down_out, _) = host.render_chrome_frame(shell, down);
+    down_out.textures_delta.clear();
+
+    let mut up = desktop_raw_input(width, height);
+    up.events.push(egui::Event::PointerMoved(pos));
+    up.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (mut up_out, res) = host.render_chrome_frame(shell, up);
+    up_out.textures_delta.clear();
+    res
+}
+
+#[test]
+fn waiting_for_human_banner_renders_recovery_buttons_at_100_and_200_zoom_and_emits_actions() {
+    use crate::safety_prompt::SafetyPromptActionKind;
+    use browser_core::HandoffReason;
+
+    for font_scale in [1.0_f32, 2.0_f32] {
+        let mut shell = HeadlessUiShell::new(
+            ViewportSize::new(1280, 800, 1.0),
+            HandoffState::WaitingForHuman {
+                reason: HandoffReason::ManualEmergencyStop,
+                previous_mode: ControlMode::AutonomousAgent,
+                token_emissions_suspended: true,
+            },
+        );
+        shell.settings_mut().font_scale = font_scale;
+        // Modal is dismissed so the user relies on the paused banner recovery buttons.
+        assert!(shell.active_safety_prompt().is_none());
+
+        let mut host = WgpuEguiUiHost::default();
+        // Warmup frames let `ctx.set_zoom_factor(font_scale)` and stacked top panels settle.
+        for _ in 0..3 {
+            let ppp = host.egui_ctx().pixels_per_point();
+            let (mut warmup_out, _) =
+                host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0 / ppp, 800.0 / ppp));
+            warmup_out.textures_delta.clear();
+        }
+
+        let ppp = host.egui_ctx().pixels_per_point();
+        let logical_w = 1280.0 / ppp;
+        let logical_h = 800.0 / ppp;
+        let (mut out, res) =
+            host.render_chrome_frame(&mut shell, desktop_raw_input(logical_w, logical_h));
+        out.textures_delta.clear();
+        assert!(
+            res.active_mode_banner_visible,
+            "WaitingForHuman banner must be visible at font_scale={font_scale}"
+        );
+
+        for label in ["Review Prompt", "Take Manual Control", "Resume Agent"] {
+            let center = find_text_center_in_shapes(&out.shapes, label).unwrap_or_else(|| {
+                panic!("missing '{label}' button in paused banner at font_scale={font_scale}")
+            });
+            assert!(
+                center.x >= 0.0 && center.x <= logical_w,
+                "banner button '{label}' clipped horizontally at font_scale={font_scale}: center={center:?}, max_x={logical_w}"
+            );
+        }
+
+        let review_pos = find_text_center_in_shapes(&out.shapes, "Review Prompt").unwrap();
+        let take_manual_pos =
+            find_text_center_in_shapes(&out.shapes, "Take Manual Control").unwrap();
+        let resume_pos = find_text_center_in_shapes(&out.shapes, "Resume Agent").unwrap();
+
+        let review_res =
+            click_point_in_viewport(&mut host, &mut shell, logical_w, logical_h, review_pos);
+        assert!(
+            review_res
+                .actions
+                .contains(&ChromeRenderAction::RequestControlMode(
+                    ControlMode::HumanGui
+                )),
+            "clicking Review Prompt at font_scale={font_scale} must emit RequestControlMode(HumanGui), got {:?}",
+            review_res.actions
+        );
+
+        let take_manual_res =
+            click_point_in_viewport(&mut host, &mut shell, logical_w, logical_h, take_manual_pos);
+        assert!(
+            take_manual_res
+                .actions
+                .contains(&ChromeRenderAction::ResolveSafetyPrompt {
+                    action: SafetyPromptActionKind::TakeManualControl,
+                    pre_auth: None,
+                }),
+            "clicking Take Manual Control at font_scale={font_scale} must emit ResolveSafetyPrompt(TakeManualControl), got {:?}",
+            take_manual_res.actions
+        );
+
+        let resume_res =
+            click_point_in_viewport(&mut host, &mut shell, logical_w, logical_h, resume_pos);
+        assert!(
+            resume_res
+                .actions
+                .contains(&ChromeRenderAction::ResolveSafetyPrompt {
+                    action: SafetyPromptActionKind::ResumeAgent,
+                    pre_auth: None,
+                }),
+            "clicking Resume Agent at font_scale={font_scale} must emit ResolveSafetyPrompt(ResumeAgent), got {:?}",
+            resume_res.actions
+        );
+    }
+}
+
+#[test]
+fn tab_tree_parent_chevron_toggles_expansion_and_docked_sidebar_collapses_and_reopens() {
+    let mut tabs = InMemoryTabManager::new("wave34c-tab-tree");
+    let root = tabs
+        .create_tab("https://www.rust-lang.org")
+        .expect("root tab");
+    let _child = tabs
+        .create_child_tab(root, "https://doc.rust-lang.org/book/")
+        .expect("child tab");
+    let _leaf = tabs.create_tab("https://crates.io").expect("leaf tab");
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(shell.tab_tree().visible_nodes().len(), 3);
+
+    // 1. Expanded parent tab renders "v" chevron; clicking emits ToggleTabExpanded { expanded: false }.
+    let mut host = WgpuEguiUiHost::default();
+    let (mut out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    let collapse_chevron_pos = find_text_center_in_shapes(&out.shapes, "v")
+        .expect("expanded parent tab must render 'v' chevron button");
+    out.textures_delta.clear();
+
+    let collapse_res =
+        click_point_in_viewport(&mut host, &mut shell, 1280.0, 800.0, collapse_chevron_pos);
+    assert!(
+        collapse_res
+            .actions
+            .contains(&ChromeRenderAction::ToggleTabExpanded {
+                tab_id: root,
+                expanded: false,
+            }),
+        "clicking 'v' chevron must emit ToggleTabExpanded(false), got {:?}",
+        collapse_res.actions
+    );
+
+    // 2. Apply collapse to tab manager & resync -> child hidden and chevron switches to ">".
+    tabs.set_tab_expanded(root, false)
+        .expect("collapse parent tab");
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(shell.tab_tree().visible_nodes().len(), 2);
+
+    let (mut collapsed_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    collapsed_out.textures_delta.clear();
+    let expand_chevron_pos = collapsed_out
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().trim() == ">" => {
+                let rect = text.visual_bounding_rect();
+                (rect.center().y > 60.0).then_some(rect.center())
+            }
+            _ => None,
+        })
+        .expect("collapsed parent tab must render '>' chevron button inside Tab Tree");
+
+    let expand_res =
+        click_point_in_viewport(&mut host, &mut shell, 1280.0, 800.0, expand_chevron_pos);
+    assert!(
+        expand_res
+            .actions
+            .contains(&ChromeRenderAction::ToggleTabExpanded {
+                tab_id: root,
+                expanded: true,
+            }),
+        "clicking '>' chevron must emit ToggleTabExpanded(true), got {:?}",
+        expand_res.actions
+    );
+
+    // 3. Docked Tab Tree sidebar header collapse button collapses sidebar and reveals Tabs (3).
+    assert!(!shell.is_tab_sidebar_collapsed());
+    let (mut open_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    let collapse_sidebar_pos = find_text_center_in_shapes(&open_out.shapes, "«")
+        .expect("docked Tab Tree sidebar header must render collapse button");
+    open_out.textures_delta.clear();
+
+    let _ = click_point_in_viewport(&mut host, &mut shell, 1280.0, 800.0, collapse_sidebar_pos);
+    assert!(
+        shell.is_tab_sidebar_collapsed(),
+        "clicking docked sidebar collapse button must collapse the sidebar"
+    );
+
+    // 4. Reopen sidebar via the top-bar Tabs (3) button.
+    let (mut collapsed_bar_out, _) =
+        host.render_chrome_frame(&mut shell, desktop_raw_input(1280.0, 800.0));
+    let reopen_pos = find_text_center_in_shapes(&collapsed_bar_out.shapes, "Tabs (3)")
+        .expect("collapsing sidebar must reveal Tabs (3) button in top nav");
+    collapsed_bar_out.textures_delta.clear();
+
+    let _ = click_point_in_viewport(&mut host, &mut shell, 1280.0, 800.0, reopen_pos);
+    assert!(
+        !shell.is_tab_sidebar_collapsed(),
+        "clicking Tabs (3) must reopen the docked Tab Tree sidebar"
+    );
+}

@@ -55,6 +55,13 @@ const MIN_TARGET_PX: f32 = 24.0;
 pub enum ChromeRenderAction {
     /// Operator selected a different tab in the vertical Tab Tree sidebar.
     SelectTab(TabId),
+    /// Operator toggled a parent tab's expanded/collapsed branch state in the Tab Tree.
+    ToggleTabExpanded {
+        /// Identifier of the parent tab whose child visibility is being toggled.
+        tab_id: TabId,
+        /// Desired expanded state (`true` to show children, `false` to collapse).
+        expanded: bool,
+    },
     /// Operator requested toggling between Human GUI mode and Autonomous AI Agent mode.
     RequestControlMode(ControlMode),
     /// Operator activated the crimson Emergency Stop control.
@@ -163,6 +170,11 @@ impl std::fmt::Debug for ChromeRenderAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SelectTab(id) => f.debug_tuple("SelectTab").field(id).finish(),
+            Self::ToggleTabExpanded { tab_id, expanded } => f
+                .debug_struct("ToggleTabExpanded")
+                .field("tab_id", tab_id)
+                .field("expanded", expanded)
+                .finish(),
             Self::RequestControlMode(mode) => {
                 f.debug_tuple("RequestControlMode").field(mode).finish()
             }
@@ -507,7 +519,7 @@ pub fn render_desktop_chrome(
                 0,
             ))
             .show(ui, |ui| {
-                let _ = render_tab_tree_contents(ui, shell, &palette, &mut result, false);
+                let _ = nav_bar::render_tab_tree_contents(ui, shell, &palette, &mut result, false);
             });
         record_chrome_bounds(
             ui,
@@ -721,128 +733,6 @@ fn render_top_nav_bar(
         result,
         keyboard_moved_focus,
     )
-}
-
-pub(super) fn render_tab_tree_contents(
-    ui: &mut egui::Ui,
-    shell: &mut HeadlessUiShell,
-    palette: &ChromePalette,
-    result: &mut ChromeRenderResult,
-    show_close_button: bool,
-) -> bool {
-    let target_px = responsive_min_target_px(shell);
-    let total_tabs = shell.tab_tree().nodes.len();
-    let mut close_drawer_clicked = false;
-    let header_resp = ui.horizontal(|ui| {
-        ui.strong("Tab Tree");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if show_close_button
-                && ui
-                    .add_sized([target_px, target_px], egui::Button::new("×"))
-                    .on_hover_text("Close Tab Drawer")
-                    .clicked()
-            {
-                close_drawer_clicked = true;
-            }
-            let suffix = if total_tabs == 1 { "Tab" } else { "Tabs" };
-            ui.weak(format!("{total_tabs} Open {suffix}"));
-        });
-    });
-    paint_focus_ring_if_focused(
-        ui,
-        shell,
-        palette,
-        ChromeFocusTarget::TabTree,
-        header_resp.response.rect,
-    );
-    ui.separator();
-
-    let visible_tabs: Vec<(TabId, String, usize, bool)> = shell
-        .tab_tree()
-        .visible_nodes()
-        .into_iter()
-        .map(|n| (n.tab_id, n.title.clone(), n.depth, n.active))
-        .collect();
-
-    let mut close_tab_id: Option<TabId> = None;
-    let scroll_height = (ui.available_height() - (target_px + 16.0)).max(40.0);
-    egui::ScrollArea::vertical()
-        .max_height(scroll_height)
-        .show(ui, |ui| {
-            for (tab_id, title, depth, active) in visible_tabs {
-                let indent_px = f32::from(u16::try_from(depth).unwrap_or(8).min(8)) * 14.0;
-                ui.horizontal(|ui| {
-                    ui.add_space(indent_px);
-                    let display_title = if title.trim().is_empty() {
-                        "New Tab".to_owned()
-                    } else {
-                        title
-                    };
-                    let tab_width = (ui.available_width() - target_px - 8.0).max(40.0);
-                    let label = muted_selectable_text(&display_title, active, palette);
-                    let tab_resp = ui
-                        .add_sized(
-                            [tab_width, target_px],
-                            egui::Button::selectable(active, label).truncate(),
-                        )
-                        .on_hover_text(&display_title);
-                    record_chrome_bounds(
-                        ui,
-                        shell,
-                        result,
-                        AccessKitBridge::tab_node_id(tab_id),
-                        tab_resp.rect,
-                    );
-                    paint_focus_ring_if_focused(
-                        ui,
-                        shell,
-                        palette,
-                        ChromeFocusTarget::TabItem(tab_id),
-                        tab_resp.rect,
-                    );
-                    if tab_resp.clicked() {
-                        result.actions.push(ChromeRenderAction::SelectTab(tab_id));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized([target_px, target_px], egui::Button::new("×"))
-                            .on_hover_text("Close tab")
-                            .clicked()
-                        {
-                            close_tab_id = Some(tab_id);
-                        }
-                    });
-                });
-            }
-        });
-
-    if let Some(tab_id) = close_tab_id {
-        let _ = shell.close_tab(tab_id);
-    }
-
-    ui.separator();
-    let new_tab_resp = ui.add_sized(
-        [ui.available_width(), target_px.max(32.0)],
-        egui::Button::new("+ New Tab"),
-    );
-    record_chrome_bounds(
-        ui,
-        shell,
-        result,
-        AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
-        new_tab_resp.rect,
-    );
-    paint_focus_ring_if_focused(
-        ui,
-        shell,
-        palette,
-        ChromeFocusTarget::NewTabButton,
-        new_tab_resp.rect,
-    );
-    if new_tab_resp.clicked() {
-        let _ = shell.new_tab();
-    }
-    close_drawer_clicked
 }
 
 /// Computes the aspect-ratio-preserving fitted display size `(width, height)` in logical points

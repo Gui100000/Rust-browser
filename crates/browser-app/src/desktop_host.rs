@@ -11,8 +11,7 @@ use browser_core::{
 use browser_ui::{
     ChromeRenderAction, DesktopLoopCallbackEvent, GraphicsStackProfile, HeadlessUiShell,
     InputEvent, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafeAreaInsets,
-    SafetyPromptActionKind, SafetyPromptModel, UiHostCommand, UiShell, WgpuEguiUiHost,
-    WgpuHostConfig, WgpuHostProxy,
+    SafetyPromptActionKind, UiHostCommand, UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
 };
 use web_engine::WebEngineBackend;
 
@@ -29,7 +28,8 @@ use crate::desktop_host_commands::{
     apply_desktop_export_encrypted_bundle, apply_desktop_export_history_csv,
     apply_desktop_import_bookmarks_csv, apply_desktop_import_bookmarks_html,
     apply_desktop_import_encrypted_bundle, apply_desktop_import_history_csv,
-    apply_desktop_revoke_pre_authorization, apply_desktop_viewport_capture_to_media_editor,
+    apply_desktop_request_control_mode, apply_desktop_revoke_pre_authorization,
+    apply_desktop_toggle_tab_expanded, apply_desktop_viewport_capture_to_media_editor,
     drain_live_shell_commands,
 };
 use crate::desktop_host_sync::{
@@ -192,6 +192,7 @@ fn process_desktop_frame_internal(
             nav_coordinator.as_deref_mut(),
             loopback_bridge.as_deref_mut(),
             pending_async_resolutions.as_deref_mut(),
+            Some(&mut status_announcements),
             &mut errors,
         ) {
             needs_viewport_frame_refresh = true;
@@ -265,6 +266,7 @@ pub(crate) fn apply_chrome_action_collecting_errors(
         nav_coordinator,
         loopback_bridge,
         None,
+        None,
         errors,
     )
 }
@@ -277,39 +279,18 @@ fn apply_chrome_action_internal(
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
+    status_announcements: Option<&mut Vec<String>>,
     errors: &mut Vec<String>,
 ) -> bool {
     match action {
         ChromeRenderAction::SelectTab(tab_id) => {
             dispatch_select_tab(app, *tab_id, host_proxy, nav_coordinator, errors)
         }
+        ChromeRenderAction::ToggleTabExpanded { tab_id, expanded } => {
+            apply_desktop_toggle_tab_expanded(app, *tab_id, *expanded, errors)
+        }
         ChromeRenderAction::RequestControlMode(mode) => {
-            if let HandoffState::WaitingForHuman { reason, .. } =
-                app.orchestrator().handoff().state()
-            {
-                if *mode == ControlMode::HumanGui {
-                    app.ui_mut()
-                        .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
-                }
-                let handoff_state = app.orchestrator().handoff().state();
-                app.ui_mut().sync_handoff(handoff_state);
-                false
-            } else {
-                // Keep the desktop window and open tabs alive when switching to HeadlessGrounding
-                // from the GUI chrome instead of detaching/destroying the OS window.
-                app.orchestrator_mut().switch_control_mode(*mode);
-                let handoff_state = app.orchestrator().handoff().state();
-                app.ui_mut().sync_handoff(handoff_state);
-                if *mode == ControlMode::HeadlessGrounding {
-                    app.ui_mut().announce_polite_status(
-                        "Headless Grounding active — window kept open with all tabs preserved. Select Return to Human Browsing or AI Agent Mode anytime."
-                            .to_owned(),
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
+            apply_desktop_request_control_mode(app, *mode, status_announcements)
         }
         ChromeRenderAction::EmergencyStop => {
             if let Some(coord) = nav_coordinator {

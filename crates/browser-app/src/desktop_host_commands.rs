@@ -2,12 +2,14 @@
 
 use agent_mcp::BridgeChannelId;
 use browser_core::action_log::ActionLogFileFormat;
-use browser_core::{ClearBrowsingDataScope, CoreError, TabManager, TrustLevel};
+use browser_core::{
+    ClearBrowsingDataScope, ControlMode, CoreError, HandoffState, TabId, TabManager, TrustLevel,
+};
 use browser_migrator::ExportSelection;
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, HeadlessUiShell, InputEvent,
-    PreAuthDecisionCommand, PreAuthDecisionWithMessage, ShellActionCommand, UiCommand,
-    WgpuHostProxy,
+    PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, ShellActionCommand,
+    UiCommand, UiShell, WgpuHostProxy,
 };
 
 use crate::desktop_background_nav::{
@@ -41,6 +43,7 @@ pub(crate) fn drain_live_shell_commands(
                     ui_cmd,
                     host_proxy,
                     nav_coordinator.as_deref_mut(),
+                    status_announcements,
                     errors,
                 ) {
                     *needs_viewport_frame_refresh = true;
@@ -297,6 +300,7 @@ fn dispatch_core_ui_command(
     command: UiCommand,
     host_proxy: Option<&WgpuHostProxy>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    status_announcements: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) -> bool {
     match command {
@@ -308,29 +312,14 @@ fn dispatch_core_ui_command(
             let _outcome = app.handle_input_command(InputEvent::EmergencyStopHotkey);
             false
         }
-        UiCommand::RequestControlMode { mode } => apply_chrome_action_collecting_errors(
-            app,
-            &ChromeRenderAction::RequestControlMode(mode),
-            host_proxy,
-            nav_coordinator,
-            None,
-            errors,
-        ),
+        UiCommand::RequestControlMode { mode } => {
+            apply_desktop_request_control_mode(app, mode, Some(status_announcements))
+        }
         UiCommand::SelectTab { tab_id } => {
             dispatch_select_tab(app, tab_id, host_proxy, nav_coordinator, errors)
         }
         UiCommand::ToggleTabExpanded { tab_id, expanded } => {
-            if let Err(err) = app.tabs.set_tab_expanded(tab_id, expanded) {
-                errors.push(record_redacted_desktop_error(
-                    app,
-                    "desktop.toggle_tab_expanded",
-                    &err.to_string(),
-                ));
-            } else {
-                let tabs = app.tabs().list_tabs();
-                app.ui_mut().sync_tabs(&tabs);
-            }
-            false
+            apply_desktop_toggle_tab_expanded(app, tab_id, expanded, errors)
         }
         UiCommand::ResolveSafetyPrompt { action } => apply_chrome_action_collecting_errors(
             app,
@@ -375,6 +364,76 @@ fn dispatch_core_ui_command(
         UiCommand::ZoomOut => app.zoom_viewport_by(1.0 / browser_ui::VIEWPORT_ZOOM_STEP_FACTOR),
         UiCommand::ResetZoom => app.reset_viewport_zoom(),
     }
+}
+
+/// Handles a desktop control-mode switch request.
+///
+/// While [`HandoffState::WaitingForHuman`] is active, clicking ANY control mode (`HumanGui`,
+/// `Collaborative`, `AutonomousAgent`, or `HeadlessGrounding`) reopens
+/// [`SafetyPromptModel::from_handoff_reason`] without bypassing `WaitingForHuman` and announces a
+/// clear polite status message explaining why the mode switch is gated.
+pub(crate) fn apply_desktop_request_control_mode(
+    app: &mut BrowserApp,
+    mode: ControlMode,
+    status_announcements: Option<&mut Vec<String>>,
+) -> bool {
+    if let HandoffState::WaitingForHuman { reason, .. } = app.orchestrator().handoff().state() {
+        app.ui_mut()
+            .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
+        let handoff_state = app.orchestrator().handoff().state();
+        app.ui_mut().sync_handoff(handoff_state);
+        let target_label = match mode {
+            ControlMode::HumanGui => "Human",
+            ControlMode::Collaborative => "Collaborative AI",
+            ControlMode::AutonomousAgent => "AI Agent",
+            ControlMode::HeadlessGrounding => "Headless Grounding",
+        };
+        let status = format!(
+            "Mode switch to {target_label} is paused while awaiting human review. Resolve the safety prompt to take manual control or resume."
+        );
+        app.ui_mut().announce_polite_status(status.clone());
+        if let Some(announcements) = status_announcements {
+            announcements.push(status);
+        }
+        false
+    } else {
+        // Keep the desktop window and open tabs alive when switching to HeadlessGrounding
+        // from the GUI chrome instead of detaching/destroying the OS window.
+        app.orchestrator_mut().switch_control_mode(mode);
+        let handoff_state = app.orchestrator().handoff().state();
+        app.ui_mut().sync_handoff(handoff_state);
+        if mode == ControlMode::HeadlessGrounding {
+            let status = "Headless Grounding active — window kept open with all tabs preserved. Select Return to Human Browsing or AI Agent Mode anytime.".to_owned();
+            app.ui_mut().announce_polite_status(status.clone());
+            if let Some(announcements) = status_announcements {
+                announcements.push(status);
+            }
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Updates a parent tab's expanded/collapsed branch state in [`BrowserApp::tabs`] and synchronizes
+/// the updated tab tree onto [`BrowserApp::ui_mut`].
+pub(crate) fn apply_desktop_toggle_tab_expanded(
+    app: &mut BrowserApp,
+    tab_id: TabId,
+    expanded: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    if let Err(err) = app.tabs.set_tab_expanded(tab_id, expanded) {
+        errors.push(record_redacted_desktop_error(
+            app,
+            "desktop.toggle_tab_expanded",
+            &err.to_string(),
+        ));
+    } else {
+        let tabs = app.tabs().list_tabs();
+        app.ui_mut().sync_tabs(&tabs);
+    }
+    false
 }
 
 /// Revokes an active pre-authorization grant from the desktop Settings drawer, recording a

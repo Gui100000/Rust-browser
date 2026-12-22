@@ -39,6 +39,10 @@ color = { version = "0.3.3", default-features = false, features = ["std"] }
 whatlang = { version = "0.18", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+anyrender = { version = "0.15.1", default-features = false }
+anyrender_vello_cpu = { version = "0.19.0", default-features = false }
+anyrender_vello = { version = "0.16.1", default-features = false }
+vello = { version = "=0.12.0", default-features = false, features = ["wgpu"] }
 parley = { version = "0.13.0", default-features = false, features = ["std"] }
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size", "grid", "calc"] }
 boa_engine = { version = "0.22", default-features = false, features = ["float16", "xsum", "temporal"] }

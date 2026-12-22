@@ -1,41 +1,48 @@
-//! Pure-Rust anti-aliased vector and shaped text rasterizer powered by `vello_cpu` and `parley`
-//! with an embedded permissive sans-serif TTF font (`LiberationSans-Regular.ttf`, SIL OFL 1.1).
+//! Pure-Rust anti-aliased vector and shaped text scene recorder powered by `anyrender 0.15.1`,
+//! `anyrender_vello_cpu 0.19.0` (`vello_cpu 0.4.0`), and `parley 0.13.0` with an embedded
+//! permissive sans-serif TTF font (`LiberationSans-Regular.ttf`, SIL OFL 1.1).
 //!
 //! Operates strictly in-memory with `system_fonts = false` (zero filesystem or Fontconfig calls)
-//! and deterministic single-threaded rasterization.
+//! and deterministic single-threaded rasterization. The shared [`paint_scene_vector`] routine
+//! records semantic node geometry, clips, glyph runs, and Set-of-Mark overlays once against any
+//! [`anyrender::PaintScene`], serving both the CPU (`anyrender_vello_cpu`) and optional GPU
+//! (`anyrender_vello` + `vello 0.12.0`) backends.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyrender::{AntiAliasing, Glyph, ImageRenderer, PaintScene};
+use anyrender_vello_cpu::VelloCpuImageRenderer;
 use parley::fontique::{Collection, CollectionOptions, SourceCache};
-use parley::{FontContext, GenericFamily, Layout, LayoutContext, PositionedLayoutItem};
+use parley::{FontContext, GenericFamily, LayoutContext};
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{Rect, RoundedRect, Shape, Stroke};
-use vello_cpu::peniko::Blob;
-use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
+use vello_cpu::kurbo::{Affine, Rect, RoundedRect, Stroke};
+use vello_cpu::peniko::{Blob, Fill};
 
-use crate::backend::{SetOfMarkItem, SetOfMarkOverlay};
-use crate::dom::{CssTextAlign, DEFAULT_FONT_WEIGHT, NodeVisualStyle};
+use crate::backend::SetOfMarkOverlay;
+pub(super) use crate::dom::DEFAULT_FONT_WEIGHT;
+use crate::dom::NodeVisualStyle;
 use crate::layout::LayoutViewport;
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticGraph, SemanticNode};
 use crate::style_rules::{default_inner_padding, default_role_font_size, truncate_node_text};
 
 use super::role_palette;
 use super::vector_cache::BoundedLayoutCache;
+use super::vector_paint::{draw_shaped_layout, draw_som_item_scene};
 
 /// Embedded Liberation Sans Regular TTF font (SIL Open Font License 1.1; see
 /// `crates/web-engine/assets/LiberationSans-LICENSE.txt`).
 static EMBEDDED_SANS_FONT: &[u8] = include_bytes!("../../assets/LiberationSans-Regular.ttf");
 
 /// Default light canvas background color (`#F8FAFC`).
-const CANVAS_BG_RGBA: [u8; 4] = [248, 250, 252, 255];
+pub(super) const CANVAS_BG_RGBA: [u8; 4] = [248, 250, 252, 255];
 /// High-contrast crimson Set-of-Mark accent color (`#DC2626`).
-const SOM_ACCENT_RGBA: [u8; 4] = [220, 38, 38, 255];
+pub(super) const SOM_ACCENT_RGBA: [u8; 4] = [220, 38, 38, 255];
 /// Subtle translucent crimson fill for Set-of-Mark regions.
-const SOM_TINT_RGBA: [u8; 4] = [239, 68, 68, 36];
+pub(super) const SOM_TINT_RGBA: [u8; 4] = [239, 68, 68, 36];
 /// Pure white ink for Set-of-Mark badge digits.
-const WHITE_RGBA: [u8; 4] = [255, 255, 255, 255];
+pub(super) const WHITE_RGBA: [u8; 4] = [255, 255, 255, 255];
 
 /// Maximum viewport pixel area (`2048x2048` = 4 Mi pixels) for which a [`RenderContext`] and
 /// [`Pixmap`] are retained in thread-local scratch across frames. Larger one-off captures render
@@ -222,16 +229,16 @@ impl GraphAnalysisScratch {
     }
 }
 
-/// Thread-local reusable rendering state for [`rasterize_rgba_vector`].
-struct VectorRenderScratch {
-    font_cx: FontContext,
-    layout_cx: LayoutContext<()>,
-    render_ctx: Option<RenderContext>,
-    pixmap: Option<Pixmap>,
-    resources: Resources,
-    glyph_buf: Vec<Glyph>,
-    bold_glyph_buf: Vec<Glyph>,
-    layout_cache: BoundedLayoutCache,
+/// Thread-local reusable rendering state for [`rasterize_rgba_vector_into`] and
+/// [`paint_scene_vector`].
+pub(super) struct VectorRenderScratch {
+    pub(super) font_cx: FontContext,
+    pub(super) layout_cx: LayoutContext<()>,
+    cpu_renderer: Option<(VelloCpuImageRenderer, u16, u16)>,
+    last_pixmap_dims: Option<(u16, u16)>,
+    pub(super) glyph_buf: Vec<Glyph>,
+    pub(super) bold_glyph_buf: Vec<Glyph>,
+    pub(super) layout_cache: BoundedLayoutCache,
     graph_analysis: GraphAnalysisScratch,
 }
 
@@ -240,9 +247,8 @@ impl VectorRenderScratch {
         Self {
             font_cx: create_embedded_font_context(),
             layout_cx: LayoutContext::new(),
-            render_ctx: None,
-            pixmap: None,
-            resources: Resources::new(),
+            cpu_renderer: None,
+            last_pixmap_dims: None,
             glyph_buf: Vec::new(),
             bold_glyph_buf: Vec::new(),
             layout_cache: BoundedLayoutCache::default(),
@@ -250,44 +256,72 @@ impl VectorRenderScratch {
         }
     }
 
-    fn take_or_create_render_ctx(&mut self, width: u16, height: u16) -> RenderContext {
-        match self.render_ctx.take() {
-            Some(mut ctx) if ctx.width() == width && ctx.height() == height => {
-                ctx.reset();
-                ctx
+    fn take_or_create_cpu_renderer(&mut self, width: u16, height: u16) -> VelloCpuImageRenderer {
+        match self.cpu_renderer.take() {
+            Some((mut renderer, cached_w, cached_h)) if cached_w == width && cached_h == height => {
+                renderer.reset();
+                renderer
             }
-            _ => RenderContext::new(width, height),
+            _ => VelloCpuImageRenderer::new(u32::from(width), u32::from(height)),
         }
     }
 
-    fn restore_render_ctx(&mut self, ctx: RenderContext) {
-        if u32::from(ctx.width()) * u32::from(ctx.height()) <= MAX_CACHED_RENDER_CONTEXT_PIXELS {
-            self.render_ctx = Some(ctx);
-        }
-    }
-
-    fn take_or_create_pixmap(&mut self, width: u16, height: u16) -> Pixmap {
-        match self.pixmap.take() {
-            Some(mut pixmap) if pixmap.width() == width && pixmap.height() == height => {
-                pixmap.data_as_u8_slice_mut().fill(0);
-                pixmap.set_may_have_transparency(true);
-                pixmap
-            }
-            _ => Pixmap::new(width, height),
-        }
-    }
-
-    fn restore_pixmap(&mut self, pixmap: Pixmap) {
-        if u32::from(pixmap.width()) * u32::from(pixmap.height())
-            <= MAX_CACHED_RENDER_CONTEXT_PIXELS
-        {
-            self.pixmap = Some(pixmap);
+    fn restore_cpu_renderer(&mut self, renderer: VelloCpuImageRenderer, width: u16, height: u16) {
+        if u32::from(width) * u32::from(height) <= MAX_CACHED_RENDER_CONTEXT_PIXELS {
+            self.cpu_renderer = Some((renderer, width, height));
+            self.last_pixmap_dims = Some((width, height));
         }
     }
 }
 
-/// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into `out_rgba`, reusing its
-/// existing heap allocation whenever its capacity covers `width * height * 4` bytes.
+/// Records `graph` and optional Set-of-Mark `som` overlay into any [`anyrender::PaintScene`]
+/// (CPU `anyrender_vello_cpu`, GPU `anyrender_vello`, or an `anyrender::Scene` recording).
+///
+/// Returns `(width, height, som_marker_count)`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scene_vector<S: PaintScene>(
+    scene: &mut S,
+    max_dimension: u32,
+    graph: &SemanticGraph,
+    som: Option<&SetOfMarkOverlay>,
+    viewport: LayoutViewport,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+) -> (u32, u32, usize) {
+    VECTOR_RENDER_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            paint_scene_vector_with_scratch(
+                scene,
+                max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+                &mut scratch,
+            )
+        } else {
+            let mut fallback = VectorRenderScratch::new();
+            paint_scene_vector_with_scratch(
+                scene,
+                max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+                &mut fallback,
+            )
+        }
+    })
+}
+
+/// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into `out_rgba` via
+/// `anyrender_vello_cpu 0.19.0`, reusing `out_rgba`'s heap allocation whenever its capacity
+/// covers `width * height * 4` bytes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_rgba_vector_into(
     max_dimension: u32,
@@ -346,6 +380,54 @@ fn rasterize_rgba_vector_with_scratch_into(
     let height = sanitized.height.clamp(1, max_dimension);
     let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
     let height_u16 = u16::try_from(height).unwrap_or(u16::MAX);
+
+    let mut renderer = scratch.take_or_create_cpu_renderer(width_u16, height_u16);
+    let mut som_marker_count = 0usize;
+    out_rgba.clear();
+    renderer.render_to_vec(
+        |painter| {
+            let (_, _, count) = paint_scene_vector_with_scratch(
+                painter,
+                max_dimension,
+                graph,
+                som,
+                viewport,
+                scroll_x,
+                scroll_y,
+                viewport_zoom,
+                scratch,
+            );
+            som_marker_count = count;
+        },
+        out_rgba,
+    );
+    unpremultiply_rgba8_in_place(out_rgba);
+    scratch.restore_cpu_renderer(renderer, width_u16, height_u16);
+
+    (
+        u32::from(width_u16),
+        u32::from(height_u16),
+        som_marker_count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_scene_vector_with_scratch<S: PaintScene>(
+    scene: &mut S,
+    max_dimension: u32,
+    graph: &SemanticGraph,
+    som: Option<&SetOfMarkOverlay>,
+    viewport: LayoutViewport,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+    scratch: &mut VectorRenderScratch,
+) -> (u32, u32, usize) {
+    let sanitized = viewport.sanitized();
+    let width = sanitized.width.clamp(1, max_dimension);
+    let height = sanitized.height.clamp(1, max_dimension);
+    let width_u16 = u16::try_from(width).unwrap_or(u16::MAX);
+    let height_u16 = u16::try_from(height).unwrap_or(u16::MAX);
     let viewport_w = f64::from(width_u16);
     let viewport_h = f64::from(height_u16);
     let sx = if scroll_x.is_finite() { scroll_x } else { 0.0 };
@@ -356,11 +438,15 @@ fn rasterize_rgba_vector_with_scratch_into(
         1.0
     };
 
-    let mut ctx = scratch.take_or_create_render_ctx(width_u16, height_u16);
-
     // Clear framebuffer with deterministic light background.
-    ctx.set_paint(rgba_to_color(CANVAS_BG_RGBA));
-    ctx.fill_rect(&Rect::new(0.0, 0.0, viewport_w, viewport_h));
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        rgba_to_color(CANVAS_BG_RGBA),
+        None,
+        &Rect::new(0.0, 0.0, viewport_w, viewport_h),
+        AntiAliasing::Enabled,
+    );
 
     // Precompute hidden state, visible text descendants, composed inline blocks, and suppressed
     // descendants in a single cycle-safe O(N) iterative pass.
@@ -399,8 +485,8 @@ fn rasterize_rgba_vector_with_scratch_into(
         } else {
             select_node_display_text(graph, &nodes, idx, &mut scratch.graph_analysis)
         };
-        draw_semantic_node_vector(
-            &mut ctx,
+        draw_semantic_node_scene(
+            scene,
             scratch,
             node,
             &visual,
@@ -417,23 +503,11 @@ fn rasterize_rgba_vector_with_scratch_into(
     let mut som_marker_count = 0usize;
     if let Some(overlay) = som {
         for item in &overlay.items {
-            if draw_som_item_vector(&mut ctx, scratch, item, viewport_w, viewport_h) {
+            if draw_som_item_scene(scene, scratch, item, viewport_w, viewport_h) {
                 som_marker_count += 1;
             }
         }
     }
-
-    ctx.flush();
-    let mut pixmap = scratch.take_or_create_pixmap(width_u16, height_u16);
-    ctx.render(&mut pixmap, &mut scratch.resources);
-    let src_bytes = pixmap.data_as_u8_slice();
-    out_rgba.clear();
-    out_rgba.extend_from_slice(src_bytes);
-    if pixmap.may_have_transparency() {
-        unpremultiply_rgba8_in_place(out_rgba);
-    }
-    scratch.restore_pixmap(pixmap);
-    scratch.restore_render_ctx(ctx);
 
     (
         u32::from(width_u16),
@@ -490,7 +564,7 @@ fn unpremultiply_rgba8_in_place(rgba: &mut [u8]) {
 
 /// Converts an `[r, g, b, a]` tuple into a `vello_cpu` sRGB color.
 #[inline]
-fn rgba_to_color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
+pub(super) fn rgba_to_color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
@@ -540,7 +614,11 @@ fn project_visible_bounds(
 }
 
 /// Sanitizes a viewport-space [`BoundingBox`] and clips it to `[0, viewport_w] x [0, viewport_h]`.
-fn sanitize_bounds(bounds: BoundingBox, viewport_w: f64, viewport_h: f64) -> Option<Rect> {
+pub(super) fn sanitize_bounds(
+    bounds: BoundingBox,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Option<Rect> {
     project_visible_bounds(bounds, viewport_w, viewport_h).map(|(_, clip_rect)| clip_rect)
 }
 
@@ -610,84 +688,9 @@ fn select_node_display_text<'a>(
     }
 }
 
-/// Draws every glyph run in `layout` translated by `(origin_x, origin_y)` with `color`, reusing
-/// `glyph_buf` and `bold_glyph_buf` across runs and frames.
 #[allow(clippy::too_many_arguments)]
-fn draw_shaped_layout(
-    ctx: &mut RenderContext,
-    resources: &mut Resources,
-    glyph_buf: &mut Vec<Glyph>,
-    bold_glyph_buf: &mut Vec<Glyph>,
-    layout: &Layout<()>,
-    origin_x: f32,
-    origin_y: f32,
-    color: [u8; 4],
-    synthetic_bold_offset_px: f32,
-    underline: bool,
-) {
-    if color[3] == 0 {
-        return;
-    }
-    ctx.set_paint(rgba_to_color(color));
-    for line in layout.lines() {
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
-            };
-            let run = glyph_run.run();
-            let run_start_x = origin_x + glyph_run.offset();
-            let mut pen_x = run_start_x;
-            let baseline_y = origin_y + glyph_run.baseline();
-            glyph_buf.clear();
-            glyph_buf.extend(glyph_run.glyphs().map(|g| {
-                let gx = pen_x + g.x;
-                let gy = baseline_y - g.y;
-                pen_x += g.advance;
-                Glyph {
-                    id: g.id,
-                    x: gx,
-                    y: gy,
-                }
-            }));
-            if glyph_buf.is_empty() {
-                continue;
-            }
-            let _ = ctx
-                .glyph_run(resources, run.font())
-                .font_size(run.font_size())
-                .hint(true)
-                .fill_glyphs(glyph_buf.iter().copied());
-            if synthetic_bold_offset_px > 0.0 {
-                bold_glyph_buf.clear();
-                bold_glyph_buf.extend(glyph_buf.iter().map(|g| Glyph {
-                    id: g.id,
-                    x: g.x + synthetic_bold_offset_px,
-                    y: g.y,
-                }));
-                let _ = ctx
-                    .glyph_run(resources, run.font())
-                    .font_size(run.font_size())
-                    .hint(true)
-                    .fill_glyphs(bold_glyph_buf.iter().copied());
-            }
-            if underline && pen_x > run_start_x {
-                let fs = f64::from(run.font_size());
-                let thickness = (fs * 0.075).clamp(1.0, 2.0);
-                let underline_y = f64::from(baseline_y) + (fs * 0.14).max(1.5);
-                ctx.fill_rect(&Rect::new(
-                    f64::from(run_start_x),
-                    underline_y,
-                    f64::from(pen_x),
-                    underline_y + thickness,
-                ));
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_semantic_node_vector(
-    ctx: &mut RenderContext,
+fn draw_semantic_node_scene<S: PaintScene>(
+    scene: &mut S,
     scratch: &mut VectorRenderScratch,
     node: &SemanticNode,
     visual: &NodeVisualStyle,
@@ -736,33 +739,55 @@ fn draw_semantic_node_vector(
     let corner_radius = raw_radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
 
     if corner_radius > 0.25 {
-        let path = RoundedRect::from_rect(rect, corner_radius).to_path(0.1);
+        let rrect = RoundedRect::from_rect(rect, corner_radius);
         if let Some(fill) = fill_rgba
             && fill[3] > 0
         {
-            ctx.set_paint(rgba_to_color(fill));
-            ctx.fill_path(&path);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                rgba_to_color(fill),
+                None,
+                &rrect,
+                AntiAliasing::Enabled,
+            );
         }
         if let Some((border, stroke_w)) = border_paint
             && border[3] > 0
         {
-            ctx.set_paint(rgba_to_color(border));
-            ctx.set_stroke(Stroke::new(stroke_w));
-            ctx.stroke_path(&path);
+            scene.stroke(
+                &Stroke::new(stroke_w),
+                Affine::IDENTITY,
+                rgba_to_color(border),
+                None,
+                &rrect,
+                AntiAliasing::Enabled,
+            );
         }
     } else {
         if let Some(fill) = fill_rgba
             && fill[3] > 0
         {
-            ctx.set_paint(rgba_to_color(fill));
-            ctx.fill_rect(&rect);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                rgba_to_color(fill),
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
         }
         if let Some((border, stroke_w)) = border_paint
             && border[3] > 0
         {
-            ctx.set_paint(rgba_to_color(border));
-            ctx.set_stroke(Stroke::new(stroke_w));
-            ctx.stroke_rect(&rect);
+            scene.stroke(
+                &Stroke::new(stroke_w),
+                Affine::IDENTITY,
+                rgba_to_color(border),
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
         }
     }
 
@@ -812,10 +837,9 @@ fn draw_semantic_node_vector(
         visual.text_align,
         Some(inner_w),
     ) {
-        ctx.push_clip_rect(&clip_rect);
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_rect);
         draw_shaped_layout(
-            ctx,
-            &mut scratch.resources,
+            scene,
             &mut scratch.glyph_buf,
             &mut scratch.bold_glyph_buf,
             layout,
@@ -825,90 +849,15 @@ fn draw_semantic_node_vector(
             synthetic_bold,
             underline,
         );
-        ctx.pop_clip();
+        scene.pop_layer();
     }
-}
-
-fn draw_som_item_vector(
-    ctx: &mut RenderContext,
-    scratch: &mut VectorRenderScratch,
-    item: &SetOfMarkItem,
-    viewport_w: f64,
-    viewport_h: f64,
-) -> bool {
-    let Some(rect) = sanitize_bounds(item.bounds, viewport_w, viewport_h) else {
-        return false;
-    };
-
-    ctx.set_paint(rgba_to_color(SOM_TINT_RGBA));
-    ctx.fill_rect(&rect);
-    ctx.set_paint(rgba_to_color(SOM_ACCENT_RGBA));
-    ctx.set_stroke(Stroke::new(2.0));
-    ctx.stroke_rect(&rect);
-
-    let label = item.mark_id.to_string();
-    let badge_font_size = 11.0_f32;
-    let Some(layout) = scratch.layout_cache.get_or_shape(
-        &mut scratch.font_cx,
-        &mut scratch.layout_cx,
-        &label,
-        badge_font_size,
-        DEFAULT_FONT_WEIGHT,
-        CssTextAlign::Left,
-        None,
-    ) else {
-        return true;
-    };
-
-    let text_w = f64::from(layout.width()).max(f64::from(badge_font_size) * 0.6);
-    let text_h = f64::from(layout.height()).max(f64::from(badge_font_size));
-    let (pad_x, pad_y) = (4.0, 2.0);
-    let badge_w = (text_w + pad_x * 2.0).min(viewport_w);
-    let badge_h = (text_h + pad_y * 2.0).min(viewport_h);
-
-    let bx0 = rect.x0.clamp(0.0, (viewport_w - badge_w).max(0.0));
-    let by0 = rect.y0.clamp(0.0, (viewport_h - badge_h).max(0.0));
-    let badge_rect = Rect::new(
-        bx0,
-        by0,
-        (bx0 + badge_w).min(viewport_w),
-        (by0 + badge_h).min(viewport_h),
-    );
-    let pill_radius = 3.5_f64
-        .min(badge_rect.width() * 0.5)
-        .min(badge_rect.height() * 0.5);
-
-    ctx.set_paint(rgba_to_color(SOM_ACCENT_RGBA));
-    if pill_radius > 0.25 {
-        let pill = RoundedRect::from_rect(badge_rect, pill_radius).to_path(0.1);
-        ctx.fill_path(&pill);
-    } else {
-        ctx.fill_rect(&badge_rect);
-    }
-
-    ctx.push_clip_rect(&badge_rect);
-    draw_shaped_layout(
-        ctx,
-        &mut scratch.resources,
-        &mut scratch.glyph_buf,
-        &mut scratch.bold_glyph_buf,
-        layout,
-        (badge_rect.x0 + pad_x) as f32,
-        (badge_rect.y0 + pad_y) as f32,
-        WHITE_RGBA,
-        0.0,
-        false,
-    );
-    ctx.pop_clip();
-
-    true
 }
 
 #[cfg(test)]
 pub(super) fn test_scratch_stats() -> (Option<(u16, u16)>, usize) {
     VECTOR_RENDER_SCRATCH.with(|cell| {
         let scratch = cell.borrow();
-        let dims = scratch.render_ctx.as_ref().map(|c| (c.width(), c.height()));
+        let dims = scratch.cpu_renderer.as_ref().map(|(_, w, h)| (*w, *h));
         (dims, scratch.layout_cache.len())
     })
 }
@@ -917,7 +866,7 @@ pub(super) fn test_scratch_stats() -> (Option<(u16, u16)>, usize) {
 pub(super) fn test_pixmap_dims() -> Option<(u16, u16)> {
     VECTOR_RENDER_SCRATCH.with(|cell| {
         let scratch = cell.borrow();
-        scratch.pixmap.as_ref().map(|p| (p.width(), p.height()))
+        scratch.last_pixmap_dims
     })
 }
 

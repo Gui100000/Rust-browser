@@ -62,12 +62,14 @@ pub use self::accessibility::{
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use self::accessibility::{RecordedWindowEvent, WinitAccessKitSink};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use self::adapter_config::WgpuHostEvent;
 pub(super) use self::adapter_config::sanitize_scale_factor;
 pub use self::adapter_config::{
     AdapterCandidate, WgpuHostConfig, WgpuHostError, format_adapter_unavailable_diagnostic,
     plan_adapter_candidates, plan_adapter_candidates_with_env,
+};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use self::adapter_config::{
+    CpuRgbaFallbackFn, GpuViewportFramePayload, GpuViewportRenderFn, WgpuHostEvent,
 };
 pub use self::chrome::{
     ChromeRenderAction, ChromeRenderResult, apply_desktop_theme, render_desktop_chrome,
@@ -81,7 +83,11 @@ pub use self::runner::{
     translate_accesskit_action_request,
 };
 pub use self::theme::{ChromePalette, relative_luminance, wcag_contrast_ratio};
-pub use self::viewport::{ViewportSurfaceBinding, ViewportTextureStore};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use self::viewport::OffscreenGpuViewportTexture;
+pub use self::viewport::{
+    PRIMARY_GPU_VIEWPORT_HANDLE, ViewportSurfaceBinding, ViewportTextureStore,
+};
 
 /// Maximum number of recorded [`UiHostEvent`] values retained in [`WgpuEguiUiHost`]'s ring buffer.
 const MAX_RECORDED_EVENTS: usize = 256;
@@ -96,6 +102,7 @@ pub(super) struct DesktopGpuSurface {
     surface_config: wgpu::SurfaceConfiguration,
     egui_renderer: egui_wgpu::Renderer,
     pub(super) egui_state: egui_winit::State,
+    offscreen_viewport: Option<OffscreenGpuViewportTexture>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -134,6 +141,8 @@ pub struct WgpuEguiUiHost {
     pub(super) last_window_title: String,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(super) gpu_surface: Option<DesktopGpuSurface>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    gpu_surface_generation: u64,
     _main_thread_marker: PhantomData<Rc<()>>,
 }
 
@@ -185,6 +194,8 @@ impl WgpuEguiUiHost {
             last_window_title: initial_title,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             gpu_surface: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            gpu_surface_generation: 0,
             _main_thread_marker: PhantomData,
         }
     }
@@ -254,6 +265,88 @@ impl WgpuEguiUiHost {
     #[must_use]
     pub fn wgpu_device(&self) -> Option<&wgpu::Device> {
         self.gpu_surface.as_ref().map(|gpu| &gpu.device)
+    }
+
+    /// Renders a web viewport frame onto the host's managed offscreen `wgpu::Texture`
+    /// (`Rgba8Unorm`, `STORAGE_BINDING | TEXTURE_BINDING`), registers/updates its
+    /// `wgpu::TextureView` via [`Self::register_native_gpu_texture`] under
+    /// [`PRIMARY_GPU_VIEWPORT_HANDLE`], and presents [`FrameSurfaceUpdate::gpu_texture`].
+    ///
+    /// Returns `Ok(false)` without mutating viewport state if no live `wgpu` surface is attached
+    /// or the host is currently detached, allowing callers to fall back cleanly to
+    /// [`crate::host::FramePayloadRef::CpuRgba`]. Reallocates and re-registers the offscreen
+    /// texture automatically on viewport resize or after `Headless <-> Gui` hot-swap re-attach.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` if `render_fn` fails on the active `wgpu::Device` or if presenting
+    /// the GPU frame update fails.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn render_offscreen_gpu_viewport<F>(
+        &mut self,
+        viewport: ViewportSize,
+        width: u32,
+        height: u32,
+        frame_sequence: Option<u64>,
+        render_fn: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce(
+            &wgpu::Device,
+            &wgpu::Queue,
+            &wgpu::TextureView,
+            u32,
+            u32,
+            u64,
+        ) -> Result<(), String>,
+    {
+        if self.shut_down || self.attachment.is_detached() {
+            return Ok(false);
+        }
+        let target_w = width.clamp(1, crate::host::MAX_CPU_RGBA_DIMENSION);
+        let target_h = height.clamp(1, crate::host::MAX_CPU_RGBA_DIMENSION);
+        let generation = self.gpu_surface_generation;
+        let Some(gpu) = self.gpu_surface.as_mut() else {
+            return Ok(false);
+        };
+        let needs_alloc = gpu
+            .offscreen_viewport
+            .as_ref()
+            .is_none_or(|tex| tex.dimensions() != (target_w, target_h));
+        if needs_alloc {
+            let new_tex = OffscreenGpuViewportTexture::new(
+                &gpu.device,
+                target_w,
+                target_h,
+                PRIMARY_GPU_VIEWPORT_HANDLE,
+            );
+            let _ = self.viewport_textures.register_wgpu_texture(
+                &mut gpu.egui_renderer,
+                &gpu.device,
+                PRIMARY_GPU_VIEWPORT_HANDLE,
+                new_tex.view(),
+                wgpu::FilterMode::Linear,
+            );
+            gpu.offscreen_viewport = Some(new_tex);
+        }
+        let Some(offscreen) = gpu.offscreen_viewport.as_ref() else {
+            return Ok(false);
+        };
+        render_fn(
+            &gpu.device,
+            &gpu.queue,
+            offscreen.view(),
+            target_w,
+            target_h,
+            generation,
+        )?;
+        let update = FrameSurfaceUpdate::gpu_texture(
+            viewport,
+            PRIMARY_GPU_VIEWPORT_HANDLE,
+            Vec::new(),
+            frame_sequence,
+        );
+        self.present_frame(&update).map_err(|err| err.to_string())?;
+        Ok(true)
     }
 
     /// Returns a reference to the active `wgpu::Queue` when a live GPU surface is attached.
@@ -535,6 +628,7 @@ impl WgpuEguiUiHost {
             .attach_accessibility_adapter(shell, Box::new(accesskit_sink));
         window.set_visible(true);
 
+        self.gpu_surface_generation = self.gpu_surface_generation.saturating_add(1);
         self.gpu_surface = Some(DesktopGpuSurface {
             window,
             surface,
@@ -543,6 +637,7 @@ impl WgpuEguiUiHost {
             surface_config,
             egui_renderer,
             egui_state,
+            offscreen_viewport: None,
         });
         let _ = self.sync_window_title_for_shell(shell);
 
@@ -788,6 +883,12 @@ impl UiHost for WgpuEguiUiHost {
         self.last_window_title.clone_from(&self.config.window_title);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            if let Some(gpu) = self.gpu_surface.as_mut() {
+                let _ = self.viewport_textures.unregister_wgpu_texture(
+                    Some(&mut gpu.egui_renderer),
+                    PRIMARY_GPU_VIEWPORT_HANDLE,
+                );
+            }
             self.gpu_surface = None;
         }
         let event = UiHostEvent::SurfaceDetached;

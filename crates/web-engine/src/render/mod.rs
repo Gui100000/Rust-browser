@@ -6,19 +6,35 @@
 //! screenshots with optional Set-of-Mark `(x, y, w, h)` bounding boxes and numeric marker badges
 //! without `/dev/dri`, Vulkan, or `wgpu`.
 //!
-//! When the `vector-render` feature is enabled (default), frames are rasterized with Pure-Rust
-//! `vello_cpu` anti-aliased vector shapes and `parley` shaped text using an embedded permissive
-//! sans-serif TTF font (zero Fontconfig / zero C dependencies). When compiled with
-//! `--no-default-features`, the renderer falls back cleanly to a zero-dependency wireframe canvas.
+//! When the `vector-render` feature is enabled (default), semantic scenes are recorded against
+//! `anyrender 0.15.1` (`anyrender::PaintScene`) and rasterized on CPU with Pure-Rust
+//! `anyrender_vello_cpu 0.19.0` (`vello_cpu 0.4.0`) anti-aliased vector shapes and `parley`
+//! shaped text using an embedded permissive sans-serif TTF font (zero Fontconfig / zero C
+//! dependencies). When the opt-in `gpu-vello` feature is enabled and a live `wgpu 30` device is
+//! attached, `AutoFallbackRenderer::render_to_wgpu_texture` dispatches the same recorded scene
+//! through `anyrender_vello 0.16.1` + `vello 0.12.0` onto an offscreen GPU texture. When compiled
+//! with `--no-default-features`, the renderer falls back cleanly to a zero-dependency wireframe
+//! canvas.
 
+#[cfg(feature = "gpu-vello")]
+mod gpu_vello;
 #[cfg(test)]
 mod scroll_zoom_tests;
 #[cfg(feature = "vector-render")]
 mod vector;
 #[cfg(feature = "vector-render")]
 mod vector_cache;
+#[cfg(feature = "vector-render")]
+mod vector_paint;
 #[cfg(not(feature = "vector-render"))]
 mod wireframe;
+
+#[cfg(feature = "gpu-vello")]
+pub use gpu_vello::GpuVelloRenderer;
+#[cfg(feature = "vector-render")]
+pub use vector::paint_scene_vector;
+#[cfg(feature = "gpu-vello")]
+pub use wgpu;
 
 use std::fmt;
 
@@ -340,8 +356,12 @@ impl ScreenshotRenderer for CpuSoftwareRenderer {
 /// Renderer facade that honors [`RenderMode`] and cleanly falls back to [`CpuSoftwareRenderer`]
 /// whenever a hardware GPU renderer is not compiled or unavailable.
 ///
-/// When the `vector-render` feature is enabled, [`RenderMode::Auto`] and [`RenderMode::GpuVello`]
-/// execute on the Pure-Rust `vello_cpu` + `parley` vector rasterizer without requiring a GPU device.
+/// When the `vector-render` feature is enabled, scenes are recorded against `anyrender::PaintScene`
+/// and executed on Pure-Rust `anyrender_vello_cpu 0.19.0` (`vello_cpu 0.4.0`) + `parley` without
+/// requiring a GPU device. When the opt-in `gpu-vello` feature is enabled and a live `wgpu 30`
+/// device is provided via `AutoFallbackRenderer::render_to_wgpu_texture`, [`RenderMode::Auto`]
+/// and [`RenderMode::GpuVello`] dispatch to `GpuVelloRenderer` (`anyrender_vello 0.16.1` +
+/// `vello 0.12.0`).
 ///
 /// # Examples
 ///
@@ -388,6 +408,50 @@ impl AutoFallbackRenderer {
     #[must_use]
     pub const fn mode(&self) -> RenderMode {
         self.mode
+    }
+
+    /// Dispatches `anyrender::PaintScene` recording and GPU rasterization onto a live `wgpu 30`
+    /// offscreen texture via [`GpuVelloRenderer`] (`anyrender_vello 0.16.1` + `vello 0.12.0`).
+    ///
+    /// - When [`RenderMode::Auto`] or [`RenderMode::GpuVello`] is selected, executes Vello's GPU
+    ///   compute pipelines onto `target` and returns `Ok((RenderMode::GpuVello, som_marker_count))`.
+    /// - When [`RenderMode::CpuSoftware`] is selected, skips GPU execution and returns
+    ///   `Ok((RenderMode::CpuSoftware, 0))` so the caller can fall back to
+    ///   [`CpuSoftwareRenderer::rasterize_rgba_into_with_scroll`].
+    /// # Errors
+    /// Returns a descriptive error string if the GPU renderer fails to execute on `device`.
+    #[cfg(feature = "gpu-vello")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_wgpu_texture(
+        &self,
+        gpu: &mut GpuVelloRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_zoom: f32,
+    ) -> Result<(RenderMode, usize), String> {
+        match self.mode {
+            RenderMode::CpuSoftware => Ok((RenderMode::CpuSoftware, 0)),
+            RenderMode::Auto | RenderMode::GpuVello => {
+                let (_width, _height, som_count) = gpu.render_to_texture(
+                    device,
+                    queue,
+                    target,
+                    graph,
+                    som,
+                    viewport,
+                    scroll_x,
+                    scroll_y,
+                    viewport_zoom,
+                )?;
+                Ok((RenderMode::GpuVello, som_count))
+            }
+        }
     }
 
     /// Renders `graph` and optional Set-of-Mark `som` overlay to a PNG [`RenderedFrame`] while

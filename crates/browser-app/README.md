@@ -23,7 +23,8 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `search` | Yes | Forwards `file-normalizer/search` (`tantivy` local BM25 chunk indexing). |
 | `ocr` | Yes | Forwards `file-normalizer/ocr`, `media-describer/ocr`, and `dep:ocrs` (`ocrs` Pure-Rust OCR and `OcrsMediaDescriber` host helpers). |
 | `candle` | No | Forwards `media-describer/candle` (opt-in Pure-Rust `candle-core` captioning seam and `CandleCaptioningSeam` host helpers). |
-| `vector-render` | No | Forwards `web-engine/vector-render` (`vello_cpu` + `parley` vector viewport rasterization). |
+| `vector-render` | No | Forwards `web-engine/vector-render` (`anyrender` + `anyrender_vello_cpu` + `parley` vector viewport rasterization). |
+| `gpu-vello` | No | Forwards `vector-render` and `web-engine/gpu-vello` (`anyrender_vello` + `vello 0.12.0` offscreen `wgpu 30` GPU viewport rendering with automatic `CpuRgba` fallback). |
 | `wasmi` | No | Forwards `web-engine/wasmi` and `agent-mcp/wasmi` (Pure-Rust Wasm/WASI sandbox). |
 | `rmcp-transport` | No | Forwards `agent-mcp/rmcp-transport` (opt-in Pure-Rust `rmcp` + `tokio` async MCP stdio and Streamable-HTTP transport shell). |
 | `cdp-tungstenite` | No | Forwards `agent-mcp/cdp-tungstenite` (opt-in Pure-Rust `tungstenite` RFC 6455 WebSocket backend for loopback CDP). |

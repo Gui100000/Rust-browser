@@ -8,6 +8,85 @@ use crate::host::{
     FramePayloadRef, FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, TextureHandleId, UiHostError,
 };
 
+/// Well-known [`TextureHandleId`] reserved for the primary managed offscreen GPU web viewport
+/// texture owned by [`super::WgpuEguiUiHost`].
+pub const PRIMARY_GPU_VIEWPORT_HANDLE: TextureHandleId = TextureHandleId::new(1);
+
+/// Managed offscreen `wgpu 30` texture (`Rgba8Unorm`, `STORAGE_BINDING | TEXTURE_BINDING | COPY_SRC`)
+/// rendered into by `anyrender_vello` / `vello` and sampled zero-copy by `egui-wgpu`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct OffscreenGpuViewportTexture {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    handle_id: TextureHandleId,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl fmt::Debug for OffscreenGpuViewportTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffscreenGpuViewportTexture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("handle_id", &self.handle_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl OffscreenGpuViewportTexture {
+    /// Allocates a new offscreen `wgpu::TextureFormat::Rgba8Unorm` texture suitable for Vello
+    /// compute rendering (`STORAGE_BINDING`) and `egui-wgpu` sampling (`TEXTURE_BINDING`).
+    #[must_use]
+    pub fn new(device: &wgpu::Device, width: u32, height: u32, handle_id: TextureHandleId) -> Self {
+        let clamped_w = width.clamp(1, MAX_CPU_RGBA_DIMENSION);
+        let clamped_h = height.clamp(1, MAX_CPU_RGBA_DIMENSION);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rust-browser-vello-offscreen-viewport"),
+            size: wgpu::Extent3d {
+                width: clamped_w,
+                height: clamped_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            _texture: texture,
+            view,
+            width: clamped_w,
+            height: clamped_h,
+            handle_id,
+        }
+    }
+
+    /// Returns the offscreen texture's [`wgpu::TextureView`].
+    #[must_use]
+    pub const fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Returns `(width, height)` in physical pixels.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Returns the associated [`TextureHandleId`].
+    #[must_use]
+    pub const fn handle_id(&self) -> TextureHandleId {
+        self.handle_id
+    }
+}
+
 /// Active frame binding displayed inside the central web content viewport.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewportSurfaceBinding {

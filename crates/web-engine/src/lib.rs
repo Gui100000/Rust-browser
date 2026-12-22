@@ -101,6 +101,10 @@ pub use recorder::{
     RecordingError, VideoContainerFormat, VideoRecordingConfig, ViewportRecorder,
     ViewportRecording,
 };
+#[cfg(feature = "gpu-vello")]
+pub use render::GpuVelloRenderer;
+#[cfg(feature = "vector-render")]
+pub use render::paint_scene_vector;
 pub use render::{
     AutoFallbackRenderer, CpuSoftwareRenderer, MAX_RENDER_DIMENSION, RenderMode, RenderedFrame,
     ScreenshotRenderer,

@@ -19,10 +19,11 @@ use crate::host::{
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
+pub use super::adapter_config::CpuRgbaFramePayload;
 use super::chrome::{ChromeRenderAction, ChromeRenderResult};
-use super::{WgpuEguiUiHost, sanitize_scale_factor};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use super::{WgpuHostError, WgpuHostEvent};
+use super::{GpuViewportFramePayload, WgpuHostError, WgpuHostEvent};
+use super::{WgpuEguiUiHost, sanitize_scale_factor};
 
 /// Lifecycle or interaction event forwarded from the main-thread desktop event loop to the
 /// application coordinator.
@@ -53,35 +54,6 @@ pub enum DesktopLoopCallbackEvent<'a> {
     /// [`UiHostEvent::WindowCloseRequested`]) so the application coordinator can synchronize
     /// [`crate::HostBridgeState::apply_event`].
     HostEvent(UiHostEvent),
-}
-
-/// Owned CPU RGBA8 frame payload forwarded through [`WgpuHostProxy`] to [`UiHost::present_frame`].
-///
-/// Its [`fmt::Debug`] implementation is bounded and never dumps raw pixel bytes.
-#[derive(Clone, PartialEq)]
-pub struct CpuRgbaFramePayload {
-    /// Logical viewport dimensions for this frame.
-    pub viewport: ViewportSize,
-    /// Frame width in physical pixels.
-    pub width: u32,
-    /// Frame height in physical pixels.
-    pub height: u32,
-    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
-    pub rgba_bytes: Vec<u8>,
-    /// Optional monotonically increasing frame sequence number.
-    pub frame_sequence: Option<u64>,
-}
-
-impl fmt::Debug for CpuRgbaFramePayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CpuRgbaFramePayload")
-            .field("viewport", &self.viewport)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("byte_len", &self.rgba_bytes.len())
-            .field("frame_sequence", &self.frame_sequence)
-            .finish()
-    }
 }
 
 #[derive(Clone)]
@@ -224,6 +196,31 @@ impl WgpuHostProxy {
                 let mut guard = frames.lock().map_err(|_| UiHostError::HostShutDown)?;
                 guard.push(payload);
                 Ok(())
+            }
+        }
+    }
+
+    /// Queues a deferred GPU viewport frame for offscreen `wgpu::Texture` rendering on the main
+    /// thread, automatically falling back to `fallback_cpu_rgba` when no live GPU surface is
+    /// attached, when GPU rendering fails, or when constructed via [`Self::recording`].
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn present_gpu_viewport_frame(
+        &self,
+        payload: GpuViewportFramePayload,
+    ) -> Result<(), UiHostError> {
+        match &self.inner {
+            WgpuHostProxyInner::EventLoop(proxy) => proxy
+                .send_event(WgpuHostEvent::PresentGpuViewportFrame(payload))
+                .map_err(|_| UiHostError::HostShutDown),
+            WgpuHostProxyInner::Recording { .. } => {
+                let (width, height, rgba_bytes) = (payload.fallback_cpu_rgba)();
+                self.present_cpu_rgba_frame(
+                    payload.viewport,
+                    width,
+                    height,
+                    rgba_bytes,
+                    payload.frame_sequence,
+                )
             }
         }
     }
@@ -736,6 +733,31 @@ where
                     frame.frame_sequence,
                 );
                 let _ = self.host.present_frame(&update);
+                self.flush_host_events();
+            }
+            WgpuHostEvent::PresentGpuViewportFrame(frame) => {
+                let gpu_presented = matches!(
+                    self.host.render_offscreen_gpu_viewport(
+                        frame.viewport,
+                        frame.width,
+                        frame.height,
+                        frame.frame_sequence,
+                        frame.render_gpu,
+                    ),
+                    Ok(true)
+                );
+                if !gpu_presented {
+                    let (w, h, rgba) = (frame.fallback_cpu_rgba)();
+                    let update = FrameSurfaceUpdate::cpu_rgba(
+                        frame.viewport,
+                        w,
+                        h,
+                        &rgba,
+                        Vec::new(),
+                        frame.frame_sequence,
+                    );
+                    let _ = self.host.present_frame(&update);
+                }
                 self.flush_host_events();
             }
             WgpuHostEvent::AccessKit(ak_event) => match ak_event.window_event {

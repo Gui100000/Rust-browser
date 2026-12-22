@@ -20,7 +20,9 @@ js = ["dep:boa_engine", "dep:url", "dep:encoding_rs", "dep:base64"]
 layout = ["dep:taffy"]
 wasmi = ["dep:wasmi"]
 # Opt-in Pure-Rust anti-aliased vector & shaped text rasterizer (excluded from --no-default-features).
-vector-render = ["dep:vello_cpu", "dep:parley"]
+vector-render = ["dep:anyrender", "dep:anyrender_vello_cpu", "dep:vello_cpu", "dep:parley"]
+# Opt-in Pure-Rust GPU scene renderer (`anyrender_vello 0.16.1` + `vello 0.12.0` on `wgpu 30`).
+gpu-vello = ["vector-render", "dep:anyrender_vello", "dep:vello", "dep:wgpu"]
 # Opt-in 100% Pure-Rust HTTPS/TLS + HTTP/2 transport, WHATWG URL, RFC 6265 PSL cookies,
 # Brotli decompression, and charset decoding (ADR 0005: rustls without ring/aws-lc-rs).
 net = [
@@ -58,6 +60,11 @@ boa_engine = { workspace = true, optional = true }
 taffy = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 vello_cpu = { workspace = true, optional = true }
+anyrender = { workspace = true, optional = true }
+anyrender_vello_cpu = { workspace = true, optional = true }
+anyrender_vello = { workspace = true, optional = true }
+vello = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 parley = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

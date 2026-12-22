@@ -127,6 +127,7 @@ impl BrowserApp {
         self.sync_web_engine_viewport_metrics();
         self.sync_web_engine_accessibility_media_preferences();
         self.sync_viewport_accessibility_after_layout_or_media_change();
+        self.notify_async_runtime_settings();
         self.persist_config()
     }
 
@@ -153,6 +154,7 @@ impl BrowserApp {
         self.sync_web_engine_viewport_metrics();
         self.sync_web_engine_accessibility_media_preferences();
         self.sync_viewport_accessibility_after_layout_or_media_change();
+        self.notify_async_runtime_settings();
     }
 
     /// Returns the active [`MediaQueryContext`] synchronized with the live [`PureRustWebEngine`].
@@ -172,6 +174,7 @@ impl BrowserApp {
             current.prefers_reduced_motion,
         );
         self.sync_viewport_accessibility_after_layout_or_media_change();
+        self.notify_async_runtime_settings();
     }
 
     /// Records the host OS dark-mode preference on [`HeadlessUiShell`] and propagates the
@@ -218,6 +221,7 @@ impl BrowserApp {
             self.ui.update_settings(updated_settings);
         }
         self.sync_viewport_accessibility_after_layout_or_media_change();
+        self.notify_async_runtime_settings();
     }
 
     /// Forwards a UI [`InputEvent`] to [`HeadlessUiShell`], applies any returned
@@ -627,6 +631,7 @@ impl BrowserApp {
             .set_sandbox_policy(self.sandbox_execution_policy());
         self.sync_web_engine_viewport_metrics();
         self.sync_viewport_accessibility_after_layout_or_media_change();
+        self.notify_async_runtime_settings();
         if self.config.execution_mode == ExecutionMode::Gui {
             let _ = self
                 .host_bridge
@@ -645,6 +650,31 @@ impl BrowserApp {
             return;
         }
         self.sync_viewport_accessibility_if_needed();
+    }
+
+    pub(crate) fn runtime_settings_sync_snapshot(
+        &self,
+    ) -> agent_mcp::async_orchestrator::RuntimeSettingsSync {
+        let layout = self.ui.layout();
+        let media = self.orchestrator.engine().media_query_context();
+        agent_mcp::async_orchestrator::RuntimeSettingsSync {
+            strict_taint_firewall: self.config.privacy.strict_taint_firewall,
+            device_form_factor: layout.form_factor,
+            sandbox_policy: *self.orchestrator.sandbox_policy(),
+            adblock_enabled: self.config.privacy.adblock_enabled,
+            viewport_width: layout.viewport.width,
+            viewport_height: layout.viewport.height,
+            scale_factor: layout.scale_metrics.scale_factor,
+            font_scale: layout.scale_metrics.font_scale,
+            color_scheme: media.prefers_color_scheme,
+            contrast: media.prefers_contrast,
+            reduced_motion: media.prefers_reduced_motion,
+        }
+    }
+
+    pub(crate) fn notify_async_runtime_settings(&self) {
+        let snapshot = self.runtime_settings_sync_snapshot();
+        self.orchestrator.notify_runtime_settings_sync(&snapshot);
     }
 
     /// Returns a structured status summary of the active browser instance.

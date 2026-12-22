@@ -60,8 +60,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
     /// Returns a shared reference to the human [`PreAuthorizationStore`].
     #[must_use]
-    pub const fn pre_authorization_store(&self) -> &PreAuthorizationStore {
-        &self.services.pre_auth_store
+    pub fn pre_authorization_store(&self) -> &PreAuthorizationStore {
+        self.services.pre_auth_store.as_ref()
     }
 
     /// Configures the bounded per-tab ring capacity of each tab's [`ActionRollbackJournal`].

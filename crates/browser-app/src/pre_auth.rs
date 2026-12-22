@@ -153,7 +153,7 @@ impl BrowserApp {
     /// Returns a shared reference to the unified [`PreAuthorizationStore`] shared between
     /// [`BrowserApp`] and [`agent_mcp::SharedStateOrchestrator`].
     #[must_use]
-    pub const fn pre_authorization_store(&self) -> &PreAuthorizationStore {
+    pub fn pre_authorization_store(&self) -> &PreAuthorizationStore {
         self.orchestrator.pre_authorization_store()
     }
 

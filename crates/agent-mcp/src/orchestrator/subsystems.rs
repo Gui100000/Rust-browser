@@ -59,8 +59,52 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
 
     /// Returns a shared reference to the human [`PreAuthorizationStore`].
     #[must_use]
-    pub const fn pre_authorization_store(&self) -> &PreAuthorizationStore {
-        &self.services.pre_auth_store
+    pub fn pre_authorization_store(&self) -> &PreAuthorizationStore {
+        self.services.pre_auth_store.as_ref()
+    }
+
+    /// Returns a cloned `Arc` handle to the human [`PreAuthorizationStore`] so synchronous and
+    /// asynchronous orchestrators can share one authoritative grant table.
+    #[must_use]
+    pub fn pre_authorization_store_arc(&self) -> Arc<PreAuthorizationStore> {
+        Arc::clone(&self.services.pre_auth_store)
+    }
+
+    /// Returns a cloned `Arc` handle to the shared active session identifier cell so session
+    /// rotations propagate immediately to any attached [`crate::AsyncSharedStateOrchestrator`].
+    #[must_use]
+    pub fn session_id_arc(&self) -> Arc<std::sync::RwLock<Option<String>>> {
+        Arc::clone(&self.services.session_id)
+    }
+
+    /// Registers or clears a callback invoked when host runtime settings change so an attached
+    /// [`crate::AsyncSharedStateOrchestrator`] can stay synchronized.
+    pub fn set_runtime_settings_sync_hook(
+        &self,
+        hook: Option<crate::async_orchestrator::RuntimeSettingsSyncHook>,
+    ) {
+        *self
+            .services
+            .runtime_settings_sync_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Notifies any registered runtime-settings sync hook with the latest snapshot.
+    pub fn notify_runtime_settings_sync(
+        &self,
+        settings: &crate::async_orchestrator::RuntimeSettingsSync,
+    ) {
+        let hook = self
+            .services
+            .runtime_settings_sync_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(callback) = hook {
+            callback(settings);
+        }
     }
 
     /// Injects a live [`browser_core::ByokCredentialVerifier`] so `request_byok_credential` and
@@ -635,6 +679,12 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     #[must_use]
     pub fn terminal_backend(&self) -> &dyn TerminalBackend {
         self.core.terminal_backend.as_ref()
+    }
+
+    /// Returns a cloned `Arc` handle to the configured [`TerminalBackend`].
+    #[must_use]
+    pub fn terminal_backend_arc(&self) -> Arc<dyn TerminalBackend> {
+        Arc::clone(&self.core.terminal_backend)
     }
 
     /// Authorizes and executes a desktop [`TerminalCommandRequest`] after an explicit human

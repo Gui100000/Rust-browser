@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #630 (`cf53e9c5`, covering PRs #284–#630, 322 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #637 (`fd9f1369`, covering PRs #284–#637, 328 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -98,6 +98,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added programmatic focus (`tabindex=-1`) and positive `tabindex` ordering across `web-engine`, `browser-ui`, `browser-app`, `browser-app-ffi`, and `android` (PR #524), wired `ResponsiveLayout` rules and HiDPI `ScaleFactorChanged` handling into `browser-ui` `egui` panels (PR #535), and added shortest-side viewport classification with landscape chrome guardrails (PR #527).
   - Hardened Android shell accessibility, high-contrast palettes, scroll-synced bounds, and privacy controls (`android/`; PR #561), and added Android in-app FFI self-updater, `PackageInstaller` handoff, and signed release APKs across `android/`, `browser-app-ffi`, and release workflows (PR #576).
   - Added Android `singleTask` `ACTION_VIEW` intent filter and validated `onNewIntent` handler (`android/`; PR #590), shared viewport hit-testing with desktop click/text input and Android IME wiring (PR #615), and added a unified desktop error formatter with a high-contrast status pill across `browser-app` and `browser-ui` (Wave 33O; PR #627).
+  - Wired one-click desktop media capture, migration drawers, and CLI bookmark flags across `browser-ui` and `browser-app` (Wave 33S; PR #633).
+  - Added cross-platform Find-in-Page search (`Ctrl+F`/`Cmd+F` & Android) across `web-engine`, `browser-ui`, `browser-app`, `browser-app-ffi`, and `android/` (Wave 34A; PR #634).
+  - Added desktop viewport zoom parity (`0.5..=4.0`) across `browser-ui` and `browser-app` (Wave 34B; PR #637).
 - **Community Health, Release Automation, SEO & Adversarial QA:**
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `SUPPORT.md`, `CHANGELOG.md`, `llms.txt`, `.github/ISSUE_TEMPLATE/config.yml`, and `.github/release.yml`.
   - Added GitHub SEO metadata automation (`.github/repo-metadata.json`, 1280x640 `.github/social-preview.png`/`.svg`, `.github/workflows/repo-metadata-sync.yml`) and crates.io/docs.rs registry discovery metadata with sync validation across all 9 workspace crates (PR #104, #105).
@@ -172,6 +175,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scheduled daily CodeQL runs on `main` with Android SDK 36 in CI (PR #601), and refreshed `adblock`, `tokio`, `egui-winit`, and `psl` in `Cargo.lock` (Wave 33A; PR #613).
 - Consolidated hand-rolled codecs onto Pure-Rust crates: four JSON codecs onto `serde_json` (PR #617), `browser-migrator` HTML/CSV parsers onto `html5ever` and `csv` (PR #619), and `agent-mcp` Base64/HTTP/1.1/SHA-1/WebSocket codecs onto `base64`, `httparse`, and `tungstenite` (Wave 33J; PR #623).
 - Optimized viewport and shell rendering with dirty-tracked shell sync, coalesced off-thread scroll rasterization, and pooled RGBA buffers across `browser-app`, `web-engine`, and `browser-app-ffi` (Wave 33K; PR #625).
+- Added `gpu-vello` CI matrix pairs, `anyrender`/`vello` minimal-graph bans, and metadata sync for `main@cf53e9c5` (Wave 33R; PR #631, #632).
 
 ### Fixed
 
@@ -223,6 +227,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Used a UTF-8-safe byte prefix check in the `web-engine` CSS `env()` length parser (PR #602), added an in-place OAuth vault key helper breaking CodeQL false taint in `browser-app` (PR #604), and confirmed desktop upgrade boot health after first GPU frame presentation (PR #610).
 - Offloaded Android sheet FFI calls to `ffiExecutor` with live `AndroidChromePalette` (PR #605), preserved viewport aspect ratio and guarded unsaved URL bar drafts in `browser-ui` (PR #608), and routed background nav commits and FFI tab switches through `SharedStateOrchestrator` (PR #614).
 - Gated desktop focus sync by revision and compared Safety Prompts by identity (PR #618), and gated `tungstenite` behind the opt-in `cdp-tungstenite` feature in `agent-mcp` per ADR 0006 (Wave 33L; PR #624).
+- Resolved CodeQL alert #71 and Android Find-in-Page `topBar` layout regressions across `browser-app-ffi` and `android/` (Wave 34A hotfix; PR #636).
 
 ### Security
 

@@ -110,6 +110,9 @@ semver = { version = "1.0.28", default-features = false, features = ["std", "ser
 sha2 = { version = "0.11.3", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "derive"] }
 
+# Opt-in Pure-Rust WebAuthn / Passkeys authenticator & client (browser-core feature `webauthn`)
+passkey = { version = "0.6.0", default-features = false, features = ["rust-crypto"] }
+
 # Opt-in Pure-Rust MCP 2026-07-28 transport shell dependencies (feature `rmcp-transport` in agent-mcp)
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "elicitation"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }

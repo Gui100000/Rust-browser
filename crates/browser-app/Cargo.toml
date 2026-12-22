@@ -35,6 +35,7 @@ desktop-keyring = ["browser-core/desktop-keyring"]
 media = ["file-normalizer/media"]
 rmcp-transport = ["agent-mcp/rmcp-transport"]
 updater = ["browser-core/updater", "dep:serde_json"]
+webauthn = ["browser-core/webauthn"]
 
 [dependencies]
 agent-mcp.workspace = true

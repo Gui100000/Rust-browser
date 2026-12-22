@@ -102,6 +102,7 @@ mod tests;
 pub mod tls_policy;
 mod ui_controls;
 mod vault;
+pub mod webauthn_host;
 #[cfg(test)]
 mod wiring_tests;
 
@@ -185,6 +186,9 @@ pub use web_engine::{
     MediaQueryContext, PreferredColorScheme, PreferredContrast, PreferredReducedMotion,
     SharedPrivacySignals, WebEngineBackend,
 };
+#[cfg(feature = "webauthn")]
+pub use webauthn_host::open_persistent_webauthn_provider;
+pub use webauthn_host::{BrowserWebAuthnHost, default_webauthn_provider};
 
 /// Explicit non-circumvention disclosure attached to unsupported DRM compatibility notices.
 pub const DRM_NON_CIRCUMVENTION_DISCLOSURE: &str = "This Pure-Rust browser does not bundle proprietary DRM/CDM modules and will not attempt to bypass or circumvent DRM protections.";

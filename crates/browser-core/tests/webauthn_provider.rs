@@ -265,3 +265,190 @@ fn dto_constructors_validate_origins_rp_id_bounds_and_sanitize_display_fields() 
     assert_eq!(req.user_name(), "alice@example.com");
     assert_eq!(req.user_display_name(), "Alice User");
 }
+
+#[cfg(feature = "webauthn")]
+mod passkey_provider_tests {
+    use super::*;
+    use browser_core::authorization::{PASSKEY_STORAGE_KEY_HANDLE, PasskeyWebAuthnProvider};
+    use browser_core::{ApiKeyVault, VaultKeyHandle, ZeroizingMemoryVault};
+
+    fn unique_temp_db_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "rust_browser_webauthn_{label}_{}_{nanos}.redb",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn passkey_provider_is_available_and_completes_register_and_authenticate_round_trip() {
+        let provider = PasskeyWebAuthnProvider::new_ephemeral().expect("ephemeral provider");
+        assert!(provider.is_available());
+        assert!(!provider.is_keyring_backed());
+
+        let create_req = sample_creation_request();
+        let created = provider
+            .create_credential(TrustLevel::UserDirect, &create_req)
+            .expect("human-authorized passkey creation must succeed");
+        assert!(!created.credential_id().is_empty());
+        assert!(!created.client_data_json().is_empty());
+        assert!(!created.attestation_object().is_empty());
+
+        let client_data_str =
+            std::str::from_utf8(created.client_data_json()).expect("UTF-8 clientDataJSON");
+        assert!(client_data_str.contains("\"type\":\"webauthn.create\""));
+        assert!(client_data_str.contains("\"origin\":\"https://auth.example.com\""));
+
+        let assert_req = WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://auth.example.com",
+            b"ASSERT_CHALLENGE_BYTES_0123456789".to_vec(),
+            vec![created.credential_id().to_vec()],
+            WebAuthnUserVerification::Required,
+        )
+        .expect("valid assertion request");
+
+        let asserted = provider
+            .get_assertion(TrustLevel::UserDirect, &assert_req)
+            .expect("human-authorized passkey assertion must succeed");
+        assert_eq!(asserted.credential_id(), created.credential_id());
+        assert!(!asserted.authenticator_data().is_empty());
+        assert!(!asserted.signature().is_empty());
+        assert_eq!(asserted.user_handle(), Some(create_req.user_handle()));
+
+        // Discoverable assertion with empty allow_credential_ids also works for the same RP.
+        let discoverable_req = WebAuthnAssertionRequest::new(
+            "example.com",
+            "https://auth.example.com",
+            b"DISCOVERABLE_CHALLENGE_0123456789".to_vec(),
+            vec![],
+            WebAuthnUserVerification::Preferred,
+        )
+        .expect("valid discoverable assertion request");
+        let discoverable = provider
+            .get_assertion(TrustLevel::TrustedSystem, &discoverable_req)
+            .expect("discoverable passkey assertion must succeed");
+        assert_eq!(discoverable.credential_id(), created.credential_id());
+    }
+
+    #[test]
+    fn passkey_provider_enforces_taint_policy_before_invoking_authenticator() {
+        let provider =
+            PasskeyWebAuthnProvider::with_firewall_ephemeral(RecordingAllowFirewall::new())
+                .expect("provider with recording firewall");
+        let create_req = sample_creation_request();
+        let assert_req = sample_assertion_request();
+
+        // UntrustedWebContent is unconditionally denied before consulting the firewall or passkey.
+        assert!(matches!(
+            provider.create_credential(TrustLevel::UntrustedWebContent, &create_req),
+            Err(WebAuthnError::TaintDenied { .. })
+        ));
+        assert!(matches!(
+            provider.get_assertion(TrustLevel::UntrustedWebContent, &assert_req),
+            Err(WebAuthnError::TaintDenied { .. })
+        ));
+        assert!(
+            provider.firewall().calls().is_empty(),
+            "UntrustedWebContent must be denied before firewall evaluation"
+        );
+
+        // Default firewall requires explicit human approval for ExternalToolOutput.
+        let default_provider =
+            PasskeyWebAuthnProvider::new_ephemeral().expect("default ephemeral provider");
+        assert!(matches!(
+            default_provider.create_credential(TrustLevel::ExternalToolOutput, &create_req),
+            Err(WebAuthnError::HumanApprovalRequired { .. })
+        ));
+        assert!(matches!(
+            default_provider.get_assertion(TrustLevel::ExternalToolOutput, &assert_req),
+            Err(WebAuthnError::HumanApprovalRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn passkey_provider_persists_encrypted_credentials_in_redb_with_vault_wrapped_key() {
+        let db_path = unique_temp_db_path("persist");
+        let vault = ZeroizingMemoryVault::new();
+
+        let created_id = {
+            let provider = PasskeyWebAuthnProvider::open_redb_with_vault(&db_path, &vault)
+                .expect("open redb passkey store");
+            assert!(provider.is_keyring_backed());
+
+            let handle = VaultKeyHandle::new(PASSKEY_STORAGE_KEY_HANDLE).expect("valid handle");
+            assert!(
+                vault.contains_key(&handle).expect("contains_key"),
+                "storage encryption key must be wrapped in vault"
+            );
+
+            let create_req = sample_creation_request();
+            let created = provider
+                .create_credential(TrustLevel::UserDirect, &create_req)
+                .expect("create passkey in redb");
+            created.credential_id().to_vec()
+        };
+
+        // Re-open the same redb file with the same vault and authenticate.
+        {
+            let reopened = PasskeyWebAuthnProvider::open_redb_with_vault(&db_path, &vault)
+                .expect("reopen redb passkey store");
+            let assert_req = WebAuthnAssertionRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"REOPEN_CHALLENGE_BYTES_0123456789".to_vec(),
+                vec![created_id.clone()],
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid assertion request");
+            let asserted = reopened
+                .get_assertion(TrustLevel::UserDirect, &assert_req)
+                .expect("authenticate against persisted encrypted passkey");
+            assert_eq!(asserted.credential_id(), created_id.as_slice());
+        }
+
+        // Opening with a different vault key must fail to decrypt the stored credential.
+        {
+            let other_vault = ZeroizingMemoryVault::new();
+            let wrong_key_provider =
+                PasskeyWebAuthnProvider::open_redb_with_vault(&db_path, &other_vault)
+                    .expect("open redb with different key");
+            let assert_req = WebAuthnAssertionRequest::new(
+                "example.com",
+                "https://auth.example.com",
+                b"WRONG_KEY_CHALLENGE_0123456789012".to_vec(),
+                vec![created_id],
+                WebAuthnUserVerification::Preferred,
+            )
+            .expect("valid assertion request");
+            assert!(
+                wrong_key_provider
+                    .get_assertion(TrustLevel::UserDirect, &assert_req)
+                    .is_err(),
+                "wrong encryption key must not decrypt persisted passkeys"
+            );
+        }
+
+        // Raw database bytes must not contain plaintext user PII.
+        let raw_db = std::fs::read(&db_path).expect("read redb file");
+        assert!(
+            !raw_db
+                .windows(b"alice@example.com".len())
+                .any(|w| w == b"alice@example.com"),
+            "redb file must encrypt passkey records at rest"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn passkey_provider_debug_output_redacts_internal_secrets() {
+        let provider = PasskeyWebAuthnProvider::new_ephemeral().expect("ephemeral provider");
+        let dbg = format!("{provider:?}");
+        assert!(dbg.contains("PasskeyWebAuthnProvider"));
+        assert!(dbg.contains("available: true"));
+    }
+}

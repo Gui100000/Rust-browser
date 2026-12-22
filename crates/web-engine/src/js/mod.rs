@@ -17,6 +17,7 @@ mod subprocess;
 mod tests;
 #[cfg(feature = "js")]
 mod web_apis;
+mod webauthn_bridge;
 
 use serde::{Deserialize, Serialize};
 
@@ -285,6 +286,12 @@ pub use boa_worker::BoaJsRuntime;
 #[cfg(feature = "js")]
 pub use subprocess::{
     SubprocessJsRuntime, SubprocessJsWorkerConfig, run_js_worker_loop, run_js_worker_stdio,
+};
+
+pub use webauthn_bridge::{
+    DisabledJsWebAuthnHost, JsWebAuthnAssertionRequest, JsWebAuthnAssertionResponse,
+    JsWebAuthnCreationRequest, JsWebAuthnCreationResponse, JsWebAuthnError, JsWebAuthnErrorKind,
+    JsWebAuthnHost,
 };
 
 /// Fallback runtime used when the `js` feature is disabled.

@@ -42,7 +42,8 @@ use thiserror::Error;
 
 pub use self::client::PureRustHttpFetcher;
 pub use self::cookies::{
-    CookieJar, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES, SameSite, StoredCookie,
+    CookieJar, CookiePartitionKey, DEFAULT_COOKIE_PARTITION_ID, DEFAULT_MAX_COOKIE_BYTES,
+    DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_PARTITION, SameSite, StoredCookie,
 };
 pub use self::privacy::SharedPrivacySignals;
 #[cfg(feature = "net")]
@@ -132,31 +133,50 @@ pub struct HttpRequest {
     /// Optional bounded request body bytes.
     #[serde(default)]
     pub body: Option<Vec<u8>>,
+    /// Optional cookie partition key scoping jar reads and writes to a specific tab or actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_partition: Option<CookiePartitionKey>,
+    /// Optional top-level site URL/origin for RFC 6265bis CHIPS and cross-site cookie checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_level_site: Option<String>,
 }
 
 impl HttpRequest {
-    /// Creates an HTTP `GET` request for `url`.
-    #[must_use]
-    pub fn get(url: impl Into<String>) -> Self {
+    fn without_body(method: HttpMethod, url: impl Into<String>) -> Self {
         Self {
-            method: HttpMethod::Get,
+            method,
             url: url.into(),
             headers: BTreeMap::new(),
             sensitive_headers: BTreeSet::new(),
             body: None,
+            cookie_partition: None,
+            top_level_site: None,
         }
+    }
+
+    fn with_content_body(
+        method: HttpMethod,
+        url: impl Into<String>,
+        content_type: impl Into<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        let mut req = Self::without_body(method, url);
+        req.headers
+            .insert("Content-Type".to_owned(), content_type.into());
+        req.body = Some(body.into());
+        req
+    }
+
+    /// Creates an HTTP `GET` request for `url`.
+    #[must_use]
+    pub fn get(url: impl Into<String>) -> Self {
+        Self::without_body(HttpMethod::Get, url)
     }
 
     /// Creates an HTTP `HEAD` request for `url`.
     #[must_use]
     pub fn head(url: impl Into<String>) -> Self {
-        Self {
-            method: HttpMethod::Head,
-            url: url.into(),
-            headers: BTreeMap::new(),
-            sensitive_headers: BTreeSet::new(),
-            body: None,
-        }
+        Self::without_body(HttpMethod::Head, url)
     }
 
     /// Creates an HTTP `POST` request for `url` with the given `Content-Type` and `body`.
@@ -166,15 +186,7 @@ impl HttpRequest {
         content_type: impl Into<String>,
         body: impl Into<Vec<u8>>,
     ) -> Self {
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_owned(), content_type.into());
-        Self {
-            method: HttpMethod::Post,
-            url: url.into(),
-            headers,
-            sensitive_headers: BTreeSet::new(),
-            body: Some(body.into()),
-        }
+        Self::with_content_body(HttpMethod::Post, url, content_type, body)
     }
 
     /// Creates an HTTP `PUT` request for `url` with the given `Content-Type` and `body`.
@@ -184,27 +196,13 @@ impl HttpRequest {
         content_type: impl Into<String>,
         body: impl Into<Vec<u8>>,
     ) -> Self {
-        let mut headers = BTreeMap::new();
-        headers.insert("Content-Type".to_owned(), content_type.into());
-        Self {
-            method: HttpMethod::Put,
-            url: url.into(),
-            headers,
-            sensitive_headers: BTreeSet::new(),
-            body: Some(body.into()),
-        }
+        Self::with_content_body(HttpMethod::Put, url, content_type, body)
     }
 
     /// Creates an HTTP `DELETE` request for `url`.
     #[must_use]
     pub fn delete(url: impl Into<String>) -> Self {
-        Self {
-            method: HttpMethod::Delete,
-            url: url.into(),
-            headers: BTreeMap::new(),
-            sensitive_headers: BTreeSet::new(),
-            body: None,
-        }
+        Self::without_body(HttpMethod::Delete, url)
     }
 
     /// Inserts an additional request header and returns `self`.
@@ -239,6 +237,20 @@ impl HttpRequest {
     #[must_use]
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = Some(body.into());
+        self
+    }
+
+    /// Attaches a [`CookiePartitionKey`] to scope cookie jar reads and writes for this request.
+    #[must_use]
+    pub fn with_cookie_partition(mut self, partition: CookiePartitionKey) -> Self {
+        self.cookie_partition = Some(partition);
+        self
+    }
+
+    /// Attaches a top-level site URL or origin for CHIPS partitioning and cross-site cookie checks.
+    #[must_use]
+    pub fn with_top_level_site(mut self, top_level_site: impl Into<String>) -> Self {
+        self.top_level_site = Some(top_level_site.into());
         self
     }
 }

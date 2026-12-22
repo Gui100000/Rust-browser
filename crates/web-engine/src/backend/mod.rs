@@ -787,6 +787,23 @@ pub trait WebEngineBackend: Send + Sync {
     /// Configures the optional outbound `Agent-Disclosure` HTTP header value attached to
     /// subsequent live network navigations (`None` omits the header).
     fn set_outbound_disclosure_header(&mut self, _header: Option<String>) {}
+
+    /// Configures the optional [`crate::net::CookiePartitionKey`] attached to subsequent live
+    /// network navigations (`None` uses the default unpartitioned jar).
+    fn set_cookie_partition(&mut self, _partition: Option<crate::net::CookiePartitionKey>) {}
+
+    /// Navigates to `url` using an explicit [`crate::net::CookiePartitionKey`], resetting the
+    /// active partition afterward.
+    fn navigate_in_partition(
+        &mut self,
+        url: &str,
+        partition: Option<crate::net::CookiePartitionKey>,
+    ) -> Result<(), EngineError> {
+        self.set_cookie_partition(partition);
+        let result = self.navigate(url);
+        self.set_cookie_partition(None);
+        result
+    }
 }
 
 fn build_set_of_mark_overlay(

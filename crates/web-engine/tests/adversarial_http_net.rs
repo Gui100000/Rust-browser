@@ -538,6 +538,8 @@ fn cross_origin_307_and_308_body_redirects_fail_closed_without_connecting_to_sec
             ]),
             sensitive_headers: std::collections::BTreeSet::new(),
             body: Some(b"{\"password\":\"hunter2\"}".to_vec()),
+            cookie_partition: None,
+            top_level_site: None,
         };
         let err = fetcher
             .fetch(&req)
@@ -1126,6 +1128,8 @@ fn deterministic_splitmix64_malformed_http_response_fuzz_never_panics() {
             headers: BTreeMap::new(),
             sensitive_headers: std::collections::BTreeSet::new(),
             body: None,
+            cookie_partition: None,
+            top_level_site: None,
         };
         if let Err(err) = fetcher.fetch(&req) {
             assert!(!err.to_string().contains(&format!("FUZZ_SECRET_{idx}")));
@@ -1327,6 +1331,8 @@ mod net_tls_adversarial_tests {
                 sensitive_headers: std::collections::BTreeSet::new(),
                 body: matches!(method, HttpMethod::Post | HttpMethod::Put)
                     .then(|| b"sensitive-body".to_vec()),
+                cookie_partition: None,
+                top_level_site: None,
             };
             let err = fetcher
                 .fetch(&req)

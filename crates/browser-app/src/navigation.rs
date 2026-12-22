@@ -1,6 +1,7 @@
 //! Tab lifecycle management and synchronized UI/orchestrator tab operations for [`BrowserApp`].
 
 use browser_core::{CoreError, ExecutionMode, TabId, TabManager, redact_sensitive_text};
+use web_engine::net::CookiePartitionKey;
 use web_engine::{EngineError, WebEngineBackend};
 
 use crate::BrowserApp;
@@ -109,6 +110,34 @@ impl BrowserApp {
         true
     }
 
+    pub(crate) fn human_cookie_partition_for_tab(
+        &self,
+        tab_id: Option<TabId>,
+    ) -> Option<CookiePartitionKey> {
+        let resolved_id = tab_id.or_else(|| self.tabs.active_tab().map(|tab| tab.id))?;
+        self.tabs
+            .get_tab(resolved_id)
+            .map(|tab| CookiePartitionKey::new(tab.storage_partition.0.clone()))
+    }
+
+    fn clear_tab_cookie_partitions(
+        &self,
+        tab_id: TabId,
+        human_partition_id: Option<&str>,
+        agent_partition_id: Option<&str>,
+    ) {
+        if let Some(pid) = human_partition_id {
+            let _ = self.cookie_jar.clear_partition(pid);
+        }
+        if let Some(pid) = agent_partition_id {
+            let _ = self.cookie_jar.clear_partition(pid);
+        } else {
+            let _ = self
+                .cookie_jar
+                .clear_partition(&format!("agent-oauth-tab-{}", tab_id.0));
+        }
+    }
+
     /// Drives [`agent_mcp::SharedStateOrchestrator::navigate_human`] for `tab_id` when `url` is
     /// non-empty, returns the post-redirect `current_url()` on success, and maps failures to typed
     /// [`CoreError::NavigationBlocked`] (policy/SSRF/downgrade/adblock) or
@@ -125,7 +154,13 @@ impl BrowserApp {
         if url.trim().is_empty() {
             return Ok(String::new());
         }
-        match self.orchestrator.navigate_human(url, tab_id) {
+        let partition = self.human_cookie_partition_for_tab(tab_id);
+        self.orchestrator
+            .engine_mut()
+            .set_cookie_partition(partition);
+        let nav_res = self.orchestrator.navigate_human(url, tab_id);
+        self.orchestrator.engine_mut().set_cookie_partition(None);
+        match nav_res {
             Ok(final_url) => {
                 self.sync_viewport_accessibility_if_needed();
                 self.sync_compatibility_notices();
@@ -227,8 +262,24 @@ impl BrowserApp {
         let final_url = match self.sync_engine_to_url_for_tab(Some(tab_id), &validated) {
             Ok(final_url) => final_url,
             Err(err) => {
+                let human_pid = self
+                    .tabs
+                    .get_tab(tab_id)
+                    .map(|tab| tab.storage_partition.0.clone());
+                let agent_pid = self
+                    .orchestrator
+                    .tab_context_registry()
+                    .get_tab_context(tab_id)
+                    .ok()
+                    .flatten()
+                    .map(|ctx| ctx.agent_profile().oauth_cookie_partition_id.clone());
                 let _ = self.tabs.close_tab(tab_id);
                 let _ = self.orchestrator.close_tab(tab_id);
+                self.clear_tab_cookie_partitions(
+                    tab_id,
+                    human_pid.as_deref(),
+                    agent_pid.as_deref(),
+                );
                 if let Some(prev) = previous_active {
                     let _ = self.tabs.activate_tab(prev);
                     let _ = self.orchestrator.set_active_tab(prev);
@@ -273,8 +324,24 @@ impl BrowserApp {
         let final_url = match self.sync_engine_to_url_for_tab(Some(tab_id), &validated) {
             Ok(final_url) => final_url,
             Err(err) => {
+                let human_pid = self
+                    .tabs
+                    .get_tab(tab_id)
+                    .map(|tab| tab.storage_partition.0.clone());
+                let agent_pid = self
+                    .orchestrator
+                    .tab_context_registry()
+                    .get_tab_context(tab_id)
+                    .ok()
+                    .flatten()
+                    .map(|ctx| ctx.agent_profile().oauth_cookie_partition_id.clone());
                 let _ = self.tabs.close_tab(tab_id);
                 let _ = self.orchestrator.close_tab(tab_id);
+                self.clear_tab_cookie_partitions(
+                    tab_id,
+                    human_pid.as_deref(),
+                    agent_pid.as_deref(),
+                );
                 if let Some(prev) = previous_active {
                     let _ = self.tabs.activate_tab(prev);
                     let _ = self.orchestrator.set_active_tab(prev);
@@ -347,10 +414,13 @@ impl BrowserApp {
             .get_tab(id)
             .map(|tab| tab.url.clone())
             .ok_or(CoreError::TabNotFound(id))?;
+        let partition = self.human_cookie_partition_for_tab(Some(id));
         let engine_result = if url.trim().is_empty() {
             Ok(())
         } else {
-            self.orchestrator.engine_mut().navigate(&url)
+            self.orchestrator
+                .engine_mut()
+                .navigate_in_partition(&url, partition)
         };
         if let Err(err) = engine_result {
             if err.is_policy_block() {
@@ -403,8 +473,20 @@ impl BrowserApp {
         id: TabId,
     ) -> Result<Option<(TabId, String)>, CoreError> {
         let previous_active = self.tabs.active_tab().map(|tab| tab.id);
+        let human_pid = self
+            .tabs
+            .get_tab(id)
+            .map(|tab| tab.storage_partition.0.clone());
+        let agent_pid = self
+            .orchestrator
+            .tab_context_registry()
+            .get_tab_context(id)
+            .ok()
+            .flatten()
+            .map(|ctx| ctx.agent_profile().oauth_cookie_partition_id.clone());
         self.tabs.close_tab(id)?;
         let _ = self.orchestrator.close_tab(id);
+        self.clear_tab_cookie_partitions(id, human_pid.as_deref(), agent_pid.as_deref());
         let pending_sync = if let Some((active_id, url)) =
             self.tabs.active_tab().map(|tab| (tab.id, tab.url.clone()))
         {

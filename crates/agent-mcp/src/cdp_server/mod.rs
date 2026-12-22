@@ -1,4 +1,4 @@
-//! Zero-dependency, Pure-Rust loopback CDP HTTP discovery and RFC 6455 WebSocket server.
+//! Pure-Rust loopback CDP HTTP discovery and RFC 6455 WebSocket server.
 //!
 //! Exposes Chrome DevTools Protocol (CDP) compatibility endpoints over `std::net::TcpListener`:
 //! - Strict loopback-only binding (`127.0.0.1` / `[::1]`; non-loopback binds fail closed).
@@ -15,9 +15,8 @@
 #![warn(missing_docs)]
 
 pub mod events;
-pub mod sha1;
 pub mod targets;
-pub mod ws_frame;
+pub(crate) mod ws_session;
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -45,12 +44,8 @@ use crate::protocol::{
 use crate::wasi_runtime::decode_base64_bounded;
 
 pub use events::CdpDomainSubscriptions;
-pub use sha1::{WEBSOCKET_GUID, compute_websocket_accept, sha1_digest};
-pub use ws_frame::{
-    DEFAULT_MAX_WS_FRAGMENTS, WsFrame, WsMessageReader, WsOpcode, WsReadError, read_client_frame,
-    read_client_message, write_server_close, write_server_frame, write_server_pong,
-    write_server_text,
-};
+use ws_session::{CdpWsSession, WsClientEvent};
+pub use ws_session::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode, compute_websocket_accept};
 
 /// Hard upper bound for inbound CDP WebSocket frame size (4 MiB).
 pub const HARD_MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -512,7 +507,7 @@ fn handle_cdp_connection(
             close_http_gracefully(&mut stream);
         }
         "/devtools/browser" => {
-            handle_ws_upgrade(&mut stream, &req, None, host.as_ref(), &shutdown, &config);
+            handle_ws_upgrade(stream, &req, None, host.as_ref(), &shutdown, &config);
         }
         other => {
             if let Some(raw_tab_id) = other.strip_prefix("/json/activate/") {
@@ -551,7 +546,7 @@ fn handle_cdp_connection(
                             return;
                         }
                         handle_ws_upgrade(
-                            &mut stream,
+                            stream,
                             &req,
                             Some(tab_id),
                             host.as_ref(),
@@ -666,7 +661,7 @@ fn is_valid_rfc6455_websocket_key(key: &str) -> bool {
 }
 
 fn handle_ws_upgrade(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     req: &HttpRequest,
     target_tab: Option<TabId>,
     host: &dyn OrchestratorHost,
@@ -689,27 +684,27 @@ fn handle_ws_upgrade(
         .filter(|k| is_valid_rfc6455_websocket_key(k))
     else {
         let _ = write_http_response(
-            stream,
+            &mut stream,
             400,
             "Bad Request",
             &[],
             "application/json",
             br#"{"error":"missing or malformed Sec-WebSocket-Key header"}"#,
         );
-        close_http_gracefully(stream);
+        close_http_gracefully(&mut stream);
         return;
     };
 
     if !upgrade_ok || !connection_ok || !version_ok {
         let _ = write_http_response(
-            stream,
+            &mut stream,
             400,
             "Bad Request",
             &[],
             "application/json",
             br#"{"error":"invalid RFC 6455 WebSocket upgrade headers"}"#,
         );
-        close_http_gracefully(stream);
+        close_http_gracefully(&mut stream);
         return;
     }
 
@@ -725,13 +720,13 @@ fn handle_ws_upgrade(
     let max_trust = config.effective_max_trust_level();
     let idle_timeout = config.effective_ws_idle_timeout();
     let mut last_activity = Instant::now();
-    let mut reader = WsMessageReader::new(max_frame_bytes);
+    let mut ws = CdpWsSession::new(stream, max_frame_bytes);
     let mut event_pusher = events::CdpEventPusher::new(target_tab, host);
 
     while !shutdown.load(Ordering::SeqCst) {
         let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
         if remaining.is_zero() {
-            close_ws_gracefully(stream, 1001);
+            ws.close_gracefully(1001);
             break;
         }
         let max_slice = if event_pusher.any_enabled() {
@@ -740,106 +735,53 @@ fn handle_ws_upgrade(
             Duration::from_millis(200)
         };
         let poll_slice = remaining.min(max_slice).max(Duration::from_millis(1));
-        let _ = stream.set_read_timeout(Some(poll_slice));
+        let _ = ws.stream_mut().set_read_timeout(Some(poll_slice));
 
-        match reader.read_message(stream, shutdown) {
-            Ok(frame) => {
+        match ws.read_event() {
+            WsClientEvent::Ping(payload) => {
                 last_activity = Instant::now();
-                match frame.opcode {
-                    WsOpcode::Ping => {
-                        if write_server_pong(stream, &frame.payload).is_err() {
-                            break;
-                        }
-                    }
-                    WsOpcode::Pong => {}
-                    WsOpcode::Close => {
-                        let response_code = validate_client_close_payload(&frame.payload);
-                        close_ws_gracefully(stream, response_code);
-                        break;
-                    }
-                    WsOpcode::Binary | WsOpcode::Continuation => {
-                        close_ws_gracefully(stream, 1003);
-                        break;
-                    }
-                    WsOpcode::Text => {
-                        let Ok(text) = std::str::from_utf8(&frame.payload) else {
-                            close_ws_gracefully(stream, 1007);
-                            break;
-                        };
-                        let reply = dispatch_cdp_text_frame(
-                            text,
-                            target_tab,
-                            max_trust,
-                            host,
-                            &mut event_pusher,
-                        );
-                        if write_server_text(stream, &reply).is_err() {
-                            break;
-                        }
-                        if event_pusher.flush_events(stream, host, true).is_err() {
-                            break;
-                        }
-                    }
+                if ws.send_pong(payload).is_err() {
+                    break;
                 }
             }
-            Err(WsReadError::Io(ref err))
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
+            WsClientEvent::Pong => {
+                last_activity = Instant::now();
+            }
+            WsClientEvent::Close(response_code) => {
+                ws.close_gracefully(response_code);
+                break;
+            }
+            WsClientEvent::Binary => {
+                ws.close_gracefully(1003);
+                break;
+            }
+            WsClientEvent::Text(text) => {
+                last_activity = Instant::now();
+                let reply =
+                    dispatch_cdp_text_frame(&text, target_tab, max_trust, host, &mut event_pusher);
+                if ws.send_text(&reply).is_err() {
+                    break;
+                }
+                if event_pusher.flush_events(&mut ws, host, true).is_err() {
+                    break;
+                }
+            }
+            WsClientEvent::IdleTick => {
                 if last_activity.elapsed() >= idle_timeout {
-                    close_ws_gracefully(stream, 1001);
+                    ws.close_gracefully(1001);
                     break;
                 }
-                if event_pusher.flush_events(stream, host, false).is_err() {
+                if event_pusher.flush_events(&mut ws, host, false).is_err() {
                     break;
                 }
-                continue;
             }
-            Err(WsReadError::FrameTooLarge { .. } | WsReadError::TooManyFragments { .. }) => {
-                close_ws_gracefully(stream, 1009);
+            WsClientEvent::ProtocolViolation(code) => {
+                ws.close_gracefully(code);
                 break;
             }
-            Err(
-                WsReadError::UnmaskedClientFrame
-                | WsReadError::ProtocolError(_)
-                | WsReadError::InvalidOpcode(_),
-            ) => {
-                close_ws_gracefully(stream, 1002);
-                break;
-            }
-            Err(WsReadError::Shutdown | WsReadError::Eof | WsReadError::Io(_)) => break,
+            WsClientEvent::Disconnected => break,
         }
     }
-}
-
-const fn is_valid_rfc6455_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
-}
-
-fn validate_client_close_payload(payload: &[u8]) -> u16 {
-    match payload.len() {
-        0 => 1000,
-        1 => 1002,
-        _ => {
-            let code = u16::from_be_bytes([payload[0], payload[1]]);
-            if !is_valid_rfc6455_close_code(code) {
-                return 1002;
-            }
-            if std::str::from_utf8(&payload[2..]).is_err() {
-                return 1007;
-            }
-            1000
-        }
-    }
-}
-
-fn close_ws_gracefully(stream: &mut TcpStream, status_code: u16) {
-    let _ = write_server_close(stream, status_code);
-    let _ = stream.shutdown(Shutdown::Write);
-    // Drain a small bounded amount of already-buffered client bytes so closing
-    // the socket does not emit a TCP RST that clobbers the Close frame.
-    let _ = stream.set_nonblocking(true);
-    let mut drain_buf = [0u8; 256];
-    let _ = stream.read(&mut drain_buf);
 }
 
 fn dispatch_cdp_text_frame(

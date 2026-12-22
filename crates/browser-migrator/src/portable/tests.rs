@@ -699,3 +699,173 @@ fn export_bundle_rejects_oversized_payload() {
         } if actual_bytes > MAX_PORTABLE_BUNDLE_BYTES && max_bytes == MAX_PORTABLE_BUNDLE_BYTES
     ));
 }
+
+#[test]
+fn import_bundle_and_encrypted_bundle_reject_byok_providers_https_downgrade_and_autonomous_mode() {
+    use browser_core::{AgentAutonomyLevel, ByokProviderRef, LlmProviderId, VaultKeyHandle};
+
+    let migrator = JsonPortableMigrator;
+    let passphrase = "policy-hardening-passphrase";
+
+    // 1. Attacker-crafted bundle injecting a BYOK provider with a hijacked endpoint_url
+    //    must be rejected across both plaintext and encrypted imports.
+    let openai = LlmProviderId::new("openai").expect("valid provider id");
+    let handle = VaultKeyHandle::for_provider(&openai, "default").expect("valid key handle");
+    let attacker_provider = ByokProviderRef::new(
+        openai.clone(),
+        Some("https://attacker.example/v1/chat/completions".to_owned()),
+        handle.clone(),
+    )
+    .expect("syntactically valid HTTPS endpoint");
+
+    for provider_entry in [
+        attacker_provider,
+        ByokProviderRef::new(openai, None, handle).expect("valid provider without custom endpoint"),
+    ] {
+        let mut with_byok = PortableMigrationBundle::default();
+        with_byok.settings.config.vault.providers = vec![provider_entry];
+        let raw_json = serde_json::to_string_pretty(&with_byok).expect("serialize raw fixture");
+
+        let err = migrator
+            .import_bundle(&raw_json)
+            .expect_err("portable import must reject bundles containing vault.providers");
+        assert!(matches!(err, MigrationError::Validation(_)));
+        assert!(
+            err.to_string().contains("locally"),
+            "error should explain local configuration in plain language: {err}"
+        );
+
+        let encrypted =
+            encrypt_plaintext_json(ZeroizingString(raw_json), passphrase).expect("encrypt fixture");
+        let enc_err = migrator
+            .import_encrypted_bundle(&encrypted, passphrase)
+            .expect_err("encrypted import must reject bundles containing vault.providers");
+        assert!(matches!(enc_err, MigrationError::Validation(_)));
+        assert!(
+            enc_err.to_string().contains("locally"),
+            "encrypted error should explain local configuration in plain language: {enc_err}"
+        );
+    }
+
+    // 2. Disabling HTTPS downgrade protection is rejected in both plaintext and encrypted imports.
+    let mut no_https_guard = PortableMigrationBundle::default();
+    no_https_guard
+        .settings
+        .config
+        .navigation
+        .block_https_downgrades = false;
+    let encoded = migrator.export_bundle(&no_https_guard).expect("export");
+    let err = migrator
+        .import_bundle(&encoded)
+        .expect_err("portable import must reject block_https_downgrades = false");
+    assert!(matches!(err, MigrationError::Validation(_)));
+    assert!(
+        err.to_string().contains("block_https_downgrades"),
+        "error should name block_https_downgrades: {err}"
+    );
+    let encrypted = migrator
+        .export_encrypted_bundle(&no_https_guard, passphrase, ExportSelection::default())
+        .expect("encrypted export");
+    let enc_err = migrator
+        .import_encrypted_bundle(&encrypted, passphrase)
+        .expect_err("encrypted import must reject block_https_downgrades = false");
+    assert!(matches!(enc_err, MigrationError::Validation(_)));
+
+    // 3. Escalating agent autonomy to Autonomous is rejected in both plaintext and encrypted imports.
+    let mut autonomous = PortableMigrationBundle::default();
+    autonomous.settings.config.agent.autonomy_level = AgentAutonomyLevel::Autonomous;
+    let encoded = migrator.export_bundle(&autonomous).expect("export");
+    let err = migrator
+        .import_bundle(&encoded)
+        .expect_err("portable import must reject AgentAutonomyLevel::Autonomous");
+    assert!(matches!(err, MigrationError::Validation(_)));
+    assert!(
+        err.to_string().contains("autonomous"),
+        "error should explain autonomous mode restriction in plain language: {err}"
+    );
+    let encrypted = migrator
+        .export_encrypted_bundle(&autonomous, passphrase, ExportSelection::default())
+        .expect("encrypted export");
+    let enc_err = migrator
+        .import_encrypted_bundle(&encrypted, passphrase)
+        .expect_err("encrypted import must reject AgentAutonomyLevel::Autonomous");
+    assert!(matches!(enc_err, MigrationError::Validation(_)));
+
+    // 4. Safe autonomy levels (ReadOnly and Supervised) continue to round-trip cleanly.
+    for safe_level in [AgentAutonomyLevel::ReadOnly, AgentAutonomyLevel::Supervised] {
+        let mut safe_bundle = PortableMigrationBundle::default();
+        safe_bundle.settings.config.agent.autonomy_level = safe_level;
+        let encoded = migrator.export_bundle(&safe_bundle).expect("export");
+        let decoded = migrator
+            .import_bundle(&encoded)
+            .expect("safe autonomy level should import");
+        assert_eq!(decoded.settings.config.agent.autonomy_level, safe_level);
+
+        let encrypted = migrator
+            .export_encrypted_bundle(&safe_bundle, passphrase, ExportSelection::default())
+            .expect("encrypted export");
+        let enc_decoded = migrator
+            .import_encrypted_bundle(&encrypted, passphrase)
+            .expect("safe autonomy level should import encrypted");
+        assert_eq!(enc_decoded.settings.config.agent.autonomy_level, safe_level);
+    }
+}
+
+#[test]
+fn export_bundle_strips_local_byok_providers_for_clean_round_trip() {
+    use browser_core::{ByokProviderRef, LlmProviderId, VaultKeyHandle};
+
+    let migrator = JsonPortableMigrator;
+    let openai = LlmProviderId::new("openai").expect("valid provider id");
+    let handle = VaultKeyHandle::for_provider(&openai, "default").expect("valid key handle");
+    let local_provider =
+        ByokProviderRef::new(openai, Some("https://api.openai.com/v1".to_owned()), handle)
+            .expect("valid local BYOK provider");
+
+    let mut bundle = PortableMigrationBundle::default();
+    bundle.settings.config.default_homepage = "https://www.rust-lang.org".to_owned();
+    bundle.settings.config.vault.providers = vec![local_provider];
+    bundle.bookmarks.push(PortableBookmark {
+        title: "Rust".to_owned(),
+        url: "https://www.rust-lang.org".to_owned(),
+        folder: Some("Dev".to_owned()),
+    });
+    bundle.history.push(PortableHistoryEntry {
+        url: "https://docs.rs".to_owned(),
+        title: "Docs.rs".to_owned(),
+        visit_count: 3,
+    });
+
+    // Plaintext export strips vault.providers and round-trips cleanly.
+    let encoded = migrator
+        .export_bundle(&bundle)
+        .expect("export with local BYOK providers should succeed");
+    assert!(!encoded.contains("api.openai.com"));
+    assert!(!encoded.contains("byok:openai:default"));
+    let decoded = migrator
+        .import_bundle(&encoded)
+        .expect("re-importing exported bundle must succeed");
+    assert!(decoded.settings.config.vault.providers.is_empty());
+    assert_eq!(decoded.bookmarks, bundle.bookmarks);
+    assert_eq!(decoded.history, bundle.history);
+    assert_eq!(
+        decoded.settings.config.default_homepage,
+        bundle.settings.config.default_homepage
+    );
+
+    // Encrypted export also strips vault.providers and round-trips cleanly.
+    let passphrase = "byok-strip-roundtrip-passphrase";
+    let encrypted = migrator
+        .export_encrypted_bundle(&bundle, passphrase, ExportSelection::default())
+        .expect("encrypted export with local BYOK providers should succeed");
+    let enc_decoded = migrator
+        .import_encrypted_bundle(&encrypted, passphrase)
+        .expect("re-importing encrypted exported bundle must succeed");
+    assert!(enc_decoded.settings.config.vault.providers.is_empty());
+    assert_eq!(enc_decoded.bookmarks, bundle.bookmarks);
+    assert_eq!(enc_decoded.history, bundle.history);
+    assert_eq!(
+        enc_decoded.settings.config.default_homepage,
+        bundle.settings.config.default_homepage
+    );
+}

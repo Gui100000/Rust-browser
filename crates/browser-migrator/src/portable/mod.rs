@@ -9,7 +9,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use browser_core::config::validate_safe_url;
+use browser_core::config::{AgentAutonomyLevel, validate_safe_url};
 use browser_core::redact_url_query_secrets;
 
 use self::crypto::{ZeroizingString, decrypt_envelope_to_json, encrypt_plaintext_json};
@@ -97,6 +97,9 @@ pub struct JsonPortableMigrator;
 impl PortableMigrator for JsonPortableMigrator {
     fn export_bundle(&self, bundle: &PortableMigrationBundle) -> Result<String, MigrationError> {
         let mut sanitized = bundle.clone();
+        // Local OS-keyring BYOK provider entries are host-bound and must not be
+        // carried in portable bundles; strip them so legitimate profiles round-trip cleanly.
+        sanitized.settings.config.vault.providers.clear();
 
         validate_safe_url(&sanitized.settings.config.default_homepage).map_err(|err| {
             MigrationError::Validation(format!("disallowed default_homepage URL: {err}"))
@@ -167,6 +170,27 @@ impl PortableMigrator for JsonPortableMigrator {
         if !bundle.settings.config.navigation.block_private_networks {
             return Err(MigrationError::Validation(
                 "migration bundle cannot disable navigation.block_private_networks".to_owned(),
+            ));
+        }
+
+        if !bundle.settings.config.navigation.block_https_downgrades {
+            return Err(MigrationError::Validation(
+                "migration bundle cannot disable HTTPS downgrade protection (navigation.block_https_downgrades)"
+                    .to_owned(),
+            ));
+        }
+
+        if bundle.settings.config.agent.autonomy_level == AgentAutonomyLevel::Autonomous {
+            return Err(MigrationError::Validation(
+                "migration bundle cannot enable autonomous agent mode; select autonomous mode manually in local settings"
+                    .to_owned(),
+            ));
+        }
+
+        if !bundle.settings.config.vault.providers.is_empty() {
+            return Err(MigrationError::Validation(
+                "migration bundle must not include BYOK vault providers; configure AI provider endpoints and key handles locally instead"
+                    .to_owned(),
             ));
         }
 

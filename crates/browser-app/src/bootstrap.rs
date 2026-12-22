@@ -503,7 +503,8 @@ impl BrowserApp {
             .with_privacy_signals(self.privacy_signals.clone())
     }
 
-    /// Activates experimental Pure-Rust TLS (`rustls-rustcrypto`) and attaches
+    /// Activates experimental Pure-Rust post-quantum TLS (`rustls-pq-rustcrypto`, supporting
+    /// hybrid `X25519MLKEM768` and TLS 1.2 fallback) and attaches
     /// [`web_engine::PureRustHttpFetcher`] after enforcing the ADR 0005 fail-closed guard,
     /// recording an [`AuditRecord`] for both allowed and denied attempts.
     ///
@@ -527,10 +528,11 @@ impl BrowserApp {
                         AuditEventKind::SensitiveAction,
                         AuditOutcome::Allowed,
                         format!(
-                            "enabled experimental Pure-Rust TLS and attached PureRustHttpFetcher (profile={}, channel={}, explicit_opt_in={}, production_release_allowed={})",
+                            "enabled experimental Pure-Rust TLS and attached PureRustHttpFetcher (profile={}, channel={}, explicit_opt_in={}, post_quantum_x25519mlkem768={}, production_release_allowed={})",
                             profile.provider_name(),
                             self.tls_build_channel.as_str(),
                             opt_in.explicit_non_production_opt_in,
+                            profile.supports_post_quantum_x25519mlkem768(),
                             profile.is_production_release_allowed(),
                         ),
                     ));

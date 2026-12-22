@@ -52,7 +52,7 @@ candle-core = { version = "0.11", default-features = false }
 
 # Opt-in Pure-Rust TLS / HTTPS transport dependencies (ADR 0005, feature `net` in web-engine)
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
-rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
+rustls-pq-rustcrypto = { version = "0.1.14", default-features = false, features = ["std", "tls12", "zeroize"] }
 webpki-roots = { version = "1.0", default-features = false }
 brotli-decompressor = { version = "6.4", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }

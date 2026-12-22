@@ -556,11 +556,18 @@ fn pure_rust_tls_provider_and_client_config_construct_offline() {
     let provider = super::default_pure_rust_crypto_provider();
     assert!(
         !provider.cipher_suites.is_empty(),
-        "Pure-Rust rustls-rustcrypto provider must expose cipher suites"
+        "Pure-Rust rustls-pq-rustcrypto provider must expose cipher suites"
     );
     assert!(
         !provider.kx_groups.is_empty(),
-        "Pure-Rust rustls-rustcrypto provider must expose key exchange groups"
+        "Pure-Rust rustls-pq-rustcrypto provider must expose key exchange groups"
+    );
+    assert!(
+        provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768),
+        "Pure-Rust rustls-pq-rustcrypto provider must expose hybrid post-quantum X25519MLKEM768 key exchange"
     );
 
     let tls_config = super::build_pure_rust_tls_config(provider.clone())

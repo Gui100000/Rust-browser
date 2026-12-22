@@ -17,10 +17,10 @@ As of **December 2026**, outbound HTTPS/TLS architecture faces a concrete ecosys
    - However, `aws-lc-rs` compiles `aws-lc-sys` (C/assembly + `cc`/`cmake`), which violates the workspace's zero-`-sys` Pure-Rust invariant and complicates cross-compilation for Android (`aarch64-linux-android`, `armv7-linux-androideabi`) and iOS (`aarch64-apple-ios`).
    - Similarly, `ring` relies on C and platform-specific assembly and is banned in `deny.toml`.
 2. **Pure-Rust `rustls` Crypto Provider Maturity:**
-   - Pure-Rust `rustls` custom providers backed by `RustCrypto` (`rustls-rustcrypto`) eliminate C/assembly FFI, but as of December 2026 remain explicitly marked **experimental / unaudited** for production TLS and do not yet provide a formally audited Pure-Rust `X25519MLKEM768` provider.
+   - Opt-in `web-engine/net` migrated from the unaudited classical `rustls-rustcrypto 0.1.0-pre.0` prerelease to Pure-Rust post-quantum `rustls-pq-rustcrypto` (`MIT OR Apache-2.0`, zero C/assembly FFI, supporting hybrid `X25519MLKEM768` and TLS 1.2 fallback, and dropping the unmaintained `paste 1.0.15` edge). However, `rustls-pq-rustcrypto` remains **experimental / unaudited** for production TLS until an independent third-party cryptographic audit satisfies Section 4 criterion 3.
 3. **Current Workspace State:**
    - Default workspace and `--no-default-features` mobile builds operate with an offline/local Pure-Rust runtime baseline (`TlsProviderProfile::PureRustOfflineDefault`) and zero TLS `-sys` crates in `Cargo.lock`.
-   - `crates/web-engine` provides an **opt-in** `net` feature (`rustls` with `default-features = false`, `rustls-rustcrypto`, and `webpki-roots` under ADR 0003 `EXC-0003`), kept strictly disabled in default features.
+   - `crates/web-engine` provides an **opt-in** `net` feature (`rustls` with `default-features = false`, `rustls-pq-rustcrypto`, and `webpki-roots` under ADR 0003 `EXC-0003`), kept strictly disabled in default features.
    - Opt-in `browser-app/net = ["web-engine/net"]` ([`crates/browser-app/Cargo.toml`](../../crates/browser-app/Cargo.toml)) and `browser-app-ffi/net = ["browser-app/net"]` ([`crates/browser-app-ffi/Cargo.toml`](../../crates/browser-app-ffi/Cargo.toml)) are wired off by default, and Wave 12 PR `#441` landed the fail-closed runtime TLS guard (`TlsBuildChannel`, `ExperimentalTlsOptIn`, `TlsGuardError`, `evaluate_live_tls_guard`) enforcing `is_production_release_allowed()`.
 
 Without an explicit architectural policy and fail-closed runtime governance surface in `crates/browser-app/`, future networking PRs risk either silently pulling in `aws-lc-sys`/`ring` via default Cargo features or prematurely shipping an unaudited experimental Pure-Rust crypto provider in production releases.
@@ -40,7 +40,7 @@ Without an explicit architectural policy and fail-closed runtime governance surf
 | Profile | `is_pure_rust()` | `supports_post_quantum_x25519mlkem768()` | `is_production_release_allowed()` | `provider_name()` | Policy Posture |
 | --- | --- | --- | --- | --- | --- |
 | `PureRustOfflineDefault` | `true` | `false` | `true` | `"pure-rust-offline-default"` | Default baseline: zero `-sys` crates, offline/local only, full `deny.toml` compliance across Desktop/Android/iOS. |
-| `PureRustRustCryptoExperimental` | `true` | `false` | `false` | `"pure-rust-rustcrypto-experimental"` | Experimental Pure-Rust `rustls-rustcrypto` testing only; forbidden in production releases until audited. |
+| `PureRustRustCryptoExperimental` | `true` | `true` | `false` | `"pure-rust-rustcrypto-experimental"` | Experimental Pure-Rust post-quantum `rustls-pq-rustcrypto` (`X25519MLKEM768` + TLS 1.2 fallback) testing only; forbidden in production releases until an independent security audit satisfies Section 4 criterion 3. |
 | `AuditedPostQuantumExternal` | `false` | `true` | `false` | `"audited-post-quantum-external"` | External C/assembly PQ provider (e.g. `aws-lc-rs` / `X25519MLKEM768`); banned in default builds without an ADR 0003 exception. |
 
 - `BrowserApp` defaults to `TlsProviderProfile::PureRustOfflineDefault` and exposes:
@@ -49,7 +49,7 @@ Without an explicit architectural policy and fail-closed runtime governance surf
 - **Fail-Closed Runtime Enforcement Contract (Implemented in Wave 12 PR `#441` across `browser-app` and `browser-app-ffi`):**
   - Under `TlsProviderProfile::PureRustOfflineDefault`, `BrowserApp` refuses to attach `PureRustHttpFetcher` and remains strictly offline even if compiled with `--features net`.
   - When compiled with `browser-app/net` (or `browser-app-ffi/net`), `BrowserApp` attaches `PureRustHttpFetcher` with an explicitly injected `rustls::crypto::CryptoProvider` **only** when the caller selects `TlsProviderProfile::PureRustRustCryptoExperimental` with explicit non-production opt-in (`ExperimentalTlsOptIn`) on `TlsBuildChannel::NonProduction`, and emits a structured audit record to `AuditSink`.
-  - The fail-closed guard (`evaluate_live_tls_guard` in [`crates/browser-app/src/tls_policy.rs`](../../crates/browser-app/src/tls_policy.rs), enforced in `bootstrap.rs`, `updater.rs`, `main.rs`, and `browser-app-ffi/src/lifecycle.rs`) rejects live HTTPS on `TlsBuildChannel::Production` whenever `is_production_release_allowed()` is `false`. `rustls-rustcrypto` remains experimental/non-production until an audited Pure-Rust `X25519MLKEM768` provider satisfies Section 4.
+  - The fail-closed guard (`evaluate_live_tls_guard` in [`crates/browser-app/src/tls_policy.rs`](../../crates/browser-app/src/tls_policy.rs), enforced in `bootstrap.rs`, `updater.rs`, `main.rs`, and `browser-app-ffi/src/lifecycle.rs`) rejects live HTTPS on `TlsBuildChannel::Production` whenever `is_production_release_allowed()` is `false`. `rustls-pq-rustcrypto` remains experimental/non-production until an independent third-party security audit satisfies Section 4 criterion 3.
 
 ### 3. Decoupled `rustls-no-provider` / `custom-provider` Seam for Opt-In Outbound Networking
 
@@ -67,7 +67,7 @@ This ADR shall be reviewed and superseded when a Pure-Rust `rustls::crypto::Cryp
 3. **Independent Security Audit:** Completed a public, independent third-party cryptographic and side-channel/constant-time audit with no unresolved critical or high findings.
 4. **Permissive Licensing:** Licensed under `MIT` or `Apache-2.0` (compatible with `deny.toml` `[licenses].allow` without new license exceptions).
 5. **Cross-Device CI Parity:** Compiles and passes tests cleanly under `cargo check --workspace`, `--no-default-features`, and all mobile/ARM64 cross-check targets in `.github/workflows/ci.yml`.
-6. **Advisory Hygiene (`RUSTSEC-2024-0436`):** Until `rustls-rustcrypto` drops its unmaintained `paste 1.0.15` transitive dependency (or is replaced under criteria 1–5 above), `RUSTSEC-2024-0436` is tracked as a triaged `unmaintained` exception in [`deny.toml`](../../deny.toml) and must be removed as soon as the dependency edge is eliminated.
+6. **Advisory Hygiene (`RUSTSEC-2024-0436`):** Migrating `web-engine/net` from `rustls-rustcrypto 0.1.0-pre.0` to `rustls-pq-rustcrypto` eliminated the TLS dependency edge to unmaintained `paste 1.0.15` (`cargo tree -p web-engine --features net -i paste` returns zero matches). `RUSTSEC-2024-0436` remains in [`deny.toml`](../../deny.toml) strictly for opt-in `media-describer/candle` (`candle-core`) until upstream drops `paste`.
 
 ### 5. Release Workflow Enforcement, Serialized Cargo PR Gate & Canonical Merge Sequence
 

@@ -21,7 +21,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | Crate | Status in `Cargo.lock` | Isolation Boundary | Upstream Source Availability (MPL-2.0 §3.2) |
 | --- | --- | --- | --- |
-| `adblock` | Present (`0.13.7`) | Optional `web-engine/adblock` Cargo feature (disabled by default) | [https://github.com/brave/adblock-rust/](https://github.com/brave/adblock-rust/) |
+| `adblock` | Present (`0.13.11`) | Optional `web-engine/adblock` Cargo feature (disabled by default) | [https://github.com/brave/adblock-rust/](https://github.com/brave/adblock-rust/) |
 | `cssparser` | Present (`0.38.0`) | Isolated per `deny.toml` `[licenses.exceptions]` | [https://github.com/servo/rust-cssparser](https://github.com/servo/rust-cssparser) |
 | `dtoa-short` | Present (`0.3.5`) | Isolated per `deny.toml` `[licenses.exceptions]` | [https://github.com/upsuper/dtoa-short](https://github.com/upsuper/dtoa-short) |
 | `symphonia` | Present (`0.6.1`) | Isolated per `deny.toml` `[licenses.exceptions]` | [https://github.com/pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
@@ -97,7 +97,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `accesskit_unix` | `0.24.2` | `MIT OR Apache-2.0` | [https://github.com/AccessKit/accesskit](https://github.com/AccessKit/accesskit) |
 | `accesskit_windows` | `0.35.3` | `MIT OR Apache-2.0` | [https://github.com/AccessKit/accesskit](https://github.com/AccessKit/accesskit) |
 | `accesskit_winit` | `0.34.3` | `Apache-2.0` | [https://github.com/AccessKit/accesskit](https://github.com/AccessKit/accesskit) |
-| `adblock` | `0.13.7` | `MPL-2.0` | [https://github.com/brave/adblock-rust/](https://github.com/brave/adblock-rust/) |
+| `adblock` | `0.13.11` | `MPL-2.0` | [https://github.com/brave/adblock-rust/](https://github.com/brave/adblock-rust/) |
 | `addr` | `0.15.6` | `MIT/Apache-2.0` | [https://github.com/addr-rs/addr](https://github.com/addr-rs/addr) |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | [https://github.com/oyvindln/adler2](https://github.com/oyvindln/adler2) |
 | `aead` | `0.6.1` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
@@ -254,7 +254,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `ed25519-dalek` | `3.0.0` | `BSD-3-Clause` | [https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) |
 | `egui` | `0.38.1` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui](https://github.com/emilk/egui) |
 | `egui-wgpu` | `0.38.1` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui/tree/main/crates/egui-wgpu](https://github.com/emilk/egui/tree/main/crates/egui-wgpu) |
-| `egui-winit` | `0.38.0` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui/tree/main/crates/egui-winit](https://github.com/emilk/egui/tree/main/crates/egui-winit) |
+| `egui-winit` | `0.38.1` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui/tree/main/crates/egui-winit](https://github.com/emilk/egui/tree/main/crates/egui-winit) |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | [https://github.com/rayon-rs/either](https://github.com/rayon-rs/either) |
 | `elliptic-curve` | `0.14.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `emath` | `0.38.1` | `MIT OR Apache-2.0` | [https://github.com/emilk/egui/tree/main/crates/emath](https://github.com/emilk/egui/tree/main/crates/emath) |
@@ -514,7 +514,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` | [https://github.com/bkchr/proc-macro-crate](https://github.com/bkchr/proc-macro-crate) |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/proc-macro2](https://github.com/dtolnay/proc-macro2) |
 | `profiling` | `1.0.18` | `MIT OR Apache-2.0` | [https://github.com/aclysma/profiling](https://github.com/aclysma/profiling) |
-| `psl` | `2.1.281` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl](https://github.com/addr-rs/psl) |
+| `psl` | `2.1.282` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl](https://github.com/addr-rs/psl) |
 | `psl-types` | `2.0.11` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl-types](https://github.com/addr-rs/psl-types) |
 | `public-suffix` | `0.2.0` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
 | `publicsuffix` | `2.3.0` | `MIT/Apache-2.0` | [https://github.com/rushmorem/publicsuffix](https://github.com/rushmorem/publicsuffix) |
@@ -674,7 +674,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `tinystr` | `0.8.5` | `Unicode-3.0` | [https://github.com/unicode-org/icu4x](https://github.com/unicode-org/icu4x) |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | [https://github.com/Lokathor/tinyvec](https://github.com/Lokathor/tinyvec) |
 | `tokenizers` | `0.23.2` | `Apache-2.0` | [https://github.com/huggingface/tokenizers](https://github.com/huggingface/tokenizers) |
-| `tokio` | `1.54.2` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
+| `tokio` | `1.55.0` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-macros` | `2.7.2` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | [https://github.com/rustls/tokio-rustls](https://github.com/rustls/tokio-rustls) |
 | `tokio-stream` | `0.1.19` | `MIT` | [https://github.com/tokio-rs/tokio](https://github.com/tokio-rs/tokio) |

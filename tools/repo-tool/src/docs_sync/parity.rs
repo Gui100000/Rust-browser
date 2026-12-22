@@ -551,12 +551,21 @@ const STALE_LLMS_PHRASES: &[&str] = &[
     "network transports remain planned",
     "gpu/gui chrome remain planned",
     "remain planned behind clean traits",
+    "concrete `rmcp` transport",
+    "concrete rmcp transport",
+    "`rmcp` transport (phase 3)",
+    "rmcp transport (phase 3)",
+    "`rmcp` planned",
+    "rmcp planned",
+    "`rmcp` transport remains planned",
+    "rmcp transport remains planned",
 ];
 
 pub(super) fn check_llms_txt_sync(
     repo_root: &Path,
     expected_crate_count: usize,
     expected_crate_names: &[String],
+    parsed_cli_flags: &BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
     let llms_path = repo_root.join("llms.txt");
@@ -579,6 +588,7 @@ pub(super) fn check_llms_txt_sync(
         expected_crate_names,
         &expected_adrs,
         &expected_workflows,
+        parsed_cli_flags,
         errors,
     );
 }
@@ -788,6 +798,7 @@ pub(super) fn validate_llms_txt_sync(
     expected_crate_names: &[String],
     expected_adrs: &[String],
     expected_workflows: &[String],
+    parsed_cli_flags: &BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
     for (matched_text, count) in extract_crate_count_mentions(llms_text) {
@@ -842,6 +853,16 @@ pub(super) fn validate_llms_txt_sync(
                 "`llms.txt` is missing active GitHub workflow `{workflow}` from `.github/workflows/`."
             ));
         }
+    }
+
+    let missing_flags: Vec<&String> = parsed_cli_flags
+        .iter()
+        .filter(|flag| !readme_documents_cli_flag(llms_text, flag))
+        .collect();
+    if !missing_flags.is_empty() {
+        errors.push(format!(
+            "`llms.txt` is missing desktop CLI flag(s) parsed by `crates/browser-app`: {missing_flags:?}."
+        ));
     }
 
     let mut in_code_fence = false;

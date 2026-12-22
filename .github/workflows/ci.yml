@@ -280,6 +280,10 @@ jobs:
             echo "ERROR: url crate leaked into minimal build of web-engine" >&2
             exit 1
           fi
+          if cargo tree -p web-engine --no-default-features --prefix none | grep -E '^base64 '; then
+            echo "ERROR: base64 crate leaked into minimal build of web-engine" >&2
+            exit 1
+          fi
           if cargo tree -p browser-app-ffi --no-default-features -e features --prefix none | grep -E 'desktop-profiles'; then
             echo "ERROR: desktop-profiles feature leaked into minimal build of browser-app-ffi" >&2
             exit 1

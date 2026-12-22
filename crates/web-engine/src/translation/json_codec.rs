@@ -83,8 +83,16 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
 
 /// Parses an RFC 8259 JSON document with bounded recursion depth.
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, WebEngineError> {
+    parse_json_bytes(input.as_bytes())
+}
+
+/// Parses an RFC 8259 JSON document from raw UTF-8 bytes with bounded recursion depth.
+pub(crate) fn parse_json_bytes(input: &[u8]) -> Result<JsonValue, WebEngineError> {
+    let source = std::str::from_utf8(input)
+        .map_err(|_| EngineError::TranslationError("invalid UTF-8 in JSON response".to_owned()))?;
     let mut parser = JsonParser {
-        bytes: input.as_bytes(),
+        source,
+        bytes: source.as_bytes(),
         pos: 0,
     };
     parser.skip_ws();
@@ -99,6 +107,7 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, WebEngineError> {
 }
 
 struct JsonParser<'a> {
+    source: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -164,7 +173,7 @@ impl<'a> JsonParser<'a> {
                 break;
             }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+        let slice = self.source.get(start..self.pos).ok_or_else(|| {
             EngineError::TranslationError("invalid UTF-8 in JSON number".to_owned())
         })?;
         let parsed = slice.parse::<f64>().map_err(|_| {
@@ -249,14 +258,18 @@ impl<'a> JsonParser<'a> {
                     ));
                 }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
+                    let chunk_start = self.pos;
+                    while self.pos < self.bytes.len() {
+                        let byte = self.bytes[self.pos];
+                        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let chunk = self.source.get(chunk_start..self.pos).ok_or_else(|| {
                         EngineError::TranslationError("invalid UTF-8 in JSON string".to_owned())
                     })?;
-                    let ch = rest.chars().next().ok_or_else(|| {
-                        EngineError::TranslationError("unexpected EOF in JSON string".to_owned())
-                    })?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    out.push_str(chunk);
                 }
             }
         }
@@ -342,5 +355,73 @@ impl<'a> JsonParser<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{JsonValue, parse_json, parse_json_bytes};
+
+    #[test]
+    fn parses_256kib_json_string_in_linear_time() {
+        const PAYLOAD_BYTES: usize = 256 * 1024;
+        let body = "a".repeat(PAYLOAD_BYTES);
+        let json = format!("\"{body}\"");
+
+        let start = Instant::now();
+        let parsed = parse_json(&json).expect("256 KiB JSON string should parse");
+        let elapsed = start.elapsed();
+
+        assert_eq!(parsed, JsonValue::String(body));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "256 KiB JSON string took {elapsed:?}, expected linear-time parsing well under 50 ms"
+        );
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_adjacent_to_escapes_and_surrogate_pairs() {
+        let input = r#"{"msg":"café\n日本語\"🚀\\テスト\uD83D\uDE00fin"}"#;
+        let parsed = parse_json(input).expect("valid UTF-8 + escapes + surrogate pair");
+        assert_eq!(
+            parsed.get("msg").and_then(JsonValue::as_str),
+            Some("café\n日本語\"🚀\\テスト😀fin")
+        );
+    }
+
+    #[test]
+    fn rejects_unescaped_control_bytes_invalid_utf8_and_bad_escapes() {
+        // Unescaped control character after a contiguous unescaped run.
+        let control_err = parse_json("\"hello\x07world\"").expect_err("must reject control char");
+        assert!(
+            control_err
+                .to_string()
+                .contains("unescaped control character"),
+            "unexpected error: {control_err}"
+        );
+
+        // Invalid UTF-8 inside a JSON string.
+        let bad_utf8_in_str =
+            parse_json_bytes(b"\"abc\xffdef\"").expect_err("must reject invalid UTF-8 in string");
+        assert!(
+            bad_utf8_in_str.to_string().contains("invalid UTF-8"),
+            "unexpected error: {bad_utf8_in_str}"
+        );
+
+        // Invalid UTF-8 outside a JSON string.
+        let bad_utf8_outside = parse_json_bytes(b" \xff \"ok\"")
+            .expect_err("must reject invalid UTF-8 outside string");
+        assert!(
+            bad_utf8_outside.to_string().contains("invalid UTF-8"),
+            "unexpected error: {bad_utf8_outside}"
+        );
+
+        // Unpaired high surrogate and invalid \uXXXX escape.
+        assert!(parse_json(r#""\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83D\u0041""#).is_err());
+        assert!(parse_json(r#""\u12""#).is_err());
+        assert!(parse_json(r#""\uZZZZ""#).is_err());
     }
 }

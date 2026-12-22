@@ -256,6 +256,10 @@ cargo test -p browser-app --features net,persistence,desktop-keyring,media --tes
 # - Custom profile directory (--profile-dir <PATH>) for versioned config.toml, tabs.redb, and audit.redb:
 cargo run -p browser-app --features persistence -- --profile-dir <PATH> --headless --dry-run
 
+# - Export or import bookmarks as Netscape HTML (.html/.htm) or CSV (.csv):
+cargo run -p browser-app -- --export-bookmarks bookmarks.html
+cargo run -p browser-app -- --import-bookmarks bookmarks.csv
+
 # - Opt-in Ed25519 signed desktop self-updater (`--features updater,net`):
 #   Selects `stable` (default) or `prerelease` channel via `--update-channel <CHANNEL>`:
 cargo run -p browser-app --features updater,net -- --check-update --update-channel stable

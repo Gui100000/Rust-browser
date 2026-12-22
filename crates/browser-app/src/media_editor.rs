@@ -103,6 +103,33 @@ impl BrowserApp {
         self.last_media_edit_result.as_ref()
     }
 
+    /// Captures the active viewport into the bounded screenshot store, loads it into the
+    /// Post-Capture Media Editor and metadata inspector, and synchronizes
+    /// [`browser_ui::HeadlessUiShell::media_editor`].
+    ///
+    /// # Errors
+    /// Returns [`web_engine::capture::CaptureError`] if viewport screenshot capture fails.
+    pub fn capture_viewport_into_media_editor(
+        &mut self,
+    ) -> Result<LoadedMediaCaptureSummary, web_engine::capture::CaptureError> {
+        let (capture_id, screenshot) = self.capture_viewport_screenshot_and_store()?;
+        let source_url = self
+            .tabs
+            .active_tab()
+            .map(|tab| tab.url.clone())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let provenance = format!("capture:screenshot:{}", redact_sensitive_text(&source_url));
+        let summary = self.load_screenshot_into_media_editor(
+            capture_id,
+            &screenshot,
+            TrustLevel::UserDirect,
+            provenance,
+        );
+        self.ui.media_editor_mut().validation_error = None;
+        Ok(summary)
+    }
+
     /// Loads a [`GranularScreenshotResult`] into the Post-Capture Media Editor, caches its raw
     /// PNG payload for subsequent UI edit/export commands, indexes it in the inspectable file
     /// registry, and synchronizes [`browser_ui::HeadlessUiShell::media_editor`].

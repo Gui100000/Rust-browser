@@ -6,7 +6,10 @@ use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
 use crate::wgpu_host::theme::ChromePalette;
 
-use super::{ChromeDrawerInputState, MIN_DRAWER_TARGET_PX, two_line_drawer_row_height};
+use super::{
+    ChromeDrawerInputState, MAX_EXPORT_PREVIEW_BYTES, MIN_DRAWER_TARGET_PX, truncate_utf8_prefix,
+    two_line_drawer_row_height,
+};
 
 pub(super) fn render_bookmarks_drawer(
     ui: &mut egui::Ui,
@@ -36,6 +39,10 @@ pub(super) fn render_bookmarks_drawer(
             .push(ChromeRenderAction::ToggleActiveTabBookmark);
     }
     ui.add_space(6.0);
+
+    render_bookmarks_migration_section(ui, shell, &palette, drawer_state, result);
+    ui.add_space(6.0);
+    ui.separator();
 
     let mut filter = shell.bookmarks().filter_query.clone();
     let filter_resp =
@@ -154,6 +161,10 @@ pub(super) fn render_history_drawer(
         }
     });
     ui.add_space(6.0);
+
+    render_history_migration_section(ui, shell, &palette, drawer_state, result);
+    ui.add_space(6.0);
+    ui.separator();
 
     let mut navigate_url: Option<String> = None;
     let mut remove_id: Option<u64> = None;
@@ -348,4 +359,206 @@ pub(super) fn render_downloads_drawer(
         let _ = shell.downloads_mut().remove_download(id);
         result.actions.push(ChromeRenderAction::RemoveDownload(id));
     }
+}
+
+fn render_bookmarks_migration_section(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) {
+    ui.strong("Import / Export Bookmarks");
+    ui.horizontal_wrapped(|ui| {
+        let export_html_resp = ui
+            .add(
+                egui::Button::new("Export HTML")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .on_hover_text("Export bookmarks in Netscape Bookmark HTML format");
+        drawer_state.record_focusable_response(ui, shell, palette, &export_html_resp);
+        if export_html_resp.clicked() {
+            result.actions.push(ChromeRenderAction::ExportBookmarksHtml);
+        }
+
+        let export_csv_resp = ui
+            .add(
+                egui::Button::new("Export CSV")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .on_hover_text("Export bookmarks in RFC 4180 CSV format");
+        drawer_state.record_focusable_response(ui, shell, palette, &export_csv_resp);
+        if export_csv_resp.clicked() {
+            result.actions.push(ChromeRenderAction::ExportBookmarksCsv);
+        }
+    });
+
+    let import_edit_resp = ui.add_sized(
+        [ui.available_width().max(120.0), MIN_DRAWER_TARGET_PX],
+        egui::TextEdit::singleline(&mut drawer_state.bookmark_import_draft)
+            .hint_text("Paste Netscape HTML or CSV bookmarks..."),
+    );
+    drawer_state.record_focusable_response(ui, shell, palette, &import_edit_resp);
+
+    let has_draft = !drawer_state.bookmark_import_draft.trim().is_empty();
+    ui.horizontal_wrapped(|ui| {
+        let import_html_resp = ui
+            .add_enabled(
+                has_draft,
+                egui::Button::new("Import HTML")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .on_hover_text("Import bookmarks from pasted Netscape HTML");
+        drawer_state.record_focusable_response(ui, shell, palette, &import_html_resp);
+        if import_html_resp.clicked() && has_draft {
+            let payload = std::mem::take(&mut drawer_state.bookmark_import_draft);
+            result
+                .actions
+                .push(ChromeRenderAction::ImportBookmarksHtml(payload));
+        }
+
+        let import_csv_resp = ui
+            .add_enabled(
+                has_draft,
+                egui::Button::new("Import CSV")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .on_hover_text("Import bookmarks from pasted RFC 4180 CSV");
+        drawer_state.record_focusable_response(ui, shell, palette, &import_csv_resp);
+        if import_csv_resp.clicked() && has_draft {
+            let payload = std::mem::take(&mut drawer_state.bookmark_import_draft);
+            result
+                .actions
+                .push(ChromeRenderAction::ImportBookmarksCsv(payload));
+        }
+    });
+
+    if let Some(status) = shell.migration_feedback().bookmarks_status.as_deref() {
+        ui.small(status);
+    }
+
+    let mut clear_export = false;
+    if let Some(payload) = shell.migration_feedback().bookmarks_export.as_deref() {
+        clear_export = render_export_preview_box(
+            ui,
+            shell,
+            palette,
+            drawer_state,
+            "bookmarks_export_preview_scroll",
+            "Bookmarks Export",
+            payload,
+        );
+    }
+    if clear_export {
+        shell.migration_feedback_mut().bookmarks_export = None;
+    }
+}
+
+fn render_history_migration_section(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
+) {
+    ui.strong("Import / Export History (CSV)");
+    ui.horizontal_wrapped(|ui| {
+        let export_csv_resp = ui
+            .add(
+                egui::Button::new("Export CSV")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            )
+            .on_hover_text("Export browsing history in RFC 4180 CSV format");
+        drawer_state.record_focusable_response(ui, shell, palette, &export_csv_resp);
+        if export_csv_resp.clicked() {
+            result.actions.push(ChromeRenderAction::ExportHistoryCsv);
+        }
+    });
+
+    let import_edit_resp = ui.add_sized(
+        [ui.available_width().max(120.0), MIN_DRAWER_TARGET_PX],
+        egui::TextEdit::singleline(&mut drawer_state.history_import_draft)
+            .hint_text("Paste RFC 4180 CSV history (url,title,visit_count)..."),
+    );
+    drawer_state.record_focusable_response(ui, shell, palette, &import_edit_resp);
+
+    let has_draft = !drawer_state.history_import_draft.trim().is_empty();
+    let import_csv_resp = ui
+        .add_enabled(
+            has_draft,
+            egui::Button::new("Import CSV")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        )
+        .on_hover_text("Import browsing history entries from pasted CSV");
+    drawer_state.record_focusable_response(ui, shell, palette, &import_csv_resp);
+    if import_csv_resp.clicked() && has_draft {
+        let payload = std::mem::take(&mut drawer_state.history_import_draft);
+        result
+            .actions
+            .push(ChromeRenderAction::ImportHistoryCsv(payload));
+    }
+
+    if let Some(status) = shell.migration_feedback().history_status.as_deref() {
+        ui.small(status);
+    }
+
+    let mut clear_export = false;
+    if let Some(payload) = shell.migration_feedback().history_export.as_deref() {
+        clear_export = render_export_preview_box(
+            ui,
+            shell,
+            palette,
+            drawer_state,
+            "history_export_preview_scroll",
+            "History Export",
+            payload,
+        );
+    }
+    if clear_export {
+        shell.migration_feedback_mut().history_export = None;
+    }
+}
+
+fn render_export_preview_box(
+    ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
+    scroll_id: &str,
+    heading: &str,
+    payload: &str,
+) -> bool {
+    let mut clear_clicked = false;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.strong(format!("{heading} ({} bytes)", payload.len()));
+        let clear_resp = ui.add(
+            egui::Button::new("Clear")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, palette, &clear_resp);
+        if clear_resp.clicked() {
+            clear_clicked = true;
+        }
+    });
+    let (mut preview_slice, truncated) = truncate_utf8_prefix(payload, MAX_EXPORT_PREVIEW_BYTES);
+    egui::ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .max_height(84.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut preview_slice)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+        });
+    if truncated {
+        ui.weak(format!(
+            "Preview truncated to {} of {} bytes.",
+            preview_slice.len(),
+            payload.len()
+        ));
+    }
+    clear_clicked
 }

@@ -47,7 +47,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `tls_policy` | ADR 0005 TLS policy helpers | Enforces audited Pure-Rust TLS build and release channel policy. |
 | `viewport_hit_test` | `ViewportHitTarget`, `ViewportTextInputOutcome`, `hit_test_viewport_interactive_node`, `resolve_href_against_base`, `apply_focused_viewport_text_input` | Shared scroll/zoom-aware `SemanticGraph` hit-testing, fail-closed relative `href` resolution, and focused webpage form text input for desktop and FFI hosts. |
 | `webauthn_host` | `BrowserWebAuthnHost`, `default_webauthn_provider`, `open_persistent_webauthn_provider` (`webauthn`) | Bridges `web-engine`'s `JsWebAuthnHost` callbacks to `browser-core`'s taint-gated `WebAuthnProvider` (`PasskeyWebAuthnProvider` when `webauthn` is enabled, `DisabledWebAuthnProvider` otherwise). |
-| `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 18 runtime, transport, worker, and self-update flags. |
+| `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 20 runtime, transport, migration, worker, and self-update flags. |
 
 ## CLI Flags (`src/main.rs`)
 
@@ -67,6 +67,8 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `--transport-trust-ceiling <LEVEL>` | Opt-in wire transport trust ceiling: `untrusted` (default), `external`, or `user-direct` (`trusted-system` is rejected fail-closed). |
 | `--js-worker` | Run the isolated Pure-Rust `boa_engine` JS worker loop over `stdin`/`stdout`. |
 | `--terminal-workdir <PATH>` | Opt-in desktop HITL terminal allowlisted working directory (requires `desktop-profiles`). |
+| `--export-bookmarks <PATH>` | Export bookmarks from the active profile to a Netscape `.html` or RFC 4180 `.csv` file and exit. |
+| `--import-bookmarks <PATH>` | Import bookmarks from a Netscape `.html` or RFC 4180 `.csv` file into the active profile and exit. |
 | `--check-update` | Check for a signed update manifest on the selected channel (requires `updater,net`). |
 | `--apply-update` | Download, verify, stage, and atomically apply a signed desktop update (requires `updater,net`). |
 | `--rollback-update` | Restore the previous desktop binary backup (`<exe>.old`) and clear any pending-upgrade marker. |

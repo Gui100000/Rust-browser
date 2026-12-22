@@ -32,7 +32,7 @@ pub(crate) fn render_media_editor_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
-    _result: &mut ChromeRenderResult,
+    result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
     let header_resp = ui.horizontal(|ui| {
@@ -59,7 +59,24 @@ pub(crate) fn render_media_editor_drawer(
     let loaded = shell.media_editor().loaded_capture.clone();
     let Some(capture) = loaded else {
         ui.weak("No screenshot or video capture loaded yet.");
-        ui.weak("Capture a screenshot or record a viewport video to zoom, resize, retime FPS, and export.");
+        ui.weak("Capture the active viewport to zoom, resize, retime FPS, and export.");
+        ui.add_space(8.0);
+        let capture_resp = ui
+            .add(
+                egui::Button::new("Capture Current Viewport")
+                    .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+            )
+            .on_hover_text("Capture a PNG screenshot of the active webpage into the Media Editor");
+        drawer_state.record_focusable_response(ui, shell, &palette, &capture_resp);
+        if capture_resp.clicked() {
+            result
+                .actions
+                .push(ChromeRenderAction::CaptureViewportToMediaEditor);
+        }
+        if let Some(err) = shell.media_editor().validation_error.as_deref() {
+            ui.add_space(6.0);
+            ui.colored_label(palette.error_text, err);
+        }
         return;
     };
 

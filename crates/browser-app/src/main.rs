@@ -493,6 +493,22 @@ fn run_with_options(
             return ExitCode::FAILURE;
         }
     };
+    if options.import_bookmarks.is_some() || options.export_bookmarks.is_some() {
+        return match cli::run_cli_bookmark_migration(
+            &mut app,
+            options.import_bookmarks.as_deref(),
+            options.export_bookmarks.as_deref(),
+        ) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Rust-browser bookmark migration error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Err(err) = apply_cli_startup_urls(&mut app, &config, &options.startup_urls) {
         eprintln!("Rust-browser CLI error: {err}");
         return ExitCode::FAILURE;
@@ -931,6 +947,8 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                export_bookmarks: None,
+                import_bookmarks: None,
                 startup_urls: Vec::new(),
             })
         );
@@ -1074,6 +1092,8 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                export_bookmarks: None,
+                import_bookmarks: None,
                 startup_urls: Vec::new(),
             })
         );
@@ -1102,6 +1122,8 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                export_bookmarks: None,
+                import_bookmarks: None,
                 startup_urls: Vec::new(),
             })
         );
@@ -1130,6 +1152,8 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                export_bookmarks: None,
+                import_bookmarks: None,
                 startup_urls: Vec::new(),
             })
         );
@@ -1210,6 +1234,8 @@ mod tests {
                 transport_trust_ceiling: None,
                 js_worker: false,
                 terminal_workdir: None,
+                export_bookmarks: None,
+                import_bookmarks: None,
                 startup_urls: Vec::new(),
             })
         );

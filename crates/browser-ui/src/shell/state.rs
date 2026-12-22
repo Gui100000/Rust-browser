@@ -101,6 +101,7 @@ impl HeadlessUiShell {
             translation_override,
             media_editor,
             metadata_inspector,
+            migration_feedback: super::MigrationDrawerFeedback::default(),
             pending_shell_commands: Vec::new(),
             handoff_switch,
             handoff_workspace,

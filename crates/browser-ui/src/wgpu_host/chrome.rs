@@ -44,7 +44,10 @@ const MIN_TARGET_PX: f32 = 24.0;
 
 /// User-triggered desktop chrome action emitted during an `egui` frame for consumption by the
 /// application coordinator.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Implements a redacted [`std::fmt::Debug`] representation so passphrases and migration
+/// payloads are never emitted into logs or diagnostic output.
+#[derive(Clone, PartialEq)]
 pub enum ChromeRenderAction {
     /// Operator selected a different tab in the vertical Tab Tree sidebar.
     SelectTab(TabId),
@@ -83,6 +86,44 @@ pub enum ChromeRenderAction {
     DetachToBackground,
     /// Operator selected a recently inspected file in the File Metadata Inspector drawer.
     SelectRecentInspectedFile(usize),
+    /// Operator requested capturing the active viewport into the Post-Capture Media Editor.
+    CaptureViewportToMediaEditor,
+    /// Operator requested exporting bookmarks in Netscape HTML format from the Bookmarks drawer.
+    ExportBookmarksHtml,
+    /// Operator requested importing Netscape HTML bookmarks from the Bookmarks drawer.
+    ImportBookmarksHtml(String),
+    /// Operator requested exporting bookmarks in RFC 4180 CSV format from the Bookmarks drawer.
+    ExportBookmarksCsv,
+    /// Operator requested importing RFC 4180 CSV bookmarks from the Bookmarks drawer.
+    ImportBookmarksCsv(String),
+    /// Operator requested exporting browsing history in RFC 4180 CSV format from the History drawer.
+    ExportHistoryCsv,
+    /// Operator requested importing browsing history in RFC 4180 CSV format from the History drawer.
+    ImportHistoryCsv(String),
+    /// Operator requested exporting an Argon2id + XChaCha20Poly1305 encrypted profile bundle.
+    ExportEncryptedBundle {
+        /// User-supplied encryption passphrase (never logged).
+        passphrase: String,
+        /// Whether to include bookmarks in the encrypted bundle.
+        include_bookmarks: bool,
+        /// Whether to include browsing history in the encrypted bundle.
+        include_history: bool,
+        /// Whether to include browser settings in the encrypted bundle.
+        include_settings: bool,
+    },
+    /// Operator requested decrypting and applying an encrypted profile bundle.
+    ImportEncryptedBundle {
+        /// Encoded encrypted bundle JSON envelope (never logged).
+        payload: String,
+        /// User-supplied decryption passphrase (never logged).
+        passphrase: String,
+        /// Whether to restore bookmarks from the decrypted bundle.
+        include_bookmarks: bool,
+        /// Whether to restore browsing history from the decrypted bundle.
+        include_history: bool,
+        /// Whether to restore browser settings from the decrypted bundle.
+        include_settings: bool,
+    },
     /// Operator scrolled the central web content viewport (in logical points; negative `delta_y` scrolls down).
     ScrollViewport {
         /// Horizontal scroll delta in logical points.
@@ -104,6 +145,102 @@ pub enum ChromeRenderAction {
         /// Number of Unicode scalar values to delete before inserting `text`.
         backspace_count: u32,
     },
+}
+
+impl std::fmt::Debug for ChromeRenderAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SelectTab(id) => f.debug_tuple("SelectTab").field(id).finish(),
+            Self::RequestControlMode(mode) => {
+                f.debug_tuple("RequestControlMode").field(mode).finish()
+            }
+            Self::EmergencyStop => f.write_str("EmergencyStop"),
+            Self::ResolveSafetyPrompt { action, pre_auth } => f
+                .debug_struct("ResolveSafetyPrompt")
+                .field("action", action)
+                .field("pre_auth", pre_auth)
+                .finish(),
+            Self::DismissSafetyPrompt => f.write_str("DismissSafetyPrompt"),
+            Self::UpdateSettings(settings) => {
+                f.debug_tuple("UpdateSettings").field(settings).finish()
+            }
+            Self::ToggleActiveTabBookmark => f.write_str("ToggleActiveTabBookmark"),
+            Self::RemoveBookmark(id) => f.debug_tuple("RemoveBookmark").field(id).finish(),
+            Self::RemoveHistoryEntry(id) => f.debug_tuple("RemoveHistoryEntry").field(id).finish(),
+            Self::ClearHistory => f.write_str("ClearHistory"),
+            Self::CancelDownload(id) => f.debug_tuple("CancelDownload").field(id).finish(),
+            Self::RemoveDownload(id) => f.debug_tuple("RemoveDownload").field(id).finish(),
+            Self::RevokePreAuthorization(id) => {
+                f.debug_tuple("RevokePreAuthorization").field(id).finish()
+            }
+            Self::ClearBrowsingData(scope) => {
+                f.debug_tuple("ClearBrowsingData").field(scope).finish()
+            }
+            Self::DetachToBackground => f.write_str("DetachToBackground"),
+            Self::SelectRecentInspectedFile(idx) => f
+                .debug_tuple("SelectRecentInspectedFile")
+                .field(idx)
+                .finish(),
+            Self::CaptureViewportToMediaEditor => f.write_str("CaptureViewportToMediaEditor"),
+            Self::ExportBookmarksHtml => f.write_str("ExportBookmarksHtml"),
+            Self::ImportBookmarksHtml(_) => f
+                .debug_tuple("ImportBookmarksHtml")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::ExportBookmarksCsv => f.write_str("ExportBookmarksCsv"),
+            Self::ImportBookmarksCsv(_) => f
+                .debug_tuple("ImportBookmarksCsv")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::ExportHistoryCsv => f.write_str("ExportHistoryCsv"),
+            Self::ImportHistoryCsv(_) => f
+                .debug_tuple("ImportHistoryCsv")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::ExportEncryptedBundle {
+                include_bookmarks,
+                include_history,
+                include_settings,
+                ..
+            } => f
+                .debug_struct("ExportEncryptedBundle")
+                .field("passphrase", &"[REDACTED]")
+                .field("include_bookmarks", include_bookmarks)
+                .field("include_history", include_history)
+                .field("include_settings", include_settings)
+                .finish(),
+            Self::ImportEncryptedBundle {
+                include_bookmarks,
+                include_history,
+                include_settings,
+                ..
+            } => f
+                .debug_struct("ImportEncryptedBundle")
+                .field("payload", &"[REDACTED]")
+                .field("passphrase", &"[REDACTED]")
+                .field("include_bookmarks", include_bookmarks)
+                .field("include_history", include_history)
+                .field("include_settings", include_settings)
+                .finish(),
+            Self::ScrollViewport { delta_x, delta_y } => f
+                .debug_struct("ScrollViewport")
+                .field("delta_x", delta_x)
+                .field("delta_y", delta_y)
+                .finish(),
+            Self::ClickViewport { local_x, local_y } => f
+                .debug_struct("ClickViewport")
+                .field("local_x", local_x)
+                .field("local_y", local_y)
+                .finish(),
+            Self::ViewportTextInput {
+                backspace_count, ..
+            } => f
+                .debug_struct("ViewportTextInput")
+                .field("text", &"[REDACTED]")
+                .field("backspace_count", backspace_count)
+                .finish(),
+        }
+    }
 }
 
 /// Summary returned after rendering one desktop chrome frame in `egui 0.38`.

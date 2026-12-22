@@ -79,7 +79,15 @@ Every pull request and push to `main` is verified in [`.github/workflows/ci.yml`
 
 ---
 
-## 5. Related Documentation
+## 5. Code Signing & Release Verification Policy
+
+- **Reproducible CI Build Provenance:** Official prerelease and tagged release binaries are built directly from this public GitHub repository via GitHub Actions ([`.github/workflows/prerelease-windows-android.yml`](./.github/workflows/prerelease-windows-android.yml) and [`.github/workflows/release.yml`](./.github/workflows/release.yml)) and published alongside `SHA256SUMS.txt` checksums and Ed25519-signed `update-manifest.json` manifests (`updater` feature).
+- **Windows Authenticode Code Signing (SignPath Foundation Onboarding):** Current Windows prerelease builds are **unsigned** while onboarding is in progress; verify `SHA256SUMS.txt` before running. Once active, official Windows releases will be signed via SignPath Foundation under maintainer approval. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Android APK Signing Transparency:** Release Android APKs publish their signing certificate SHA-256 fingerprint in the release notes when signed with the release keystore, or are explicitly labeled as debug-signed or unsigned fallback builds.
+
+---
+
+## 6. Related Documentation
 
 - [`docs/security.md`](./docs/security.md) — Detailed technical security model (taint firewall, circuit breaker, Zero-Token Sleep, multi-tab isolation, and supply-chain governance).
 - [`PRIVACY.md`](./PRIVACY.md) — Privacy policy, telemetry disclosure, GDPR/CCPA notice, and external LLM data-sharing boundaries.

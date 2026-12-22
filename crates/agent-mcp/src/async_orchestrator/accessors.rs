@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use browser_core::{
     AuditSink, DeviceFormFactor, HandoffResolution, InMemoryHookBus, InMemorySkillRegistry,
@@ -69,6 +69,37 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self
     }
 
+    /// Returns a cloned `Arc` handle to the shared active session identifier cell so session
+    /// rotations propagate immediately to any attached orchestrator.
+    #[must_use]
+    pub fn session_id_arc(&self) -> Arc<RwLock<Option<String>>> {
+        Arc::clone(&self.services.session_id)
+    }
+
+    /// Registers or clears a callback invoked when host runtime settings change so attached
+    /// orchestrators can stay synchronized.
+    pub fn set_runtime_settings_sync_hook(&self, hook: Option<RuntimeSettingsSyncHook>) {
+        *self
+            .services
+            .runtime_settings_sync_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// Notifies any registered runtime-settings sync hook with the latest snapshot.
+    pub fn notify_runtime_settings_sync(&self, settings: &RuntimeSettingsSync) {
+        let hook = self
+            .services
+            .runtime_settings_sync_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(callback) = hook {
+            callback(settings);
+        }
+    }
+
     /// Overrides the configured desktop [`TerminalBackend`] implementation with a shared `Arc`
     /// handle.
     #[must_use]
@@ -81,6 +112,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     /// `Arc` handle.
     pub fn set_terminal_backend_arc(&self, backend: Arc<dyn TerminalBackend>) {
         self.write_core().set_terminal_backend_arc(backend);
+    }
+
+    /// Returns a cloned `Arc` handle to the configured [`TerminalBackend`].
+    #[must_use]
+    pub fn terminal_backend_arc(&self) -> Arc<dyn TerminalBackend> {
+        Arc::clone(&self.read_core().terminal_backend)
     }
 
     /// Returns a shared reference to the underlying [`WebEngineFactory`].
@@ -112,10 +149,28 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         self.read_core().hook_bus.clone()
     }
 
+    /// Returns a mutable reference to the [`InMemoryHookBus`] owned by `GovernanceCore`.
+    pub fn hook_bus_mut(&mut self) -> &mut InMemoryHookBus {
+        &mut self
+            .core
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hook_bus
+    }
+
     /// Returns a point-in-time clone of the configured [`InMemorySkillRegistry`].
     #[must_use]
     pub fn skill_registry(&self) -> InMemorySkillRegistry {
         self.read_core().skill_registry.clone()
+    }
+
+    /// Returns a mutable reference to the [`InMemorySkillRegistry`] owned by `GovernanceCore`.
+    pub fn skill_registry_mut(&mut self) -> &mut InMemorySkillRegistry {
+        &mut self
+            .core
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .skill_registry
     }
 
     /// Returns a cloned `Arc` handle to the configured [`TaintFirewall`].

@@ -3,6 +3,7 @@
 pub mod artifacts;
 pub mod http_fixture_server;
 pub mod overlap;
+pub mod zoom;
 
 use std::sync::Arc;
 

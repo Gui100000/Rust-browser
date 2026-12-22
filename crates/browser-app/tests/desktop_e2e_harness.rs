@@ -985,3 +985,10 @@ fn e2e_gui_wgpu_chrome_presentation_widget_overlap_and_interactions() {
 
     report.flush_if_artifact_dir_set("desktop_e2e_gui_wgpu_report.json");
 }
+
+#[test]
+fn desktop_e2e_viewport_zoom_parity() {
+    desktop_e2e::zoom::verify_portable_desktop_viewport_zoom();
+    #[cfg(feature = "gui-wgpu")]
+    desktop_e2e::zoom::verify_gui_wgpu_desktop_viewport_zoom();
+}

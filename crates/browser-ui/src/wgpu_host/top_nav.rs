@@ -58,7 +58,11 @@ pub(super) fn render_top_nav_bar(
     } else {
         base_target_px
     };
-    let single_row_min_w = TOP_BAR_SINGLE_ROW_MIN_WIDTH + (target_px - 32.0).max(0.0) * 24.0;
+    let zoom_pct = (shell.viewport_zoom() * 100.0).round() as u32;
+    let show_zoom_badge = zoom_pct != 100;
+    let single_row_min_w = TOP_BAR_SINGLE_ROW_MIN_WIDTH
+        + (target_px - 32.0).max(0.0) * 24.0
+        + if show_zoom_badge { 200.0 } else { 0.0 };
     let is_single_row = !is_compact && available_w >= single_row_min_w;
     let mut toggle_rect = None;
 
@@ -288,9 +292,17 @@ fn render_nav_and_url_controls(
         lock_text,
     );
 
+    let zoom_pct = (shell.viewport_zoom() * 100.0).round() as u32;
+    let show_zoom_badge = zoom_pct != 100;
+    let zoom_badge_reserve = if show_zoom_badge {
+        target_px.max(48.0) + ui.spacing().item_spacing.x
+    } else {
+        0.0
+    };
+
     let mut url_draft = shell.url_bar().value.clone();
     let address_width = if two_row_mode {
-        let bookmark_reserve = target_px + ui.spacing().item_spacing.x + 8.0;
+        let bookmark_reserve = target_px + ui.spacing().item_spacing.x + zoom_badge_reserve + 8.0;
         let max_row_width = ui.max_rect().width().max(64.0);
         let min_url_width = (if is_compact { 64.0_f32 } else { 120.0_f32 }).min(max_row_width);
         (ui.available_width() - bookmark_reserve)
@@ -299,9 +311,9 @@ fn render_nav_and_url_controls(
     } else {
         let target_extra = (target_px - 32.0).max(0.0) * 12.0;
         let right_reserve = if show_compact_tab_controls {
-            980.0 + target_extra
+            980.0 + target_extra + zoom_badge_reserve
         } else {
-            930.0 + target_extra
+            930.0 + target_extra + zoom_badge_reserve
         };
         (ui.available_width() - right_reserve).max(100.0)
     };
@@ -354,6 +366,21 @@ fn render_nav_and_url_controls(
         result
             .actions
             .push(ChromeRenderAction::ToggleActiveTabBookmark);
+    }
+
+    if show_zoom_badge {
+        let badge_label = format!("{zoom_pct}%");
+        if ui
+            .add(
+                egui::Button::new(selectable_button_text(&badge_label, true, palette))
+                    .selected(true)
+                    .min_size(egui::vec2(target_px.max(44.0), target_px)),
+            )
+            .on_hover_text("Page zoom level — click or press Ctrl+0 to reset to 100%")
+            .clicked()
+        {
+            result.actions.push(ChromeRenderAction::ResetViewportZoom);
+        }
     }
 
     toggle_rect

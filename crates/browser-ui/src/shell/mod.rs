@@ -257,6 +257,7 @@ pub struct HeadlessUiShell {
     pre_auth_grants: Vec<PreAuthGrantSummary>,
     compatibility_notices: Vec<CompatibilityNotice>,
     viewport_subtree: Option<ViewportAccessibilitySubtree>,
+    viewport_zoom: f32,
     accessibility_attached: bool,
     accessibility_bridge: Box<dyn AccessibilityBridge>,
     bridge_publish_count: u64,
@@ -306,6 +307,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("pre_auth_grants", &self.pre_auth_grants)
             .field("compatibility_notices", &self.compatibility_notices)
             .field("viewport_subtree", &self.viewport_subtree)
+            .field("viewport_zoom", &self.viewport_zoom)
             .field("accessibility_attached", &self.accessibility_attached)
             .field("bridge_publish_count", &self.bridge_publish_count)
             .finish_non_exhaustive()
@@ -356,6 +358,7 @@ impl Clone for HeadlessUiShell {
             pre_auth_grants: self.pre_auth_grants.clone(),
             compatibility_notices: self.compatibility_notices.clone(),
             viewport_subtree: self.viewport_subtree.clone(),
+            viewport_zoom: self.viewport_zoom,
             accessibility_attached: self.accessibility_attached,
             accessibility_bridge: Box::new(NoopAccessibilityBridge),
             bridge_publish_count: 0,
@@ -368,6 +371,20 @@ impl HeadlessUiShell {
     #[must_use]
     pub const fn migration_feedback(&self) -> &MigrationDrawerFeedback {
         &self.migration_feedback
+    }
+
+    /// Returns the active web viewport zoom factor (clamped to `[0.5, 4.0]`, default `1.0`).
+    #[must_use]
+    pub const fn viewport_zoom(&self) -> f32 {
+        self.viewport_zoom
+    }
+
+    /// Updates the mirrored web viewport zoom factor clamped to `[0.5, 4.0]`.
+    /// Non-finite or non-positive values are ignored.
+    pub fn set_viewport_zoom(&mut self, zoom: f32) {
+        if zoom.is_finite() && zoom > 0.0 {
+            self.viewport_zoom = zoom.clamp(0.5, 4.0);
+        }
     }
 
     /// Returns a mutable reference to the migration export previews and status feedback.

@@ -124,6 +124,7 @@ impl HeadlessUiShell {
             pre_auth_grants: Vec::new(),
             compatibility_notices: Vec::new(),
             viewport_subtree: None,
+            viewport_zoom: 1.0,
             accessibility_attached: config.execution_mode == ExecutionMode::Gui,
             accessibility_bridge: Box::new(NoopAccessibilityBridge),
             bridge_publish_count: 0,

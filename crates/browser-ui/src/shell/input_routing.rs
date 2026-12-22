@@ -493,6 +493,24 @@ impl HeadlessUiShell {
                     target: self.focus_state.active_target,
                 }
             }
+            Some(ShortcutAction::ZoomIn) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                InputOutcome::Command(UiCommand::ZoomIn)
+            }
+            Some(ShortcutAction::ZoomOut) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                InputOutcome::Command(UiCommand::ZoomOut)
+            }
+            Some(ShortcutAction::ResetZoom) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                InputOutcome::Command(UiCommand::ResetZoom)
+            }
             None => InputOutcome::Unhandled,
         }
     }

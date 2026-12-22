@@ -460,7 +460,7 @@ fn wcag_214_keyboard_shortcuts_compliance_aliases_and_modal_suppression() {
     let map = ShortcutMap::default();
 
     // Every single default binding must satisfy WCAG 2.2 SC 2.1.4 and round-trip its config key.
-    assert_eq!(map.bindings.len(), 17);
+    assert_eq!(map.bindings.len(), 20);
     for (&action, binding) in &map.bindings {
         assert!(
             binding.is_wcag_214_compliant(),

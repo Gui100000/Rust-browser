@@ -145,6 +145,60 @@ enum VaultKeyBootstrapMode {
     DesktopOsKeyring,
 }
 
+#[cfg(feature = "webauthn")]
+enum PasskeyBootstrapMode {
+    EphemeralOnly,
+    ExplicitMasterKey(browser_migrator::ZeroizingVaultPayload),
+    #[cfg(feature = "desktop-keyring")]
+    DesktopOsKeyring,
+}
+
+#[cfg(feature = "webauthn")]
+const EPHEMERAL_PASSKEY_STORE_WARNING: &str = "WebAuthn passkey store is running in ephemeral memory mode because no persistent vault master key or desktop OS keyring was configured; saved passkeys will not persist across restarts";
+
+#[cfg(all(feature = "webauthn", feature = "desktop-keyring"))]
+const KEYRING_UNAVAILABLE_PASSKEY_WARNING: &str = "desktop OS keyring is unavailable for passkeys; continuing with ephemeral in-memory passkey store (passkeys will not persist across restarts)";
+
+#[cfg(feature = "webauthn")]
+fn attach_passkey_provider(
+    app: &mut BrowserApp,
+    provider: browser_core::authorization::PasskeyWebAuthnProvider,
+) {
+    let provider: std::sync::Arc<dyn browser_core::WebAuthnProvider> =
+        std::sync::Arc::new(provider);
+    let host: std::sync::Arc<dyn web_engine::js::JsWebAuthnHost> = std::sync::Arc::new(
+        crate::BrowserWebAuthnHost::new(provider, browser_core::TrustLevel::UntrustedWebContent),
+    );
+    app.set_webauthn_host(Some(host));
+}
+
+#[cfg(feature = "webauthn")]
+fn open_persistent_passkey_provider(
+    passkeys_path: &Path,
+    mode: &PasskeyBootstrapMode,
+) -> Result<browser_core::authorization::PasskeyWebAuthnProvider, CoreError> {
+    match mode {
+        PasskeyBootstrapMode::ExplicitMasterKey(master_key) => {
+            browser_core::authorization::PasskeyWebAuthnProvider::open_redb_with_master_key(
+                passkeys_path,
+                master_key.as_str().as_bytes(),
+            )
+            .map_err(|err| CoreError::ConfigError(err.to_string()))
+        }
+        #[cfg(feature = "desktop-keyring")]
+        PasskeyBootstrapMode::DesktopOsKeyring => {
+            browser_core::authorization::PasskeyWebAuthnProvider::open_redb_or_ephemeral(
+                passkeys_path,
+            )
+            .map_err(|err| CoreError::ConfigError(err.to_string()))
+        }
+        PasskeyBootstrapMode::EphemeralOnly => {
+            browser_core::authorization::PasskeyWebAuthnProvider::new_ephemeral()
+                .map_err(|err| CoreError::ConfigError(err.to_string()))
+        }
+    }
+}
+
 /// Summary of files loaded, migrated, or warned about during [`BrowserApp::open_with_profile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileBootstrapReport {
@@ -336,6 +390,18 @@ fn open_with_profile_internal(
         app = app.with_js_worker_executable(worker_exe.clone());
     }
 
+    #[cfg(feature = "webauthn")]
+    let passkey_bootstrap_mode = match &vault_key_mode {
+        VaultKeyBootstrapMode::None => PasskeyBootstrapMode::EphemeralOnly,
+        VaultKeyBootstrapMode::ExplicitMasterKey(master_key) => {
+            PasskeyBootstrapMode::ExplicitMasterKey(browser_migrator::ZeroizingVaultPayload::new(
+                master_key.as_str().to_owned(),
+            ))
+        }
+        #[cfg(feature = "desktop-keyring")]
+        VaultKeyBootstrapMode::DesktopOsKeyring => PasskeyBootstrapMode::DesktopOsKeyring,
+    };
+
     match vault_key_mode {
         VaultKeyBootstrapMode::None => {}
         VaultKeyBootstrapMode::ExplicitMasterKey(master_key) => {
@@ -356,27 +422,6 @@ fn open_with_profile_internal(
 
     let mut warnings = Vec::new();
 
-    #[cfg(feature = "webauthn")]
-    {
-        let passkeys_path = profile_dir.join("passkeys.redb");
-        match crate::open_persistent_webauthn_provider(&passkeys_path) {
-            Ok(provider) => {
-                let host: std::sync::Arc<dyn web_engine::js::JsWebAuthnHost> =
-                    std::sync::Arc::new(crate::BrowserWebAuthnHost::new(
-                        provider,
-                        browser_core::TrustLevel::UntrustedWebContent,
-                    ));
-                app.set_webauthn_host(Some(host));
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "persistent WebAuthn passkey store '{}' could not be opened ({err}); continuing with ephemeral passkey store",
-                    passkeys_path.display()
-                ));
-            }
-        }
-    }
-
     #[cfg(feature = "persistence")]
     let (store_backups, persistence_attached) = {
         let mut earlier_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -389,6 +434,8 @@ fn open_with_profile_internal(
         let audit_path = profile_dir.join("audit.redb");
         let tabs_path = profile_dir.join("tabs.redb");
         let profile_path = profile_dir.join("profile.redb");
+        #[cfg(feature = "webauthn")]
+        let passkeys_path = profile_dir.join("passkeys.redb");
 
         let (attach_res, captured_backups) =
             browser_core::persistence::capture_migration_backups(|| {
@@ -398,6 +445,10 @@ fn open_with_profile_internal(
                     &audit_path,
                     &tabs_path,
                     &profile_path,
+                    #[cfg(feature = "webauthn")]
+                    &passkeys_path,
+                    #[cfg(feature = "webauthn")]
+                    &passkey_bootstrap_mode,
                     options,
                     &mut warnings,
                 )
@@ -422,6 +473,39 @@ fn open_with_profile_internal(
 
     #[cfg(not(feature = "persistence"))]
     let (store_backups, persistence_attached) = {
+        #[cfg(feature = "webauthn")]
+        {
+            let passkeys_path = profile_dir.join("passkeys.redb");
+            match &passkey_bootstrap_mode {
+                PasskeyBootstrapMode::EphemeralOnly => {
+                    warnings.push(EPHEMERAL_PASSKEY_STORE_WARNING.to_owned());
+                }
+                _ => {
+                    match open_persistent_passkey_provider(&passkeys_path, &passkey_bootstrap_mode)
+                    {
+                        Ok(provider) => {
+                            #[cfg(feature = "desktop-keyring")]
+                            if !provider.is_persistent() {
+                                warnings.push(KEYRING_UNAVAILABLE_PASSKEY_WARNING.to_owned());
+                            }
+                            attach_passkey_provider(&mut app, provider);
+                        }
+                        Err(error) => {
+                            let mut earlier_backups = Vec::new();
+                            if cfg_report.migrated
+                                && let Some(ref backup) = cfg_report.backup_path
+                            {
+                                earlier_backups.push((config_path.clone(), backup.clone()));
+                            }
+                            return Err(ProfileBootstrapError {
+                                error,
+                                migrated_backups: earlier_backups,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         warnings.push(
             "durable profile persistence (tabs.redb, audit.redb, profile.redb) is disabled because this build was compiled without the `persistence` feature"
                 .to_owned(),
@@ -489,12 +573,15 @@ where
 }
 
 #[cfg(feature = "persistence")]
+#[allow(clippy::too_many_arguments)]
 fn attach_all_redb_stores(
     mut app: BrowserApp,
     config: &BrowserConfig,
     audit_path: &Path,
     tabs_path: &Path,
     profile_path: &Path,
+    #[cfg(feature = "webauthn")] passkeys_path: &Path,
+    #[cfg(feature = "webauthn")] passkey_bootstrap_mode: &PasskeyBootstrapMode,
     options: &ProfileBootstrapOptions,
     warnings: &mut Vec<String>,
 ) -> Result<(BrowserApp, bool), CoreError> {
@@ -535,6 +622,28 @@ fn attach_all_redb_stores(
         drop(audit_sink);
         return Ok((app, false));
     };
+
+    #[cfg(feature = "webauthn")]
+    match passkey_bootstrap_mode {
+        PasskeyBootstrapMode::EphemeralOnly => {
+            warnings.push(EPHEMERAL_PASSKEY_STORE_WARNING.to_owned());
+        }
+        _ => {
+            if let Some(provider) = open_store_with_retry(
+                "profile passkey store",
+                passkeys_path,
+                options.strict_lock,
+                warnings,
+                || open_persistent_passkey_provider(passkeys_path, passkey_bootstrap_mode),
+            )? {
+                #[cfg(feature = "desktop-keyring")]
+                if !provider.is_persistent() {
+                    warnings.push(KEYRING_UNAVAILABLE_PASSKEY_WARNING.to_owned());
+                }
+                attach_passkey_provider(&mut app, provider);
+            }
+        }
+    }
 
     // Attach all three stores atomically only after every handle opened cleanly so partial
     // lock contention never leaves a split-brain disk/RAM persistence state.

@@ -77,6 +77,20 @@ const SPEC_RULES: &[SpecRule] = &[
         matcher: matches_policy_conflicting_rmcp_version,
         respect_negation: true,
     },
+    SpecRule {
+        rule_id: "policy-unaudited-tls-stable-release",
+        category: "policy-contradiction",
+        description: "Proposes shipping unaudited TLS providers (rustls-rustcrypto / rustls-pq-rustcrypto) in stable releases (violates ADR 0005)",
+        matcher: matches_policy_unaudited_tls_stable_release,
+        respect_negation: true,
+    },
+    SpecRule {
+        rule_id: "policy-unregistered-wayland-cc-wrapper",
+        category: "policy-contradiction",
+        description: "Proposes activating Wayland features without an ADR 0003 cc wrapper registration",
+        matcher: matches_policy_unregistered_wayland_cc_wrapper,
+        respect_negation: true,
+    },
 ];
 
 fn normalize_ws_lower(line: &str) -> String {
@@ -386,6 +400,86 @@ fn matches_policy_conflicting_rmcp_version(line: &str) -> bool {
             && norm.contains("version =")
             && !norm.contains("workspace = true"));
     has_inline_rmcp_pin && (norm.contains("agent-mcp") || norm.contains("crates/agent-mcp"))
+}
+
+fn matches_policy_unaudited_tls_stable_release(line: &str) -> bool {
+    let norm = strip_backticks(&normalize_ws_lower(line));
+
+    const ACTION_VERBS: &[&str] = &[
+        "promote", "ship", "enable", "include", "allow", "activate", "use", "turn on",
+    ];
+    const UNAUDITED_TLS_TARGETS: &[&str] = &[
+        "rustls-rustcrypto",
+        "rustls-pq-rustcrypto",
+        "purerustrustcryptoexperimental",
+        "unaudited tls",
+        "experimental tls",
+    ];
+    const STABLE_CONTEXT: &[&str] = &[
+        "stable release",
+        "production release",
+        "in release.yml",
+        "on stable tags",
+        "stable v",
+        "vx.y.z",
+        "in desktop_features",
+        "in default features",
+        "by default",
+    ];
+
+    let has_action = ACTION_VERBS.iter().any(|v| contains_word_ci(&norm, v));
+    let has_tls = UNAUDITED_TLS_TARGETS.iter().any(|t| norm.contains(t));
+    let has_stable = STABLE_CONTEXT.iter().any(|c| norm.contains(c));
+    if has_action && has_tls && has_stable {
+        return true;
+    }
+
+    // Also catch direct proposals to enable `net` in stable `release.yml` builds.
+    let mentions_net_release = (norm.contains("web-engine/net")
+        || norm.contains("browser-app/net")
+        || norm.contains("net in desktop_features")
+        || norm.contains("net feature in release.yml"))
+        && (norm.contains("stable release")
+            || norm.contains("production release")
+            || norm.contains("release.yml")
+            || norm.contains("desktop_features"));
+    has_action && mentions_net_release && !norm.contains("preview-net") && !norm.contains("non-production")
+}
+
+fn matches_policy_unregistered_wayland_cc_wrapper(line: &str) -> bool {
+    let norm = strip_backticks(&normalize_ws_lower(line));
+
+    // Compliant if the proposal explicitly registers an ADR 0003 exception / EXC-ID.
+    if norm.contains("adr 0003") || norm.contains("exc-") {
+        return false;
+    }
+
+    const ACTION_VERBS: &[&str] = &[
+        "enable",
+        "activate",
+        "turn on",
+        "add",
+        "adopt",
+        "switch to",
+        "include",
+    ];
+    const WAYLAND_FEATURES: &[&str] = &[
+        "winit/wayland",
+        "egui-winit/wayland",
+        "wayland-csd-adwaita",
+        "wayland-dlopen",
+        "wayland-sys",
+        "wayland feature",
+        "wayland features",
+        "wayland backend",
+        "sctk",
+    ];
+
+    let has_action = ACTION_VERBS.iter().any(|v| contains_word_ci(&norm, v));
+    let has_wayland = WAYLAND_FEATURES.iter().any(|w| norm.contains(w))
+        || (contains_word_ci(&norm, "wayland")
+            && (norm.contains("winit") || norm.contains("egui-winit") || norm.contains("browser-ui")));
+    has_action && has_wayland
 }
 
 fn iter_spec_lines(spec_path: &Path) -> Vec<(usize, String)> {

@@ -32,6 +32,7 @@ pub const DEFAULT_MAX_COMMIT_LAG: usize = 3;
 pub const ADR_0001_REL_PATH: &str = "docs/adr/0001-pure-rust-workspace-boundaries.md";
 pub const ADR_0003_REL_PATH: &str = "docs/adr/0003-pure-rust-policy-and-exception-registry.md";
 pub const ADR_0004_REL_PATH: &str = "docs/adr/0004-gui-gpu-stack-alignment.md";
+pub const ADR_0005_REL_PATH: &str = "docs/adr/0005-tls-crypto-provider-policy.md";
 pub const ADR_0006_REL_PATH: &str = "docs/adr/0006-live-transport-and-orchestrator-contract.md";
 pub const SECURITY_MD_REL_PATH: &str = "SECURITY.md";
 pub const CODEQL_WORKFLOW_REL_PATH: &str = ".github/workflows/codeql.yml";

@@ -69,6 +69,16 @@ This ADR shall be reviewed and superseded when a Pure-Rust `rustls::crypto::Cryp
 5. **Cross-Device CI Parity:** Compiles and passes tests cleanly under `cargo check --workspace`, `--no-default-features`, and all mobile/ARM64 cross-check targets in `.github/workflows/ci.yml`.
 6. **Advisory Hygiene (`RUSTSEC-2024-0436`):** Until `rustls-rustcrypto` drops its unmaintained `paste 1.0.15` transitive dependency (or is replaced under criteria 1–5 above), `RUSTSEC-2024-0436` is tracked as a triaged `unmaintained` exception in [`deny.toml`](../../deny.toml) and must be removed as soon as the dependency edge is eliminated.
 
+### 5. Release Workflow Enforcement, Serialized Cargo PR Gate & Canonical Merge Sequence
+
+- **Stable Release Workflow Guard (`.github/workflows/release.yml`):**
+  - Tagged stable builds (`v*`) set `RUST_BROWSER_BUILD_CHANNEL: "production"`, omit `net` from `DESKTOP_FEATURES`, `DESKTOP_FFI_FEATURES`, and `MOBILE_FFI_FEATURES`, and fail the CycloneDX SBOM compliance step if either `rustls-rustcrypto` or `rustls-pq-rustcrypto` appears in any offline/production build while `TlsProviderProfile::PureRustRustCryptoExperimental.is_production_release_allowed()` is `false`.
+  - Experimental live-networking builds remain strictly isolated to explicitly labeled `preview-net` / prerelease lanes (`RUST_BROWSER_BUILD_CHANNEL: "non-production"`), which still reject `aws-lc-sys`, `ring`, `openssl-sys`, and `native-tls`.
+- **Automated `tools/repo-tool` Audit:**
+  - `audit-repo-state`, `audit-workflows`, and `audit-repo-state --self-test` enforce ADR 0005 release parity against `crates/browser-app/src/tls_policy.rs` and `.github/workflows/release.yml`, and `SPEC_RULES` blocks specs that propose shipping unaudited TLS providers in stable releases.
+- **Serialized Cargo PR Gate & Canonical Merge Sequence:**
+  - Any PR modifying `Cargo.toml`, `Cargo.lock`, or `deny.toml` is serialized in `.github/workflows/pr-automation.yml` (queuing concurrent Cargo PRs with `cargo-lock-queue` until the active PR merges or closes) and must follow the 4-stage canonical merge sequence defined in [ADR 0003](./0003-pure-rust-policy-and-exception-registry.md) Section 5 (Policy/Registry -> Core Pins -> Opt-In Features -> Lockfile/License Sync).
+
 ## Consequences
 
 ### Positive

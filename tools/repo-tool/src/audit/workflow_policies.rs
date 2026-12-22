@@ -399,6 +399,8 @@ pub(super) fn check_release_workflow_caches_disabled(
 
 const PREVIEW_NET_FORBIDDEN_TLS_CRATES: &[&str] =
     &["aws-lc-sys", "ring", "openssl-sys", "native-tls"];
+const OFFLINE_FORBIDDEN_UNAUDITED_TLS_CRATES: &[&str] =
+    &["rustls-rustcrypto", "rustls-pq-rustcrypto"];
 
 pub(super) fn check_release_dual_ffi_sboms(rel_path: &str, text: &str, errors: &mut Vec<String>) {
     let mut in_steps = false;
@@ -447,10 +449,12 @@ pub(super) fn check_release_dual_ffi_sboms(rel_path: &str, text: &str, errors: &
             if sbom_path.ends_with("-offline.cdx.json") {
                 offline_sbom_count += 1;
             }
-            if !forbidden.contains("rustls-rustcrypto") {
-                errors.push(format!(
-                    "{rel_path}:{lineno}: offline/production SBOM `{sbom_path}` must forbid `rustls-rustcrypto` in `forbidden-crates` (ADR 0005)."
-                ));
+            for banned in OFFLINE_FORBIDDEN_UNAUDITED_TLS_CRATES {
+                if !forbidden.contains(*banned) {
+                    errors.push(format!(
+                        "{rel_path}:{lineno}: offline/production SBOM `{sbom_path}` must forbid `{banned}` in `forbidden-crates` (ADR 0005)."
+                    ));
+                }
             }
         }
     };
@@ -515,6 +519,34 @@ pub(super) fn check_release_dual_ffi_sboms(rel_path: &str, text: &str, errors: &
         if !text.contains(required_apk_lane) {
             errors.push(format!(
                 "{rel_path}: missing `{required_apk_lane}` Android APK release lane packaging."
+            ));
+        }
+    }
+}
+
+pub(super) fn check_pr_automation_cargo_serialization_gate(
+    rel_path: &str,
+    text: &str,
+    errors: &mut Vec<String>,
+) {
+    if !text.lines().any(|line| line.trim_end_matches('\r') == "concurrency:") {
+        errors.push(format!(
+            "{rel_path}: missing top-level `concurrency:` guardrail (PR #367)."
+        ));
+    }
+
+    for (needle, desc) in [
+        ("Cargo\\.toml", "Cargo.toml manifest detection"),
+        ("Cargo\\.lock", "Cargo.lock detection"),
+        ("deny\\.toml", "deny.toml detection"),
+        ("cargo-lock-queue", "`cargo-lock-queue` queue label"),
+        ("hot-surface:cargo-manifests", "`hot-surface:cargo-manifests` surface gate"),
+        ("autoMergeRequest", "single active auto-merge holder check"),
+        ("auto-merge-sweep:", "`auto-merge-sweep` closed/merged queue re-evaluation job"),
+    ] {
+        if !text.contains(needle) {
+            errors.push(format!(
+                "{rel_path}: Cargo PR serialization gate is missing {desc} (`{needle}`)."
             ));
         }
     }

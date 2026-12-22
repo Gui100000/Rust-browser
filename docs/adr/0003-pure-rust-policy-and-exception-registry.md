@@ -79,6 +79,20 @@ Any future exception to the default Pure-Rust or permissive-license rules (for e
 - **`RUSTSEC-2026-0370` (`zvariant 5.15.1`), `RUSTSEC-2026-0371` (`zbus_names 4.3.5`), `RUSTSEC-2026-0372` (`zvariant_derive 5.15.1`):** Pulled transitively via `zbus 5.19.0` on Linux/Unix by `accesskit_winit 0.34.3`/`accesskit_unix 0.24.2`/`atspi 0.29.0` (`browser-ui/gui-wgpu`). **Upgrade trigger:** Remove once `accesskit_unix`/`atspi` migrate to `zbus 6.0.0+`.
 - **`egui-wgpu` / `wgpu 31.0.1+` tracking:** `wgpu` remains pinned at `30.0` in `Cargo.toml` because `egui-wgpu 0.38` requires `wgpu 30`. **Upgrade trigger:** Upgrade `wgpu` to `31.0.1+` as soon as `egui-wgpu` releases `wgpu 31` support.
 
+### 5. Serialized Cargo PR Gate & Canonical Dependency Merge Sequence
+
+To prevent concurrent dependency PRs from causing `Cargo.lock` merge conflicts, bypassing `deny.toml` bans on `cc`, or introducing uncoordinated Wayland `cc` wrappers:
+
+1. **Serialized Cargo PR Merge Gate (`.github/workflows/pr-automation.yml`):**
+   - Any PR touching `Cargo.toml`, `Cargo.lock`, or `deny.toml` is serialized through the `hot-surface:cargo-manifests` gate so **at most one** open Cargo PR holds GitHub auto-merge at a time.
+   - Additional concurrent Cargo PRs are deferred, labeled `cargo-lock-queue`, and automatically re-evaluated by `auto-merge-sweep` as soon as the active Cargo PR merges or closes.
+2. **Canonical Dependency Merge Sequence:**
+   - **Stage 1 (Policy & Registry):** `deny.toml`, `.cargo/audit.toml`, and ADR 0003 / ADR 0005 exception updates.
+   - **Stage 2 (Toolchain & Core Pins):** Workspace MSRV (`rust-toolchain.toml`, root `Cargo.toml`) and core runtime dependency updates.
+   - **Stage 3 (Opt-In Features & Platform Crates):** Feature-gated crate upgrades (including any future Wayland `cc` wrapper exception after explicit ADR 0003 approval).
+   - **Stage 4 (Lockfile & Compliance Sync):** `Cargo.lock` refresh and `THIRD_PARTY_LICENSES.md` regeneration via `tools/repo-tool generate-licenses`.
+3. **Automated Enforcement:** `tools/repo-tool` (`audit-repo-state`, `audit-workflows`, and `SPEC_RULES`) enforces `deny.toml` <-> ADR 0003 parity, flags unregistered Wayland `cc` wrapper proposals, and verifies the `pr-automation.yml` `cargo-lock-queue` serialization gate.
+
 ## Consequences
 
 ### Positive

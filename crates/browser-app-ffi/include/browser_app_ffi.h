@@ -381,6 +381,22 @@ int32_t browser_app_dispatch_touch_tap(
 );
 
 /**
+ * Dispatches UTF-8 text commit and/or trailing character deletions
+ * (backspace_count) to the currently focused editable webpage ViewportNode,
+ * writing the JSON outcome into *out_outcome_json.
+ *
+ * text_utf8 may be NULL for pure Backspace edits. Invalid UTF-8 returns
+ * BROWSER_APP_FFI_ERR_INVALID_UTF8. The caller must free *out_outcome_json
+ * with browser_app_string_free().
+ */
+int32_t browser_app_dispatch_viewport_text_input(
+    BrowserAppHandle *handle,
+    const char *text_utf8,
+    uint32_t backspace_count,
+    char **out_outcome_json
+);
+
+/**
  * Dispatches a directional touch swipe/scroll gesture with discriminant and
  * finiteness validation, writing the JSON outcome into *out_outcome_json.
  *

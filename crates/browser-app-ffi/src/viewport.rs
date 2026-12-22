@@ -3,13 +3,16 @@
 use std::ffi::c_char;
 use std::ptr;
 
+use browser_app::viewport_hit_test::{
+    apply_focused_viewport_text_input, focused_viewport_node_editability,
+};
 use browser_core::{TabManager, ViewportSize};
 use browser_ui::{
     InputEvent, InputOutcome, PointerButton, ResponsiveLayout, SafeAreaInsets, UiCommand,
 };
 use serde_json::json;
 
-use crate::string_ffi::write_json_string;
+use crate::string_ffi::{read_c_str_utf8, write_json_string};
 use crate::types::{
     BROWSER_APP_ORIENTATION_LANDSCAPE, BROWSER_APP_ORIENTATION_PORTRAIT, BrowserAppHandle,
     FfiStatus, decode_orientation, decode_pointer_button, decode_swipe_direction, run_ffi_boundary,
@@ -236,11 +239,15 @@ pub unsafe extern "C" fn browser_app_dispatch_touch_tap(
             handle_ref.bump_accessibility_revision();
         }
 
+        let (focused_viewport_node_id, focused_node_editable) =
+            focused_viewport_node_editability(&handle_ref.app);
         let payload = json!({
             "consumed": consumed,
             "outcome": outcome,
             "tab_drawer_open": handle_ref.app.ui().is_tab_drawer_open(),
             "emergency_stop_triggered": handle_ref.app.ui().emergency_stop_triggered(),
+            "focused_viewport_node_id": focused_viewport_node_id,
+            "focused_node_editable": focused_node_editable,
         });
 
         // SAFETY: `out_outcome_json` was verified non-null and writable.
@@ -700,6 +707,68 @@ pub unsafe extern "C" fn browser_app_set_viewport_zoom(
     })
 }
 
+/// Dispatches UTF-8 text commit and/or trailing character deletions (`backspace_count`) to the
+/// currently focused editable webpage `ViewportNode` via
+/// [`browser_app::BrowserApp::execute_viewport_accessibility_action`].
+///
+/// `text_utf8` may be `NULL` (treated as an empty string for pure Backspace edits). When non-null,
+/// invalid UTF-8 is rejected with [`FfiStatus::InvalidUtf8`]. On success, writes a heap-allocated
+/// JSON outcome (`{"consumed": bool, "node_id": u64 | null, "value": string | null}`) into
+/// `out_outcome_json` that the caller must free with
+/// [`browser_app_string_free`](crate::browser_app_string_free).
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `text_utf8` must be null or a valid NUL-terminated C string.
+/// - `out_outcome_json` must be null or a valid, writable pointer to a `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_dispatch_viewport_text_input(
+    handle: *mut BrowserAppHandle,
+    text_utf8: *const c_char,
+    backspace_count: u32,
+    out_outcome_json: *mut *mut c_char,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if out_outcome_json.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        // SAFETY: `out_outcome_json` was verified non-null and writable per the safety contract.
+        unsafe {
+            *out_outcome_json = ptr::null_mut();
+        }
+        if handle.is_null() {
+            return FfiStatus::NullPointer;
+        }
+        let text = if text_utf8.is_null() {
+            ""
+        } else {
+            // SAFETY: `text_utf8` was verified non-null and points to a NUL-terminated C string.
+            match unsafe { read_c_str_utf8(text_utf8) } {
+                Ok(text) => text,
+                Err(status) => return status,
+            }
+        };
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let outcome = apply_focused_viewport_text_input(&mut handle_ref.app, text, backspace_count);
+        if outcome.consumed {
+            handle_ref.bump_accessibility_revision();
+        }
+
+        let payload = json!({
+            "consumed": outcome.consumed,
+            "node_id": outcome.node_id,
+            "value": outcome.value,
+        });
+
+        // SAFETY: `out_outcome_json` was verified non-null and writable.
+        unsafe { write_json_string(serde_json::to_string(&payload), out_outcome_json) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -876,5 +945,156 @@ mod tests {
             unsafe { browser_app_destroy(desktop_handle) },
             FfiStatus::Ok as i32
         );
+    }
+
+    #[test]
+    fn dispatch_viewport_text_input_validates_pointers_and_updates_focused_input() {
+        let mut out_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    &mut out_ptr,
+                )
+            },
+            FfiStatus::NullPointer as i32
+        );
+
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    412,
+                    915,
+                    2.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert!(!handle.is_null());
+
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(handle, ptr::null(), 0, ptr::null_mut())
+            },
+            FfiStatus::NullPointer as i32
+        );
+
+        // Invalid UTF-8 rejected fail-closed.
+        let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+        let mut invalid_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(
+                    handle,
+                    invalid_utf8.as_ptr().cast::<c_char>(),
+                    0,
+                    &mut invalid_out,
+                )
+            },
+            FfiStatus::InvalidUtf8 as i32
+        );
+        assert!(invalid_out.is_null());
+
+        // Load a page with an editable <input> and focus it via touch tap.
+        {
+            // SAFETY: `handle` is live and exclusively borrowed in this single-threaded test.
+            let handle_ref = unsafe { &mut *handle };
+            handle_ref.app.web_engine_mut().load_html(
+                "https://example.test/form",
+                "<html><body><input id=\"q\" type=\"text\" value=\"ab\" aria-label=\"Search\"></body></html>",
+            );
+            handle_ref.app.sync_viewport_accessibility();
+        }
+
+        // Before tapping/focusing an input, text input is an unconsumed no-op.
+        let noop_text = std::ffi::CString::new("x").expect("valid cstr");
+        let mut noop_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(
+                    handle,
+                    noop_text.as_ptr(),
+                    0,
+                    &mut noop_out,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let noop_json = take_json(noop_out);
+        assert_eq!(noop_json["consumed"], false);
+
+        // Find the input's center in viewport coordinates and tap it.
+        let (tap_x, tap_y, input_node_id) = {
+            use browser_app::WebEngineBackend;
+            // SAFETY: `handle` is live and non-null.
+            let handle_ref = unsafe { &*handle };
+            let graph = handle_ref
+                .app
+                .web_engine()
+                .semantic_graph_ref()
+                .expect("semantic graph should exist");
+            let input = graph
+                .nodes
+                .values()
+                .find(|n| n.attributes.get("id").map(String::as_str) == Some("q"))
+                .expect("input node should exist");
+            let rect = input.bounds.expect("input should have bounds");
+            (
+                rect.x + rect.width / 2.0,
+                rect.y + rect.height / 2.0,
+                input.id.0,
+            )
+        };
+
+        let mut tap_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { browser_app_dispatch_touch_tap(handle, tap_x, tap_y, 0, &mut tap_out) },
+            FfiStatus::Ok as i32
+        );
+        let tap_json = take_json(tap_out);
+        assert_eq!(tap_json["consumed"], true);
+        assert_eq!(tap_json["focused_viewport_node_id"], input_node_id);
+        assert_eq!(tap_json["focused_node_editable"], true);
+
+        // Commit UTF-8 text "cd" -> value becomes "abcd".
+        let rev_before = unsafe { &*handle }.accessibility_snapshot_revision;
+        let commit_text = std::ffi::CString::new("cd").expect("valid cstr");
+        let mut commit_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(
+                    handle,
+                    commit_text.as_ptr(),
+                    0,
+                    &mut commit_out,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let commit_json = take_json(commit_out);
+        assert_eq!(commit_json["consumed"], true);
+        assert_eq!(commit_json["node_id"], input_node_id);
+        assert_eq!(commit_json["value"], "abcd");
+        assert!(unsafe { &*handle }.accessibility_snapshot_revision > rev_before);
+
+        // Apply 1 backspace with NULL text_utf8 -> value becomes "abc".
+        let mut del_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_dispatch_viewport_text_input(handle, ptr::null(), 1, &mut del_out)
+            },
+            FfiStatus::Ok as i32
+        );
+        let del_json = take_json(del_out);
+        assert_eq!(del_json["consumed"], true);
+        assert_eq!(del_json["value"], "abc");
+
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }
 }

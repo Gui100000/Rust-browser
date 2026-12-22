@@ -921,6 +921,9 @@ class MainActivity : Activity() {
                 viewportWidthDp = (widthPx / density).roundToInt().coerceAtLeast(160)
                 viewportHeightDp = (heightPx / density).roundToInt().coerceAtLeast(160)
                 scheduleViewportRefresh(null, showBanner = false, preserveExistingBanner = true)
+            },
+            onViewportTextInput = { text, backspaceCount ->
+                handleViewportTextInput(text, backspaceCount)
             }
         )
         preAuthModalController = PreAuthModalController(
@@ -2180,6 +2183,7 @@ class MainActivity : Activity() {
         val scheduled = runOnFfiThread {
             val outcomeJson = bridge.dispatchTouchTap(xDp, yDp, 0)
             val tapConsumed = parseTapConsumedFromOutcomeJson(outcomeJson)
+            val focusedEditableNodeId = parseFocusedEditableNodeIdFromOutcomeJson(outcomeJson)
             val announcement = AccessibleViewportView.parseLiveAnnouncementFromOutcomeJson(outcomeJson)
             val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
             val uiSnapshot = captureUiSnapshot(includeRenderedViewportUrl = true)
@@ -2188,8 +2192,14 @@ class MainActivity : Activity() {
             val isErrorNavigation = uiSnapshot.isErrorPage && (tapConsumed || urlChanged)
             val didNavigate = urlChanged || isErrorNavigation
             postToUi {
-                if (didNavigate || urlInput.hasFocus()) {
-                    hideSoftKeyboard()
+                if (focusedEditableNodeId != null && !didNavigate) {
+                    urlInput.clearFocus()
+                    viewportSurface.requestImeFocusForEditableNode(focusedEditableNodeId)
+                } else {
+                    viewportSurface.clearImeEditableTarget()
+                    if (didNavigate || urlInput.hasFocus()) {
+                        hideSoftKeyboard()
+                    }
                 }
                 if (didNavigate) {
                     resetViewportZoomState()
@@ -2230,6 +2240,37 @@ class MainActivity : Activity() {
         }
         if (!scheduled) {
             setViewportOverlayState(loading = false, errorMessage = null)
+        }
+    }
+
+    private fun handleViewportTextInput(text: String, backspaceCount: Int) {
+        if (text.isEmpty() && backspaceCount <= 0) {
+            return
+        }
+        val geometry = captureViewportGeometry()
+        runOnFfiThread {
+            applyViewportGeometry(geometry)
+            val outcomeJson = bridge.dispatchViewportTextInput(text, backspaceCount)
+                ?: return@runOnFfiThread
+            val consumed = outcomeJson.contains("\"consumed\":true")
+            if (!consumed) {
+                return@runOnFfiThread
+            }
+            val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            val uiSnapshot = captureUiSnapshot()
+            postToUi {
+                if (frame != null) {
+                    viewportSurface.updateBitmapFrame(frame)
+                }
+                applyUiSnapshot(
+                    uiSnapshot,
+                    eventMessage = null,
+                    showBanner = false,
+                    isError = false,
+                    syncUrlBar = false,
+                    preserveExistingBanner = true
+                )
+            }
         }
     }
 
@@ -3138,6 +3179,23 @@ internal fun parseTapConsumedFromOutcomeJson(outcomeJson: String?): Boolean {
         }
     } catch (_: Throwable) {
         false
+    }
+}
+
+/**
+ * Parses the focused editable webpage node ID from a `browser_app_dispatch_touch_tap` JSON
+ * outcome, returning `null` when no editable form input was focused by the tap.
+ */
+internal fun parseFocusedEditableNodeIdFromOutcomeJson(outcomeJson: String?): Long? {
+    if (outcomeJson.isNullOrBlank()) return null
+    return try {
+        val root = JSONObject(outcomeJson)
+        if (!root.optBoolean("focused_node_editable", false)) return null
+        if (root.isNull("focused_viewport_node_id")) return null
+        val nodeId = root.optLong("focused_viewport_node_id", -1L)
+        if (nodeId >= 0L) nodeId else null
+    } catch (_: Throwable) {
+        null
     }
 }
 

@@ -74,6 +74,11 @@ mod desktop_host_sync;
     feature = "gui-wgpu",
     not(any(target_os = "android", target_os = "ios"))
 ))]
+mod desktop_host_viewport;
+#[cfg(all(
+    feature = "gui-wgpu",
+    not(any(target_os = "android", target_os = "ios"))
+))]
 pub mod desktop_hotswap;
 mod handoff_ui;
 mod handoff_workspace;
@@ -102,6 +107,7 @@ mod tests;
 pub mod tls_policy;
 mod ui_controls;
 mod vault;
+pub mod viewport_hit_test;
 pub mod webauthn_host;
 #[cfg(test)]
 mod wiring_tests;

@@ -71,6 +71,28 @@ internal class FakeBrowserBridge : BrowserBridge {
     /** Interactive link hit-regions registered for webpage touch hit-testing. */
     val webpageLinks = CopyOnWriteArrayList<WebpageLinkRegion>()
 
+    /** Editable webpage form input regions registered for IME testing. */
+    data class EditableInputRegion(
+        val nodeId: Long,
+        val leftDp: Float,
+        val topDp: Float,
+        val rightDp: Float,
+        val bottomDp: Float,
+        var value: String = ""
+    ) {
+        fun contains(x: Float, y: Float): Boolean =
+            x in leftDp..rightDp && y in topDp..bottomDp
+    }
+
+    data class ViewportTextInputCall(
+        val text: String,
+        val backspaceCount: Int
+    )
+
+    val editableInputs = CopyOnWriteArrayList<EditableInputRegion>()
+    val recordedViewportTextInputs = CopyOnWriteArrayList<ViewportTextInputCall>()
+    private var focusedEditableNodeId: Long? = null
+
     /** Recorded telemetry for E2E assertions. */
     val createdProfileDirs = CopyOnWriteArrayList<String?>()
     val submittedOmniboxInputs = CopyOnWriteArrayList<String>()
@@ -484,13 +506,55 @@ internal class FakeBrowserBridge : BrowserBridge {
                 outcome.put("hit", true)
                 outcome.put("target_url", matchedLink.targetUrl)
                 outcome.put("label", matchedLink.label)
+                focusedEditableNodeId = null
+                outcome.put("focused_viewport_node_id", JSONObject.NULL)
+                outcome.put("focused_node_editable", false)
             } else {
-                outcome.put("consumed", false)
-                outcome.put("hit", false)
+                val matchedInput = editableInputs.firstOrNull { it.contains(x, y) }
+                if (matchedInput != null) {
+                    focusedEditableNodeId = matchedInput.nodeId
+                    a11yRevision++
+                    outcome.put("consumed", true)
+                    outcome.put("hit", true)
+                    outcome.put("focused_viewport_node_id", matchedInput.nodeId)
+                    outcome.put("focused_node_editable", true)
+                } else {
+                    focusedEditableNodeId = null
+                    outcome.put("consumed", false)
+                    outcome.put("hit", false)
+                    outcome.put("focused_viewport_node_id", JSONObject.NULL)
+                    outcome.put("focused_node_editable", false)
+                }
             }
             outcome.toString()
         }
     }
+
+    override fun dispatchViewportTextInput(text: String, backspaceCount: Int): String =
+        synchronized(lock) {
+            recordedViewportTextInputs.add(ViewportTextInputCall(text, backspaceCount))
+            val nodeId = focusedEditableNodeId
+            val target = editableInputs.firstOrNull { it.nodeId == nodeId }
+            if (target == null || backspaceCount < 0) {
+                return JSONObject()
+                    .put("consumed", false)
+                    .put("node_id", JSONObject.NULL)
+                    .put("value", JSONObject.NULL)
+                    .toString()
+            }
+            var updated = target.value
+            repeat(backspaceCount.coerceAtMost(updated.length)) {
+                updated = updated.dropLast(1)
+            }
+            updated += text
+            target.value = updated
+            a11yRevision++
+            JSONObject()
+                .put("consumed", true)
+                .put("node_id", target.nodeId)
+                .put("value", updated)
+                .toString()
+        }
 
     override fun dispatchTouchSwipe(direction: Int, distancePx: Float): String = "{}"
 

@@ -67,6 +67,8 @@ internal interface BrowserBridge : Closeable {
 
     fun dispatchTouchTap(x: Float, y: Float, fingerId: Int = 0): String?
 
+    fun dispatchViewportTextInput(text: String, backspaceCount: Int = 0): String? = null
+
     fun dispatchTouchSwipe(direction: Int, distancePx: Float): String?
 
     fun dismissOverlay(): String?

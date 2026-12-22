@@ -1,28 +1,29 @@
 //! Viewport content hit-testing, relative hyperlink resolution, and mobile/desktop point
 //! activation routing for `browser-app-ffi`.
 //!
-//! Ensures touch taps and primary pointer clicks delivered over the C-ABI accurately hit-test
-//! rendered page elements (accounting for scroll offset, zoom factor, and viewport coordinate
-//! space) and activate links/controls without being intercepted by phantom Rust desktop chrome
-//! (such as Emergency Stop or the docked tab sidebar) on mobile host shells.
+//! Delegates scroll- and zoom-aware `SemanticGraph` hit-testing and fail-closed relative `href`
+//! resolution to [`browser_app::viewport_hit_test`] so desktop and FFI share one authoritative
+//! implementation without drift, while preserving mobile phantom-chrome isolation.
 
+#[cfg(test)]
+use browser_app::viewport_hit_test::resolve_href_against_base as shared_resolve_href_against_base;
+use browser_app::viewport_hit_test::{
+    has_active_blocking_overlay, hit_test_viewport_interactive_node as shared_hit_test,
+    resolve_href_against_base,
+};
 use browser_app::{AppHostTarget, WebEngineBackend};
 use browser_core::CoreError;
-use browser_ui::{InputEvent, InputOutcome, UiCommand};
+use browser_ui::{ChromeFocusTarget, InputEvent, InputOutcome, UiCommand};
 
 use crate::types::BrowserAppHandle;
 
-/// Maximum ancestor traversal depth when resolving a hit non-interactive descendant inside an
-/// interactive container (e.g., `<span>` inside `<a href="...">` or `<button>`).
-const MAX_ANCESTOR_WALK_DEPTH: usize = 64;
-
-/// Result of hit-testing a logical viewport point against the rendered semantic graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ViewportHitTarget {
-    /// Engine-local semantic node identifier.
-    pub(crate) node_id: u64,
-    /// Optional raw `href` attribute when the hit target is a hyperlink.
-    pub(crate) href: Option<String>,
+#[cfg(test)]
+fn hit_test_viewport_interactive_node(
+    handle_ref: &BrowserAppHandle,
+    x_dp: f32,
+    y_dp: f32,
+) -> Option<browser_app::viewport_hit_test::ViewportHitTarget> {
+    shared_hit_test(&handle_ref.app, x_dp, y_dp)
 }
 
 /// Routes a validated touch tap or pointer click at `(x, y)` through modal overlays, host-scoped
@@ -52,11 +53,7 @@ pub(crate) fn dispatch_viewport_point_activation(
 
     // Z-layer 1 & Z-layer 2: Active modal safety prompts and open phone overlay drawers must
     // always capture pointer/touch input fail-closed on every host target.
-    let has_active_overlay = handle_ref.app.ui().active_safety_prompt().is_some()
-        || (!layout.show_tab_sidebar
-            && (handle_ref.app.ui().is_tab_drawer_open()
-                || handle_ref.app.ui().active_drawer().is_some()));
-    if has_active_overlay {
+    if has_active_blocking_overlay(&handle_ref.app) {
         return handle_ref.app.handle_input_command(chrome_event);
     }
 
@@ -109,13 +106,22 @@ pub(crate) fn dispatch_viewport_point_activation(
 
 /// Hit-tests `(local_x, local_y)` in viewport-local logical CSS coordinates (matching
 /// `browser_app_render_viewport_rgba` and `ViewportAccessibilityNode::viewport_bounds`) and
-/// activates the matched link or interactive control.
+/// activates the matched link, editable control, or interactive button/checkbox.
 fn activate_web_viewport_point(
     handle_ref: &mut BrowserAppHandle,
     local_x: f32,
     local_y: f32,
 ) -> InputOutcome {
-    let Some(target) = hit_test_viewport_interactive_node(handle_ref, local_x, local_y) else {
+    let Some(target) = shared_hit_test(&handle_ref.app, local_x, local_y) else {
+        if matches!(
+            handle_ref.app.ui().focus_state().active_target,
+            ChromeFocusTarget::ViewportNode(_)
+        ) {
+            handle_ref
+                .app
+                .ui_mut()
+                .set_focus(ChromeFocusTarget::WebViewport);
+        }
         return InputOutcome::Unhandled;
     };
 
@@ -146,6 +152,18 @@ fn activate_web_viewport_point(
         }
     }
 
+    handle_ref
+        .app
+        .ui_mut()
+        .set_focus(ChromeFocusTarget::ViewportNode(target.node_id));
+
+    if target.is_editable {
+        handle_ref.app.sync_viewport_accessibility();
+        return InputOutcome::Command(UiCommand::ActivateViewportNode {
+            node_id: target.node_id,
+        });
+    }
+
     if handle_ref
         .app
         .execute_viewport_node_activation(target.node_id)
@@ -158,269 +176,9 @@ fn activate_web_viewport_point(
     }
 }
 
-/// Performs deterministic, scroll- and zoom-aware hit-testing against the active page's
-/// `SemanticGraph` in viewport-local logical CSS pixels.
-///
-/// Mirrors the exact projection used by `CpuSoftwareRenderer` and `accessibility_bridge`:
-/// `screen_x = bounds.x * zoom - scroll_x`, `screen_y = bounds.y * zoom - scroll_y`,
-/// `screen_w = bounds.width * zoom`, `screen_h = bounds.height * zoom`.
-pub(crate) fn hit_test_viewport_interactive_node(
-    handle_ref: &BrowserAppHandle,
-    local_x: f32,
-    local_y: f32,
-) -> Option<ViewportHitTarget> {
-    if !local_x.is_finite() || !local_y.is_finite() {
-        return None;
-    }
-
-    let engine = handle_ref.app.web_engine();
-    let owned_graph;
-    let graph = match engine.semantic_graph_ref() {
-        Some(graph) => graph,
-        None => {
-            owned_graph = engine.extract_semantic_graph();
-            &owned_graph
-        }
-    };
-    if graph.nodes.is_empty() {
-        return None;
-    }
-
-    let (raw_scroll_x, raw_scroll_y) = engine.scroll_offset();
-    let raw_zoom = engine.viewport_zoom();
-    let scroll_x = if raw_scroll_x.is_finite() {
-        raw_scroll_x.max(0.0)
-    } else {
-        0.0
-    };
-    let scroll_y = if raw_scroll_y.is_finite() {
-        raw_scroll_y.max(0.0)
-    } else {
-        0.0
-    };
-    let zoom = if raw_zoom.is_finite() && raw_zoom > 0.0 {
-        raw_zoom.clamp(0.5, 4.0)
-    } else {
-        1.0
-    };
-
-    let mut best: Option<(f32, u64, Option<&str>)> = None;
-
-    for (&node_id, node) in &graph.nodes {
-        let Some(bounds) = node.bounds else {
-            continue;
-        };
-        if !bounds.x.is_finite()
-            || !bounds.y.is_finite()
-            || !bounds.width.is_finite()
-            || !bounds.height.is_finite()
-            || bounds.width <= 0.0
-            || bounds.height <= 0.0
-        {
-            continue;
-        }
-
-        let rx = bounds.x * zoom - scroll_x;
-        let ry = bounds.y * zoom - scroll_y;
-        let rw = bounds.width * zoom;
-        let rh = bounds.height * zoom;
-        if local_x < rx || local_x > rx + rw || local_y < ry || local_y > ry + rh {
-            continue;
-        }
-
-        // Resolve either this node (if interactive) or the nearest interactive ancestor using the
-        // graph's maintained parent index, failing closed if any node along the chain is disabled
-        // or hidden.
-        let mut cursor = Some(node_id);
-        let mut resolved: Option<(u64, Option<&str>)> = None;
-        for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
-            let Some(cur_id) = cursor else {
-                break;
-            };
-            let Some(cur_node) = graph.nodes.get(&cur_id) else {
-                break;
-            };
-            let states = cur_node.aria_states();
-            if states.disabled || states.hidden {
-                resolved = None;
-                break;
-            }
-            let href = cur_node
-                .attributes
-                .get("href")
-                .map(|raw| raw.trim())
-                .filter(|trimmed| !trimmed.is_empty());
-            let tabindex_focusable = cur_node
-                .attributes
-                .get("tabindex")
-                .and_then(|val| val.trim().parse::<i32>().ok())
-                .is_some();
-
-            if cur_node.role.is_interactive() || href.is_some() || tabindex_focusable {
-                resolved = Some((cur_id.0, href));
-                break;
-            }
-            cursor = graph
-                .parent_of(cur_id)
-                .filter(|&parent_id| parent_id != cur_id);
-        }
-
-        let Some((target_id, href)) = resolved else {
-            continue;
-        };
-
-        let area = rw * rh;
-        let is_better = match best {
-            None => true,
-            Some((best_area, best_id, _)) => {
-                area < best_area
-                    || ((area - best_area).abs() <= f32::EPSILON && target_id > best_id)
-            }
-        };
-        if is_better {
-            best = Some((area, target_id, href));
-        }
-    }
-
-    best.map(|(_, node_id, href)| ViewportHitTarget {
-        node_id,
-        href: href.map(str::to_owned),
-    })
-}
-
-/// Resolves an HTML `href` attribute against `base_url` while failing closed on disallowed schemes
-/// (`javascript:`, `data:`, `file:`, `vbscript:`, etc.).
-///
-/// Supports absolute `http://`, `https://`, and `about:` URLs, protocol-relative (`//host/...`),
-/// fragment (`#...`), query (`?...`), origin-relative (`/path`), and path-relative (`next.html`,
-/// `../up.html`) references.
-pub(crate) fn resolve_href_against_base(base_url: &str, raw_href: &str) -> Option<String> {
-    let href = raw_href.trim();
-    if href.is_empty() || href.chars().any(|c| c.is_control()) {
-        return None;
-    }
-
-    let lower = href.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:")
-    {
-        return Some(href.to_owned());
-    }
-
-    // Protocol-relative URL (`//example.com/path`) inherits the base HTTP(S) scheme.
-    if let Some(rest) = href.strip_prefix("//") {
-        let base_scheme = extract_http_scheme(base_url)?;
-        return Some(format!("{base_scheme}://{rest}"));
-    }
-
-    // Reject any other explicit scheme (`javascript:`, `data:`, `file:`, `mailto:`, etc.) fail-closed.
-    if has_explicit_scheme(href) {
-        return None;
-    }
-
-    let base_trimmed = base_url.trim();
-    let (scheme, after_scheme) = split_http_base(base_trimmed)?;
-    let (authority, base_path_query_frag) = match after_scheme.find(['/', '?', '#']) {
-        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-        None => (after_scheme, ""),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-
-    if href.starts_with('#') {
-        let without_frag = base_trimmed
-            .split_once('#')
-            .map_or(base_trimmed, |(prefix, _)| prefix);
-        return Some(format!("{without_frag}{href}"));
-    }
-
-    if href.starts_with('?') {
-        let base_path = base_path_query_frag.split(['?', '#']).next().unwrap_or("");
-        let normalized_base_path = if base_path.is_empty() { "/" } else { base_path };
-        return Some(format!(
-            "{scheme}://{authority}{normalized_base_path}{href}"
-        ));
-    }
-
-    let (href_path, href_suffix) = match href.find(['?', '#']) {
-        Some(idx) => (&href[..idx], &href[idx..]),
-        None => (href, ""),
-    };
-
-    let merged_path = if href_path.starts_with('/') {
-        normalize_dot_segments(href_path)
-    } else {
-        let base_path = base_path_query_frag.split(['?', '#']).next().unwrap_or("/");
-        let dir_prefix = match base_path.rfind('/') {
-            Some(slash_idx) => &base_path[..=slash_idx],
-            None => "/",
-        };
-        let combined = format!("{dir_prefix}{href_path}");
-        normalize_dot_segments(&combined)
-    };
-
-    Some(format!("{scheme}://{authority}{merged_path}{href_suffix}"))
-}
-
-fn extract_http_scheme(url: &str) -> Option<&'static str> {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        Some("https")
-    } else if lower.starts_with("http://") {
-        Some("http")
-    } else {
-        None
-    }
-}
-
-fn split_http_base(url: &str) -> Option<(&'static str, &str)> {
-    if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        Some(("https", &url[8..]))
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        Some(("http", &url[7..]))
-    } else {
-        None
-    }
-}
-
-fn has_explicit_scheme(href: &str) -> bool {
-    let mut chars = href.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    for ch in chars {
-        if ch == ':' {
-            return true;
-        }
-        if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
-            return false;
-        }
-    }
-    false
-}
-
-fn normalize_dot_segments(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = stack.pop();
-            }
-            other => stack.push(other),
-        }
-    }
-    if stack.is_empty() {
-        "/".to_owned()
-    } else if trailing_slash {
-        format!("/{}/", stack.join("/"))
-    } else {
-        format!("/{}", stack.join("/"))
-    }
+#[cfg(test)]
+fn resolve_href_against_base_for_test(base_url: &str, raw_href: &str) -> Option<String> {
+    shared_resolve_href_against_base(base_url, raw_href)
 }
 
 #[cfg(test)]
@@ -431,7 +189,7 @@ mod tests {
     use browser_core::HandoffReason;
     use browser_ui::{AccessibilitySnapshot, SafetyPromptModel, ViewportNodeRole};
 
-    use super::resolve_href_against_base;
+    use super::resolve_href_against_base_for_test as resolve_href_against_base;
     use crate::{
         BROWSER_APP_HOST_ANDROID, BROWSER_APP_HOST_DESKTOP, BROWSER_APP_MODE_GUI,
         BROWSER_APP_POINTER_PRIMARY, BROWSER_APP_POINTER_SECONDARY, BrowserAppHandle, FfiStatus,

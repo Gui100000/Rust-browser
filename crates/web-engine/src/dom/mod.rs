@@ -37,12 +37,13 @@ pub use self::media_interaction::{
 pub use self::mutation::{apply_dom_mutation, apply_dom_mutations};
 pub use self::resources::{DocumentResources, ImageResource, ScriptResource, StylesheetResource};
 pub use self::style::{
-    ComputedStyle, CssDisplay, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
+    ComputedStyle, CssDisplay, CssGridAutoFlow, CssPosition, CssRule, CssTextAlign, CssWhiteSpace,
     DEFAULT_FONT_WEIGHT, DEFAULT_OPACITY, NodeVisualStyle,
 };
 pub use self::values::{
-    parse_css_color, parse_css_length_px, parse_css_length_px_with_env, parse_font_weight,
-    parse_opacity,
+    CssCalcExpr, CssLength, MAX_CALC_NESTING_DEPTH, MAX_CALC_TOKENS, parse_css_calc_expr,
+    parse_css_color, parse_css_length_px, parse_css_length_px_with_env, parse_css_length_with_env,
+    parse_css_signed_length_with_env, parse_font_weight, parse_opacity,
 };
 
 use self::css::{
@@ -890,6 +891,7 @@ mod cascade_perf_tests {
             margin_right_px: Some(2.0),
             margin_bottom_px: Some(3.0),
             margin_left_px: Some(4.0),
+            ..ComputedStyle::default()
         };
 
         let child = parent.inherit_from();

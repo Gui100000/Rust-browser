@@ -9,7 +9,8 @@ use crate::layout::LayoutViewport;
 use crate::net::{FetchCancellation, HttpFetchError, HttpFetcher, HttpRequest, HttpResponse};
 use crate::wasm::WasmExecutionLimits;
 
-use super::async_adapter::{BlockingSpawner, SyncToAsyncEngine, WebEngineFactory};
+use super::async_adapter::{SyncToAsyncEngine, WebEngineFactory};
+use super::offload_pool::BlockingSpawner;
 use super::{EngineNavigationPolicy, PureRustWebEngine};
 
 struct SharedHttpFetcher(Arc<dyn HttpFetcher>);

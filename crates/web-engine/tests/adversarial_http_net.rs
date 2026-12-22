@@ -474,12 +474,14 @@ fn cross_origin_307_and_308_body_redirects_fail_closed_without_connecting_to_sec
         format!(
             "HTTP/1.1 307 Temporary Redirect\r\n\
              Location: http://127.0.0.1:{second_port}/steal?token=SECRET_307\r\n\
+             Connection: close\r\n\
              Content-Length: 0\r\n\r\n"
         )
         .into_bytes(),
         format!(
             "HTTP/1.1 308 Permanent Redirect\r\n\
              Location: http://127.0.0.1:{second_port}/steal?token=SECRET_308\r\n\
+             Connection: close\r\n\
              Content-Length: 0\r\n\r\n"
         )
         .into_bytes(),

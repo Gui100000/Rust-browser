@@ -85,6 +85,7 @@ mod media_describer_host;
 mod media_editor;
 mod metadata_inspector;
 mod navigation;
+mod omnibox_url;
 mod pre_auth;
 mod privacy_migration;
 mod profile_init;

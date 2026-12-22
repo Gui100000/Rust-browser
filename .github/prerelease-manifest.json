@@ -1,14 +1,14 @@
 {
-  "version": "0.1.0-pre.2",
+  "version": "0.1.0-pre.3",
   "windows": {
     "enabled": true,
-    "tag": "v0.1.0-pre.2-windows",
-    "title": "Rust-browser v0.1.0-pre.2 (Windows x86_64 Prerelease)"
+    "tag": "v0.1.0-pre.3-windows",
+    "title": "Rust-browser v0.1.0-pre.3 (Windows x86_64 Prerelease)"
   },
   "android": {
     "enabled": true,
-    "tag": "v0.1.0-pre.2-android",
-    "title": "Rust-browser v0.1.0-pre.2 (Android ARM64 Prerelease)",
-    "version_code": 4
+    "tag": "v0.1.0-pre.3-android",
+    "title": "Rust-browser v0.1.0-pre.3 (Android ARM64 Prerelease)",
+    "version_code": 5
   }
 }

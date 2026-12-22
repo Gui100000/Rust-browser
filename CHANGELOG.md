@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #642 (`a9152cb8`, covering PRs #284–#642, 333 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #649 (`b48b1a82`, covering PRs #284–#650, 341 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -102,6 +102,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added cross-platform Find-in-Page search (`Ctrl+F`/`Cmd+F` & Android) across `web-engine`, `browser-ui`, `browser-app`, `browser-app-ffi`, and `android/` (Wave 34A; PR #634).
   - Added desktop viewport zoom parity (`0.5..=4.0`) across `browser-ui` and `browser-app` (Wave 34B; PR #637).
   - Added direct desktop handoff recovery (`WaitingForHuman` banner controls) and Tab Tree controls across `browser-ui` and `browser-app` (Wave 34C; PR #639).
+  - Added desktop download progress/lifecycle controls and AI Inspector diagnostics across `browser-ui` and `browser-app` (Wave 34F; PR #644).
+  - Added pre-auth repeat-count stepper, grant search/bulk revoke, and read-only vault inspection across `browser-ui` and `browser-app` (Wave 34G; PR #645).
+  - Wired Android Check for Updates UI and isolated the FFI updater HTTP fetcher across `android/`, `browser-app-ffi`, and `browser-core` (Wave 35B; PR #648).
 - **Community Health, Release Automation, SEO & Adversarial QA:**
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `SUPPORT.md`, `CHANGELOG.md`, `llms.txt`, `.github/ISSUE_TEMPLATE/config.yml`, and `.github/release.yml`.
   - Added GitHub SEO metadata automation (`.github/repo-metadata.json`, 1280x640 `.github/social-preview.png`/`.svg`, `.github/workflows/repo-metadata-sync.yml`) and crates.io/docs.rs registry discovery metadata with sync validation across all 9 workspace crates (PR #104, #105).
@@ -179,6 +182,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `gpu-vello` CI matrix pairs, `anyrender`/`vello` minimal-graph bans, and metadata sync for `main@cf53e9c5` (Wave 33R; PR #631, #632).
 - Refreshed governance metadata (`repo-state.json`, `CHANGELOG.md`) to `main@fd9f1369` (#637) and wrapped long lines in ADR 0004 for readability (Wave 34D; PR #638).
 - Prepared `README.md`, `PRIVACY.md`, and `SECURITY.md` for SignPath Foundation onboarding (PR #641).
+- Refreshed governance metadata (`repo-state.json`, `CHANGELOG.md`) to `main@a9152cb8` (#642) (PR #643) and published Windows and Android prerelease targets in a joint manifest job (`.github/workflows/prerelease-windows-android.yml`; PR #647).
 
 ### Fixed
 
@@ -233,6 +237,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Resolved CodeQL alert #71 and Android Find-in-Page `topBar` layout regressions across `browser-app-ffi` and `android/` (Wave 34A hotfix; PR #636).
 - Guarded raw pointer dereferences in `browser-app-ffi` `viewport.rs` tests to resolve CodeQL alerts #69 and #70 (PR #640).
 - Wired desktop Action Log export (`Copy`, `Save to Disk`, persistent clear), diagnostics (`findings()`), severity/outcome filters, guarded `Delete Filtered`, and multi-line JSON/NDJSON import across `browser-ui` and `browser-app` (Wave 34E; PR #642).
+- Added `AsyncSharedStateOrchestrator::circuit_breaker_status` for sync/async orchestrator parity in `agent-mcp` (PR #646), and skipped upgrade boot checks for bookmark CLI commands in `browser-app` (Wave 35E; PR #650).
 
 ### Security
 
@@ -269,3 +274,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Blocked BYOK overrides and policy downgrades during portable import in `browser-migrator` (PR #595), and enforced actor binding, verified audit attribution, and hard caps on multi-agent bridge registration in `agent-mcp` (PR #597).
 - Enforced zero-copy bounds-checked WASI `fd_write` with `(start)` timeout limits (PR #596) and HTTP/2 `max_header_list_size` with `1xx` interim response caps in `web-engine` (PR #600).
 - Enforced a 256 MiB cap, in-memory SHA-256 verification, and exclusive atomic staging in the FFI updater (PR #598), and enforced `Host` port-pinning, single `Authorization`, and success-gated SSE filters in `agent-mcp` (PR #603).
+- Hardened the passkey store and integrated it into `profile_init` across `browser-core` and `browser-app` (Wave 35C; PR #649).

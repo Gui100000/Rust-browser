@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use browser_core::ViewportSize;
 
 use crate::host::{
-    FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, UiHost, UiHostCommand, UiHostError, UiHostEvent,
+    FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, SurfaceAttachmentState, UiHost, UiHostCommand,
+    UiHostError, UiHostEvent,
 };
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
@@ -460,8 +461,36 @@ impl WgpuEguiUiHost {
         viewport
     }
 
+    /// Computes the preserved logical [`ViewportSize`] and target physical pixel dimensions
+    /// `(width, height)` for a display scale-factor transition.
+    ///
+    /// When a surface is attached, the current logical viewport dimensions are preserved and
+    /// scaled by the sanitized `scale_factor` so dragging a window across mixed-DPI displays
+    /// does not halve or double logical layout dimensions from pre-resize physical pixels.
+    /// If the surface is detached, logical dimensions fall back to `fallback_physical / scale`.
+    #[must_use]
+    pub fn plan_scale_factor_transition(
+        &self,
+        fallback_physical_width: u32,
+        fallback_physical_height: u32,
+        scale_factor: f32,
+    ) -> (ViewportSize, u32, u32) {
+        let scale = sanitize_scale_factor(scale_factor);
+        let (logical_w, logical_h) = match self.attachment {
+            SurfaceAttachmentState::Attached { viewport, .. } => (viewport.width, viewport.height),
+            SurfaceAttachmentState::Detached => (
+                ((fallback_physical_width as f32) / scale).round().max(1.0) as u32,
+                ((fallback_physical_height as f32) / scale).round().max(1.0) as u32,
+            ),
+        };
+        let viewport = ViewportSize::new(logical_w, logical_h, scale);
+        let target_phys_w = ((viewport.width as f32) * scale).round().max(1.0) as u32;
+        let target_phys_h = ((viewport.height as f32) * scale).round().max(1.0) as u32;
+        (viewport, target_phys_w, target_phys_h)
+    }
+
     /// Processes a display DPI / scale-factor change (`WindowEvent::ScaleFactorChanged`) by
-    /// recomputing the sanitized logical [`ViewportSize`] at the new `scale_factor`, reconfiguring
+    /// preserving the current logical [`ViewportSize`] at the new `scale_factor`, reconfiguring
     /// the attached `wgpu` surface, requesting an `egui` repaint, invoking `on_viewport_resized`
     /// so the application coordinator synchronizes `HeadlessUiShell` and
     /// `PureRustWebEngine::viewport_metrics()`, and flushing pending AccessKit updates.
@@ -470,17 +499,16 @@ impl WgpuEguiUiHost {
         physical_width: u32,
         physical_height: u32,
         scale_factor: f32,
-        on_viewport_resized: R,
+        mut on_viewport_resized: R,
     ) -> ViewportSize
     where
         R: FnMut(ViewportSize),
     {
-        let viewport = self.handle_window_resized(
-            physical_width,
-            physical_height,
-            scale_factor,
-            on_viewport_resized,
-        );
+        let (viewport, _target_phys_w, _target_phys_h) =
+            self.plan_scale_factor_transition(physical_width, physical_height, scale_factor);
+        let _ = self.apply_command(UiHostCommand::UpdateViewport { viewport });
+        on_viewport_resized(viewport);
+        let _ = self.accesskit_adapter.flush_pending();
         self.egui_ctx.request_repaint();
         viewport
     }
@@ -800,20 +828,34 @@ where
                     self.flush_host_events();
                 }
             }
-            winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            winit::event::WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
                 if let Some(inner_size) = self
                     .host
                     .gpu_surface
                     .as_ref()
                     .map(|gpu| gpu.window.inner_size())
                 {
+                    let new_scale = scale_factor as f32;
+                    let (_target_viewport, target_phys_w, target_phys_h) =
+                        self.host.plan_scale_factor_transition(
+                            inner_size.width,
+                            inner_size.height,
+                            new_scale,
+                        );
+                    let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(
+                        target_phys_w,
+                        target_phys_h,
+                    ));
                     let shell = &mut *self.shell;
                     let host_proxy = &self.host_proxy;
                     let on_event = &mut *self.on_event;
                     let _ = self.host.handle_scale_factor_changed(
                         inner_size.width,
                         inner_size.height,
-                        scale_factor as f32,
+                        new_scale,
                         |viewport| {
                             on_event(
                                 shell,
@@ -861,6 +903,35 @@ where
             _ => {}
         }
     }
+}
+
+/// Minimum logical window width enforced by the desktop window manager.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) const MIN_DESKTOP_WINDOW_WIDTH: u32 = 320;
+/// Minimum logical window height enforced by the desktop window manager.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) const MIN_DESKTOP_WINDOW_HEIGHT: u32 = 240;
+
+/// Builds the `winit 0.30` desktop [`winit::window::WindowAttributes`] for [`WgpuEguiUiHost`],
+/// clamping the initial inner size and enforcing the `320x240` logical minimum window bounds so
+/// OS window managers cannot crush browser chrome controls.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[must_use]
+pub(crate) fn build_desktop_window_attributes(
+    title: impl Into<String>,
+    initial_viewport: ViewportSize,
+) -> winit::window::WindowAttributes {
+    winit::window::Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(winit::dpi::LogicalSize::new(
+            f64::from(initial_viewport.width.max(MIN_DESKTOP_WINDOW_WIDTH)),
+            f64::from(initial_viewport.height.max(MIN_DESKTOP_WINDOW_HEIGHT)),
+        ))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(
+            f64::from(MIN_DESKTOP_WINDOW_WIDTH),
+            f64::from(MIN_DESKTOP_WINDOW_HEIGHT),
+        ))
+        .with_visible(false)
 }
 
 /// Returns `true` when the desktop event loop should invoke the application coordinator callback

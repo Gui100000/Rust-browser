@@ -547,6 +547,8 @@ const fn egui_key_to_shortcut_name(key: egui::Key) -> Option<&'static str> {
         egui::Key::F10 => Some("F10"),
         egui::Key::F11 => Some("F11"),
         egui::Key::F12 => Some("F12"),
+        egui::Key::OpenBracket => Some("["),
+        egui::Key::CloseBracket => Some("]"),
         _ => None,
     }
 }

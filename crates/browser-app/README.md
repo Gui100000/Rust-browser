@@ -33,6 +33,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `desktop-keyring` | No | Forwards `browser-core/desktop-keyring` (OS keyring credential vault backend). |
 | `media` | No | Forwards `file-normalizer/media` (`symphonia` Pure-Rust audio decoding). |
 | `updater` | No | Forwards `browser-core/updater` + `serde_json` for Ed25519 signed desktop self-updates. |
+| `webauthn` | No | Forwards `browser-core/webauthn` (opt-in Pure-Rust `passkey` WebAuthn provider with encrypted `redb` storage). |
 
 ## Key Public Modules, Types & Entrypoints
 
@@ -42,6 +43,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `desktop_host` (`gui-wgpu`, non-mobile) | Desktop event-loop bridge and `ChromeRenderAction` handler | Wires `WgpuEguiUiHost` to `BrowserApp` with background navigation offload and Headless <-> GUI hot-swap. |
 | `desktop_hotswap` (`gui-wgpu`, non-mobile) | `ActiveLoopbackBridge`, detach/reattach helpers, and headless-to-GUI attach trigger | Manages authenticated per-detach loopback bridges with owner-only (`0600`) token files, `UiHostEvent::SurfaceAttached` teardown and viewport sync, and main-thread GUI attach from headless mode. |
 | `tls_policy` | ADR 0005 TLS policy helpers | Enforces audited Pure-Rust TLS build and release channel policy. |
+| `webauthn_host` | `BrowserWebAuthnHost`, `default_webauthn_provider`, `open_persistent_webauthn_provider` (`webauthn`) | Bridges `web-engine`'s `JsWebAuthnHost` callbacks to `browser-core`'s taint-gated `WebAuthnProvider` (`PasskeyWebAuthnProvider` when `webauthn` is enabled, `DisabledWebAuthnProvider` otherwise). |
 | `src/main.rs` | CLI binary (`browser-app`) | Thin desktop CLI parsing all 18 runtime, transport, worker, and self-update flags. |
 
 ## CLI Flags (`src/main.rs`)

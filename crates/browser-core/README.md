@@ -17,6 +17,7 @@ Core Pure-Rust domain types, TOML configuration, tab/dual-context isolation, har
 | `persistence` | No | Enables `persistence` (`RedbTabManager`, `RedbAuditSink`) backed by Pure-Rust `redb` + `serde_json`. |
 | `desktop-keyring` | No | Enables `os_keyring` (`OsKeyringVault`) backed by desktop OS keyring crates (`keyring`, `oo7`, `futures-lite`). |
 | `updater` | No | Enables `updater` for Ed25519 signed self-update manifest/artifact verification (`ed25519-dalek`, `semver`, `serde_json`, `sha2`). |
+| `webauthn` | No | Enables `PasskeyWebAuthnProvider` backed by Pure-Rust `passkey` (`rust-crypto`) with `XChaCha20Poly1305`-encrypted `redb` storage. |
 
 ## Key Public Modules, Traits & Types
 

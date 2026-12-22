@@ -4844,6 +4844,26 @@ fn desktop_error_formatter_maps_all_action_contexts_to_plain_language_and_separa
             "action log must preserve raw action_kind '{action_kind}' and redacted technical detail"
         );
     }
+
+    let scheme_msg = super::record_redacted_desktop_error(
+        &mut app,
+        "desktop.viewport_link",
+        "Link navigation was blocked because this URL scheme is not allowed.",
+    );
+    assert!(
+        scheme_msg.contains("Link navigation was blocked")
+            && scheme_msg.contains("URL scheme is not allowed"),
+        "expected scheme block notice, got: {scheme_msg}"
+    );
+    let policy_msg = super::record_redacted_desktop_error(
+        &mut app,
+        "desktop.viewport_link",
+        "Link navigation was blocked by browser security policy.",
+    );
+    assert!(
+        policy_msg.contains("Link navigation was blocked by browser security policy"),
+        "expected policy block notice, got: {policy_msg}"
+    );
 }
 
 #[test]

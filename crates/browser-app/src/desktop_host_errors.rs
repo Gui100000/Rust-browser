@@ -57,6 +57,12 @@ impl DesktopErrorFormatter {
             "desktop.toggle_tab_expanded" => {
                 "Could not update the tab group view. Try selecting the tab again."
             }
+            "desktop.viewport_link" if raw_error.contains("URL scheme is not allowed") => {
+                "Link navigation was blocked because this URL scheme is not allowed. Try a public HTTPS link."
+            }
+            "desktop.viewport_link" if raw_error.contains("blocked by browser security policy") => {
+                "Link navigation was blocked by browser security policy. Check the address and try a public HTTPS link."
+            }
             "desktop.viewport_link" => "Could not open that link. Check the address or try again.",
             "desktop.viewport_frame" => {
                 "Could not update the page display. Try reloading the page."

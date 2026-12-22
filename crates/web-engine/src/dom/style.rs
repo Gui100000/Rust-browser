@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::values::CssLength;
+
 /// CSS `white-space` computed value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -132,6 +134,62 @@ impl CssTextAlign {
             "right" | "end" => Some(Self::Right),
             _ => None,
         }
+    }
+}
+
+/// CSS `grid-auto-flow` computed value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CssGridAutoFlow {
+    /// Place items by filling each row in turn (`row`).
+    #[default]
+    Row,
+    /// Place items by filling each column in turn (`column`).
+    Column,
+    /// Fill rows using dense packing (`row dense` or `dense`).
+    RowDense,
+    /// Fill columns using dense packing (`column dense`).
+    ColumnDense,
+}
+
+impl CssGridAutoFlow {
+    /// Parses a CSS `grid-auto-flow` property value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut is_column = false;
+        let mut is_row = false;
+        let mut is_dense = false;
+        let mut count = 0usize;
+        for token in value.split_ascii_whitespace() {
+            count += 1;
+            if token.eq_ignore_ascii_case("row") {
+                if is_row || is_column {
+                    return None;
+                }
+                is_row = true;
+            } else if token.eq_ignore_ascii_case("column") {
+                if is_row || is_column {
+                    return None;
+                }
+                is_column = true;
+            } else if token.eq_ignore_ascii_case("dense") {
+                if is_dense {
+                    return None;
+                }
+                is_dense = true;
+            } else {
+                return None;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        Some(match (is_column, is_dense) {
+            (false, false) => Self::Row,
+            (true, false) => Self::Column,
+            (false, true) => Self::RowDense,
+            (true, true) => Self::ColumnDense,
+        })
     }
 }
 
@@ -295,6 +353,69 @@ pub struct ComputedStyle {
     /// Raw computed `grid-template-columns` value, if specified.
     #[serde(default)]
     pub grid_template_columns: Option<String>,
+    /// Raw computed `grid-template-rows` value, if specified.
+    #[serde(default)]
+    pub grid_template_rows: Option<String>,
+    /// Raw computed `grid-column` placement value, if specified.
+    #[serde(default)]
+    pub grid_column: Option<String>,
+    /// Raw computed `grid-row` placement value, if specified.
+    #[serde(default)]
+    pub grid_row: Option<String>,
+    /// Raw computed `grid-area` placement shorthand value, if specified.
+    #[serde(default)]
+    pub grid_area: Option<String>,
+    /// Computed `grid-auto-flow` value, if specified.
+    #[serde(default)]
+    pub grid_auto_flow: Option<CssGridAutoFlow>,
+    /// Computed `width` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub width: Option<CssLength>,
+    /// Computed `height` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub height: Option<CssLength>,
+    /// Computed `top` inset preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub top: Option<CssLength>,
+    /// Computed `right` inset preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub right: Option<CssLength>,
+    /// Computed `bottom` inset preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub bottom: Option<CssLength>,
+    /// Computed `left` inset preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub left: Option<CssLength>,
+    /// Computed `row-gap` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub row_gap: Option<CssLength>,
+    /// Computed `column-gap` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub column_gap: Option<CssLength>,
+    /// Computed `padding-top` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub padding_top: Option<CssLength>,
+    /// Computed `padding-right` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub padding_right: Option<CssLength>,
+    /// Computed `padding-bottom` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub padding_bottom: Option<CssLength>,
+    /// Computed `padding-left` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub padding_left: Option<CssLength>,
+    /// Computed `margin-top` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub margin_top: Option<CssLength>,
+    /// Computed `margin-right` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub margin_right: Option<CssLength>,
+    /// Computed `margin-bottom` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub margin_bottom: Option<CssLength>,
+    /// Computed `margin-left` preserving pixels, percentages, and `calc()` expressions.
+    #[serde(default)]
+    pub margin_left: Option<CssLength>,
     /// Explicit computed `padding-top` in logical pixels, overriding `padding_px` when set.
     #[serde(default)]
     pub padding_top_px: Option<f32>,
@@ -351,6 +472,27 @@ impl Default for ComputedStyle {
             row_gap_px: None,
             column_gap_px: None,
             grid_template_columns: None,
+            grid_template_rows: None,
+            grid_column: None,
+            grid_row: None,
+            grid_area: None,
+            grid_auto_flow: None,
+            width: None,
+            height: None,
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+            row_gap: None,
+            column_gap: None,
+            padding_top: None,
+            padding_right: None,
+            padding_bottom: None,
+            padding_left: None,
+            margin_top: None,
+            margin_right: None,
+            margin_bottom: None,
+            margin_left: None,
             padding_top_px: None,
             padding_right_px: None,
             padding_bottom_px: None,
@@ -422,6 +564,90 @@ impl ComputedStyle {
         self.column_gap_px
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(base)
+    }
+
+    /// Returns the effective `width` as a [`CssLength`] (preferring `width`, falling back to
+    /// `width_px`).
+    #[must_use]
+    pub fn effective_width(&self) -> Option<CssLength> {
+        self.width.clone().or_else(|| {
+            self.width_px
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(CssLength::Px)
+        })
+    }
+
+    /// Returns the effective `height` as a [`CssLength`] (preferring `height`, falling back to
+    /// `height_px`).
+    #[must_use]
+    pub fn effective_height(&self) -> Option<CssLength> {
+        self.height.clone().or_else(|| {
+            self.height_px
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(CssLength::Px)
+        })
+    }
+
+    /// Returns effective `(top, right, bottom, left)` insets as optional [`CssLength`] values.
+    #[must_use]
+    pub fn effective_inset_lengths(
+        &self,
+    ) -> (
+        Option<CssLength>,
+        Option<CssLength>,
+        Option<CssLength>,
+        Option<CssLength>,
+    ) {
+        let pick = |len: &Option<CssLength>, px: Option<f32>| {
+            len.clone()
+                .or_else(|| px.filter(|v| v.is_finite()).map(CssLength::Px))
+        };
+        (
+            pick(&self.top, self.top_px),
+            pick(&self.right, self.right_px),
+            pick(&self.bottom, self.bottom_px),
+            pick(&self.left, self.left_px),
+        )
+    }
+
+    /// Returns effective `(top, right, bottom, left)` padding as [`CssLength`] values.
+    #[must_use]
+    pub fn effective_padding_lengths(&self) -> (CssLength, CssLength, CssLength, CssLength) {
+        let (pt, pr, pb, pl) = self.effective_padding_sides();
+        (
+            self.padding_top.clone().unwrap_or(CssLength::Px(pt)),
+            self.padding_right.clone().unwrap_or(CssLength::Px(pr)),
+            self.padding_bottom.clone().unwrap_or(CssLength::Px(pb)),
+            self.padding_left.clone().unwrap_or(CssLength::Px(pl)),
+        )
+    }
+
+    /// Returns effective `(top, right, bottom, left)` margin as [`CssLength`] values.
+    #[must_use]
+    pub fn effective_margin_lengths(&self) -> (CssLength, CssLength, CssLength, CssLength) {
+        let (mt, mr, mb, ml) = self.effective_margin_sides();
+        (
+            self.margin_top.clone().unwrap_or(CssLength::Px(mt)),
+            self.margin_right.clone().unwrap_or(CssLength::Px(mr)),
+            self.margin_bottom.clone().unwrap_or(CssLength::Px(mb)),
+            self.margin_left.clone().unwrap_or(CssLength::Px(ml)),
+        )
+    }
+
+    /// Returns the effective `row-gap` as a [`CssLength`].
+    #[must_use]
+    pub fn effective_row_gap_length(&self) -> CssLength {
+        self.row_gap
+            .clone()
+            .unwrap_or_else(|| CssLength::Px(self.effective_row_gap()))
+    }
+
+    /// Returns the effective `column-gap` as a [`CssLength`].
+    #[must_use]
+    pub fn effective_column_gap_length(&self) -> CssLength {
+        self.column_gap
+            .clone()
+            .unwrap_or_else(|| CssLength::Px(self.effective_column_gap()))
     }
 
     /// Extracts the lightweight [`NodeVisualStyle`] snapshot used by screenshot renderers.

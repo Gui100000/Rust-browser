@@ -1227,3 +1227,151 @@ fn switch_control_mode_and_resume_from_human_enforce_per_tab_isolation_and_gate_
             && matches!(r.outcome, AuditOutcome::Error { .. })
     }));
 }
+
+#[test]
+fn circuit_breaker_status_sync_async_parity_across_default_tripped_and_reset_states() {
+    use browser_core::CircuitBreakerStatus;
+    use web_engine::MockWebEngine;
+
+    use crate::orchestrator::SharedStateOrchestrator;
+    use crate::protocol::McpServerInterface;
+
+    let config = AgentConfig {
+        circuit_breaker_max_repeats: 3,
+        ..AgentConfig::default()
+    };
+    let mut sync_orch = SharedStateOrchestrator::with_config(
+        MockWebEngine::new(),
+        ControlMode::AutonomousAgent,
+        config.clone(),
+    );
+    let async_orch =
+        AsyncSharedStateOrchestrator::with_config(AsyncMockWebEngineFactory::new(), config);
+
+    // Before any tab is registered, async orchestrator returns None for both None and explicit tab IDs.
+    assert_eq!(async_orch.circuit_breaker_status(None), None);
+    assert_eq!(async_orch.circuit_breaker_status(Some(TabId(99))), None);
+    assert_eq!(sync_orch.circuit_breaker_status(Some(TabId(99))), None);
+
+    // Register Tabs 1 and 2 on both orchestrators (sync already starts with active TabId(1)).
+    sync_orch.register_tab(TabId(2));
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("p1".to_owned()))
+        .expect("tab 1 should register");
+    async_orch
+        .register_tab(TabId(2), StoragePartitionId("p2".to_owned()))
+        .expect("tab 2 should register");
+
+    let expected_closed = Some(CircuitBreakerStatus::Closed {
+        consecutive_no_op_actions: 0,
+    });
+    assert_eq!(sync_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(async_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(
+        sync_orch.circuit_breaker_status(Some(TabId(1))),
+        expected_closed
+    );
+    assert_eq!(
+        async_orch.circuit_breaker_status(Some(TabId(1))),
+        expected_closed
+    );
+    assert_eq!(
+        sync_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_closed
+    );
+    assert_eq!(
+        async_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_closed
+    );
+
+    // Navigate both tabs initially so both orchestrators start from an identical baseline.
+    for (tab_id, url) in [
+        (TabId(1), "https://tab1.example.org"),
+        (TabId(2), "https://tab2.example.org"),
+    ] {
+        sync_orch
+            .handle_tool_call(
+                McpToolCall::navigate(url, TrustLevel::UserDirect).with_tab_id(tab_id),
+            )
+            .expect("sync navigate should succeed");
+        poll_ready(async_orch.handle_tool_call(
+            McpToolCall::navigate(url, TrustLevel::UserDirect).with_tab_id(tab_id),
+        ))
+        .expect("async navigate should succeed");
+    }
+
+    // Trip the circuit breaker on Tab 2 via 3 consecutive noop_probe calls on both orchestrators.
+    for _ in 0..2 {
+        sync_orch
+            .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)))
+            .expect("sync first 2 probes should succeed");
+        poll_ready(async_orch.handle_tool_call(
+            McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
+        ))
+        .expect("async first 2 probes should succeed");
+    }
+    assert_eq!(
+        sync_orch
+            .handle_tool_call(McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)))
+            .expect_err("sync 3rd probe should trip circuit breaker"),
+        AgentError::CircuitBreakerTripped
+    );
+    assert_eq!(
+        poll_ready(async_orch.handle_tool_call(
+            McpToolCall::noop_probe(TrustLevel::UserDirect).with_tab_id(TabId(2)),
+        ))
+        .expect_err("async 3rd probe should trip circuit breaker"),
+        AgentError::CircuitBreakerTripped
+    );
+
+    let expected_tripped = Some(CircuitBreakerStatus::Tripped {
+        consecutive_no_op_actions: 3,
+    });
+    assert_eq!(
+        sync_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_tripped
+    );
+    assert_eq!(
+        async_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_tripped
+    );
+    // Tab 1 (still active) remains Closed on both orchestrators.
+    assert_eq!(sync_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(async_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(
+        sync_orch.circuit_breaker_status(Some(TabId(1))),
+        expected_closed
+    );
+    assert_eq!(
+        async_orch.circuit_breaker_status(Some(TabId(1))),
+        expected_closed
+    );
+
+    // Switching active tab to Tab 2 causes `None` to report Tab 2's Tripped status on both.
+    sync_orch
+        .set_active_tab(TabId(2))
+        .expect("sync set_active_tab should succeed");
+    async_orch
+        .set_active_tab(TabId(2))
+        .expect("async set_active_tab should succeed");
+    assert_eq!(sync_orch.circuit_breaker_status(None), expected_tripped);
+    assert_eq!(async_orch.circuit_breaker_status(None), expected_tripped);
+
+    // Resolving human handoff resets the circuit breaker back to Closed on both orchestrators.
+    sync_orch
+        .resolve_handoff(HandoffResolution::Approved, None)
+        .expect("sync resolve_handoff should succeed");
+    async_orch
+        .resolve_handoff(TabId(2), HandoffResolution::Approved, None)
+        .expect("async resolve_handoff should succeed");
+    assert_eq!(sync_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(async_orch.circuit_breaker_status(None), expected_closed);
+    assert_eq!(
+        sync_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_closed
+    );
+    assert_eq!(
+        async_orch.circuit_breaker_status(Some(TabId(2))),
+        expected_closed
+    );
+}

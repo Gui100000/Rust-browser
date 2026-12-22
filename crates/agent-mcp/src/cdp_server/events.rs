@@ -9,28 +9,18 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(feature = "cdp-tungstenite")]
 use std::collections::BTreeMap;
-#[cfg(feature = "cdp-tungstenite")]
 use std::io;
-#[cfg(feature = "cdp-tungstenite")]
 use std::sync::Arc;
-#[cfg(feature = "cdp-tungstenite")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "cdp-tungstenite")]
 use browser_core::{TabId, redact_sensitive_text};
-#[cfg(feature = "cdp-tungstenite")]
 use serde_json::{Value, json};
 
-#[cfg(feature = "cdp-tungstenite")]
 use crate::governance_core::{SubscriptionEventNotifier, TabTargetSnapshot, extract_origin};
-#[cfg(feature = "cdp-tungstenite")]
 use crate::http_transport::OrchestratorHost;
-#[cfg(feature = "cdp-tungstenite")]
 use crate::protocol::{SubscriptionEvent, SubscriptionFilter, redact_json_value};
 
-#[cfg(feature = "cdp-tungstenite")]
 use super::ws_session::CdpWsSession;
 
 /// Per-connection CDP domain subscription flags toggled by `*.enable` / `*.disable` and
@@ -57,7 +47,6 @@ impl CdpDomainSubscriptions {
 
 /// Stateful per-connection CDP event pusher tracking `SubscriptionEventLog` cursors and known
 /// tab targets for a single upgraded WebSocket connection.
-#[cfg(feature = "cdp-tungstenite")]
 pub(crate) struct CdpEventPusher {
     target_tab: Option<TabId>,
     subscriptions: CdpDomainSubscriptions,
@@ -69,7 +58,6 @@ pub(crate) struct CdpEventPusher {
     pending_frames: Vec<String>,
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 impl CdpEventPusher {
     /// Initializes a new [`CdpEventPusher`], advancing its cursor past historical events so only
     /// events occurring after upgrade (or domain enablement) are pushed.
@@ -293,7 +281,6 @@ impl CdpEventPusher {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn snapshot_map(host: &dyn OrchestratorHost) -> BTreeMap<TabId, TabTargetSnapshot> {
     host.tab_targets_snapshot()
         .unwrap_or_default()
@@ -302,7 +289,6 @@ fn snapshot_map(host: &dyn OrchestratorHost) -> BTreeMap<TabId, TabTargetSnapsho
         .collect()
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn unix_timestamp_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -310,7 +296,6 @@ fn unix_timestamp_secs() -> f64 {
 }
 
 /// Encodes a server-pushed CDP JSON-RPC notification frame with mandatory secret redaction.
-#[cfg(feature = "cdp-tungstenite")]
 pub(crate) fn encode_cdp_event(method: &str, mut params: Value) -> String {
     redact_json_value(&mut params);
     json!({

@@ -167,6 +167,7 @@ jobs:
               browser-app desktop-profiles
               browser-app wasmi
               browser-app rmcp-transport
+              browser-app cdp-tungstenite
               browser-app adblock
               browser-app accesskit
               browser-app gui-wgpu

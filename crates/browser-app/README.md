@@ -10,7 +10,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 
 ## Cargo Features
 
-`default = ["desktop-profiles", "persistence", "js", "layout", "documents", "pdf", "search", "ocr", "cdp-tungstenite"]`. Pass `--no-default-features` for minimal mobile/FFI builds.
+`default = ["desktop-profiles", "persistence", "js", "layout", "documents", "pdf", "search", "ocr"]`. Pass `--no-default-features` for minimal mobile/FFI builds.
 
 | Feature | Default | Description |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Unified Headless + GUI composition root structured as an **embeddable library (`
 | `pdf` | Yes | Forwards `file-normalizer/pdf` (`yolowpdf` Pure-Rust PDF extraction). |
 | `search` | Yes | Forwards `file-normalizer/search` (`tantivy` local BM25 chunk indexing). |
 | `ocr` | Yes | Forwards `file-normalizer/ocr`, `media-describer/ocr`, and `dep:ocrs` (`ocrs` Pure-Rust OCR and `OcrsMediaDescriber` host helpers). |
-| `cdp-tungstenite` | Yes | Forwards `agent-mcp/cdp-tungstenite` (Pure-Rust `tungstenite` RFC 6455 CDP WebSocket server support for `--remote-debugging-port`). |
+| `cdp-tungstenite` | No | Forwards `agent-mcp/cdp-tungstenite` (opt-in Pure-Rust `tungstenite` RFC 6455 CDP WebSocket server backend for `--remote-debugging-port`). |
 | `candle` | No | Forwards `media-describer/candle` (opt-in Pure-Rust `candle-core` captioning seam and `CandleCaptioningSeam` host helpers). |
 | `vector-render` | No | Forwards `web-engine/vector-render` (`vello_cpu` + `parley` vector viewport rasterization). |
 | `wasmi` | No | Forwards `web-engine/wasmi` and `agent-mcp/wasmi` (Pure-Rust Wasm/WASI sandbox). |

@@ -9,17 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "cdp-tungstenite")]
-use agent_mcp::MCP_ERR_ZERO_TOKEN_SLEEP;
-#[cfg(feature = "cdp-tungstenite")]
 use agent_mcp::cdp_server::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode, compute_websocket_accept};
 use agent_mcp::http_transport::{MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADERS};
 use agent_mcp::{
     CDP_PROTOCOL_VERSION, CdpServer, CdpServerConfig, CdpServerError, HttpTransportError,
     JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LaunchSecret,
     MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_POLICY_BLOCKED, MCP_ERR_TAINT_DENIED,
-    MCP_PROTOCOL_VERSION, McpServerInterface, SharedStateOrchestrator, StreamableHttpConfig,
-    StreamableHttpServer,
+    MCP_ERR_ZERO_TOKEN_SLEEP, MCP_PROTOCOL_VERSION, McpServerInterface, SharedStateOrchestrator,
+    StreamableHttpConfig, StreamableHttpServer,
 };
 use browser_core::{ControlMode, TrustLevel};
 use serde_json::{Value, json};
@@ -113,7 +110,6 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback CDP WS");
     stream
@@ -145,7 +141,6 @@ fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     stream
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn ws_send_masked_frame(stream: &mut TcpStream, fin: bool, opcode: WsOpcode, payload: &[u8]) {
     let mask = [0x37, 0xFA, 0x21, 0x3D];
     let mut frame = Vec::new();
@@ -167,7 +162,6 @@ fn ws_send_masked_frame(stream: &mut TcpStream, fin: bool, opcode: WsOpcode, pay
     stream.flush().expect("flush masked client frame");
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn ws_read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).expect("read server WS header");
@@ -198,7 +192,6 @@ fn ws_read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     (opcode, payload)
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn ws_read_close_code(stream: &mut TcpStream) -> u16 {
     let (opcode, payload) = ws_read_server_frame(stream);
     assert_eq!(
@@ -213,7 +206,6 @@ fn ws_read_close_code(stream: &mut TcpStream) -> u16 {
     u16::from_be_bytes([payload[0], payload[1]])
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn ws_cdp_call(stream: &mut TcpStream, cmd: &Value) -> Value {
     let text = cmd.to_string();
     ws_send_masked_frame(stream, true, WsOpcode::Text, text.as_bytes());
@@ -1201,26 +1193,12 @@ fn cdp_rfc6455_handshake_validation_fails_closed() {
         "unknown /devtools/page/999999 must return 404 Not Found"
     );
 
-    // 7. Valid handshake on existing tab 1 succeeds with 101 Switching Protocols (or 501 without cdp-tungstenite).
-    #[cfg(feature = "cdp-tungstenite")]
-    {
-        let mut ws = ws_connect(addr, "/devtools/page/1");
-        ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &1000u16.to_be_bytes());
-        assert_eq!(ws_read_close_code(&mut ws), 1000);
-    }
-    #[cfg(not(feature = "cdp-tungstenite"))]
-    {
-        let valid_upgrade = format!(
-            "GET /devtools/page/1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {VALID_WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            addr.port()
-        );
-        let (status, _, body) = send_raw_http(addr, &valid_upgrade);
-        assert_eq!(status, 501);
-        assert!(body.contains("cdp-tungstenite"));
-    }
+    // 7. Valid handshake on existing tab 1 succeeds with 101 Switching Protocols.
+    let mut ws = ws_connect(addr, "/devtools/page/1");
+    ws_send_masked_frame(&mut ws, true, WsOpcode::Close, &1000u16.to_be_bytes());
+    assert_eq!(ws_read_close_code(&mut ws), 1000);
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_rfc6455_framing_security_unmasked_oversized_and_control_frames() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
@@ -1314,7 +1292,6 @@ fn cdp_rfc6455_framing_security_unmasked_oversized_and_control_frames() {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_ws_stateful_reader_mid_frame_delays_interleaved_controls_and_floods() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
@@ -1411,7 +1388,6 @@ fn cdp_ws_stateful_reader_mid_frame_delays_interleaved_controls_and_floods() {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_ws_rfc6455_utf8_and_close_payload_validation() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
@@ -1479,7 +1455,6 @@ fn cdp_ws_rfc6455_utf8_and_close_payload_validation() {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_governed_commands_ssrf_taint_and_secret_redaction() {
     // Part A: Default UntrustedWebContent ceiling blocks spoofed UserDirect/TrustedSystem on Page.navigate.
@@ -1979,7 +1954,6 @@ fn http_sse_requires_valid_session_reclaims_16_zombie_slots_and_sends_keepalive(
     );
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_16_idle_websockets_close_with_1001_and_active_frames_reset_deadline() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(
@@ -2394,7 +2368,6 @@ fn cdp_launch_secret_rejects_unauthenticated_and_forged_tokens_without_secret_le
         );
     }
 
-    #[cfg(feature = "cdp-tungstenite")]
     for ws_path in ["/devtools/browser", "/devtools/page/1"] {
         let mut ws = TcpStream::connect(addr).expect("connect authenticated CDP WS");
         ws.set_read_timeout(Some(Duration::from_secs(3)))

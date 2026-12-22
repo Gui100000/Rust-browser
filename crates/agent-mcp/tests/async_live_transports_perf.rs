@@ -6,30 +6,22 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-#[cfg(feature = "cdp-tungstenite")]
-use std::sync::Condvar;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_mcp::{
-    AgentError, CdpCommand, CdpResponse, CdpServer, CdpServerConfig, JsonRpcRequest,
-    JsonRpcResponse, McpJsonRpcDispatcher, OrchestratorHost, SharedStateOrchestrator,
-    StreamableHttpConfig, StreamableHttpServer, SubscriptionEvent, SubscriptionFilter,
-    TabTargetSnapshot,
+    AgentError, AsyncOrchestratorHost, AsyncSharedStateOrchestrator, BoxFuture, CdpCommand,
+    CdpResponse, CdpServer, CdpServerConfig, JsonRpcRequest, JsonRpcResponse, McpJsonRpcDispatcher,
+    OrchestratorHost, SharedStateOrchestrator, StreamableHttpConfig, StreamableHttpServer,
+    SubscriptionEvent, SubscriptionFilter, TabTargetSnapshot,
 };
-#[cfg(feature = "cdp-tungstenite")]
-use agent_mcp::{AsyncOrchestratorHost, AsyncSharedStateOrchestrator, BoxFuture};
-use browser_core::ControlMode;
-#[cfg(feature = "cdp-tungstenite")]
-use browser_core::{StoragePartitionId, TabId, TrustLevel};
+use browser_core::{ControlMode, StoragePartitionId, TabId, TrustLevel};
 use serde_json::{Value, json};
-use web_engine::MockWebEngine;
-#[cfg(feature = "cdp-tungstenite")]
 use web_engine::{
-    AsyncWebEngineBackend, CompatibilityDiagnostic, EngineError, SemanticGraph, SetOfMarkOverlay,
-    WebEngineFactory,
+    AsyncWebEngineBackend, CompatibilityDiagnostic, EngineError, MockWebEngine, SemanticGraph,
+    SetOfMarkOverlay, WebEngineFactory,
 };
 
 fn send_http(addr: SocketAddr, req: &str) -> String {
@@ -59,7 +51,6 @@ fn extract_body(resp: &str) -> &str {
     resp.split_once("\r\n\r\n").map_or("", |(_, b)| b)
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn write_masked_ws_text(stream: &mut TcpStream, text: &str) {
     let payload = text.as_bytes();
     let mask = [0x12u8, 0x34, 0x56, 0x78];
@@ -79,7 +70,6 @@ fn write_masked_ws_text(stream: &mut TcpStream, text: &str) {
     stream.flush().expect("flush ws frame");
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 fn read_unmasked_ws_text(stream: &mut TcpStream) -> String {
     // Server frames are unmasked; decode minimal RFC 6455 text frame.
     let mut hdr = [0u8; 2];
@@ -103,14 +93,12 @@ fn read_unmasked_ws_text(stream: &mut TcpStream) -> String {
 
 /// Rendezvous gate that only releases once `expected` concurrent operations are inside the engine
 /// simultaneously (bounded by a 3 s timeout so regressions fail cleanly instead of hanging).
-#[cfg(feature = "cdp-tungstenite")]
 struct OverlapGate {
     expected: usize,
     arrived: Mutex<usize>,
     cvar: Condvar,
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 impl OverlapGate {
     fn new(expected: usize) -> Self {
         Self {
@@ -146,7 +134,6 @@ impl OverlapGate {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 struct BarrierAsyncEngine {
     tab_key: u64,
     gate: Arc<OverlapGate>,
@@ -154,7 +141,6 @@ struct BarrierAsyncEngine {
     url: Mutex<Option<String>>,
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 impl AsyncWebEngineBackend for BarrierAsyncEngine {
     fn navigate(&self, url: &str) -> BoxFuture<'_, Result<(), EngineError>> {
         let url = url.to_owned();
@@ -204,13 +190,11 @@ impl AsyncWebEngineBackend for BarrierAsyncEngine {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 struct BarrierWebEngineFactory {
     gate: Arc<OverlapGate>,
     overlapped_count: Arc<AtomicUsize>,
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 impl WebEngineFactory for BarrierWebEngineFactory {
     type Engine = BarrierAsyncEngine;
 
@@ -224,7 +208,6 @@ impl WebEngineFactory for BarrierWebEngineFactory {
     }
 }
 
-#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn multi_tab_concurrent_mcp_and_cdp_commands_overlap_in_execution() {
     let gate = Arc::new(OverlapGate::new(2));

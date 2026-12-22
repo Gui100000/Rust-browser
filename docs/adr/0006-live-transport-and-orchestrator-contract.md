@@ -60,12 +60,12 @@ Across [`crates/agent-mcp/Cargo.toml`](../../crates/agent-mcp/Cargo.toml), [`cra
 - **Implemented Now:**
   - Runtime-agnostic `AsyncSharedStateOrchestrator` with per-tab isolation and `HandoffWaitGate` in [`crates/agent-mcp/src/async_orchestrator/mod.rs`](../../crates/agent-mcp/src/async_orchestrator/mod.rs).
   - Zero-dependency loopback `StreamableHttpServer` and `CdpServer` wired through synchronous `SharedStateOrchestrator` in [`crates/browser-app/src/live_transports.rs`](../../crates/browser-app/src/live_transports.rs).
+  - Opt-in `cdp-tungstenite` (`agent-mcp/cdp-tungstenite`, `browser-app/cdp-tungstenite`) with one workspace-pinned Pure-Rust `tungstenite` dependency (`default-features = false, features = ["handshake"]`), preserving the zero-dependency Pure-Rust `sha1` + `ws_frame` fallback when disabled.
   - Runtime-free `default = []` manifests in [`crates/agent-mcp/Cargo.toml`](../../crates/agent-mcp/Cargo.toml) and [`crates/browser-app-ffi/Cargo.toml`](../../crates/browser-app-ffi/Cargo.toml).
   - Automated CI governance enforcement in `tools/repo-tool` (`audit.rs` and `audit_spec.rs`) via `.github/workflows/alignment-audit.yml`.
 - **Planned (Serialized Follow-Up Feature PRs):**
   - Migrating `crates/browser-app/src/live_transports.rs` to a non-consuming shared session boundary backed by `AsyncSharedStateOrchestrator`.
   - Implementing opt-in `rmcp-transport` (`agent-mcp/rmcp-transport`, `browser-app/rmcp-transport`) with one workspace-pinned `rmcp` dependency.
-  - Implementing opt-in `cdp-tungstenite` (`agent-mcp/cdp-tungstenite`, `browser-app/cdp-tungstenite`) with one workspace-pinned Pure-Rust `tungstenite` dependency if/when RFC 6455 transport delegation is adopted.
 
 ## Consequences
 

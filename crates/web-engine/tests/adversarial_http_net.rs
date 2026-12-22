@@ -59,10 +59,35 @@ fn loopback_fetcher() -> PureRustHttpFetcher {
         })
 }
 
+fn read_retry_eintr<R: Read>(stream: &mut R, chunk: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match stream.read(chunk) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn response_declares_connection_close(resp: &[u8]) -> bool {
+    let head_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(resp.len());
+    let head = String::from_utf8_lossy(&resp[..head_end]);
+    head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
 fn read_mock_http_request<R: Read>(stream: &mut R) -> Vec<u8> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
-    let n = stream.read(&mut chunk).unwrap_or(0);
+    let n = read_retry_eintr(stream, &mut chunk).unwrap_or(0);
     if n == 0 {
         return buf;
     }
@@ -87,7 +112,7 @@ fn read_mock_http_request<R: Read>(stream: &mut R) -> Vec<u8> {
 
     let mut header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
     while header_end.is_none() && buf.len() < 65_536 {
-        let Ok(read_n) = stream.read(&mut chunk) else {
+        let Ok(read_n) = read_retry_eintr(stream, &mut chunk) else {
             break;
         };
         if read_n == 0 {
@@ -112,7 +137,7 @@ fn read_mock_http_request<R: Read>(stream: &mut R) -> Vec<u8> {
             .unwrap_or(0);
         let expected_total = hdr_end.saturating_add(content_length).min(65_536);
         while buf.len() < expected_total {
-            let Ok(read_n) = stream.read(&mut chunk) else {
+            let Ok(read_n) = read_retry_eintr(stream, &mut chunk) else {
                 break;
             };
             if read_n == 0 {
@@ -149,6 +174,14 @@ where
             let _ = stream.write_all(&resp);
             let _ = stream.flush();
             let _ = stream.shutdown(std::net::Shutdown::Write);
+            // When the response declares `Connection: close`, wait for the peer to finish
+            // reading and close its write half before dropping the socket so neither Linux nor
+            // Windows emits a premature TCP reset racing with client response parsing.
+            if response_declares_connection_close(&resp) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut drain = [0u8; 256];
+                while matches!(read_retry_eintr(&mut stream, &mut drain), Ok(n) if n > 0) {}
+            }
         }
     });
     (base_url, handle)
@@ -509,7 +542,10 @@ fn cross_origin_307_and_308_body_redirects_fail_closed_without_connecting_to_sec
         let err = fetcher
             .fetch(&req)
             .expect_err("cross-origin 307/308 with body must fail closed");
-        assert!(matches!(err, HttpFetchError::InvalidRedirect { .. }));
+        assert!(
+            matches!(err, HttpFetchError::InvalidRedirect { .. }),
+            "case #{idx} ({method:?}): expected InvalidRedirect, got {err:?}"
+        );
         let msg = err.to_string();
         assert!(!msg.contains(secret_tag), "leaked {secret_tag}: {msg}");
     }

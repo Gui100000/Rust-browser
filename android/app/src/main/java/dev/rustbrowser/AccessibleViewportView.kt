@@ -1,6 +1,7 @@
 package dev.rustbrowser
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -9,6 +10,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.util.DisplayMetrics
+import android.util.TypedValue
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -230,10 +233,13 @@ internal class AccessibleViewportView(
         style = Paint.Style.FILL
     }
 
+    private var currentOverlayDensity: Float =
+        resolveEffectiveDensity(context.resources.configuration)
+
     private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#E0E3FF")
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * resources.displayMetrics.density
+        strokeWidth = 1.5f * currentOverlayDensity
     }
 
     private val loadingBarPaint = Paint().apply {
@@ -243,39 +249,95 @@ internal class AccessibleViewportView(
 
     private val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#1E1B4B")
-        textSize = 17f * resources.displayMetrics.density
+        textSize = spToPx(OVERLAY_HEADER_TEXT_SP, context.resources.configuration)
         isFakeBoldText = true
     }
 
     private val errorHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#DC2626")
-        textSize = 17f * resources.displayMetrics.density
+        textSize = spToPx(OVERLAY_HEADER_TEXT_SP, context.resources.configuration)
         isFakeBoldText = true
     }
 
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#4B5563")
-        textSize = 13.5f * resources.displayMetrics.density
+        textSize = spToPx(OVERLAY_BODY_TEXT_SP, context.resources.configuration)
     }
 
     private val focusOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#3525CD")
         style = Paint.Style.STROKE
-        strokeWidth = 2f * resources.displayMetrics.density
+        strokeWidth = 2f * currentOverlayDensity
     }
 
     private val aiFrameBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#7C3AED")
         style = Paint.Style.STROKE
-        strokeWidth = 3f * resources.displayMetrics.density
+        strokeWidth = 3f * currentOverlayDensity
     }
+
+    internal val headerTextSizePxForTesting: Float
+        get() = headerPaint.textSize
+
+    internal val errorHeaderTextSizePxForTesting: Float
+        get() = errorHeaderPaint.textSize
+
+    internal val bodyTextSizePxForTesting: Float
+        get() = bodyPaint.textSize
+
+    internal val lastOverlayCardRectForTesting: RectF
+        get() = RectF(cardRect)
 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         contentDescription = "Browser viewport surface"
+        refreshTypographyAndDensity(context.resources.configuration)
         applyNightMode(isNightModeUiMode(context.resources.configuration.uiMode))
+    }
+
+    private fun resolveEffectiveDensity(config: Configuration = resources.configuration): Float {
+        val dpi = config.densityDpi
+        return if (dpi != Configuration.DENSITY_DPI_UNDEFINED && dpi > 0) {
+            (dpi / 160f).coerceAtLeast(1f)
+        } else {
+            resources.displayMetrics.density.coerceAtLeast(1f)
+        }
+    }
+
+    private fun resolveEffectiveFontScale(config: Configuration = resources.configuration): Float {
+        val candidate = config.fontScale
+        return if (candidate.isFinite() && candidate > 0f) candidate else 1.0f
+    }
+
+    private fun spToPx(sp: Float, config: Configuration): Float {
+        val density = resolveEffectiveDensity(config)
+        val fontScale = resolveEffectiveFontScale(config)
+        val metrics = DisplayMetrics().apply {
+            this.density = density
+            @Suppress("DEPRECATION")
+            this.scaledDensity = density * fontScale
+        }
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, metrics)
+    }
+
+    /**
+     * Refreshes overlay typography (`headerPaint`, `errorHeaderPaint`, `bodyPaint`) using
+     * `fontScale` (`TypedValue.COMPLEX_UNIT_SP`) and updates density-scaled stroke widths when
+     * system font scale or display density changes.
+     */
+    fun refreshTypographyAndDensity(config: Configuration = resources.configuration) {
+        val density = resolveEffectiveDensity(config)
+        currentOverlayDensity = density
+        cardBorderPaint.strokeWidth = 1.5f * density
+        focusOutlinePaint.strokeWidth = 2f * density
+        aiFrameBorderPaint.strokeWidth = 3f * density
+        val headerPx = spToPx(OVERLAY_HEADER_TEXT_SP, config)
+        headerPaint.textSize = headerPx
+        errorHeaderPaint.textSize = headerPx
+        bodyPaint.textSize = spToPx(OVERLAY_BODY_TEXT_SP, config)
+        invalidate()
     }
 
     /**
@@ -904,44 +966,62 @@ internal class AccessibleViewportView(
         }
 
         // Clean empty / loading / error overlay when no bitmap is rendered yet or navigation failed.
+        val overlayDensity = currentOverlayDensity.coerceAtLeast(1f)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), emptyBgPaint)
-        val margin = 24f * density
-        val cardPad = 20f * density
-        val cardTop = (height * 0.24f).coerceAtLeast(margin)
+        val margin = 24f * overlayDensity
+        val cardPad = 20f * overlayDensity
         val cardRight = (width - margin).coerceAtLeast(margin + 1f)
-        val maxTextWidth = (cardRight - margin - cardPad * 2f).coerceAtLeast(40f * density)
+        val maxTextWidth = (cardRight - margin - cardPad * 2f).coerceAtLeast(40f * overlayDensity)
         val subtitleText = err ?: displayUrl.ifEmpty { "Enter a URL in the address bar above" }
         val wrappedLines = mutableListOf<String>()
         var start = 0
-        while (start < subtitleText.length && wrappedLines.size < 4) {
+        while (start < subtitleText.length && wrappedLines.size < 6) {
             val count = bodyPaint.breakText(subtitleText, start, subtitleText.length, true, maxTextWidth, null)
             if (count <= 0) break
             wrappedLines.add(subtitleText.substring(start, start + count).trim())
             start += count
         }
-        val extraLinesHeight = (wrappedLines.size.coerceAtLeast(1) - 1) * (18f * density)
-        val cardBottom = (cardTop + 132f * density + extraLinesHeight).coerceAtMost(height - margin)
-        val corner = 16f * density
+
+        val activeHeaderPaint = if (err != null) errorHeaderPaint else headerPaint
+        val headerSpacing = activeHeaderPaint.fontSpacing.coerceAtLeast(activeHeaderPaint.textSize * 1.25f)
+        val headerAscent = (-activeHeaderPaint.fontMetrics.ascent).coerceAtLeast(activeHeaderPaint.textSize)
+        val bodySpacing = bodyPaint.fontSpacing.coerceAtLeast(bodyPaint.textSize * 1.25f)
+        val bodyAscent = (-bodyPaint.fontMetrics.ascent).coerceAtLeast(bodyPaint.textSize)
+        val sectionGap = (8f * overlayDensity).coerceAtLeast(bodySpacing * 0.25f)
+        val handoffGap = (6f * overlayDensity).coerceAtLeast(bodySpacing * 0.2f)
+
+        val bodyLineCount = wrappedLines.size.coerceAtLeast(1)
+        val handoffHeight = if (displayHandoff.isNotEmpty()) handoffGap + bodySpacing else 0f
+        val requiredCardHeight = cardPad * 2f + headerSpacing + sectionGap +
+            (bodyLineCount * bodySpacing) + handoffHeight
+        val minCardHeight = 132f * overlayDensity
+        val desiredCardHeight = requiredCardHeight.coerceAtLeast(minCardHeight)
+        val maxAvailableHeight = (height - margin * 2f).coerceAtLeast(1f)
+        val clampedCardHeight = desiredCardHeight.coerceAtMost(maxAvailableHeight)
+        val preferredTop = (height * 0.24f).coerceAtLeast(margin)
+        val cardTop = preferredTop.coerceAtMost((height - margin - clampedCardHeight).coerceAtLeast(margin))
+        val cardBottom = (cardTop + clampedCardHeight).coerceAtMost(height - margin)
+        val corner = 16f * overlayDensity
         cardRect.set(margin, cardTop, cardRight, cardBottom)
         canvas.drawRoundRect(cardRect, corner, corner, cardPaint)
         canvas.drawRoundRect(cardRect, corner, corner, cardBorderPaint)
 
         val textX = cardRect.left + cardPad
-        var textY = cardRect.top + cardPad + headerPaint.textSize
+        val titleBaselineY = cardRect.top + cardPad + headerAscent
         val titleText = when {
             err != null -> "Unable to load page"
             isLoadingPage -> "Loading page..."
             else -> viewportTitle.ifBlank { "Ready to browse" }
         }
-        canvas.drawText(titleText, textX, textY, if (err != null) errorHeaderPaint else headerPaint)
-        textY += 26f * density
+        canvas.drawText(titleText, textX, titleBaselineY, activeHeaderPaint)
+        var textY = cardRect.top + cardPad + headerSpacing + sectionGap + bodyAscent
 
         for (line in wrappedLines) {
             canvas.drawText(line, textX, textY, bodyPaint)
-            textY += 18f * density
+            textY += bodySpacing
         }
         if (displayHandoff.isNotEmpty()) {
-            textY += 6f * density
+            textY += handoffGap
             canvas.drawText(displayHandoff, textX, textY, bodyPaint)
         }
     }
@@ -1516,6 +1596,8 @@ internal class AccessibleViewportView(
 
         internal const val MIN_VIEWPORT_ZOOM = 0.5f
         internal const val MAX_VIEWPORT_ZOOM = 4.0f
+        internal const val OVERLAY_HEADER_TEXT_SP = 17f
+        internal const val OVERLAY_BODY_TEXT_SP = 13.5f
 
         internal fun emptyParsedA11ySnapshot(): ParsedA11ySnapshot = ParsedA11ySnapshot(
             virtualNodes = emptyMap(),

@@ -176,6 +176,8 @@ pub enum ChromeFocusTarget {
     MediaEditorPanel,
     /// Universal File Metadata & Properties Inspector panel landmark.
     MetadataInspectorPanel,
+    /// Single-line text search input inside the floating Find-in-Page bar.
+    FindInPageInput,
 }
 
 /// Visibility mode for the keyboard focus indicator (WCAG 2.2 SC 2.4.7).

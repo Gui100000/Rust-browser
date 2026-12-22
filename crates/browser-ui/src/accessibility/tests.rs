@@ -60,6 +60,7 @@ fn recording_accessibility_bridge_captures_published_snapshots() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        find_in_page: None,
         layout: None,
     };
 
@@ -131,6 +132,7 @@ fn accesskit_bridge_builds_deterministic_tree_update_with_roles_lang_and_focus()
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        find_in_page: None,
         layout: None,
     };
 
@@ -235,6 +237,7 @@ fn accesskit_bridge_records_published_updates_and_handles_focus_fallbacks() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        find_in_page: None,
         layout: None,
     };
 
@@ -403,6 +406,7 @@ fn accesskit_bridge_partitions_node_ids_and_mounts_viewport_subtree() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        find_in_page: None,
         layout: None,
     };
 

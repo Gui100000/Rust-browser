@@ -742,7 +742,7 @@ fn compute_graph_max_scroll(
     ((max_right - vp_w).max(0.0), (max_bottom - vp_h).max(0.0))
 }
 
-fn compute_scroll_into_view_delta(
+pub(crate) fn compute_scroll_into_view_delta(
     x: f32,
     y: f32,
     width: f32,

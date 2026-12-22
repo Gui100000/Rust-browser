@@ -86,6 +86,7 @@ mod desktop_host_viewport;
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub mod desktop_hotswap;
+mod find_in_page;
 mod handoff_ui;
 mod handoff_workspace;
 mod live_session;
@@ -278,6 +279,7 @@ pub struct BrowserApp {
     cookie_jar: Arc<CookieJar>,
     privacy_signals: SharedPrivacySignals,
     byok_vault: Arc<TaintGuardedVault<ByokVaultBackend, DefaultTaintFirewall>>,
+    find_in_page_state: find_in_page::FindInPageSessionState,
     os_keyring_vault_active: bool,
     http_fetcher: Option<Arc<dyn HttpFetcher>>,
     pending_pre_auth: Option<PendingPreAuthRequest>,

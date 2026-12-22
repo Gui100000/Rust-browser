@@ -78,6 +78,7 @@ mod accessibility;
 mod action_log;
 mod ai_oversight;
 mod browsing;
+mod find_in_page;
 mod handoff;
 mod lifecycle;
 mod media_and_metadata;
@@ -117,6 +118,10 @@ pub use browsing::{
     browser_app_browsing_drawers_json, browser_app_cancel_download, browser_app_clear_history,
     browser_app_remove_bookmark, browser_app_remove_download, browser_app_remove_history_entry,
     browser_app_toggle_bookmark,
+};
+pub use find_in_page::{
+    browser_app_find_in_page_close, browser_app_find_in_page_json,
+    browser_app_find_in_page_step_json,
 };
 pub use handoff::{
     browser_app_emergency_stop, browser_app_handoff_mode, browser_app_handoff_state_json,

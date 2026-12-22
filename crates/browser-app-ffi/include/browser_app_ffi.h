@@ -1042,6 +1042,39 @@ int32_t browser_app_download_verified_update_apk(
 );
 
 /**
+ * Executes a bounded Pure-Rust Find-in-Page text search against the active tab,
+ * scrolls the viewport to the first match when present, and writes the JSON
+ * result into *out_json.
+ *
+ * case_sensitive must be 0 (case-insensitive) or 1 (case-sensitive).
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_find_in_page_json(
+    BrowserAppHandle *handle,
+    const char *query_utf8,
+    uint32_t case_sensitive,
+    char **out_json
+);
+
+/**
+ * Steps forward (forward == 1) or backward (forward == 0) through the active
+ * tab's Find-in-Page matches with wrap-around, scrolls the viewport to the
+ * active match, and writes the updated JSON state into *out_json.
+ *
+ * The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_find_in_page_step_json(
+    BrowserAppHandle *handle,
+    uint32_t forward,
+    char **out_json
+);
+
+/**
+ * Closes the active Find-in-Page session and clears cached matches.
+ */
+int32_t browser_app_find_in_page_close(BrowserAppHandle *handle);
+
+/**
  * Frees a heap-allocated UTF-8 JSON C string returned by any browser_app_* FFI
  * function.
  */

@@ -523,6 +523,31 @@ class BrowserFfiBridge : BrowserBridge {
         UpdaterFfiResult(statusOut[0], decodeUtf8(jsonBytes))
     }
 
+    override fun findInPageJson(query: String, caseSensitive: Boolean): String? =
+        synchronized(ffiLock) {
+            val handle = nativeHandle
+            if (handle == 0L) return null
+            decodeUtf8(
+                nativeFindInPageJson(
+                    handle,
+                    query.toByteArray(Charsets.UTF_8),
+                    caseSensitive
+                )
+            )
+        }
+
+    override fun findInPageStepJson(forward: Boolean): String? = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return null
+        decodeUtf8(nativeFindInPageStepJson(handle, forward))
+    }
+
+    override fun findInPageClose(): Int = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return FFI_ERR_NULL_POINTER
+        nativeFindInPageClose(handle)
+    }
+
     private fun decodeUtf8(bytes: ByteArray?): String? =
         bytes?.let { String(it, Charsets.UTF_8) }
 
@@ -673,6 +698,16 @@ class BrowserFfiBridge : BrowserBridge {
         textUtf8: ByteArray?,
         backspaceCount: Int
     ): ByteArray?
+    private external fun nativeFindInPageJson(
+        handle: Long,
+        queryUtf8: ByteArray,
+        caseSensitive: Boolean
+    ): ByteArray?
+    private external fun nativeFindInPageStepJson(
+        handle: Long,
+        forward: Boolean
+    ): ByteArray?
+    private external fun nativeFindInPageClose(handle: Long): Int
 
     private object NativeLibraries {
         init {

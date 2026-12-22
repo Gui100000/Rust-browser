@@ -182,4 +182,11 @@ internal interface BrowserBridge : Closeable {
         destPath: String
     ): BrowserFfiBridge.UpdaterFfiResult =
         BrowserFfiBridge.UpdaterFfiResult(BrowserFfiBridge.FFI_ERR_UNSUPPORTED, null)
+
+    // Find-in-Page
+    fun findInPageJson(query: String, caseSensitive: Boolean = false): String? = null
+
+    fun findInPageStepJson(forward: Boolean): String? = null
+
+    fun findInPageClose(): Int = BrowserFfiBridge.FFI_OK
 }

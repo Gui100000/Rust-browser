@@ -32,6 +32,8 @@ use crate::wgpu_host::tab_context::render_tab_context_drawer;
 use crate::wgpu_host::theme::ChromePalette;
 use crate::wgpu_host::viewport::ViewportSurfaceBinding;
 
+#[path = "find_bar.rs"]
+mod find_bar;
 #[path = "nav_bar.rs"]
 mod nav_bar;
 #[path = "top_nav.rs"]
@@ -642,6 +644,15 @@ pub fn render_desktop_chrome(
         &mut result,
         was_tab_drawer_open,
         tab_drawer_toggle_rect,
+    );
+
+    // 6c. Non-blocking floating Find-in-Page bar (strictly below SafetyPromptModel priority)
+    find_bar::render_find_in_page_overlay(
+        ui.ctx(),
+        shell,
+        &palette,
+        result.viewport_rect_points,
+        &mut result,
     );
 
     // 7. Blocking SafetyPromptModel Modal Overlay (Granular Pre-Auth / Taint / Handoff)

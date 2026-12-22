@@ -96,6 +96,8 @@ impl AccessKitBridge {
     pub const METADATA_INSPECTOR_SECTION_NODE_ID: accesskit::NodeId = accesskit::NodeId(31);
     /// Deterministic [`accesskit::NodeId`] for the File Metadata Inspector status/spoofing alert node.
     pub const METADATA_INSPECTOR_STATUS_NODE_ID: accesskit::NodeId = accesskit::NodeId(32);
+    /// Deterministic [`accesskit::NodeId`] for the floating Find-in-Page search input.
+    pub const FIND_IN_PAGE_INPUT_NODE_ID: accesskit::NodeId = accesskit::NodeId(33);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = node_ids::SAFETY_PROMPT_ACTION_BASE;
@@ -265,6 +267,13 @@ impl AccessKitBridge {
         }
         if snapshot.metadata_inspector.is_some() {
             root_children.push(Self::METADATA_INSPECTOR_SECTION_NODE_ID);
+        }
+        if snapshot
+            .find_in_page
+            .as_ref()
+            .is_some_and(|model| model.is_open)
+        {
+            root_children.push(Self::FIND_IN_PAGE_INPUT_NODE_ID);
         }
         if snapshot.safety_prompt.is_some() {
             root_children.push(Self::SAFETY_PROMPT_NODE_ID);

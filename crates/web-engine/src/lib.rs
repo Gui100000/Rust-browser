@@ -110,9 +110,10 @@ pub use render::{
     ScreenshotRenderer,
 };
 pub use semantic::{
-    AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, NavigationLink, NodeId, NodeIdRegistry,
-    SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,
-    extract_semantic_graph_from_dom,
+    AriaLive, AriaRole, AriaStates, BoundingBox, DiffStats, FindInPageMatch, FindInPageOptions,
+    FindInPageResult, MAX_FIND_MATCHES, MAX_FIND_QUERY_CHARS, NavigationLink, NodeId,
+    NodeIdRegistry, SemanticDiff, SemanticGraph, SemanticNode, TokenBudgetFilter, VolatilityFilter,
+    extract_semantic_graph_from_dom, sanitize_find_query,
 };
 pub use translation::{
     AgentTranslationOverride, AuthorizedAgentTranslationOverride, ByokLlmPageTranslator,

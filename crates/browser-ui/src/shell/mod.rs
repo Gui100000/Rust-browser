@@ -13,14 +13,14 @@ use browser_core::{DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
 use serde::{Deserialize, Serialize};
 
 use crate::accessibility::{
-    AccessibilityBridge, FocusState, NoopAccessibilityBridge, StatusAnnouncement, TabTreeModel,
-    UrlBarModel, ViewportAccessibilitySubtree,
+    AccessibilityBridge, ChromeFocusTarget, FocusState, FocusVisibleMode, NoopAccessibilityBridge,
+    StatusAnnouncement, TabTreeModel, UrlBarModel, ViewportAccessibilitySubtree,
 };
 use crate::action_log_ui::ActionLogViewerModel;
 use crate::ai_inspector::AiInspectorModel;
 use crate::browsing::{
-    BookmarksDrawerModel, BrowserDrawerKind, DownloadsDrawerModel, HistoryDrawerModel,
-    PreAuthGrantSummary, TabNavigationState,
+    BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadsDrawerModel,
+    HistoryDrawerModel, PreAuthGrantSummary, TabNavigationState,
 };
 use crate::handoff_ui::{HandoffSwitchState, HandoffWorkspaceSummaryModel};
 use crate::input::{InputEvent, InputOutcome, ShellActionCommand};
@@ -237,6 +237,7 @@ pub struct HeadlessUiShell {
     translation_override: TranslationOverrideModel,
     media_editor: PostCaptureMediaEditorModel,
     metadata_inspector: FileMetadataInspectorModel,
+    find_in_page: crate::browsing::FindInPageModel,
     migration_feedback: MigrationDrawerFeedback,
     pending_shell_commands: Vec<ShellActionCommand>,
     handoff_switch: HandoffSwitchState,
@@ -282,6 +283,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("translation_override", &self.translation_override)
             .field("media_editor", &self.media_editor)
             .field("metadata_inspector", &self.metadata_inspector)
+            .field("find_in_page", &self.find_in_page)
             .field("migration_feedback", &self.migration_feedback)
             .field("pending_shell_commands", &self.pending_shell_commands)
             .field("handoff_switch", &self.handoff_switch)
@@ -332,6 +334,7 @@ impl Clone for HeadlessUiShell {
             translation_override: self.translation_override.clone(),
             media_editor: self.media_editor.clone(),
             metadata_inspector: self.metadata_inspector.clone(),
+            find_in_page: self.find_in_page.clone(),
             migration_feedback: self.migration_feedback.clone(),
             pending_shell_commands: self.pending_shell_commands.clone(),
             handoff_switch: self.handoff_switch.clone(),
@@ -370,6 +373,110 @@ impl HeadlessUiShell {
     /// Returns a mutable reference to the migration export previews and status feedback.
     pub fn migration_feedback_mut(&mut self) -> &mut MigrationDrawerFeedback {
         &mut self.migration_feedback
+    }
+
+    /// Returns the current Find-in-Page search bar view model.
+    #[must_use]
+    pub const fn find_in_page(&self) -> &crate::browsing::FindInPageModel {
+        &self.find_in_page
+    }
+
+    /// Replaces the Find-in-Page view model (used by `BrowserApp` after executing engine queries)
+    /// and publishes an updated accessibility snapshot when attached.
+    pub fn set_find_in_page(&mut self, mut model: crate::browsing::FindInPageModel) {
+        model.query = crate::browsing::FindInPageModel::sanitize_query(&model.query);
+        model.lang = self.settings.sanitized_ui_language();
+        let changed = self.find_in_page != model;
+        self.find_in_page = model;
+        if changed {
+            self.publish_accessibility_snapshot();
+        }
+    }
+
+    /// Opens the Find-in-Page bar, moves keyboard focus to [`ChromeFocusTarget::FindInPageInput`],
+    /// and queues [`BrowserControlCommand::OpenFindInPage`] (no-op if a blocking safety prompt is open).
+    pub fn open_find_in_page(&mut self) {
+        if self.active_safety_prompt.is_some() {
+            return;
+        }
+        self.find_in_page.is_open = true;
+        self.find_in_page.lang = self.settings.sanitized_ui_language();
+        self.focus_state.move_to(
+            ChromeFocusTarget::FindInPageInput,
+            FocusVisibleMode::Keyboard,
+        );
+        self.focus_revision = self.focus_revision.saturating_add(1);
+        self.sync_focus_derived_state();
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::OpenFindInPage,
+            ));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Updates the Find-in-Page query and case-sensitivity flag on the shell model and queues
+    /// [`BrowserControlCommand::UpdateFindQuery`] for engine execution.
+    pub fn update_find_query(&mut self, query: impl Into<String>, case_sensitive: bool) {
+        let sanitized = crate::browsing::FindInPageModel::sanitize_query(&query.into());
+        self.find_in_page.is_open = true;
+        self.find_in_page.query.clone_from(&sanitized);
+        self.find_in_page.case_sensitive = case_sensitive;
+        self.find_in_page.lang = self.settings.sanitized_ui_language();
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::UpdateFindQuery {
+                    query: sanitized,
+                    case_sensitive,
+                },
+            ));
+        self.publish_accessibility_snapshot();
+    }
+
+    /// Requests stepping forward to the next Find-in-Page match with wrap-around.
+    pub fn find_next_match(&mut self) {
+        if !self.find_in_page.is_open || self.active_safety_prompt.is_some() {
+            return;
+        }
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::FindNextMatch,
+            ));
+    }
+
+    /// Requests stepping backward to the previous Find-in-Page match with wrap-around.
+    pub fn find_previous_match(&mut self) {
+        if !self.find_in_page.is_open || self.active_safety_prompt.is_some() {
+            return;
+        }
+        self.pending_shell_commands
+            .push(ShellActionCommand::BrowserControl(
+                BrowserControlCommand::FindPreviousMatch,
+            ));
+    }
+
+    /// Closes the Find-in-Page bar, restores focus to [`ChromeFocusTarget::WebViewport`] if the
+    /// find input was focused, and queues [`BrowserControlCommand::CloseFindInPage`].
+    pub fn close_find_in_page(&mut self) {
+        let was_open = self.find_in_page.is_open;
+        self.find_in_page.is_open = false;
+        self.find_in_page.total_matches = 0;
+        self.find_in_page.active_match_index = None;
+        self.find_in_page.active_match_node_id = None;
+        self.find_in_page.active_match_bounds = None;
+        self.find_in_page.truncated = false;
+        if self.focus_state.active_target == ChromeFocusTarget::FindInPageInput {
+            self.focus_state
+                .move_to(ChromeFocusTarget::WebViewport, FocusVisibleMode::Keyboard);
+            self.focus_revision = self.focus_revision.saturating_add(1);
+            self.sync_focus_derived_state();
+        }
+        if was_open {
+            self.pending_shell_commands
+                .push(ShellActionCommand::BrowserControl(
+                    BrowserControlCommand::CloseFindInPage,
+                ));
+            self.publish_accessibility_snapshot();
+        }
     }
 }
 

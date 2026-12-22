@@ -114,8 +114,8 @@ pub use ai_inspector::{
 };
 pub use browsing::{
     BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,
-    DownloadStatus, DownloadsDrawerModel, HistoryDrawerModel, HistoryEntry, PreAuthGrantSummary,
-    TabNavigationState,
+    DownloadStatus, DownloadsDrawerModel, FindInPageModel, HistoryDrawerModel, HistoryEntry,
+    MAX_FIND_QUERY_CHARS, PreAuthGrantSummary, TabNavigationState,
 };
 pub use handoff_ui::{
     HandoffPacketSummaryItem, HandoffSwitchState, HandoffWorkspaceSummaryModel,

@@ -141,7 +141,11 @@ class MainActivity : Activity() {
         private set
     internal lateinit var newTabButton: Button
         private set
+    internal lateinit var findButton: Button
+        private set
     internal lateinit var emergencyStopButton: Button
+        private set
+    internal lateinit var findInPageController: FindInPageBarController
         private set
     internal lateinit var viewportSplitContainer: LinearLayout
         private set
@@ -551,6 +555,9 @@ class MainActivity : Activity() {
             HardwareBrowserShortcut.NAVIGATE_FORWARD -> {
                 performHistoryNavigation(forward = true)
             }
+            HardwareBrowserShortcut.FIND_IN_PAGE -> {
+                openFindInPage()
+            }
             HardwareBrowserShortcut.EMERGENCY_STOP -> {
                 triggerEmergencyStop()
             }
@@ -759,6 +766,26 @@ class MainActivity : Activity() {
         }
         rootLayout.addView(
             statusBanner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        findInPageController = FindInPageBarController(
+            context = this,
+            onQueryChanged = { query, caseSensitive ->
+                submitFindInPageQuery(query, caseSensitive)
+            },
+            onStepMatch = { forward ->
+                stepFindInPage(forward)
+            },
+            onCloseRequested = {
+                closeFindInPage()
+            }
+        )
+        rootLayout.addView(
+            findInPageController.containerView,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1028,6 +1055,13 @@ class MainActivity : Activity() {
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
         }
+        findButton = makeNavButton("Find", "Find text in current page", touchMinPx) {
+            if (::findInPageController.isInitialized && findInPageController.isVisible) {
+                closeFindInPage()
+            } else {
+                openFindInPage()
+            }
+        }
         emergencyStopButton = makeNavButton(
             "Stop AI",
             "Emergency Stop: halt autonomous AI agent and take human control",
@@ -1045,6 +1079,7 @@ class MainActivity : Activity() {
             forwardButton,
             tabSwitcherButton,
             newTabButton,
+            findButton,
             emergencyStopButton
         ).forEach { btn ->
             bottomBar.addView(
@@ -1238,7 +1273,7 @@ class MainActivity : Activity() {
         bottomDivider.setBackgroundColor(palette.bottomDivider)
         bottomBar.setBackgroundColor(palette.bottomBarBg)
         bottomBarScrollContainer?.setBackgroundColor(palette.bottomBarBg)
-        listOf(backButton, forwardButton, tabSwitcherButton, newTabButton).forEach { btn ->
+        listOf(backButton, forwardButton, tabSwitcherButton, newTabButton, findButton).forEach { btn ->
             btn.setTextColor(palette.inkPrimary)
             btn.background =
                 makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14, density), density)
@@ -1313,6 +1348,9 @@ class MainActivity : Activity() {
         }
         if (::preAuthModalController.isInitialized) {
             preAuthModalController.applyPalette(palette)
+        }
+        if (::findInPageController.isInitialized) {
+            findInPageController.applyPalette(palette)
         }
         if (::aiInspectorController.isInitialized) {
             aiInspectorController.applyPalette(palette)
@@ -1661,6 +1699,53 @@ class MainActivity : Activity() {
 
     private fun loadInitialStartupTab(url: String) {
         submitOmniboxInput(url)
+    }
+
+    internal fun openFindInPage() {
+        if (!::findInPageController.isInitialized) return
+        findInPageController.open()
+        val existingQuery = findInPageController.queryInput.text?.toString().orEmpty()
+        if (existingQuery.isNotEmpty()) {
+            submitFindInPageQuery(existingQuery, findInPageController.caseSensitive)
+        }
+    }
+
+    internal fun closeFindInPage() {
+        if (!::findInPageController.isInitialized) return
+        findInPageController.close()
+        runOnFfiThread {
+            bridge.findInPageClose()
+        }
+    }
+
+    private fun submitFindInPageQuery(query: String, caseSensitive: Boolean) {
+        runOnFfiThread {
+            val json = bridge.findInPageJson(query, caseSensitive)
+            val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            postToUi {
+                if (::findInPageController.isInitialized) {
+                    findInPageController.applyStateFromJson(json)
+                }
+                if (frame != null) {
+                    viewportSurface.updateBitmapFrame(frame)
+                }
+            }
+        }
+    }
+
+    private fun stepFindInPage(forward: Boolean) {
+        runOnFfiThread {
+            val json = bridge.findInPageStepJson(forward)
+            val frame = bridge.renderViewportRgba(viewportWidthDp, viewportHeightDp)
+            postToUi {
+                if (::findInPageController.isInitialized) {
+                    findInPageController.applyStateFromJson(json)
+                }
+                if (frame != null) {
+                    viewportSurface.updateBitmapFrame(frame)
+                }
+            }
+        }
     }
 
     private fun toggleControlMode() {

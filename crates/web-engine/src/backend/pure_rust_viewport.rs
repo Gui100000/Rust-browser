@@ -2,7 +2,10 @@
 
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::render::CpuSoftwareRenderer;
-use crate::semantic::{SemanticGraph, extract_semantic_graph_with_dom_map_unhashed};
+use crate::semantic::{
+    FindInPageOptions, FindInPageResult, SemanticGraph,
+    extract_semantic_graph_with_dom_map_unhashed,
+};
 
 use super::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, PureRustWebEngine, WebEngineBackend,
@@ -10,6 +13,13 @@ use super::{
 };
 
 impl PureRustWebEngine {
+    /// Performs deterministic, bounded Pure-Rust in-page text search against the active page's
+    /// [`SemanticGraph`] in document order.
+    #[must_use]
+    pub fn find_in_page(&self, query: &str, options: FindInPageOptions) -> FindInPageResult {
+        self.graph.find_in_page(query, options)
+    }
+
     /// Returns the current viewport zoom factor (clamped to `[0.5, 4.0]`).
     #[must_use]
     pub const fn viewport_zoom(&self) -> f32 {

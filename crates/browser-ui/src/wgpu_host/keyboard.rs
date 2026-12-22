@@ -29,6 +29,12 @@ pub(crate) fn translation_language_egui_id() -> egui::Id {
     egui::Id::unique("rust_browser_translation_override_lang_input")
 }
 
+/// Deterministic `egui::Id` for the floating Find-in-Page search [`egui::TextEdit`].
+#[must_use]
+pub(crate) fn find_in_page_egui_id() -> egui::Id {
+    egui::Id::unique("rust_browser_find_in_page_input")
+}
+
 /// Records the live physical-pixel bounding rectangle of a rendered `egui` chrome widget into
 /// `result.chrome_bounds` **only** when `shell.is_accessibility_attached()` is `true`.
 ///
@@ -124,12 +130,14 @@ pub(crate) fn sync_egui_focus_from_shell(
     let url_id = url_bar_egui_id();
     let msg_id = safety_prompt_message_egui_id();
     let lang_id = translation_language_egui_id();
+    let find_id = find_in_page_egui_id();
 
     let in_open_drawer = is_focus_in_open_drawer(shell, drawer_state);
     let desired_text_id = match shell.focus_state().active_target {
         ChromeFocusTarget::UrlBar => Some(url_id),
         ChromeFocusTarget::SafetyPromptMessageInput => Some(msg_id),
         ChromeFocusTarget::TranslationOverrideLanguageInput => Some(lang_id),
+        ChromeFocusTarget::FindInPageInput if shell.find_in_page().is_open => Some(find_id),
         _ => None,
     };
 
@@ -140,17 +148,19 @@ pub(crate) fn sync_egui_focus_from_shell(
                 mem.request_focus(target_id);
             }
         } else if in_open_drawer {
-            for id in [url_id, msg_id] {
+            for id in [url_id, msg_id, find_id] {
                 if mem.has_focus(id) {
                     mem.surrender_focus(id);
                 }
             }
-            let focused_in_drawer = mem.focused().is_some_and(|id| id != url_id && id != msg_id);
+            let focused_in_drawer = mem
+                .focused()
+                .is_some_and(|id| id != url_id && id != msg_id && id != find_id);
             if !focused_in_drawer && let Some(first_id) = drawer_state.first_focusable_id {
                 mem.request_focus(first_id);
             }
         } else {
-            for id in [url_id, msg_id, lang_id] {
+            for id in [url_id, msg_id, lang_id, find_id] {
                 if mem.has_focus(id) {
                     mem.surrender_focus(id);
                 }
@@ -249,6 +259,24 @@ pub(crate) fn route_desktop_keyboard_events(
                 consumed_indices.push(idx);
                 focus_changed = true;
             }
+            continue;
+        }
+
+        // 1b. Enter / Shift+Enter inside the open Find-in-Page input steps matches with wrap-around
+        //     (strictly below blocking SafetyPromptModel priority).
+        if *key == egui::Key::Enter
+            && !has_non_shift_modifier
+            && shell.active_safety_prompt().is_none()
+            && shell.find_in_page().is_open
+            && (shell.focus_state().active_target == ChromeFocusTarget::FindInPageInput
+                || ui.ctx().memory(|m| m.has_focus(find_in_page_egui_id())))
+        {
+            if modifiers.shift {
+                shell.find_previous_match();
+            } else {
+                shell.find_next_match();
+            }
+            consumed_indices.push(idx);
             continue;
         }
 
@@ -461,6 +489,12 @@ fn handle_escape_dismissal(
             return true;
         }
         return outcome != InputOutcome::Unhandled;
+    }
+
+    // Priority 1b: Floating Find-in-Page bar closes on Escape below blocking safety prompts.
+    if shell.find_in_page().is_open {
+        shell.close_find_in_page();
+        return true;
     }
 
     // Priority 2: Host-owned right-hand panels (Settings, Media Editor, Metadata Inspector).

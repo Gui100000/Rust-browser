@@ -596,6 +596,51 @@ int32_t browser_app_dispatch_viewport_text_input(
     *out_outcome_json = alloc_mock_json();
     return g_json_status;
 }
+
+static int g_find_in_page_calls = 0;
+static uint32_t g_last_find_case_sensitive = 0;
+static char g_last_find_query[128] = {0};
+static int g_find_step_calls = 0;
+static uint32_t g_last_find_forward = 0;
+static int g_find_close_calls = 0;
+
+int32_t browser_app_find_in_page_json(
+    BrowserAppHandle *handle,
+    const char *query_utf8,
+    uint32_t case_sensitive,
+    char **out_json
+) {
+    (void)handle;
+    g_find_in_page_calls++;
+    g_last_find_case_sensitive = case_sensitive;
+    if (query_utf8 != NULL) {
+        strncpy(g_last_find_query, query_utf8, sizeof(g_last_find_query) - 1u);
+        g_last_find_query[sizeof(g_last_find_query) - 1u] = '\0';
+    } else {
+        g_last_find_query[0] = '\0';
+    }
+    *out_json = alloc_mock_json();
+    return g_json_status;
+}
+
+int32_t browser_app_find_in_page_step_json(
+    BrowserAppHandle *handle,
+    uint32_t forward,
+    char **out_json
+) {
+    (void)handle;
+    g_find_step_calls++;
+    g_last_find_forward = forward;
+    *out_json = alloc_mock_json();
+    return g_json_status;
+}
+
+int32_t browser_app_find_in_page_close(BrowserAppHandle *handle) {
+    (void)handle;
+    g_find_close_calls++;
+    return BROWSER_APP_FFI_OK;
+}
+
 int32_t browser_app_dispatch_touch_swipe(
     BrowserAppHandle *handle, uint32_t direction, float distance_px, char **out_outcome_json
 ) {
@@ -1538,6 +1583,61 @@ static void test_viewport_text_input_jni(JNIEnv *env, jlong handle) {
     assert(g_last_viewport_backspace_count == 1u);
 }
 
+static void test_find_in_page_jni(JNIEnv *env, jlong handle) {
+    extern JNIEXPORT jbyteArray JNICALL
+    Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageJson(
+        JNIEnv *env, jobject thiz, jlong handle, jbyteArray query_utf8, jboolean case_sensitive);
+    extern JNIEXPORT jbyteArray JNICALL
+    Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageStepJson(
+        JNIEnv *env, jobject thiz, jlong handle, jboolean forward);
+    extern JNIEXPORT jint JNICALL
+    Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageClose(
+        JNIEnv *env, jobject thiz, jlong handle);
+
+    jbyteArray query_arr = (jbyteArray)&g_fake_input_byte_array_token;
+    const char *needle = "rust";
+
+    /* 1. Null handle or NULL query rejected fail-closed. */
+    reset_mocks();
+    g_find_in_page_calls = 0;
+    g_find_step_calls = 0;
+    g_find_close_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageJson(
+               env, NULL, 0, query_arr, JNI_FALSE) == NULL);
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageJson(
+               env, NULL, handle, NULL, JNI_FALSE) == NULL);
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageStepJson(
+               env, NULL, 0, JNI_TRUE) == NULL);
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageClose(
+               env, NULL, 0) == BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_find_in_page_calls == 0);
+    assert(g_find_step_calls == 0);
+    assert(g_find_close_calls == 0);
+
+    /* 2. Query + step + close happy path. */
+    reset_mocks();
+    set_mock_input_bytes(needle, strlen(needle));
+    set_mock_json_payload("{\"open\":true,\"query\":\"rust\",\"total_matches\":3,\"counter_label\":\"1/3\"}");
+    jbyteArray res = Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageJson(
+        env, NULL, handle, query_arr, JNI_TRUE);
+    assert(res != NULL);
+    assert(g_find_in_page_calls == 1);
+    assert(g_last_find_case_sensitive == 1u);
+    assert(strcmp(g_last_find_query, needle) == 0);
+
+    set_mock_json_payload("{\"open\":true,\"query\":\"rust\",\"total_matches\":3,\"counter_label\":\"2/3\"}");
+    jbyteArray step_res = Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageStepJson(
+        env, NULL, handle, JNI_TRUE);
+    assert(step_res != NULL);
+    assert(g_find_step_calls == 1);
+    assert(g_last_find_forward == 1u);
+
+    jint close_status = Java_dev_rustbrowser_BrowserFfiBridge_nativeFindInPageClose(
+        env, NULL, handle);
+    assert(close_status == BROWSER_APP_FFI_OK);
+    assert(g_find_close_calls == 1);
+}
+
 int main(void) {
     struct JNINativeInterface_ table;
     memset(&table, 0, sizeof(table));
@@ -1571,6 +1671,7 @@ int main(void) {
     test_oversight_action_log_and_browsing_jni(env, handle);
     test_updater_jni_marshalling(env, handle);
     test_viewport_text_input_jni(env, handle);
+    test_find_in_page_jni(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

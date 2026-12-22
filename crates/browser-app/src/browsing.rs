@@ -729,6 +729,29 @@ impl BrowserApp {
                 }
                 Ok(())
             }
+            BrowserControlCommand::OpenFindInPage => {
+                let _ = self.open_find_in_page();
+                Ok(())
+            }
+            BrowserControlCommand::UpdateFindQuery {
+                query,
+                case_sensitive,
+            } => {
+                let _ = self.find_in_page(&query, case_sensitive);
+                Ok(())
+            }
+            BrowserControlCommand::FindNextMatch => {
+                let _ = self.step_find_in_page(true);
+                Ok(())
+            }
+            BrowserControlCommand::FindPreviousMatch => {
+                let _ = self.step_find_in_page(false);
+                Ok(())
+            }
+            BrowserControlCommand::CloseFindInPage => {
+                let _ = self.close_find_in_page();
+                Ok(())
+            }
         }
     }
 

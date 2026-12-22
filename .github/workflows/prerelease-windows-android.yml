@@ -443,88 +443,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup pinned Rust toolchain
-        uses: ./.github/actions/setup-rust
-        with:
-          cache: "false"
-
       - name: Download Windows prerelease artifact
         uses: actions/download-artifact@v8
         with:
           name: prerelease-windows-x86_64
           path: release-assets
 
-      - name: Verify SHA256SUMS.txt and generate signed prerelease update-manifest.json
+      - name: Verify SHA256SUMS.txt
         shell: bash
-        env:
-          REPO: ${{ github.repository }}
-          VERSION: ${{ needs.validate-manifest.outputs.version }}
-          TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
-          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
-          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
         run: |
           set -euo pipefail
-          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
-            echo "ERROR: Prerelease manifest signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
-            exit 1
-          fi
-
-          pushd release-assets >/dev/null
-          sha256sum -c SHA256SUMS.txt
-
-          python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          import pathlib
-
-          repo = os.environ["REPO"]
-          version = os.environ["VERSION"]
-          tag = os.environ["TAG"]
-          target = "x86_64-pc-windows-msvc"
-          bin_gz_name = f"rust-browser-{version}-{target}.bin.gz"
-          bin_gz_path = pathlib.Path(bin_gz_name)
-          if not bin_gz_path.is_file():
-              raise SystemExit(f"ERROR: Missing expected prerelease updater asset {bin_gz_name}")
-
-          data = bin_gz_path.read_bytes()
-          now = datetime.datetime.now(datetime.timezone.utc)
-          manifest = {
-              "schema_version": 1,
-              "channel": "prerelease",
-              "version": version,
-              "published_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "expires_at_utc_ms": int((now + datetime.timedelta(days=90)).timestamp() * 1000),
-              "artifacts": {
-                  target: {
-                      "target": target,
-                      "url": f"https://github.com/{repo}/releases/download/{tag}/{bin_gz_name}",
-                      "sha256": hashlib.sha256(data).hexdigest(),
-                      "size_bytes": len(data),
-                      "archive_format": "bin.gz",
-                  }
-              },
-          }
-          pathlib.Path("update-manifest.json").write_text(
-              json.dumps(manifest, indent=2) + "\n",
-              encoding="utf-8",
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
           )
-          PY
-          popd >/dev/null
-
-          cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
-            --manifest release-assets/update-manifest.json \
-            --output release-assets/update-manifest.json.sig
-
-          pushd release-assets >/dev/null
-          sha256sum update-manifest.json update-manifest.json.sig >> SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          ls -lh
-          popd >/dev/null
 
       - name: Publish Windows GitHub prerelease (idempotent)
         shell: bash
@@ -636,64 +569,6 @@ jobs:
             fi
           done
           echo "ERROR: Failed to publish Windows prerelease ${TAG} after ${max_attempts} attempts" >&2
-          exit 1
-
-      - name: Publish rolling prerelease manifest tag
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
-          VERSION: ${{ needs.validate-manifest.outputs.version }}
-          VERSIONED_TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
-        run: |
-          set -euo pipefail
-          cat > prerelease-channel-notes.md <<EOF
-          ## Rolling Prerelease Update Channel
-
-          This floating \`prerelease\` GitHub Release hosts the latest signed desktop update manifest (\`update-manifest.json\` and \`update-manifest.json.sig\`) consumed by \`browser-app --check-update --update-channel prerelease\`.
-
-          - **Latest Prerelease Version:** \`${VERSION}\`
-          - **Immutable Artifact Tag:** \`${VERSIONED_TAG}\`
-          - **Target Commit:** \`${TARGET_SHA}\`
-
-          Binary \`.bin.gz\` download URLs inside \`update-manifest.json\` remain pinned to the immutable versioned release tag (\`${VERSIONED_TAG}\`).
-          EOF
-
-          max_attempts=3
-          delay=10
-          for attempt in $(seq 1 "${max_attempts}"); do
-            echo "Updating rolling 'prerelease' manifest release for ${VERSIONED_TAG} (attempt ${attempt}/${max_attempts})..."
-            if gh release view prerelease --repo "$REPO" >/dev/null 2>&1; then
-              if gh release upload prerelease \
-                  release-assets/update-manifest.json \
-                  release-assets/update-manifest.json.sig \
-                  --repo "$REPO" \
-                  --clobber && \
-                gh release edit prerelease \
-                  --repo "$REPO" \
-                  --prerelease \
-                  --title "Rolling Prerelease Update Channel (${VERSION})" \
-                  --notes-file prerelease-channel-notes.md; then
-                exit 0
-              fi
-            elif gh release create prerelease \
-                release-assets/update-manifest.json \
-                release-assets/update-manifest.json.sig \
-                --repo "$REPO" \
-                --prerelease \
-                --target "$TARGET_SHA" \
-                --title "Rolling Prerelease Update Channel (${VERSION})" \
-                --notes-file prerelease-channel-notes.md; then
-              exit 0
-            fi
-            if [ "${attempt}" -lt "${max_attempts}" ]; then
-              echo "Rolling 'prerelease' manifest publish attempt ${attempt} failed; retrying in ${delay}s..." >&2
-              sleep "${delay}"
-              delay=$((delay * 2))
-            fi
-          done
-          echo "ERROR: Failed to update rolling 'prerelease' release after ${max_attempts} attempts" >&2
           exit 1
 
   build-android-ffi:
@@ -1221,4 +1096,299 @@ jobs:
             fi
           done
           echo "ERROR: Failed to publish Android prerelease ${TAG} after ${max_attempts} attempts" >&2
+          exit 1
+
+  publish-prerelease-manifest:
+    name: Publish Rolling Prerelease Update Manifest
+    needs:
+      - validate-manifest
+      - publish-windows
+      - publish-android
+      - build-android-apk
+    if: >-
+      always() && !failure() && !cancelled() &&
+      (needs.publish-windows.result == 'success' || needs.publish-android.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+
+      - name: Download Windows prerelease artifact
+        if: needs.publish-windows.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: prerelease-windows-x86_64
+          path: release-assets/windows
+
+      - name: Download Android prerelease artifact
+        if: needs.publish-android.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: prerelease-android-arm64
+          path: release-assets/android
+
+      - name: Verify checksums and generate signed prerelease update-manifest.json
+        id: manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          WINDOWS_TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+          ANDROID_TAG: ${{ needs.validate-manifest.outputs.android_tag }}
+          PUBLISH_WINDOWS_RESULT: ${{ needs.publish-windows.result }}
+          PUBLISH_ANDROID_RESULT: ${{ needs.publish-android.result }}
+          ANDROID_RELEASE_SIGNED: ${{ needs.build-android-apk.outputs.release_signed }}
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          if [ "${PUBLISH_WINDOWS_RESULT}" = "success" ]; then
+            (
+              cd release-assets/windows
+              sha256sum -c SHA256SUMS.txt
+            )
+          fi
+
+          if [ "${PUBLISH_ANDROID_RESULT}" = "success" ]; then
+            (
+              cd release-assets/android
+              sha256sum -c SHA256SUMS.txt
+            )
+          fi
+
+          rm -f release-assets/existing-update-manifest.json
+          if gh release download prerelease \
+              --repo "$REPO" \
+              --pattern "update-manifest.json" \
+              --output release-assets/existing-update-manifest.json >/dev/null 2>&1; then
+            echo "Fetched existing rolling 'prerelease' update-manifest.json for partial-run preservation."
+          else
+            rm -f release-assets/existing-update-manifest.json
+            echo "No existing rolling 'prerelease' update-manifest.json found; starting fresh."
+          fi
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+
+          repo = os.environ["REPO"]
+          version = os.environ["VERSION"]
+          windows_tag = os.environ["WINDOWS_TAG"]
+          android_tag = os.environ["ANDROID_TAG"]
+          publish_windows_ok = os.environ.get("PUBLISH_WINDOWS_RESULT") == "success"
+          publish_android_ok = os.environ.get("PUBLISH_ANDROID_RESULT") == "success"
+          android_release_signed = os.environ.get("ANDROID_RELEASE_SIGNED", "").strip().lower() == "true"
+
+          artifacts = {}
+
+          existing_path = pathlib.Path("release-assets/existing-update-manifest.json")
+          url_prefix = f"https://github.com/{repo}/releases/download/"
+          hex64_re = re.compile(r"^[0-9a-f]{64}$")
+
+          if existing_path.is_file():
+              try:
+                  existing = json.loads(existing_path.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError) as exc:
+                  print(f"::warning::Ignoring unreadable existing prerelease update-manifest.json: {exc}")
+                  existing = None
+
+              if (
+                  isinstance(existing, dict)
+                  and existing.get("schema_version") == 1
+                  and existing.get("channel") == "prerelease"
+                  and existing.get("version") == version
+                  and isinstance(existing.get("artifacts"), dict)
+              ):
+                  for target_key, entry in existing["artifacts"].items():
+                      if not isinstance(target_key, str) or not isinstance(entry, dict):
+                          continue
+                      url = entry.get("url")
+                      sha256 = entry.get("sha256")
+                      size_bytes = entry.get("size_bytes")
+                      archive_format = entry.get("archive_format")
+                      if (
+                          entry.get("target") != target_key
+                          or not isinstance(url, str)
+                          or not url.startswith(url_prefix)
+                          or not isinstance(sha256, str)
+                          or not hex64_re.fullmatch(sha256)
+                          or isinstance(size_bytes, bool)
+                          or not isinstance(size_bytes, int)
+                          or size_bytes <= 0
+                          or archive_format not in ("bin", "bin.gz")
+                      ):
+                          continue
+                      if target_key == "aarch64-linux-android" and not url.endswith("-android-arm64-release.apk"):
+                          continue
+                      artifacts[target_key] = {
+                          "target": target_key,
+                          "url": url,
+                          "sha256": sha256,
+                          "size_bytes": size_bytes,
+                          "archive_format": archive_format,
+                      }
+                  if artifacts:
+                      print(f"Preserved matching-version prerelease targets from existing manifest: {sorted(artifacts)}")
+
+          if publish_windows_ok:
+              win_target = "x86_64-pc-windows-msvc"
+              win_name = f"rust-browser-{version}-{win_target}.bin.gz"
+              win_path = pathlib.Path("release-assets/windows") / win_name
+              if not win_path.is_file() or win_path.stat().st_size == 0:
+                  raise SystemExit(f"ERROR: Missing expected prerelease updater asset {win_path}")
+              win_data = win_path.read_bytes()
+              artifacts[win_target] = {
+                  "target": win_target,
+                  "url": f"https://github.com/{repo}/releases/download/{windows_tag}/{win_name}",
+                  "sha256": hashlib.sha256(win_data).hexdigest(),
+                  "size_bytes": len(win_data),
+                  "archive_format": "bin.gz",
+              }
+
+          if publish_android_ok:
+              android_target = "aarch64-linux-android"
+              apk_name = f"rust-browser-{version}-android-arm64-release.apk"
+              apk_path = pathlib.Path("release-assets/android") / apk_name
+              if android_release_signed and apk_path.is_file() and apk_path.stat().st_size > 0:
+                  apk_data = apk_path.read_bytes()
+                  artifacts[android_target] = {
+                      "target": android_target,
+                      "url": f"https://github.com/{repo}/releases/download/{android_tag}/{apk_name}",
+                      "sha256": hashlib.sha256(apk_data).hexdigest(),
+                      "size_bytes": len(apk_data),
+                      "archive_format": "bin",
+                  }
+              else:
+                  print(
+                      "::notice::Android release APK is not persistently signed (release_signed != 'true' or signed APK absent); "
+                      "omitting aarch64-linux-android from prerelease update-manifest.json."
+                  )
+
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if not artifacts:
+              print(
+                  "::notice::Zero valid signed prerelease updater artifacts discovered; "
+                  "skipping floating 'prerelease' manifest update."
+              )
+              if gh_output:
+                  with open(gh_output, "a", encoding="utf-8") as fh:
+                      fh.write("manifest_ready=false\n")
+                      fh.write("targets=\n")
+              raise SystemExit(0)
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          sorted_artifacts = dict(sorted(artifacts.items()))
+          manifest = {
+              "schema_version": 1,
+              "channel": "prerelease",
+              "version": version,
+              "published_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "expires_at_utc_ms": int((now + datetime.timedelta(days=90)).timestamp() * 1000),
+              "artifacts": sorted_artifacts,
+          }
+          manifest_path = pathlib.Path("release-assets/update-manifest.json")
+          manifest_path.write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          targets_csv = ", ".join(sorted_artifacts.keys())
+          print(f"Generated prerelease update-manifest.json for targets: {targets_csv}")
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8") as fh:
+                  fh.write("manifest_ready=true\n")
+                  fh.write(f"targets={targets_csv}\n")
+          PY
+
+          if [ ! -f release-assets/update-manifest.json ]; then
+            exit 0
+          fi
+
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            echo "ERROR: Prerelease manifest signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
+            exit 1
+          fi
+
+          cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
+            --manifest release-assets/update-manifest.json \
+            --output release-assets/update-manifest.json.sig
+
+          ls -lh release-assets/update-manifest.json release-assets/update-manifest.json.sig
+
+      - name: Publish rolling prerelease manifest tag
+        if: steps.manifest.outputs.manifest_ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.validate-manifest.outputs.target_sha }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          WINDOWS_TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+          ANDROID_TAG: ${{ needs.validate-manifest.outputs.android_tag }}
+          PUBLISHED_TARGETS: ${{ steps.manifest.outputs.targets }}
+        run: |
+          set -euo pipefail
+          cat > prerelease-channel-notes.md <<EOF
+          ## Rolling Prerelease Update Channel
+
+          This floating \`prerelease\` GitHub Release hosts the latest signed desktop and Android update manifest (\`update-manifest.json\` and \`update-manifest.json.sig\`) consumed by \`browser-app --check-update --update-channel prerelease\` and Android prerelease update checks.
+
+          - **Latest Prerelease Version:** \`${VERSION}\`
+          - **Published Targets:** \`${PUBLISHED_TARGETS}\`
+          - **Windows Immutable Artifact Tag:** \`${WINDOWS_TAG}\`
+          - **Android Immutable Artifact Tag:** \`${ANDROID_TAG}\`
+          - **Target Commit:** \`${TARGET_SHA}\`
+
+          Artifact download URLs inside \`update-manifest.json\` remain pinned to their immutable versioned release tags (\`${WINDOWS_TAG}\`, \`${ANDROID_TAG}\`).
+          EOF
+
+          max_attempts=3
+          delay=10
+          for attempt in $(seq 1 "${max_attempts}"); do
+            echo "Updating rolling 'prerelease' manifest release for ${VERSION} (${PUBLISHED_TARGETS}) (attempt ${attempt}/${max_attempts})..."
+            if gh release view prerelease --repo "$REPO" >/dev/null 2>&1; then
+              if gh release upload prerelease \
+                  release-assets/update-manifest.json \
+                  release-assets/update-manifest.json.sig \
+                  --repo "$REPO" \
+                  --clobber && \
+                gh release edit prerelease \
+                  --repo "$REPO" \
+                  --prerelease \
+                  --title "Rolling Prerelease Update Channel (${VERSION})" \
+                  --notes-file prerelease-channel-notes.md; then
+                exit 0
+              fi
+            elif gh release create prerelease \
+                release-assets/update-manifest.json \
+                release-assets/update-manifest.json.sig \
+                --repo "$REPO" \
+                --prerelease \
+                --target "$TARGET_SHA" \
+                --title "Rolling Prerelease Update Channel (${VERSION})" \
+                --notes-file prerelease-channel-notes.md; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+              echo "Rolling 'prerelease' manifest publish attempt ${attempt} failed; retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "ERROR: Failed to update rolling 'prerelease' release after ${max_attempts} attempts" >&2
           exit 1

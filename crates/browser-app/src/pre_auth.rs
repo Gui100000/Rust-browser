@@ -1,6 +1,8 @@
 //! Granular pre-authorization, deterministic risk safety prompts, and zeroizing agent
 //! OAuth/cookie vault wiring for [`BrowserApp`].
 
+use std::collections::BTreeSet;
+
 use agent_mcp::{AgentError, HandoffResolutionReceipt, McpServerInterface};
 use browser_core::action_log::{
     ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
@@ -350,45 +352,19 @@ impl BrowserApp {
             }
         };
 
-        match &decision {
+        let (audit_outcome, severity, log_outcome, error_code, summary) = match &decision {
             PreAuthorizationDecision::Allowed {
                 grant_id,
                 remaining_uses,
-            } => {
-                let summary = format!(
+            } => (
+                AuditOutcome::Allowed,
+                ActionSeverity::Info,
+                ActionOutcome::Succeeded,
+                None,
+                format!(
                     "pre_auth allowed action={redacted_action} origin={redacted_origin} grant_id={grant_id} remaining_uses={remaining_uses:?}"
-                );
-                let mut audit = AuditRecord::new(
-                    actor,
-                    request.source_trust,
-                    AuditEventKind::SensitiveAction,
-                    AuditOutcome::Allowed,
-                    summary.clone(),
-                );
-                if let Some(tab_id) = active_tab_id {
-                    audit = audit.with_tab_id(tab_id);
-                }
-                self.orchestrator.audit_sink().record(audit);
-
-                let mut entry = BrowserActionLogEntry::new(
-                    log_segment,
-                    format!("pre_auth.{}", request.action_kind),
-                    summary,
-                    ActionSeverity::Info,
-                    ActionOutcome::Succeeded,
-                )
-                .with_session_id(&session_id)
-                .with_target(&request.origin)
-                .with_trust_level(request.source_trust)
-                .with_tag("pre_auth");
-                if let Some(actor_id) = &request.actor {
-                    entry = entry.with_actor_id(actor_id);
-                }
-                if let Some(tab_id) = active_tab_id {
-                    entry = entry.with_tab_id(tab_id.0);
-                }
-                self.record_action_log(entry);
-            }
+                ),
+            ),
             PreAuthorizationDecision::RequiresHumanApproval { assessment } => {
                 let prompt = SafetyPromptModel::from_pre_authorization_with_agent_message(
                     assessment,
@@ -402,82 +378,66 @@ impl BrowserApp {
                     assessment: assessment.clone(),
                 });
                 self.ui.open_safety_prompt(prompt);
-
-                let summary = format!(
-                    "pre_auth approval required action={redacted_action} origin={redacted_origin} risk={} score={} sensitivity={:?}",
-                    assessment.level, assessment.score, request.sensitivity
-                );
-                let mut audit = AuditRecord::new(
-                    actor,
-                    request.source_trust,
-                    AuditEventKind::SensitiveAction,
+                (
                     AuditOutcome::HumanApprovalRequired,
-                    summary.clone(),
-                );
-                if let Some(tab_id) = active_tab_id {
-                    audit = audit.with_tab_id(tab_id);
-                }
-                self.orchestrator.audit_sink().record(audit);
-
-                let mut entry = BrowserActionLogEntry::new(
-                    log_segment,
-                    format!("pre_auth.{}", request.action_kind),
-                    summary,
                     ActionSeverity::Warning,
                     ActionOutcome::WaitingForHuman,
+                    None,
+                    format!(
+                        "pre_auth approval required action={redacted_action} origin={redacted_origin} risk={} score={} sensitivity={:?}",
+                        assessment.level, assessment.score, request.sensitivity
+                    ),
                 )
-                .with_session_id(&session_id)
-                .with_target(&request.origin)
-                .with_trust_level(request.source_trust)
-                .with_tag("pre_auth");
-                if let Some(actor_id) = &request.actor {
-                    entry = entry.with_actor_id(actor_id);
-                }
-                if let Some(tab_id) = active_tab_id {
-                    entry = entry.with_tab_id(tab_id.0);
-                }
-                self.record_action_log(entry);
             }
             PreAuthorizationDecision::Denied { reason } => {
                 let redacted_reason = redact_sensitive_text(reason);
-                let summary = format!(
-                    "pre_auth denied action={redacted_action} origin={redacted_origin} reason={redacted_reason}"
-                );
-                let mut audit = AuditRecord::new(
-                    actor,
-                    request.source_trust,
-                    AuditEventKind::SensitiveAction,
+                (
                     AuditOutcome::Denied {
-                        reason: redacted_reason,
+                        reason: redacted_reason.clone(),
                     },
-                    summary.clone(),
-                );
-                if let Some(tab_id) = active_tab_id {
-                    audit = audit.with_tab_id(tab_id);
-                }
-                self.orchestrator.audit_sink().record(audit);
-
-                let mut entry = BrowserActionLogEntry::new(
-                    log_segment,
-                    format!("pre_auth.{}", request.action_kind),
-                    summary,
                     ActionSeverity::Blocked,
                     ActionOutcome::DeniedByPolicy,
+                    Some("PRE_AUTH_DENIED"),
+                    format!(
+                        "pre_auth denied action={redacted_action} origin={redacted_origin} reason={redacted_reason}"
+                    ),
                 )
-                .with_session_id(&session_id)
-                .with_target(&request.origin)
-                .with_error_code("PRE_AUTH_DENIED")
-                .with_trust_level(request.source_trust)
-                .with_tag("pre_auth");
-                if let Some(actor_id) = &request.actor {
-                    entry = entry.with_actor_id(actor_id);
-                }
-                if let Some(tab_id) = active_tab_id {
-                    entry = entry.with_tab_id(tab_id.0);
-                }
-                self.record_action_log(entry);
             }
+        };
+
+        let mut audit = AuditRecord::new(
+            actor,
+            request.source_trust,
+            AuditEventKind::SensitiveAction,
+            audit_outcome,
+            summary.clone(),
+        );
+        if let Some(tab_id) = active_tab_id {
+            audit = audit.with_tab_id(tab_id);
         }
+        self.orchestrator.audit_sink().record(audit);
+
+        let mut entry = BrowserActionLogEntry::new(
+            log_segment,
+            format!("pre_auth.{}", request.action_kind),
+            summary,
+            severity,
+            log_outcome,
+        )
+        .with_session_id(&session_id)
+        .with_target(&request.origin)
+        .with_trust_level(request.source_trust)
+        .with_tag("pre_auth");
+        if let Some(code) = error_code {
+            entry = entry.with_error_code(code);
+        }
+        if let Some(actor_id) = &request.actor {
+            entry = entry.with_actor_id(actor_id);
+        }
+        if let Some(tab_id) = active_tab_id {
+            entry = entry.with_tab_id(tab_id.0);
+        }
+        self.record_action_log(entry);
 
         Ok(decision)
     }
@@ -648,6 +608,36 @@ impl BrowserApp {
         }
     }
 
+    fn record_human_pre_auth_revocation(&mut self, action_name: &str, summary: String) {
+        let active_tab_id = self.tabs.active_tab().map(|tab| tab.id);
+        let mut audit = AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::SensitiveAction,
+            AuditOutcome::Allowed,
+            summary.clone(),
+        );
+        if let Some(tab_id) = active_tab_id {
+            audit = audit.with_tab_id(tab_id);
+        }
+        self.orchestrator.audit_sink().record(audit);
+
+        let mut entry = BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            action_name,
+            summary,
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        )
+        .with_session_id(self.tabs.session_id().0.clone())
+        .with_trust_level(TrustLevel::UserDirect)
+        .with_tag("pre_auth");
+        if let Some(tab_id) = active_tab_id {
+            entry = entry.with_tab_id(tab_id.0);
+        }
+        self.record_action_log(entry);
+    }
+
     /// Revokes an existing pre-authorization grant by `grant_id`, wipes any cookies bound to that
     /// grant in [`Self::oauth_cookie_vault`], and records redacted audit and action log entries.
     ///
@@ -664,34 +654,48 @@ impl BrowserApp {
         let summary = format!(
             "pre_auth revoked grant_id={redacted_id} existed={revoked} cookies_revoked={revoked_cookies}"
         );
-        let mut audit = AuditRecord::new(
-            ActorIdentity::Human,
-            TrustLevel::UserDirect,
-            AuditEventKind::SensitiveAction,
-            AuditOutcome::Allowed,
-            summary.clone(),
-        );
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            audit = audit.with_tab_id(tab_id);
-        }
-        self.orchestrator.audit_sink().record(audit);
-
-        let mut entry = BrowserActionLogEntry::new(
-            ActionActorSegment::Human,
-            "pre_auth.revoke",
-            summary,
-            ActionSeverity::Info,
-            ActionOutcome::Succeeded,
-        )
-        .with_session_id(self.tabs.session_id().0.clone())
-        .with_trust_level(TrustLevel::UserDirect)
-        .with_tag("pre_auth");
-        if let Some(tab_id) = self.tabs.active_tab().map(|tab| tab.id) {
-            entry = entry.with_tab_id(tab_id.0);
-        }
-        self.record_action_log(entry);
-
+        self.record_human_pre_auth_revocation("pre_auth.revoke", summary);
         Ok(revoked)
+    }
+
+    /// Revokes every active pre-authorization grant, wipes all grant-bound cookies in
+    /// [`Self::oauth_cookie_vault`] without clearing registered OAuth clients, and records
+    /// redacted audit and action log entries. Returns `(revoked_grants, revoked_cookies)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the store or vault lock is poisoned.
+    pub fn revoke_all_pre_authorizations(&mut self) -> Result<(usize, usize), CoreError> {
+        let grants = self.orchestrator.pre_authorization_store().list_grants()?;
+        let mut revoked_grants = 0usize;
+        let mut cookie_grant_ids: BTreeSet<String> = BTreeSet::new();
+
+        for grant in &grants {
+            if grant.is_active()
+                && self
+                    .orchestrator
+                    .pre_authorization_store()
+                    .revoke(&grant.grant_id)?
+            {
+                revoked_grants += 1;
+            }
+            cookie_grant_ids.insert(grant.grant_id.clone());
+        }
+        for cookie in self.oauth_cookie_vault.list_authorized_cookies()? {
+            cookie_grant_ids.insert(cookie.bound_grant_id);
+        }
+
+        let mut revoked_cookies = 0usize;
+        for grant_id in cookie_grant_ids {
+            revoked_cookies += self
+                .oauth_cookie_vault
+                .revoke_cookies_for_grant(&grant_id)?;
+        }
+
+        let summary = format!(
+            "pre_auth revoked_all grants_revoked={revoked_grants} cookies_revoked={revoked_cookies}"
+        );
+        self.record_human_pre_auth_revocation("pre_auth.revoke_all", summary);
+        Ok((revoked_grants, revoked_cookies))
     }
 
     /// Evaluates a bidirectional [`AuthorizationRequest`] (carrying an optional 1,000-char

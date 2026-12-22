@@ -4,6 +4,7 @@
 //! Extracted from [`super::drawers`] to keep every desktop UI module concise and readable.
 
 use browser_core::ClearBrowsingDataScope;
+use browser_core::authorization::CookieSameSite;
 
 use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult};
@@ -25,16 +26,18 @@ pub(crate) fn render_settings_privacy_and_background_sections(
     result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
-    render_pre_auth_grants_section(ui, shell, &palette, drawer_state, result);
-    ui.add_space(4.0);
-    ui.separator();
-    render_clear_browsing_data_section(ui, shell, &palette, drawer_state, result);
-    ui.add_space(4.0);
-    ui.separator();
-    render_detached_background_mode_section(ui, shell, &palette, drawer_state, result);
-    ui.add_space(4.0);
-    ui.separator();
-    render_encrypted_profile_migration_section(ui, shell, &palette, drawer_state, result);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+        render_pre_auth_grants_section(ui, shell, &palette, drawer_state, result);
+        ui.separator();
+        render_clear_browsing_data_section(ui, shell, &palette, drawer_state, result);
+        ui.separator();
+        render_detached_background_mode_section(ui, shell, &palette, drawer_state, result);
+        ui.separator();
+        render_vault_inspection_sections(ui, shell, &palette, drawer_state);
+        ui.separator();
+        render_encrypted_profile_migration_section(ui, shell, &palette, drawer_state, result);
+    });
 }
 
 fn render_pre_auth_grants_section(
@@ -44,14 +47,108 @@ fn render_pre_auth_grants_section(
     drawer_state: &mut ChromeDrawerInputState,
     result: &mut ChromeRenderResult,
 ) {
-    ui.strong("Active Pre-Authorization Grants");
     let grants = shell.pre_auth_grants();
+    if grants.is_empty() {
+        drawer_state.confirm_revoke_all_pre_auth = false;
+    }
+
+    ui.strong("Active Pre-Authorization Grants");
+
     if grants.is_empty() {
         ui.weak("No active agent pre-authorization grants.");
         return;
     }
 
+    if drawer_state.confirm_revoke_all_pre_auth {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.small(format!(
+                "Revoke all {} active grant(s) and wipe all grant-bound cookies?",
+                grants.len()
+            ));
+            ui.horizontal_wrapped(|ui| {
+                let confirm_resp = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Confirm Revoke All")
+                                .color(palette.on_emergency)
+                                .strong(),
+                        )
+                        .fill(palette.emergency_crimson)
+                        .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
+                    )
+                    .on_hover_text("Confirm revoking all active grants and wiping bound cookies");
+                drawer_state.record_focusable_response(ui, shell, palette, &confirm_resp);
+                if confirm_resp.clicked() {
+                    drawer_state.confirm_revoke_all_pre_auth = false;
+                    result
+                        .actions
+                        .push(ChromeRenderAction::RevokeAllPreAuthorizations);
+                }
+
+                let cancel_resp = ui
+                    .add(
+                        egui::Button::new("Cancel")
+                            .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
+                    )
+                    .on_hover_text("Cancel bulk revocation");
+                drawer_state.record_focusable_response(ui, shell, palette, &cancel_resp);
+                if cancel_resp.clicked() {
+                    drawer_state.confirm_revoke_all_pre_auth = false;
+                }
+            });
+        });
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let has_query = !drawer_state.pre_auth_search_query.is_empty();
+        let show_revoke_all = !drawer_state.confirm_revoke_all_pre_auth;
+        let reserved =
+            (if has_query { 56.0 } else { 0.0 }) + (if show_revoke_all { 96.0 } else { 0.0 });
+        let search_width = (ui.available_width() - reserved).max(72.0);
+        let search_resp = ui.add_sized(
+            [search_width, MIN_SETTINGS_TARGET_PX],
+            egui::TextEdit::singleline(&mut drawer_state.pre_auth_search_query)
+                .hint_text("Filter grants..."),
+        );
+        drawer_state.record_focusable_response(ui, shell, palette, &search_resp);
+        if has_query {
+            let clear_resp = ui
+                .add(
+                    egui::Button::new("Clear")
+                        .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
+                )
+                .on_hover_text("Clear grant search filter");
+            drawer_state.record_focusable_response(ui, shell, palette, &clear_resp);
+            if clear_resp.clicked() {
+                drawer_state.pre_auth_search_query.clear();
+            }
+        }
+        if show_revoke_all {
+            let revoke_all_resp = ui
+                .add(
+                    egui::Button::new("Revoke All")
+                        .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
+                )
+                .on_hover_text(
+                    "Revoke every active pre-authorization grant and wipe bound cookies",
+                );
+            drawer_state.record_focusable_response(ui, shell, palette, &revoke_all_resp);
+            if revoke_all_resp.clicked() {
+                drawer_state.confirm_revoke_all_pre_auth = true;
+            }
+        }
+    });
+
+    let query = drawer_state.pre_auth_search_query.clone();
+    let mut matched_count = 0usize;
     for grant in grants {
+        if !grant.matches_search_query(&query) {
+            continue;
+        }
+        if matched_count > 0 {
+            ui.separator();
+        }
+        matched_count += 1;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.strong(&grant.origin);
@@ -59,6 +156,18 @@ fn render_pre_auth_grants_section(
                     "{} | {} | max risk: {}",
                     grant.action_kind, grant.duration_label, grant.max_risk_label
                 ));
+                if let Some(actor) = grant
+                    .actor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.small(format!("Actor: {actor}"));
+                }
+                let rationale = grant.human_rationale.trim();
+                if !rationale.is_empty() {
+                    ui.weak(format!("Rationale: {rationale}"));
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let revoke_resp = ui
@@ -77,8 +186,88 @@ fn render_pre_auth_grants_section(
                 }
             });
         });
-        ui.separator();
     }
+
+    if matched_count == 0 {
+        ui.weak("No pre-authorization grants match the current filter.");
+    }
+}
+
+fn format_cookie_same_site(policy: CookieSameSite) -> &'static str {
+    match policy {
+        CookieSameSite::Strict => "SameSite=Strict",
+        CookieSameSite::Lax => "SameSite=Lax",
+        CookieSameSite::None => "SameSite=None",
+    }
+}
+
+fn render_vault_inspection_sections(
+    ui: &mut egui::Ui,
+    shell: &HeadlessUiShell,
+    palette: &ChromePalette,
+    drawer_state: &mut ChromeDrawerInputState,
+) {
+    let oauth_clients = shell.oauth_clients();
+    let cookies = shell.authorized_cookies();
+
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(MIN_SETTINGS_TARGET_PX);
+        ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+        let oauth_header =
+            egui::CollapsingHeader::new(format!("OAuth Clients ({})", oauth_clients.len()))
+                .id_salt("settings_oauth_clients_vault")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if oauth_clients.is_empty() {
+                        ui.weak("No OAuth clients registered in the agent vault.");
+                        return;
+                    }
+                    for client in oauth_clients {
+                        ui.strong(&client.provider_id);
+                        ui.small(format!("Client ID: {}", client.client_id));
+                        let scopes_label = if client.scopes.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            client.scopes.join(", ")
+                        };
+                        ui.small(format!("Scopes: {scopes_label}"));
+                        let secret_label = if client.has_client_secret {
+                            "Client secret: Stored (redacted)"
+                        } else {
+                            "Client secret: None"
+                        };
+                        ui.weak(secret_label);
+                        ui.separator();
+                    }
+                });
+        drawer_state.record_focusable_response(ui, shell, palette, &oauth_header.header_response);
+
+        let cookies_header =
+            egui::CollapsingHeader::new(format!("Authorized Cookies ({})", cookies.len()))
+                .id_salt("settings_authorized_cookies_vault")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if cookies.is_empty() {
+                        ui.weak("No grant-bound authorized cookies stored.");
+                        return;
+                    }
+                    for cookie in cookies {
+                        ui.strong(format!("{} — {}", cookie.domain, cookie.name));
+                        let mut flags: Vec<&'static str> = Vec::with_capacity(3);
+                        if cookie.http_only {
+                            flags.push("HttpOnly");
+                        }
+                        if cookie.secure {
+                            flags.push("Secure");
+                        }
+                        flags.push(format_cookie_same_site(cookie.same_site));
+                        ui.small(format!("Flags: {}", flags.join(", ")));
+                        ui.weak(format!("Bound grant: {}", cookie.bound_grant_id));
+                        ui.separator();
+                    }
+                });
+        drawer_state.record_focusable_response(ui, shell, palette, &cookies_header.header_response);
+    });
 }
 
 fn render_clear_browsing_data_section(

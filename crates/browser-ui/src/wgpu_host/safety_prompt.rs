@@ -5,13 +5,16 @@
 use browser_core::TrustLevel;
 
 use crate::accessibility::{
-    AccessKitBridge, AnnouncementSeverity, ChromeFocusTarget, ViewportBounds,
+    AccessKitBridge, AnnouncementSeverity, ChromeFocusTarget, FocusVisibleMode, ViewportBounds,
 };
 use crate::host::SurfaceAttachmentState;
-use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
+use crate::safety_prompt::{
+    MAX_ALLOW_TIMES_COUNT, MIN_ALLOW_TIMES_COUNT, PreAuthDecisionCommand, SafetyPromptActionKind,
+    format_allow_times_label,
+};
 use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{
-    ChromeRenderAction, ChromeRenderResult, paint_focus_ring_if_focused,
+    ChromeRenderAction, ChromeRenderResult, paint_focus_ring, paint_focus_ring_if_focused,
 };
 use crate::wgpu_host::keyboard::{record_chrome_bounds, safety_prompt_message_egui_id};
 use crate::wgpu_host::mode_chrome::render_mode_status_pill;
@@ -39,6 +42,10 @@ pub(crate) fn render_safety_prompt_modal(
     let mut chosen: Option<(SafetyPromptActionKind, Option<PreAuthDecisionCommand>)> = None;
     let mut updated_human_draft: Option<String> = None;
     let mut human_draft = prompt.human_message_draft.clone();
+    let mut selected_allow_times = prompt
+        .allow_times_count
+        .clamp(MIN_ALLOW_TIMES_COUNT, MAX_ALLOW_TIMES_COUNT);
+    let initial_allow_times = selected_allow_times;
     let is_over_limit = prompt.is_human_message_over_limit();
     let counter_label = prompt.human_message_counter_label();
     let mut msg_gained_focus = false;
@@ -153,8 +160,97 @@ pub(crate) fn render_safety_prompt_modal(
 
             ui.separator();
             ui.add_space(4.0);
+            let kb_focus_visible = shell.focus_state().focus_visible == FocusVisibleMode::Keyboard;
             ui.horizontal_wrapped(|ui| {
                 for (action_idx, action) in prompt.actions.iter().enumerate() {
+                    if matches!(
+                        action.pre_auth_decision,
+                        Some(PreAuthDecisionCommand::AllowTimes(_))
+                    ) {
+                        let dec_resp = ui
+                            .add_enabled(
+                                !is_over_limit && selected_allow_times > MIN_ALLOW_TIMES_COUNT,
+                                egui::Button::new("-").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+                            )
+                            .on_hover_text("Decrease repeat count");
+                        if dec_resp.has_focus() && kb_focus_visible {
+                            paint_focus_ring(ui, palette, dec_resp.rect);
+                        }
+                        if dec_resp.clicked() {
+                            selected_allow_times = selected_allow_times
+                                .saturating_sub(1)
+                                .clamp(MIN_ALLOW_TIMES_COUNT, MAX_ALLOW_TIMES_COUNT);
+                        }
+
+                        let val_resp = ui
+                            .add_enabled(
+                                !is_over_limit,
+                                egui::DragValue::new(&mut selected_allow_times)
+                                    .range(MIN_ALLOW_TIMES_COUNT..=MAX_ALLOW_TIMES_COUNT)
+                                    .clamp_existing_to_range(true)
+                                    .speed(0.2),
+                            )
+                            .on_hover_text("Repeat count (1 to 100)");
+                        if val_resp.has_focus() && kb_focus_visible {
+                            paint_focus_ring(ui, palette, val_resp.rect);
+                        }
+
+                        let inc_resp = ui
+                            .add_enabled(
+                                !is_over_limit && selected_allow_times < MAX_ALLOW_TIMES_COUNT,
+                                egui::Button::new("+").min_size(egui::vec2(MIN_TARGET_PX, 28.0)),
+                            )
+                            .on_hover_text("Increase repeat count");
+                        if inc_resp.has_focus() && kb_focus_visible {
+                            paint_focus_ring(ui, palette, inc_resp.rect);
+                        }
+                        if inc_resp.clicked() {
+                            selected_allow_times = selected_allow_times
+                                .saturating_add(1)
+                                .clamp(MIN_ALLOW_TIMES_COUNT, MAX_ALLOW_TIMES_COUNT);
+                        }
+
+                        let stepper_union = dec_resp.rect.union(val_resp.rect).union(inc_resp.rect);
+                        record_chrome_bounds(
+                            ui,
+                            shell,
+                            result,
+                            AccessKitBridge::SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID,
+                            stepper_union,
+                        );
+
+                        let allow_label = format_allow_times_label(selected_allow_times);
+                        let allow_btn = egui::Button::new(
+                            egui::RichText::new(&allow_label)
+                                .color(palette.on_primary)
+                                .strong(),
+                        )
+                        .fill(palette.primary_accent)
+                        .min_size(egui::vec2(MIN_TARGET_PX, 28.0));
+                        let btn_resp = ui.add_enabled(!is_over_limit, allow_btn);
+                        record_chrome_bounds(
+                            ui,
+                            shell,
+                            result,
+                            AccessKitBridge::safety_prompt_action_node_id(action_idx),
+                            btn_resp.rect,
+                        );
+                        paint_focus_ring_if_focused(
+                            ui,
+                            shell,
+                            palette,
+                            ChromeFocusTarget::SafetyPromptAction(action_idx),
+                            btn_resp.rect,
+                        );
+                        if btn_resp.clicked() {
+                            chosen = Some((
+                                action.kind,
+                                Some(PreAuthDecisionCommand::AllowTimes(selected_allow_times)),
+                            ));
+                        }
+                        continue;
+                    }
+
                     let btn = if action.is_default_safe {
                         egui::Button::new(
                             egui::RichText::new(&action.label)
@@ -205,6 +301,12 @@ pub(crate) fn render_safety_prompt_modal(
 
     if msg_gained_focus {
         shell.set_focus(ChromeFocusTarget::SafetyPromptMessageInput);
+    }
+
+    if selected_allow_times != initial_allow_times
+        && let Some(active) = shell.active_safety_prompt_mut()
+    {
+        active.set_allow_times_count(selected_allow_times);
     }
 
     if let Some(draft) = updated_human_draft

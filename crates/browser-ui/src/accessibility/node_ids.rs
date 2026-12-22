@@ -75,6 +75,8 @@ pub const METADATA_INSPECTOR_SECTION: u64 = 31;
 pub const METADATA_INSPECTOR_STATUS: u64 = 32;
 /// Floating Find-in-Page search input node (`33`).
 pub const FIND_IN_PAGE_INPUT: u64 = 33;
+/// Numeric repeat-count stepper for `Allow N Times` inside a pre-authorization safety prompt (`34`).
+pub const SAFETY_PROMPT_ALLOW_TIMES_STEPPER: u64 = 34;
 
 /// Base offset for modal safety prompt action button node IDs (`1_000..1_000_000`).
 pub const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;

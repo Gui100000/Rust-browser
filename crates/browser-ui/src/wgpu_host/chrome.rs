@@ -99,6 +99,8 @@ pub enum ChromeRenderAction {
     RemoveDownload(u64),
     /// Operator revoked an active pre-authorization grant by ID in the Settings drawer.
     RevokePreAuthorization(String),
+    /// Operator confirmed revoking all active pre-authorization grants and bound cookies in Settings.
+    RevokeAllPreAuthorizations,
     /// Operator requested clearing selected browsing data categories in the Settings drawer.
     ClearBrowsingData(ClearBrowsingDataScope),
     /// Operator explicitly requested detaching the desktop window into background mode.
@@ -213,6 +215,7 @@ impl std::fmt::Debug for ChromeRenderAction {
             Self::RevokePreAuthorization(id) => {
                 f.debug_tuple("RevokePreAuthorization").field(id).finish()
             }
+            Self::RevokeAllPreAuthorizations => f.write_str("RevokeAllPreAuthorizations"),
             Self::ClearBrowsingData(scope) => {
                 f.debug_tuple("ClearBrowsingData").field(scope).finish()
             }

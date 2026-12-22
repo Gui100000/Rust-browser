@@ -126,6 +126,8 @@ pub(crate) struct ShellSyncStats {
     pub(crate) history_cloned: usize,
     pub(crate) downloads_cloned: usize,
     pub(crate) pre_auth_grants_synced: usize,
+    pub(crate) oauth_clients_synced: usize,
+    pub(crate) authorized_cookies_synced: usize,
     pub(crate) tab_context_cloned: usize,
     pub(crate) ai_inspector_cloned: usize,
     pub(crate) translation_override_cloned: usize,
@@ -142,6 +144,8 @@ impl ShellSyncStats {
             + self.history_cloned
             + self.downloads_cloned
             + self.pre_auth_grants_synced
+            + self.oauth_clients_synced
+            + self.authorized_cookies_synced
             + self.tab_context_cloned
             + self.ai_inspector_cloned
             + self.translation_override_cloned
@@ -271,7 +275,7 @@ pub(crate) fn sync_shell_from_app_with_stats(
         stats.downloads_cloned += 1;
     }
 
-    // 5b. Active pre-authorization grants for Settings drawer
+    // 5b. Active pre-authorization grants and display-safe vault snapshots for Settings drawer
     if let Ok(grants) = app.orchestrator().pre_authorization_store().list_grants() {
         let has_active = grants.iter().any(PreAuthorizationGrant::is_active);
         if has_active || !shell.pre_auth_grants().is_empty() {
@@ -285,6 +289,18 @@ pub(crate) fn sync_shell_from_app_with_stats(
                 stats.pre_auth_grants_synced += 1;
             }
         }
+    }
+    if let Ok(clients) = app.list_oauth_clients()
+        && shell.oauth_clients() != clients.as_slice()
+    {
+        shell.sync_oauth_clients(clients);
+        stats.oauth_clients_synced += 1;
+    }
+    if let Ok(cookies) = app.list_authorized_cookies()
+        && shell.authorized_cookies() != cookies.as_slice()
+    {
+        shell.sync_authorized_cookies(cookies);
+        stats.authorized_cookies_synced += 1;
     }
 
     // 5c. Migration drawer export previews and status feedback
@@ -478,6 +494,8 @@ fn summarize_pre_auth_grant(grant: PreAuthorizationGrant) -> PreAuthGrantSummary
         grant_id: grant.grant_id,
         origin: grant.scope.origin,
         action_kind: grant.scope.action_kind,
+        actor: grant.scope.actor,
+        human_rationale: grant.human_rationale,
         duration_label,
         max_risk_label: grant.max_risk_level.to_string(),
     }

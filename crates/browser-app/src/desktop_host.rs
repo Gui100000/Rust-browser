@@ -29,9 +29,9 @@ use crate::desktop_host_commands::{
     apply_desktop_export_history_csv, apply_desktop_import_bookmarks_csv,
     apply_desktop_import_bookmarks_html, apply_desktop_import_encrypted_bundle,
     apply_desktop_import_history_csv, apply_desktop_request_control_mode,
-    apply_desktop_revoke_pre_authorization, apply_desktop_save_action_log_export,
-    apply_desktop_toggle_tab_expanded, apply_desktop_viewport_capture_to_media_editor,
-    drain_live_shell_commands,
+    apply_desktop_revoke_all_pre_authorizations, apply_desktop_revoke_pre_authorization,
+    apply_desktop_save_action_log_export, apply_desktop_toggle_tab_expanded,
+    apply_desktop_viewport_capture_to_media_editor, drain_live_shell_commands,
 };
 use crate::desktop_host_sync::{
     apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
@@ -546,6 +546,9 @@ fn apply_chrome_action_internal(
         }
         ChromeRenderAction::RevokePreAuthorization(grant_id) => {
             apply_desktop_revoke_pre_authorization(app, grant_id, errors)
+        }
+        ChromeRenderAction::RevokeAllPreAuthorizations => {
+            apply_desktop_revoke_all_pre_authorizations(app, errors)
         }
         ChromeRenderAction::ClearBrowsingData(scope) => {
             apply_desktop_clear_browsing_data(app, *scope, errors)

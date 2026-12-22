@@ -98,6 +98,9 @@ impl AccessKitBridge {
     pub const METADATA_INSPECTOR_STATUS_NODE_ID: accesskit::NodeId = accesskit::NodeId(32);
     /// Deterministic [`accesskit::NodeId`] for the floating Find-in-Page search input.
     pub const FIND_IN_PAGE_INPUT_NODE_ID: accesskit::NodeId = accesskit::NodeId(33);
+    /// Deterministic [`accesskit::NodeId`] for the `Allow N Times` repeat-count stepper.
+    pub const SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID: accesskit::NodeId =
+        accesskit::NodeId(node_ids::SAFETY_PROMPT_ALLOW_TIMES_STEPPER);
 
     /// Base offset for modal safety prompt action button node IDs.
     const SAFETY_PROMPT_ACTION_BASE: u64 = node_ids::SAFETY_PROMPT_ACTION_BASE;
@@ -498,6 +501,38 @@ impl AccessKitBridge {
                 );
                 nodes.push((Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID, human_msg_node));
                 dialog_children.push(Self::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID);
+            }
+
+            let has_allow_times = prompt.actions.iter().any(|action| {
+                matches!(
+                    action.pre_auth_decision,
+                    Some(crate::safety_prompt::PreAuthDecisionCommand::AllowTimes(_))
+                )
+            });
+            if has_allow_times {
+                let mut stepper_node = accesskit::Node::new(accesskit::Role::SpinButton);
+                stepper_node.set_label("Repeat count for Allow N Times");
+                stepper_node.set_numeric_value(f64::from(prompt.allow_times_count));
+                stepper_node
+                    .set_min_numeric_value(f64::from(crate::safety_prompt::MIN_ALLOW_TIMES_COUNT));
+                stepper_node
+                    .set_max_numeric_value(f64::from(crate::safety_prompt::MAX_ALLOW_TIMES_COUNT));
+                stepper_node.set_numeric_value_step(1.0);
+                stepper_node.set_language(prompt.lang.clone());
+                stepper_node.add_action(accesskit::Action::Focus);
+                stepper_node.add_action(accesskit::Action::Increment);
+                stepper_node.add_action(accesskit::Action::Decrement);
+                apply_node_bounds(
+                    &mut stepper_node,
+                    Self::SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID,
+                    chrome_bounds,
+                    &fallback_bounds,
+                );
+                nodes.push((
+                    Self::SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID,
+                    stepper_node,
+                ));
+                dialog_children.push(Self::SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID);
             }
 
             for (index, action) in prompt.actions.iter().enumerate() {

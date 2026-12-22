@@ -9,6 +9,7 @@ mod tests;
 
 use std::fmt;
 
+use browser_core::authorization::{AuthorizedCookieMetadata, OAuthClientSummary};
 use browser_core::{DeviceFormFactor, HandoffState, TabSummary, ViewportSize};
 use serde::{Deserialize, Serialize};
 
@@ -255,6 +256,8 @@ pub struct HeadlessUiShell {
     last_synced_app_focus_revision: Option<u64>,
     active_safety_prompt: Option<SafetyPromptModel>,
     pre_auth_grants: Vec<PreAuthGrantSummary>,
+    oauth_clients: Vec<OAuthClientSummary>,
+    authorized_cookies: Vec<AuthorizedCookieMetadata>,
     compatibility_notices: Vec<CompatibilityNotice>,
     viewport_subtree: Option<ViewportAccessibilitySubtree>,
     viewport_zoom: f32,
@@ -305,6 +308,8 @@ impl fmt::Debug for HeadlessUiShell {
             )
             .field("active_safety_prompt", &self.active_safety_prompt)
             .field("pre_auth_grants", &self.pre_auth_grants)
+            .field("oauth_clients", &self.oauth_clients)
+            .field("authorized_cookies", &self.authorized_cookies)
             .field("compatibility_notices", &self.compatibility_notices)
             .field("viewport_subtree", &self.viewport_subtree)
             .field("viewport_zoom", &self.viewport_zoom)
@@ -356,6 +361,8 @@ impl Clone for HeadlessUiShell {
                 .or(Some(self.focus_revision)),
             active_safety_prompt: self.active_safety_prompt.clone(),
             pre_auth_grants: self.pre_auth_grants.clone(),
+            oauth_clients: self.oauth_clients.clone(),
+            authorized_cookies: self.authorized_cookies.clone(),
             compatibility_notices: self.compatibility_notices.clone(),
             viewport_subtree: self.viewport_subtree.clone(),
             viewport_zoom: self.viewport_zoom,

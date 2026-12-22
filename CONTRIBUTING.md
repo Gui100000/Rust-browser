@@ -158,11 +158,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 5. Build workspace rustdoc with warnings denied
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# 6. Verify repo governance, workflows, docs sync, licenses, and Wiki staging
+# 6. Verify repo governance, workflows, module sizes, docs gate/sync, licenses, and Wiki staging
 cargo test --manifest-path tools/repo-tool/Cargo.toml
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-workflows
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size
+cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-gate
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- generate-licenses --check
 cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- stage-wiki

@@ -4,9 +4,14 @@ use std::sync::Arc;
 use crate::adblock::{BlockDecision, ContentBlocker, NoopContentBlocker};
 use crate::capture::GranularVideoRequest;
 use crate::diagnostics::{CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity};
+use crate::dom::media_interaction::{
+    apply_media_preferences_to_context, apply_viewport_environment_to_context,
+    apply_viewport_metrics_to_context, build_media_context_for_viewport,
+    default_media_context_for_viewport,
+};
 use crate::dom::{
-    DEFAULT_ROOT_FONT_SIZE_PX, DomDocument, DomNodeId, MediaOrientation, MediaQueryContext,
-    PreferredColorScheme, PreferredContrast, PreferredReducedMotion, apply_dom_mutations,
+    DomDocument, DomNodeId, MediaQueryContext, PreferredColorScheme, PreferredContrast,
+    PreferredReducedMotion, ViewportEnvironment, apply_dom_mutations,
 };
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
@@ -99,12 +104,7 @@ impl PureRustWebEngine {
         let js_runtime: Box<dyn JsRuntime> = Box::new(crate::js::DisabledJsRuntime);
 
         let viewport = LayoutViewport::default();
-        let media_query_context = Self::media_context_for_viewport(
-            viewport,
-            PreferredColorScheme::default(),
-            PreferredContrast::default(),
-            PreferredReducedMotion::default(),
-        );
+        let media_query_context = default_media_context_for_viewport(viewport);
         let dom = DomDocument::parse_html_with_media(
             "<html><head><title>Blank</title></head><body></body></html>",
             &media_query_context,
@@ -549,20 +549,40 @@ impl PureRustWebEngine {
         scale_factor: f32,
         font_scale: f32,
     ) {
-        let next = LayoutViewport::new(width, height, scale_factor, font_scale);
-        if self.viewport_metrics() == next {
-            return;
+        self.set_viewport_metrics_with_environment(
+            LayoutViewport::new(width, height, scale_factor, font_scale),
+            self.media_query_context.viewport_environment(),
+        );
+    }
+
+    /// Updates host interaction capabilities and logical safe-area insets when changed.
+    pub fn set_viewport_environment(&mut self, env: ViewportEnvironment) {
+        if apply_viewport_environment_to_context(&mut self.media_query_context, env) {
+            self.recompute_styles_layout_and_graph();
         }
-        self.viewport_width = next.width;
-        self.viewport_height = next.height;
-        self.scale_factor = next.scale_factor;
-        self.font_scale = next.font_scale;
-        self.media_query_context.viewport_width_px = next.width as f32;
-        self.media_query_context.viewport_height_px = next.height as f32;
-        self.media_query_context.orientation =
-            Some(Self::derived_orientation(next.width, next.height));
-        self.media_query_context.root_font_size_px = DEFAULT_ROOT_FONT_SIZE_PX * next.font_scale;
-        self.recompute_styles_layout_and_graph();
+    }
+
+    /// Updates [`LayoutViewport`] metrics and [`ViewportEnvironment`] in one pass, recomputing
+    /// styles, layout, and graph at most once when any value changes.
+    pub fn set_viewport_metrics_with_environment(
+        &mut self,
+        viewport: LayoutViewport,
+        env: ViewportEnvironment,
+    ) {
+        let next = viewport.sanitized();
+        let metrics_changed = self.viewport_metrics() != next;
+        if metrics_changed {
+            self.viewport_width = next.width;
+            self.viewport_height = next.height;
+            self.scale_factor = next.scale_factor;
+            self.font_scale = next.font_scale;
+            apply_viewport_metrics_to_context(&mut self.media_query_context, next);
+        }
+        if apply_viewport_environment_to_context(&mut self.media_query_context, env)
+            || metrics_changed
+        {
+            self.recompute_styles_layout_and_graph();
+        }
     }
 
     /// Returns the active [`MediaQueryContext`].
@@ -578,24 +598,13 @@ impl PureRustWebEngine {
         contrast: PreferredContrast,
         reduced_motion: PreferredReducedMotion,
     ) {
-        if self.media_query_context.prefers_color_scheme == color_scheme
-            && self.media_query_context.prefers_contrast == contrast
-            && self.media_query_context.prefers_reduced_motion == reduced_motion
-        {
-            return;
-        }
-        self.media_query_context.prefers_color_scheme = color_scheme;
-        self.media_query_context.prefers_contrast = contrast;
-        self.media_query_context.prefers_reduced_motion = reduced_motion;
-        self.recompute_styles_layout_and_graph();
-    }
-
-    #[must_use]
-    fn derived_orientation(width: u32, height: u32) -> MediaOrientation {
-        if height > width {
-            MediaOrientation::Portrait
-        } else {
-            MediaOrientation::Landscape
+        if apply_media_preferences_to_context(
+            &mut self.media_query_context,
+            color_scheme,
+            contrast,
+            reduced_motion,
+        ) {
+            self.recompute_styles_layout_and_graph();
         }
     }
 
@@ -606,12 +615,7 @@ impl PureRustWebEngine {
         contrast: PreferredContrast,
         reduced_motion: PreferredReducedMotion,
     ) -> MediaQueryContext {
-        MediaQueryContext::new(viewport.width as f32, viewport.height as f32)
-            .with_orientation(Self::derived_orientation(viewport.width, viewport.height))
-            .with_color_scheme(color_scheme)
-            .with_contrast(contrast)
-            .with_reduced_motion(reduced_motion)
-            .with_root_font_size_px(DEFAULT_ROOT_FONT_SIZE_PX * viewport.font_scale)
+        build_media_context_for_viewport(viewport, color_scheme, contrast, reduced_motion)
     }
 
     fn recompute_styles_layout_and_graph(&mut self) {

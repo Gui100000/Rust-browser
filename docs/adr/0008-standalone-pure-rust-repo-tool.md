@@ -28,6 +28,8 @@ At the same time, adding maintenance CLI crates into the root `Cargo.toml` works
 
 - `audit-repo-state` (and `--self-test`): Validates [`repo-state.json`](../../repo-state.json), [`deny.toml`](../../deny.toml) Pure-Rust bans and scoped exceptions, ADR sync, workspace dependency inheritance, issue templates, and CI manifest parity.
 - `audit-workflows`: Enforces GitHub Actions SHA-256 `actions/checkout@v7`, least-privilege `permissions`, `timeout-minutes`, `concurrency`, and supply-chain workflow policies.
+- `build-docs-pages`: Generates and validates SEO rustdoc GitHub Pages artifacts (`index.html`, `robots.txt`, `sitemap.xml`, `social-preview.png`) in `target/doc`.
+- `check-docs-gate`: Runs the unified Docs CI gate covering required docs, ADR registration, issue templates, internal links/`#anchors`, and `check-docs-sync`.
 - `check-docs-sync`: Verifies README/AGENTS/ADR/llms.txt/per-crate README parity, CLI flags, `PrivacyConfig` defaults, `ChromeRenderAction` wiring, doc readability (`<= 500`-char lines), and `THIRD_PARTY_LICENSES.md` freshness.
 - `check-hotsurface`: Validates hot-surface file-lock leases and `.github/labeler.yml` parity.
 - `check-module-size`: Enforces the `< 1,000` production lines per Rust module invariant across `crates/*/src/` and `tools/*/src/`.
@@ -55,5 +57,6 @@ At the same time, adding maintenance CLI crates into the root `Cargo.toml` works
 - `cargo test --manifest-path tools/repo-tool/Cargo.toml`
 - `cargo clippy --manifest-path tools/repo-tool/Cargo.toml --all-targets -- -D warnings`
 - `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- audit-repo-state --self-test`
+- `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-gate`
 - `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-docs-sync`
 - `cargo run --quiet --manifest-path tools/repo-tool/Cargo.toml -- check-module-size`

@@ -34,9 +34,10 @@ Finally, all graphics decisions must preserve the workspace's 100% Pure-Rust and
 Across root [`Cargo.toml`](../../Cargo.toml) (`[workspace.package]` and `[workspace.dependencies]`) and opt-in `browser-ui/gui-wgpu`:
 
 1. **Browser Chrome (`browser-ui` optional `gui-wgpu` feature — Wired Now):** Standardized on `egui 0.38`, `egui-wgpu 0.38` (`wgpu 30.0`), and `egui-winit 0.38` (`winit 0.30.13`, `accesskit 0.25.2`). `iced 0.14.0` (`wgpu 27.0`) is retired from the stack, and `wgpu 31.0.1` remains deferred until both `vello` and `egui-wgpu` publish aligned releases.
-2. **Web Rendering (`web-engine` — Planned Phase 4):** Replace the obsolete `blitz-renderer-vello 0.1.0-alpha.1` plan with embedded `blitz-dom 0.3.0-beta.7`, `anyrender_vello 0.17.0` (`wgpu 30` GPU path), and `anyrender_vello_cpu 0.20.0` (headless CPU path), omitting `blitz-shell`.
-3. **Zero-Copy Texture Composition (Planned Phase 4):** Paint web viewport content from `anyrender_vello` onto an offscreen `wgpu 30` texture and register that texture directly with `egui-wgpu` via an opaque `TextureHandleId` rather than copying pixels through CPU RAM.
-4. **Pure-Rust & MSRV Discipline (Active Now):** Workspace MSRV is pinned at `rust-version = "1.100.1"` in [`Cargo.toml`](../../Cargo.toml) (exceeding the earlier `1.96.0` minimum for `egui 0.38`). `browser-core` stays free of `wgpu`, `winit`, `egui`, and `blitz`, and default / `--no-default-features` mobile builds stay GPU-free and 100% Pure Rust under [`deny.toml`](../../deny.toml).
+2. **CPU Vector & Font Stack Alignment (`web-engine` optional `vector-render` feature — Wired Now):** Pin workspace `vello_cpu` to `0.4.0` (`default-features = false`, `features = ["std", "text", "u8_pipeline"]`) to match `epaint 0.38.0` and `parley 0.13.0`, unifying `vello_cpu 0.4.0`, `vello_common 0.4.0`, `skrifa 0.49.0`, and `read-fonts 0.46.0` in desktop builds. Upgrading `vello_cpu` to `0.5.0+` is deferred until `egui`/`epaint` and `parley` publish aligned releases.
+3. **Web Rendering (`web-engine` — Planned Phase 4):** Replace the obsolete `blitz-renderer-vello 0.1.0-alpha.1` plan with embedded `blitz-dom 0.3.0-beta.7`, `anyrender_vello 0.17.0` (`wgpu 30` GPU path), and `anyrender_vello_cpu 0.20.0` (headless CPU path), omitting `blitz-shell`.
+4. **Zero-Copy Texture Composition (Planned Phase 4):** Paint web viewport content from `anyrender_vello` onto an offscreen `wgpu 30` texture and register that texture directly with `egui-wgpu` via an opaque `TextureHandleId` rather than copying pixels through CPU RAM.
+5. **Pure-Rust & MSRV Discipline (Active Now):** Workspace MSRV is pinned at `rust-version = "1.100.1"` in [`Cargo.toml`](../../Cargo.toml) (exceeding the earlier `1.96.0` minimum for `egui 0.38`). `browser-core` stays free of `wgpu`, `winit`, `egui`, and `blitz`, and default / `--no-default-features` mobile builds stay GPU-free and 100% Pure Rust under [`deny.toml`](../../deny.toml).
 
 ### 2. Split `Send + Sync` State (`UiShell` / `HostBridgeState`) from Main-Thread `!Send + !Sync` `UiHost`
 
@@ -57,12 +58,14 @@ To reconcile `winit::EventLoop` with `Headless <-> Gui` hot-swap without introdu
 
 ### Positive
 - Guarantees a single major version of `wgpu` (`30`), `winit` (`0.30`), and `accesskit` (`0.25`) across the workspace when Phase 4 GPU features are enabled.
+- Eliminates duplicate `vello_cpu`, `vello_common`, `skrifa`, and `read-fonts` crates across `epaint 0.38.0`, `parley 0.13.0`, and `web-engine` in desktop builds (`gui-wgpu` + `vector-render`).
 - Enables zero-copy offscreen `wgpu 30` texture composition between `anyrender_vello` and `egui-wgpu`.
 - Prevents main-thread / double-`EventLoop` panics during repeated `ExecutionMode::Headless <-> ExecutionMode::Gui` hot-swaps on Desktop, Android, and iOS.
 - Preserves 100% Pure Rust, `#![forbid(unsafe_code)]`, and zero GPU overhead for default and `--no-default-features` mobile/headless builds.
 
 ### Negative / Trade-offs
 - Defers `wgpu 31.x` adoption until both `vello` and `egui-wgpu` publish compatible releases.
+- Defers `vello_cpu 0.5.0+` APIs (`HintCacheConfig`, `Resources::with_hint_cache_config`, `RenderContext::reset_with`) until `epaint` and `parley` publish aligned releases.
 - Requires Phase 4 `BrowserApp::hot_swap_mode` to become a surface attach/detach coordinator driven by a persistent main-thread host loop rather than constructing windows inline.
 - Any future `blitz-dom` / Servo transitive crates that require crate-scoped `MPL-2.0` exceptions must still pass the formal [ADR 0003](./0003-pure-rust-policy-and-exception-registry.md) admission process before merging into `deny.toml`.
 

@@ -38,7 +38,7 @@ muskitty-css-parser = { version = "0.3", default-features = false }
 color = { version = "0.3.3", default-features = false, features = ["std"] }
 whatlang = { version = "0.18", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
-vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 parley = { version = "0.13.0", default-features = false, features = ["std"] }
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "content_size"] }
 boa_engine = { version = "0.22", default-features = false, features = ["float16", "xsum", "temporal"] }

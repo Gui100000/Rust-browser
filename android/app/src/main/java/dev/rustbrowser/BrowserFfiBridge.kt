@@ -15,6 +15,17 @@ class BrowserFfiBridge : BrowserBridge {
         val rgbaBytes: ByteArray
     )
 
+    data class ViewportScrollResult(
+        val status: Int,
+        val scrollX: Float,
+        val scrollY: Float
+    )
+
+    data class UpdaterFfiResult(
+        val status: Int,
+        val json: String?
+    )
+
     private val ffiLock = Any()
 
     @Volatile
@@ -290,11 +301,17 @@ class BrowserFfiBridge : BrowserBridge {
         ViewportRgbaFrame(outW, outH, bytes)
     }
 
-    override fun scrollViewport(deltaY: Float, deltaX: Float): Int = synchronized(ffiLock) {
+    override fun scrollViewport(deltaY: Float, deltaX: Float): ViewportScrollResult = synchronized(ffiLock) {
         val handle = nativeHandle
-        if (handle == 0L) return FFI_ERR_NULL_POINTER
-        if (!deltaX.isFinite() || !deltaY.isFinite()) return FFI_ERR_INVALID_ARGUMENT
-        nativeScrollViewport(handle, deltaX, deltaY)
+        if (handle == 0L) return ViewportScrollResult(FFI_ERR_NULL_POINTER, 0f, 0f)
+        if (!deltaX.isFinite() || !deltaY.isFinite()) {
+            return ViewportScrollResult(FFI_ERR_INVALID_ARGUMENT, 0f, 0f)
+        }
+        val offsets = FloatArray(2)
+        val status = nativeScrollViewport(handle, deltaX, deltaY, offsets)
+        val clampedX = if (offsets[0].isFinite() && offsets[0] >= 0f) offsets[0] else 0f
+        val clampedY = if (offsets[1].isFinite() && offsets[1] >= 0f) offsets[1] else 0f
+        ViewportScrollResult(status, clampedX, clampedY)
     }
 
     /**
@@ -460,6 +477,44 @@ class BrowserFfiBridge : BrowserBridge {
         nativeRemoveDownload(handle, downloadId)
     }
 
+    override fun checkUpdateJson(channel: Int, currentVersion: String): UpdaterFfiResult =
+        synchronized(ffiLock) {
+            val handle = nativeHandle
+            if (handle == 0L) return UpdaterFfiResult(FFI_ERR_NULL_POINTER, null)
+            if (currentVersion.isBlank()) return UpdaterFfiResult(FFI_ERR_INVALID_ARGUMENT, null)
+            val statusOut = IntArray(1) { FFI_ERR_INTERNAL }
+            val jsonBytes = nativeCheckUpdateJson(
+                handle,
+                channel,
+                currentVersion.toByteArray(Charsets.UTF_8),
+                statusOut
+            )
+            UpdaterFfiResult(statusOut[0], decodeUtf8(jsonBytes))
+        }
+
+    override fun downloadVerifiedUpdateApk(
+        artifactUrl: String,
+        expectedSha256: String,
+        expectedSizeBytes: Long,
+        destPath: String
+    ): UpdaterFfiResult = synchronized(ffiLock) {
+        val handle = nativeHandle
+        if (handle == 0L) return UpdaterFfiResult(FFI_ERR_NULL_POINTER, null)
+        if (artifactUrl.isBlank() || expectedSha256.isBlank() || expectedSizeBytes <= 0L || destPath.isBlank()) {
+            return UpdaterFfiResult(FFI_ERR_INVALID_ARGUMENT, null)
+        }
+        val statusOut = IntArray(1) { FFI_ERR_INTERNAL }
+        val jsonBytes = nativeDownloadVerifiedUpdateApk(
+            handle,
+            artifactUrl.toByteArray(Charsets.UTF_8),
+            expectedSha256.toByteArray(Charsets.UTF_8),
+            expectedSizeBytes,
+            destPath.toByteArray(Charsets.UTF_8),
+            statusOut
+        )
+        UpdaterFfiResult(statusOut[0], decodeUtf8(jsonBytes))
+    }
+
     private fun decodeUtf8(bytes: ByteArray?): String? =
         bytes?.let { String(it, Charsets.UTF_8) }
 
@@ -551,7 +606,8 @@ class BrowserFfiBridge : BrowserBridge {
     private external fun nativeScrollViewport(
         handle: Long,
         deltaX: Float,
-        deltaY: Float
+        deltaY: Float,
+        outScrollOffsets: FloatArray?
     ): Int
 
     private external fun nativeSetViewportZoom(
@@ -590,6 +646,20 @@ class BrowserFfiBridge : BrowserBridge {
     private external fun nativeClearHistory(handle: Long): Long
     private external fun nativeCancelDownload(handle: Long, downloadId: Long): ByteArray?
     private external fun nativeRemoveDownload(handle: Long, downloadId: Long): Int
+    private external fun nativeCheckUpdateJson(
+        handle: Long,
+        channel: Int,
+        currentVersionUtf8: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
+    private external fun nativeDownloadVerifiedUpdateApk(
+        handle: Long,
+        artifactUrlUtf8: ByteArray,
+        expectedSha256Utf8: ByteArray,
+        expectedSizeBytes: Long,
+        destPathUtf8: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
 
     private object NativeLibraries {
         init {
@@ -664,6 +734,9 @@ class BrowserFfiBridge : BrowserBridge {
         const val ACTION_LOG_IMPORT_APPEND = 0
         const val ACTION_LOG_IMPORT_REPLACE = 1
 
+        const val UPDATE_CHANNEL_STABLE = 0
+        const val UPDATE_CHANNEL_PRERELEASE = 1
+
         const val FFI_OK = 0
         const val FFI_ERR_NULL_POINTER = 1
         const val FFI_ERR_INVALID_ARGUMENT = 2
@@ -675,6 +748,7 @@ class BrowserFfiBridge : BrowserBridge {
         const val FFI_ERR_NAVIGATION_FAILED = 8
         const val FFI_ERR_POLICY_DENIED = 9
         const val FFI_ERR_FEATURE_DISABLED = 10
+        const val FFI_ERR_UNSUPPORTED = 11
         const val FFI_ERR_PANIC = 255
 
         /**
@@ -693,6 +767,7 @@ class BrowserFfiBridge : BrowserBridge {
             FFI_ERR_NAVIGATION_FAILED -> "ERR_NAVIGATION_FAILED"
             FFI_ERR_POLICY_DENIED -> "ERR_POLICY_DENIED"
             FFI_ERR_FEATURE_DISABLED -> "ERR_FEATURE_DISABLED"
+            FFI_ERR_UNSUPPORTED -> "ERR_UNSUPPORTED"
             FFI_ERR_PANIC -> "ERR_PANIC"
             else -> "ERR_UNKNOWN($code)"
         }

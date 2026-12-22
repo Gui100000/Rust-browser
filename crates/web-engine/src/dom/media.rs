@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 //! Pure-Rust CSS `@media` query parsing, bounded block extraction, and
 //! responsive / WCAG 2.2 accessibility media-feature evaluation backed by
@@ -21,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use super::css::{
     clamp_css_delimiter_nesting, declarations_to_pairs, serialize_component_values,
     serialize_selector_prelude,
+};
+use super::media_interaction::{
+    AvailablePointers, CssSafeAreaInsets, DEFAULT_SCALE_FACTOR, HoverCapability, PointerCapability,
+    component_value_to_resolution_dppx, evaluate_interaction_or_resolution_boolean,
+    evaluate_interaction_or_resolution_feature,
 };
 use super::style::CssRule;
 
@@ -120,6 +124,28 @@ pub struct MediaQueryContext {
     pub root_font_size_px: f32,
     /// Whether the target rendering medium is `print` instead of `screen`.
     pub is_print: bool,
+    /// Primary pointing device accuracy (`pointer`).
+    #[serde(default)]
+    pub primary_pointer: PointerCapability,
+    /// All available pointing mechanisms (`any-pointer`).
+    #[serde(default)]
+    pub available_pointers: AvailablePointers,
+    /// Primary input hover capability (`hover`).
+    #[serde(default)]
+    pub hover: HoverCapability,
+    /// Whether any available input mechanism can hover (`any-hover`).
+    #[serde(default)]
+    pub any_hover: HoverCapability,
+    /// Device pixel ratio (`scale_factor`, default `1.0`) for `resolution` media features.
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f32,
+    /// Logical safe-area insets for CSS `env(safe-area-inset-{top,right,bottom,left})`.
+    #[serde(default)]
+    pub safe_area_insets: CssSafeAreaInsets,
+}
+
+const fn default_scale_factor() -> f32 {
+    DEFAULT_SCALE_FACTOR
 }
 
 impl Default for MediaQueryContext {
@@ -133,6 +159,17 @@ impl Default for MediaQueryContext {
             prefers_contrast: PreferredContrast::NoPreference,
             root_font_size_px: DEFAULT_ROOT_FONT_SIZE_PX,
             is_print: false,
+            primary_pointer: PointerCapability::Fine,
+            available_pointers: AvailablePointers::desktop(),
+            hover: HoverCapability::Hover,
+            any_hover: HoverCapability::Hover,
+            scale_factor: DEFAULT_SCALE_FACTOR,
+            safe_area_insets: CssSafeAreaInsets {
+                top_px: 0.0,
+                right_px: 0.0,
+                bottom_px: 0.0,
+                left_px: 0.0,
+            },
         }
     }
 }
@@ -461,12 +498,23 @@ impl RangeOp {
     /// Evaluates `lhs <op> rhs` for finite CSS pixel lengths.
     #[must_use]
     fn compare(self, lhs: f32, rhs: f32) -> bool {
+        self.compare_with_epsilon(lhs, rhs, 0.01)
+    }
+
+    /// Evaluates `lhs <op> rhs` for finite CSS resolution values (`dppx`).
+    #[must_use]
+    fn compare_resolution(self, lhs: f32, rhs: f32) -> bool {
+        self.compare_with_epsilon(lhs, rhs, 0.005)
+    }
+
+    #[must_use]
+    fn compare_with_epsilon(self, lhs: f32, rhs: f32, eq_epsilon: f32) -> bool {
         match self {
             Self::Lt => lhs < rhs,
             Self::Le => lhs <= rhs,
             Self::Gt => lhs > rhs,
             Self::Ge => lhs >= rhs,
-            Self::Eq => (lhs - rhs).abs() < 0.01,
+            Self::Eq => (lhs - rhs).abs() < eq_epsilon,
         }
     }
 
@@ -487,6 +535,7 @@ impl RangeOp {
 enum RangeAtom<'a> {
     Ident(&'a str),
     LengthPx(f32),
+    ResolutionDppx(f32),
     Op(RangeOp),
 }
 
@@ -612,7 +661,7 @@ fn evaluate_media_feature_block(
                     _ => None,
                 }
             }
-            _ => None,
+            other => evaluate_interaction_or_resolution_feature(other, items[2], ctx),
         }
     } else if items.len() == 1 {
         // Boolean media feature evaluation (e.g., `(prefers-reduced-motion)`).
@@ -627,7 +676,7 @@ fn evaluate_media_feature_block(
             "prefers-color-scheme" | "orientation" => Some(true),
             "width" => Some(ctx.safe_width_px() > 0.0),
             "height" => Some(ctx.safe_height_px() > 0.0),
-            _ => None,
+            other => evaluate_interaction_or_resolution_boolean(other, ctx),
         }
     } else {
         None
@@ -686,8 +735,12 @@ fn evaluate_media_range_feature(
                 i += 1;
             }
             other => {
-                let px = component_value_to_length_px(other, root_font)?;
-                atoms.push(RangeAtom::LengthPx(px));
+                if let Some(px) = component_value_to_length_px(other, root_font) {
+                    atoms.push(RangeAtom::LengthPx(px));
+                } else {
+                    let dppx = component_value_to_resolution_dppx(other)?;
+                    atoms.push(RangeAtom::ResolutionDppx(dppx));
+                }
                 i += 1;
             }
         }
@@ -729,6 +782,35 @@ fn evaluate_media_range_feature(
             }
             let mid = range_feature_value_px(name, ctx)?;
             Some(op1.compare(*lhs, mid) && op2.compare(mid, *rhs))
+        }
+        [
+            RangeAtom::Ident(name),
+            RangeAtom::Op(op),
+            RangeAtom::ResolutionDppx(rhs),
+        ] if name.eq_ignore_ascii_case("resolution") => {
+            Some(op.compare_resolution(ctx.safe_scale_factor(), *rhs))
+        }
+        [
+            RangeAtom::ResolutionDppx(lhs),
+            RangeAtom::Op(op),
+            RangeAtom::Ident(name),
+        ] if name.eq_ignore_ascii_case("resolution") => {
+            Some(op.compare_resolution(*lhs, ctx.safe_scale_factor()))
+        }
+        [
+            RangeAtom::ResolutionDppx(lhs),
+            RangeAtom::Op(op1),
+            RangeAtom::Ident(name),
+            RangeAtom::Op(op2),
+            RangeAtom::ResolutionDppx(rhs),
+        ] if name.eq_ignore_ascii_case("resolution") => {
+            let valid_direction =
+                (op1.is_less() && op2.is_less()) || (op1.is_greater() && op2.is_greater());
+            if !valid_direction {
+                return None;
+            }
+            let mid = ctx.safe_scale_factor();
+            Some(op1.compare_resolution(*lhs, mid) && op2.compare_resolution(mid, *rhs))
         }
         _ => None,
     }

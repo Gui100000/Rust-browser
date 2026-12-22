@@ -178,4 +178,86 @@ class AndroidThemePaletteTest {
             )
         }
     }
+
+    @Test
+    fun highContrastPalettesMeetEnhancedWcagThresholds() {
+        assertEquals(
+            AndroidChromePalette.LIGHT_HIGH_CONTRAST,
+            AndroidChromePalette.forTheme(isNightMode = false, isHighContrast = true)
+        )
+        assertEquals(
+            AndroidChromePalette.DARK_HIGH_CONTRAST,
+            AndroidChromePalette.forTheme(isNightMode = true, isHighContrast = true)
+        )
+
+        for ((tag, palette) in listOf(
+            "light-hc" to AndroidChromePalette.LIGHT_HIGH_CONTRAST,
+            "dark-hc" to AndroidChromePalette.DARK_HIGH_CONTRAST
+        )) {
+            assertTrue(
+                "$tag: inkPrimary on humanOmniboxBg >= 7.0",
+                contrastRatio(palette.inkPrimary, palette.humanOmniboxBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: inkMuted on humanOmniboxBg >= 7.0",
+                contrastRatio(palette.inkMuted, palette.humanOmniboxBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: humanOnAccent on humanAccent >= 7.0",
+                contrastRatio(palette.humanOnAccent, palette.humanAccent) >= 7.0
+            )
+            assertTrue(
+                "$tag: aiOnAccent on aiAccent >= 7.0",
+                contrastRatio(palette.aiOnAccent, palette.aiAccent) >= 7.0
+            )
+            assertTrue(
+                "$tag: white text on crimsonStopBg >= 4.5",
+                contrastRatio(0xFFFFFFFF.toInt(), palette.crimsonStopBg) >= 4.5
+            )
+            assertTrue(
+                "$tag: statusInfoText on statusInfoBg >= 7.0",
+                contrastRatio(palette.statusInfoText, palette.statusInfoBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: statusErrorText on statusErrorBg >= 7.0",
+                contrastRatio(palette.statusErrorText, palette.statusErrorBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: humanBorder on humanTopBg >= 7.0",
+                contrastRatio(palette.humanBorder, palette.humanTopBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: navPillBorder on navPillBg >= 7.0",
+                contrastRatio(palette.navPillBorder, palette.navPillBg) >= 7.0
+            )
+        }
+
+        val lightOverlayHc = ViewportOverlayPalette.forTheme(isNightMode = false, isHighContrast = true)
+        val darkOverlayHc = ViewportOverlayPalette.forTheme(isNightMode = true, isHighContrast = true)
+        assertEquals(ViewportOverlayPalette.LIGHT_HIGH_CONTRAST, lightOverlayHc)
+        assertEquals(ViewportOverlayPalette.DARK_HIGH_CONTRAST, darkOverlayHc)
+
+        for ((tag, palette) in listOf("light-hc" to lightOverlayHc, "dark-hc" to darkOverlayHc)) {
+            assertTrue(
+                "$tag: headerText on cardBg >= 7.0",
+                contrastRatio(palette.headerText, palette.cardBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: errorHeaderText on cardBg >= 7.0",
+                contrastRatio(palette.errorHeaderText, palette.cardBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: bodyText on cardBg >= 7.0",
+                contrastRatio(palette.bodyText, palette.cardBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: cardBorder on cardBg >= 7.0",
+                contrastRatio(palette.cardBorder, palette.cardBg) >= 7.0
+            )
+            assertTrue(
+                "$tag: focusOutline on canvasBg >= 4.5",
+                contrastRatio(palette.focusOutline, palette.canvasBg) >= 4.5
+            )
+        }
+    }
 }

@@ -62,6 +62,16 @@ JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeUiSnaps
     jlong last_a11y_revision);
 JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeRenderViewportRgba(
     JNIEnv *env, jobject thiz, jlong handle, jint width, jint height, jintArray out_dimensions);
+JNIEXPORT jint JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+    JNIEnv *env, jobject thiz, jlong handle, jfloat delta_x, jfloat delta_y,
+    jfloatArray out_scroll_offsets);
+JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+    JNIEnv *env, jobject thiz, jlong handle, jint channel, jbyteArray current_version_utf8,
+    jintArray out_status);
+JNIEXPORT jbyteArray JNICALL Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+    JNIEnv *env, jobject thiz, jlong handle, jbyteArray artifact_url_utf8,
+    jbyteArray expected_sha256_utf8, jlong expected_size_bytes, jbyteArray dest_path_utf8,
+    jintArray out_status);
 
 /* ---- Mock FFI state ---- */
 
@@ -117,6 +127,11 @@ static int32_t g_set_font_scale_status = BROWSER_APP_FFI_OK;
 static int g_set_font_scale_calls = 0;
 static float g_last_font_scale = 0.0f;
 
+static int32_t g_scroll_viewport_status = BROWSER_APP_FFI_OK;
+static int g_scroll_viewport_calls = 0;
+static float g_scroll_out_x = 0.0f;
+static float g_scroll_out_y = 0.0f;
+
 static int g_string_free_calls = 0;
 static char *g_last_freed_string = NULL;
 
@@ -137,6 +152,7 @@ static int g_fake_output_byte_array_token = 1;
 static int g_fake_int_array_token = 2;
 static int g_fake_input_byte_array_token = 3;
 static int g_fake_long_array_token = 4;
+static int g_fake_float_array_token = 5;
 static jlong g_input_longs[8] = { 10, 20, 30, 0, 0, 0, 0, 0 };
 static jsize g_input_longs_len = 2;
 
@@ -152,13 +168,16 @@ static int g_set_byte_array_region_throw = 0;
 static int g_get_array_length_throw = 0;
 static int g_get_byte_array_region_throw = 0;
 static int g_set_int_array_region_throw = 0;
+static int g_set_float_array_region_throw = 0;
 static jsize g_out_dims_len = 2;
+static jsize g_out_scroll_len = 2;
 
 static int g_new_byte_array_calls = 0;
 static int g_set_byte_array_region_calls = 0;
 static int g_get_byte_array_region_calls = 0;
 static int g_get_array_length_calls = 0;
 static int g_set_int_array_region_calls = 0;
+static int g_set_float_array_region_calls = 0;
 static int g_delete_local_ref_calls = 0;
 static int g_exception_check_calls = 0;
 static int g_jni_called_with_pending_exception = 0;
@@ -166,6 +185,7 @@ static int g_jni_called_with_pending_exception = 0;
 static jbyte g_copied_bytes[256];
 static jsize g_copied_bytes_len = 0;
 static jint g_copied_dims[2] = {0, 0};
+static jfloat g_copied_scroll[2] = {0.0f, 0.0f};
 
 static void set_mock_input_bytes(const void *data, size_t len) {
     g_input_bytes_ptr = (const uint8_t *)data;
@@ -231,6 +251,11 @@ static void reset_mocks(void) {
     g_set_font_scale_calls = 0;
     g_last_font_scale = 0.0f;
 
+    g_scroll_viewport_status = BROWSER_APP_FFI_OK;
+    g_scroll_viewport_calls = 0;
+    g_scroll_out_x = 0.0f;
+    g_scroll_out_y = 0.0f;
+
     g_string_free_calls = 0;
     g_last_freed_string = NULL;
 
@@ -254,13 +279,16 @@ static void reset_mocks(void) {
     g_get_array_length_throw = 0;
     g_get_byte_array_region_throw = 0;
     g_set_int_array_region_throw = 0;
+    g_set_float_array_region_throw = 0;
     g_out_dims_len = 2;
+    g_out_scroll_len = 2;
 
     g_new_byte_array_calls = 0;
     g_set_byte_array_region_calls = 0;
     g_get_byte_array_region_calls = 0;
     g_get_array_length_calls = 0;
     g_set_int_array_region_calls = 0;
+    g_set_float_array_region_calls = 0;
     g_delete_local_ref_calls = 0;
     g_exception_check_calls = 0;
     g_jni_called_with_pending_exception = 0;
@@ -269,6 +297,8 @@ static void reset_mocks(void) {
     g_copied_bytes_len = 0;
     g_copied_dims[0] = 0;
     g_copied_dims[1] = 0;
+    g_copied_scroll[0] = 0.0f;
+    g_copied_scroll[1] = 0.0f;
 }
 
 /* ---- Mock JNIEnv functions ---- */
@@ -357,7 +387,30 @@ static jsize JNICALL mock_get_array_length(JNIEnv *env, jarray array) {
     if (array == (jarray)&g_fake_long_array_token) {
         return g_input_longs_len;
     }
+    if (array == (jarray)&g_fake_float_array_token) {
+        return g_out_scroll_len;
+    }
     return g_out_dims_len;
+}
+
+static void JNICALL mock_set_float_array_region(
+    JNIEnv *env, jfloatArray array, jsize start, jsize len, const jfloat *buf
+) {
+    (void)env;
+    (void)array;
+    (void)start;
+    if (g_jni_exception_pending) {
+        g_jni_called_with_pending_exception = 1;
+    }
+    g_set_float_array_region_calls++;
+    if (g_set_float_array_region_throw) {
+        g_jni_exception_pending = JNI_TRUE;
+        return;
+    }
+    if (len >= 2) {
+        g_copied_scroll[0] = buf[0];
+        g_copied_scroll[1] = buf[1];
+    }
 }
 
 static void JNICALL mock_set_int_array_region(
@@ -377,6 +430,8 @@ static void JNICALL mock_set_int_array_region(
     if (len >= 2) {
         g_copied_dims[0] = buf[0];
         g_copied_dims[1] = buf[1];
+    } else if (len == 1) {
+        g_copied_dims[0] = buf[0];
     }
 }
 
@@ -612,8 +667,15 @@ int32_t browser_app_scroll_viewport(
     BrowserAppHandle *handle, float delta_x, float delta_y,
     float *out_scroll_x, float *out_scroll_y
 ) {
-    (void)handle; (void)delta_x; (void)delta_y; (void)out_scroll_x; (void)out_scroll_y;
-    return BROWSER_APP_FFI_OK;
+    (void)handle; (void)delta_x; (void)delta_y;
+    g_scroll_viewport_calls++;
+    if (out_scroll_x != NULL) {
+        *out_scroll_x = g_scroll_out_x;
+    }
+    if (out_scroll_y != NULL) {
+        *out_scroll_y = g_scroll_out_y;
+    }
+    return g_scroll_viewport_status;
 }
 int32_t browser_app_set_viewport_zoom(
     BrowserAppHandle *handle, float zoom_factor, float *out_zoom_factor
@@ -1218,7 +1280,196 @@ static void test_set_font_scale(JNIEnv *env, jlong handle) {
     assert(g_set_font_scale_calls == 1);
 }
 
+static void test_scroll_viewport_clamped_offsets(JNIEnv *env, jlong handle) {
+    jfloatArray out_arr = (jfloatArray)&g_fake_float_array_token;
+
+    /* Null handle fails closed without invoking FFI. */
+    reset_mocks();
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, 0, 10.0f, 20.0f, out_arr) == BROWSER_APP_FFI_ERR_NULL_POINTER);
+    assert(g_scroll_viewport_calls == 0);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Happy path writes clamped out_scroll_x and out_scroll_y into out_scroll_offsets. */
+    reset_mocks();
+    g_scroll_out_x = 12.5f;
+    g_scroll_out_y = 240.0f;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 15.0f, 300.0f, out_arr) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 1);
+    assert(g_copied_scroll[0] == 12.5f);
+    assert(g_copied_scroll[1] == 240.0f);
+    assert(g_jni_called_with_pending_exception == 0);
+
+    /* NULL out_scroll_offsets succeeds without touching JNI array functions. */
+    reset_mocks();
+    g_scroll_out_x = 5.0f;
+    g_scroll_out_y = 10.0f;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, NULL) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Short out_scroll_offsets (< 2 elements) skips SetFloatArrayRegion safely. */
+    reset_mocks();
+    g_out_scroll_len = 1;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, out_arr) == BROWSER_APP_FFI_OK);
+    assert(g_scroll_viewport_calls == 1);
+    assert(g_set_float_array_region_calls == 0);
+
+    /* Pending JNI exception during SetFloatArrayRegion fails closed with INTERNAL. */
+    reset_mocks();
+    g_set_float_array_region_throw = 1;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeScrollViewport(
+        env, NULL, handle, 5.0f, 10.0f, out_arr) == BROWSER_APP_FFI_ERR_INTERNAL);
+    assert(g_set_float_array_region_calls == 1);
+}
+
 #include "browser_jni_oversight_test.h"
+
+static int32_t g_check_update_status = BROWSER_APP_FFI_OK;
+static int g_check_update_calls = 0;
+static uint32_t g_last_check_update_channel = 0;
+static char g_last_check_update_version[128];
+
+static int32_t g_download_apk_status = BROWSER_APP_FFI_OK;
+static int g_download_apk_calls = 0;
+static uint64_t g_last_download_apk_size = 0;
+static char g_last_download_apk_url[256];
+static char g_last_download_apk_sha[128];
+static char g_last_download_apk_dest[256];
+
+int32_t browser_app_check_update_json(
+    const BrowserAppHandle *handle,
+    uint32_t channel,
+    const char *current_version_utf8,
+    char **out_json
+) {
+    if (handle == NULL || current_version_utf8 == NULL || out_json == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    g_check_update_calls++;
+    g_last_check_update_channel = channel;
+    snprintf(g_last_check_update_version, sizeof(g_last_check_update_version), "%s", current_version_utf8);
+    if (g_check_update_status != BROWSER_APP_FFI_OK) {
+        *out_json = NULL;
+        return g_check_update_status;
+    }
+    const char *payload = "{\"status\":\"update_available\",\"version\":\"0.2.0\"}";
+    size_t len = strlen(payload);
+    char *copy = (char *)malloc(len + 1u);
+    assert(copy != NULL);
+    memcpy(copy, payload, len + 1u);
+    *out_json = copy;
+    return BROWSER_APP_FFI_OK;
+}
+
+int32_t browser_app_download_verified_update_apk(
+    const BrowserAppHandle *handle,
+    const char *artifact_url_utf8,
+    const char *expected_sha256_utf8,
+    uint64_t expected_size_bytes,
+    const char *dest_path_utf8,
+    char **out_result_json
+) {
+    if (handle == NULL || artifact_url_utf8 == NULL || expected_sha256_utf8 == NULL ||
+        dest_path_utf8 == NULL || out_result_json == NULL) {
+        return BROWSER_APP_FFI_ERR_NULL_POINTER;
+    }
+    g_download_apk_calls++;
+    g_last_download_apk_size = expected_size_bytes;
+    snprintf(g_last_download_apk_url, sizeof(g_last_download_apk_url), "%s", artifact_url_utf8);
+    snprintf(g_last_download_apk_sha, sizeof(g_last_download_apk_sha), "%s", expected_sha256_utf8);
+    snprintf(g_last_download_apk_dest, sizeof(g_last_download_apk_dest), "%s", dest_path_utf8);
+    if (g_download_apk_status != BROWSER_APP_FFI_OK) {
+        *out_result_json = NULL;
+        return g_download_apk_status;
+    }
+    const char *payload = "{\"status\":\"verified\",\"size_bytes\":4096}";
+    size_t len = strlen(payload);
+    char *copy = (char *)malloc(len + 1u);
+    assert(copy != NULL);
+    memcpy(copy, payload, len + 1u);
+    *out_result_json = copy;
+    return BROWSER_APP_FFI_OK;
+}
+
+static void test_updater_jni_marshalling(JNIEnv *env, jlong handle) {
+    jbyteArray input_arr = (jbyteArray)&g_fake_input_byte_array_token;
+    jintArray status_arr = (jintArray)&g_fake_int_array_token;
+    const char *ver_str = "0.1.0";
+    const char *apk_str = "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk";
+
+    /* 1. Null handle fails closed with ERR_NULL_POINTER. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, 0, BROWSER_APP_UPDATE_CHANNEL_STABLE, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_NULL_POINTER);
+
+    /* 2. Negative channel fails closed with ERR_INVALID_ARGUMENT. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, -1, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+
+    /* 3. Happy path check update marshals channel, version, status, and JSON. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_status = BROWSER_APP_FFI_OK;
+    g_check_update_calls = 0;
+    g_last_check_update_version[0] = '\0';
+    jbyteArray check_out = Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, BROWSER_APP_UPDATE_CHANNEL_STABLE, input_arr, status_arr);
+    assert(check_out != NULL);
+    assert(g_check_update_calls == 1);
+    assert(g_last_check_update_channel == BROWSER_APP_UPDATE_CHANNEL_STABLE);
+    assert(strcmp(g_last_check_update_version, "0.1.0") == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_OK);
+    assert(g_copied_bytes_len > 0);
+    assert(memcmp(g_copied_bytes, "{\"status\":\"update_available\"", 28) == 0);
+
+    /* 4. Unsupported status propagates cleanly with NULL JSON. */
+    reset_mocks();
+    set_mock_input_bytes(ver_str, strlen(ver_str));
+    g_check_update_status = BROWSER_APP_FFI_ERR_UNSUPPORTED;
+    g_check_update_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+        env, NULL, handle, BROWSER_APP_UPDATE_CHANNEL_PRERELEASE, input_arr, status_arr) == NULL);
+    assert(g_check_update_calls == 1);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_UNSUPPORTED);
+
+    /* 5. Download verified APK: invalid size <= 0 fails closed before FFI call. */
+    reset_mocks();
+    set_mock_input_bytes(apk_str, strlen(apk_str));
+    g_download_apk_calls = 0;
+    assert(Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+        env, NULL, handle, input_arr, input_arr, 0, input_arr, status_arr) == NULL);
+    assert(g_download_apk_calls == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+
+    /* 6. Download verified APK happy path. */
+    reset_mocks();
+    set_mock_input_bytes(apk_str, strlen(apk_str));
+    g_download_apk_status = BROWSER_APP_FFI_OK;
+    g_download_apk_calls = 0;
+    jbyteArray dl_out = Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+        env, NULL, handle, input_arr, input_arr, 4096, input_arr, status_arr);
+    assert(dl_out != NULL);
+    assert(g_download_apk_calls == 1);
+    assert(g_last_download_apk_size == 4096u);
+    assert(strcmp(g_last_download_apk_url, apk_str) == 0);
+    assert(g_copied_dims[0] == BROWSER_APP_FFI_OK);
+    assert(g_copied_bytes_len > 0);
+    assert(memcmp(g_copied_bytes, "{\"status\":\"verified\"", 20) == 0);
+}
 
 int main(void) {
     struct JNINativeInterface_ table;
@@ -1231,6 +1482,7 @@ int main(void) {
     table.GetLongArrayRegion = mock_get_long_array_region;
     table.GetArrayLength = mock_get_array_length;
     table.SetIntArrayRegion = mock_set_int_array_region;
+    table.SetFloatArrayRegion = mock_set_float_array_region;
 
     JNIEnv env_val = &table;
     JNIEnv *env = &env_val;
@@ -1248,7 +1500,9 @@ int main(void) {
     test_set_adblock_enabled(env, handle);
     test_create_with_profile(env);
     test_set_font_scale(env, handle);
+    test_scroll_viewport_clamped_offsets(env, handle);
     test_oversight_action_log_and_browsing_jni(env, handle);
+    test_updater_jni_marshalling(env, handle);
 
     printf("browser_jni_test: all assertions passed\n");
     return 0;

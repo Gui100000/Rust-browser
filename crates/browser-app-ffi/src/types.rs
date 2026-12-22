@@ -152,6 +152,11 @@ pub const BROWSER_APP_ACTION_LOG_IMPORT_APPEND: u32 = 0;
 /// Action log import mode constant for [`ImportMode::Replace`].
 pub const BROWSER_APP_ACTION_LOG_IMPORT_REPLACE: u32 = 1;
 
+/// Update release channel constant for production stable releases.
+pub const BROWSER_APP_UPDATE_CHANNEL_STABLE: u32 = 0;
+/// Update release channel constant for prerelease builds.
+pub const BROWSER_APP_UPDATE_CHANNEL_PRERELEASE: u32 = 1;
+
 /// Decoded C-ABI assistive accessibility action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FfiAccessibilityAction {
@@ -195,6 +200,8 @@ pub enum FfiStatus {
     PolicyDenied = 9,
     /// Required Cargo feature (such as `net`) is not compiled into this binary.
     FeatureDisabled = 10,
+    /// Operation or subsystem (such as `updater`) is unsupported in this build configuration.
+    Unsupported = 11,
     /// A Rust panic was caught at the FFI boundary.
     Panic = 255,
 }

@@ -110,6 +110,10 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_ACTION_LOG_IMPORT_APPEND  ((uint32_t)0)
 #define BROWSER_APP_ACTION_LOG_IMPORT_REPLACE ((uint32_t)1)
 
+/* Update release channel discriminants */
+#define BROWSER_APP_UPDATE_CHANNEL_STABLE     ((uint32_t)0)
+#define BROWSER_APP_UPDATE_CHANNEL_PRERELEASE ((uint32_t)1)
+
 /* Explicit integer status codes */
 #define BROWSER_APP_FFI_OK                     ((int32_t)0)
 #define BROWSER_APP_FFI_ERR_NULL_POINTER       ((int32_t)1)
@@ -122,6 +126,7 @@ typedef struct BrowserAppHandle BrowserAppHandle;
 #define BROWSER_APP_FFI_ERR_NAVIGATION_FAILED  ((int32_t)8)
 #define BROWSER_APP_FFI_ERR_POLICY_DENIED      ((int32_t)9)
 #define BROWSER_APP_FFI_ERR_FEATURE_DISABLED   ((int32_t)10)
+#define BROWSER_APP_FFI_ERR_UNSUPPORTED        ((int32_t)11)
 #define BROWSER_APP_FFI_ERR_PANIC              ((int32_t)255)
 
 /**
@@ -985,6 +990,39 @@ int32_t browser_app_remove_download(
     BrowserAppHandle *handle,
     uint64_t download_id,
     uint32_t *out_removed
+);
+
+/**
+ * Checks for a cryptographically signed update manifest (update-manifest.json
+ * + update-manifest.json.sig) against UpdateKeyRing::default_pinned() and
+ * writes the structured JSON outcome into *out_json.
+ *
+ * Returns BROWSER_APP_FFI_ERR_UNSUPPORTED when built without the `updater`
+ * Cargo feature. The caller must free *out_json with browser_app_string_free().
+ */
+int32_t browser_app_check_update_json(
+    const BrowserAppHandle *handle,
+    uint32_t channel,
+    const char *current_version_utf8,
+    char **out_json
+);
+
+/**
+ * Downloads a verified update APK over strict HTTPS into dest_path_utf8,
+ * streaming-verifies its exact byte length and SHA-256 digest before
+ * committing, and deletes any staged bytes on mismatch or error.
+ *
+ * Returns BROWSER_APP_FFI_ERR_UNSUPPORTED when built without the `updater`
+ * Cargo feature. The caller must free *out_result_json with
+ * browser_app_string_free().
+ */
+int32_t browser_app_download_verified_update_apk(
+    const BrowserAppHandle *handle,
+    const char *artifact_url_utf8,
+    const char *expected_sha256_utf8,
+    uint64_t expected_size_bytes,
+    const char *dest_path_utf8,
+    char **out_result_json
 );
 
 /**

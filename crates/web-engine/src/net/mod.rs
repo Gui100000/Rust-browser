@@ -11,8 +11,6 @@
 //! - Every initial URL, redirect target, and resolved socket `IpAddr` is validated against
 //!   [`crate::EngineNavigationPolicy`] before connecting.
 
-#![warn(missing_docs)]
-
 #[cfg(feature = "net")]
 mod charset;
 mod client;

@@ -25,7 +25,7 @@ vector-render = ["dep:vello_cpu", "dep:parley"]
 # Brotli decompression, and charset decoding (ADR 0005: rustls without ring/aws-lc-rs).
 net = [
     "dep:rustls",
-    "dep:rustls-rustcrypto",
+    "dep:rustls-pq-rustcrypto",
     "dep:webpki-roots",
     "dep:brotli-decompressor",
     "dep:ruzstd",
@@ -61,7 +61,7 @@ vello_cpu = { workspace = true, optional = true }
 parley = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-rustcrypto = { workspace = true, optional = true }
+rustls-pq-rustcrypto = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 brotli-decompressor = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }

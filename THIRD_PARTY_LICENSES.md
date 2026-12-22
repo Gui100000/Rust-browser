@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `715`
+- **Total Third-Party Crates:** `718`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,9 +48,9 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 305 |
+| `MIT OR Apache-2.0` | 306 |
 | `MIT` | 144 |
-| `Apache-2.0 OR MIT` | 88 |
+| `Apache-2.0 OR MIT` | 90 |
 | `MIT/Apache-2.0` | 29 |
 | `Apache-2.0` | 26 |
 | `Unicode-3.0` | 25 |
@@ -381,6 +381,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `jni-sys` | `0.4.1` | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys-macros` | `0.4.1` | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `keccak` | `0.2.4` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/sponges](https://github.com/RustCrypto/sponges) |
+| `kem` | `0.3.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `keyring` | `4.2.0` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/keyring-rs](https://github.com/open-source-cooperative/keyring-rs) |
 | `keyring-core` | `1.1.0` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/keyring-core.git](https://github.com/open-source-cooperative/keyring-core.git) |
 | `khronos-egl` | `6.0.0` | `MIT/Apache-2.0` | [https://github.com/timothee-haudebourg/khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) |
@@ -413,6 +414,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `mio` | `1.2.6` | `MIT` | [https://github.com/tokio-rs/mio](https://github.com/tokio-rs/mio) |
 | `ml-dsa` | `0.1.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures](https://github.com/RustCrypto/signatures) |
+| `ml-kem` | `0.3.8` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/KEMs](https://github.com/RustCrypto/KEMs) |
 | `module-lattice` | `0.2.7` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/KEMs](https://github.com/RustCrypto/KEMs) |
 | `monostate` | `0.1.18` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/monostate](https://github.com/dtolnay/monostate) |
 | `monostate-impl` | `0.1.18` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/monostate](https://github.com/dtolnay/monostate) |
@@ -570,7 +572,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
 | `rustls` | `0.23.49` | `Apache-2.0 OR ISC OR MIT` | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
 | `rustls-pki-types` | `1.16.0` | `MIT OR Apache-2.0` | [https://github.com/rustls/pki-types](https://github.com/rustls/pki-types) |
-| `rustls-rustcrypto` | `0.1.0-pre.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto) |
+| `rustls-pq-rustcrypto` | `0.1.14` | `MIT OR Apache-2.0` | [https://github.com/jasonjurotich/rustls-pq-rustcrypto](https://github.com/jasonjurotich/rustls-pq-rustcrypto) |
 | `rustls-webpki` | `0.103.17` | `ISC` | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/rustversion](https://github.com/dtolnay/rustversion) |
 | `ruzstd` | `0.9.1` | `MIT` | [https://github.com/KillingSpark/zstd-rs](https://github.com/KillingSpark/zstd-rs) |
@@ -597,6 +599,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `serde_repr` | `0.1.21` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | `serde_spanned` | `1.1.3` | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `sha2` | `0.11.3` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
+| `sha3` | `0.12.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | `shake` | `0.1.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/XOFs](https://github.com/RustCrypto/XOFs) |
 | `signal-hook-registry` | `1.4.9` | `MIT OR Apache-2.0` | [https://github.com/vorner/signal-hook](https://github.com/vorner/signal-hook) |
 | `signature` | `3.0.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |

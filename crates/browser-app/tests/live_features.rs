@@ -341,7 +341,17 @@ fn net_feature_attaches_live_http_fetcher_and_updates_tls_profile() {
         app.tls_provider_profile(),
         TlsProviderProfile::PureRustRustCryptoExperimental
     );
+    assert!(app.tls_provider_profile().is_pure_rust());
+    assert!(
+        app.tls_provider_profile()
+            .supports_post_quantum_x25519mlkem768()
+    );
+    assert!(!app.tls_provider_profile().is_production_release_allowed());
     assert!(app.tls_provider_profile().live_tls_active());
+    let diagnostic = app.tls_policy_diagnostic();
+    assert!(diagnostic.contains("pure_rust=true"));
+    assert!(diagnostic.contains("post_quantum_x25519mlkem768=true"));
+    assert!(diagnostic.contains("production_release_allowed=false"));
 
     let records = app.audit_sink().snapshot();
     assert!(records.iter().any(|rec| {

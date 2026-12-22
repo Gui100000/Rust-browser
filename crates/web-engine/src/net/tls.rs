@@ -1,9 +1,10 @@
 //! Opt-in 100% Pure-Rust TLS configuration & handshake layer (ADR 0005).
 //!
 //! Uses `rustls` with `default-features = false` (`std`, `tls12`, `logging` — never `ring` or
-//! `aws_lc_rs`), injects a Pure-Rust [`rustls::crypto::CryptoProvider`] (defaulting to
-//! `rustls_rustcrypto::provider()`), and verifies server certificates against Mozilla's CA root
-//! store (`webpki_roots::TLS_SERVER_ROOTS`).
+//! `aws_lc_rs`), injects a Pure-Rust post-quantum [`rustls::crypto::CryptoProvider`] (defaulting
+//! to `rustls_pq_rustcrypto::provider()`, supporting hybrid `X25519MLKEM768` and TLS 1.2
+//! fallback), and verifies server certificates against Mozilla's CA root store
+//! (`webpki_roots::TLS_SERVER_ROOTS`).
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -14,13 +15,14 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use super::HttpFetchError;
 
-/// Returns the default 100% Pure-Rust [`CryptoProvider`] backed by `rustls-rustcrypto`.
+/// Returns the default 100% Pure-Rust post-quantum [`CryptoProvider`] backed by
+/// `rustls-pq-rustcrypto` (supporting hybrid `X25519MLKEM768` key exchange and TLS 1.2 fallback).
 ///
 /// Per `docs/adr/0005-tls-crypto-provider-policy.md`, this provider has zero C/assembly `-sys`
 /// dependencies and is strictly opt-in behind the `net` Cargo feature.
 #[must_use]
 pub fn default_pure_rust_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_rustcrypto::provider())
+    Arc::new(rustls_pq_rustcrypto::provider())
 }
 
 /// Builds a [`rustls::ClientConfig`] using the injected [`CryptoProvider`] and Pure-Rust

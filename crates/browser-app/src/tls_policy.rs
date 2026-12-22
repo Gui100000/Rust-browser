@@ -5,9 +5,10 @@
 //! - Default workspace and mobile (`--no-default-features`) builds use
 //!   [`TlsProviderProfile::PureRustOfflineDefault`] with **zero** C/C++ `-sys` crates,
 //!   preserving `deny.toml`'s ban on `aws-lc-sys`, `ring`, `openssl-sys`, and `native-tls`.
-//! - Experimental Pure-Rust `rustls-rustcrypto` providers
-//!   ([`TlsProviderProfile::PureRustRustCryptoExperimental`]) are **not** permitted in
-//!   production releases until independently audited.
+//! - Experimental Pure-Rust post-quantum `rustls-pq-rustcrypto` providers
+//!   ([`TlsProviderProfile::PureRustRustCryptoExperimental`], supporting hybrid `X25519MLKEM768`
+//!   and TLS 1.2 fallback) are **not** permitted in production releases until an independent
+//!   third-party security audit satisfies ADR 0005 criterion 3.
 //! - External C/assembly post-quantum providers
 //!   ([`TlsProviderProfile::AuditedPostQuantumExternal`], e.g. `aws-lc-rs` / `X25519MLKEM768`)
 //!   are **not** permitted in default Pure-Rust production releases and remain banned in
@@ -253,10 +254,12 @@ pub enum TlsProviderProfile {
     /// across Desktop, Android, and iOS builds.
     #[default]
     PureRustOfflineDefault,
-    /// Experimental Pure-Rust `rustls` custom provider backed by `RustCrypto` (`rustls-rustcrypto`).
+    /// Experimental Pure-Rust post-quantum `rustls` custom provider backed by `RustCrypto`
+    /// (`rustls-pq-rustcrypto`, supporting hybrid `X25519MLKEM768` and TLS 1.2 fallback).
     ///
-    /// Pure Rust with zero `-sys` crates, but unaudited for production TLS and lacking an
-    /// audited Pure-Rust `X25519MLKEM768` hybrid key exchange; disallowed for production releases.
+    /// Pure Rust with zero `-sys` crates, but unaudited for production TLS; disallowed for
+    /// production releases until an independent third-party security audit satisfies ADR 0005
+    /// criterion 3.
     PureRustRustCryptoExperimental,
     /// Audited external post-quantum TLS provider supporting hybrid `X25519MLKEM768`
     /// (for example, `aws-lc-rs` / `aws-lc-sys` behind a `rustls` custom-provider seam).
@@ -268,8 +271,8 @@ pub enum TlsProviderProfile {
 }
 
 impl TlsProviderProfile {
-    /// Returns `true` when the opt-in Pure-Rust `net` TLS stack (`rustls` + `rustls-rustcrypto`
-    /// + `webpki-roots`) is compiled into this binary.
+    /// Returns `true` when the opt-in Pure-Rust `net` TLS stack (`rustls` +
+    /// `rustls-pq-rustcrypto` + `webpki-roots`) is compiled into this binary.
     #[must_use]
     pub const fn is_live_tls_compiled() -> bool {
         cfg!(feature = "net")
@@ -291,8 +294,8 @@ impl TlsProviderProfile {
         }
     }
 
-    /// Returns `true` if live Pure-Rust HTTPS/TLS (`rustls-rustcrypto`) is both compiled in
-    /// (`feature = "net"`) and active on this profile.
+    /// Returns `true` if live Pure-Rust post-quantum HTTPS/TLS (`rustls-pq-rustcrypto`) is both
+    /// compiled in (`feature = "net"`) and active on this profile.
     ///
     /// Fails closed (`false`) whenever `feature = "net"` is disabled or the profile is offline.
     #[must_use]
@@ -300,7 +303,7 @@ impl TlsProviderProfile {
         cfg!(feature = "net") && matches!(self, Self::PureRustRustCryptoExperimental)
     }
 
-    /// Verifies that the compiled-in Pure-Rust `rustls-rustcrypto` provider can construct a
+    /// Verifies that the compiled-in Pure-Rust `rustls-pq-rustcrypto` provider can construct a
     /// valid `rustls::ClientConfig` with Mozilla `webpki-roots` CA certificates.
     ///
     /// # Errors
@@ -327,8 +330,8 @@ impl TlsProviderProfile {
     #[must_use]
     pub const fn supports_post_quantum_x25519mlkem768(&self) -> bool {
         match self {
-            Self::PureRustOfflineDefault | Self::PureRustRustCryptoExperimental => false,
-            Self::AuditedPostQuantumExternal => true,
+            Self::PureRustOfflineDefault => false,
+            Self::PureRustRustCryptoExperimental | Self::AuditedPostQuantumExternal => true,
         }
     }
 
@@ -362,7 +365,7 @@ impl TlsProviderProfile {
                 "default zero-sys Pure-Rust baseline; preserves deny.toml bans on aws-lc-sys, ring, openssl-sys, and native-tls (see docs/adr/0005-tls-crypto-provider-policy.md)"
             }
             Self::PureRustRustCryptoExperimental => {
-                "experimental Pure-Rust rustls-rustcrypto provider; unaudited and disallowed for production releases until an audited Pure-Rust X25519MLKEM768 provider matures"
+                "experimental Pure-Rust post-quantum rustls-pq-rustcrypto provider (X25519MLKEM768 + TLS 1.2 fallback); unaudited and disallowed for production releases until an independent third-party security audit satisfies ADR 0005 criterion 3"
             }
             Self::AuditedPostQuantumExternal => {
                 "external C/assembly PQ provider (X25519MLKEM768); non-Pure-Rust and banned in default builds by deny.toml (aws-lc-sys/ring/openssl-sys/native-tls) without an opt-in ADR exception"
@@ -396,7 +399,7 @@ mod tests {
 
         let experimental = TlsProviderProfile::PureRustRustCryptoExperimental;
         assert!(experimental.is_pure_rust());
-        assert!(!experimental.supports_post_quantum_x25519mlkem768());
+        assert!(experimental.supports_post_quantum_x25519mlkem768());
         assert!(!experimental.is_production_release_allowed());
         assert_eq!(
             experimental.provider_name(),
@@ -422,7 +425,9 @@ mod tests {
 
         let exp_diag = TlsProviderProfile::PureRustRustCryptoExperimental.diagnostic();
         assert!(exp_diag.contains("pure_rust=true"));
+        assert!(exp_diag.contains("post_quantum_x25519mlkem768=true"));
         assert!(exp_diag.contains("production_release_allowed=false"));
+        assert!(exp_diag.contains("rustls-pq-rustcrypto"));
 
         let pq_diag = TlsProviderProfile::AuditedPostQuantumExternal.diagnostic();
         assert!(pq_diag.contains("pure_rust=false"));

@@ -40,6 +40,7 @@ import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -2438,7 +2439,7 @@ class MainActivity : Activity() {
 
             postToUi {
                 val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
-                createAndShowTabSwitcherDialog(
+                val tabDialog = createAndShowTabSwitcherDialog(
                     context = this,
                     items = tabItems,
                     palette = palette,
@@ -2453,12 +2454,137 @@ class MainActivity : Activity() {
                     onOpenPrivacySettings = { showPrivacySettingsDialog() },
                     onOpenLicenses = { showOpenSourceLicensesDialog() }
                 )
+                attachTabSwitcherCheckUpdatesButton(tabDialog, palette)
             }
         }
     }
 
     @Volatile
     private var cachedAdblockStatus: AdblockStatus = AdblockStatus(available = false, enabled = false)
+
+    private val updateCheckInFlight = AtomicBoolean(false)
+
+    private fun makeDialogActionPillBackground(palette: AndroidChromePalette): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(12).toFloat()
+            setColor(palette.navPillBg)
+            setStroke(dpToPx(1).coerceAtLeast(1), palette.navPillBorder)
+        }
+
+    private fun attachTabSwitcherCheckUpdatesButton(
+        tabDialog: AlertDialog,
+        palette: AndroidChromePalette
+    ) {
+        val privacyButton = tabDialog.window?.decorView
+            ?.findViewWithTag<Button>(TAB_SWITCHER_PRIVACY_BUTTON_TAG)
+        val actionsFooter = privacyButton?.parent as? LinearLayout ?: return
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+        val checkUpdatesButton = Button(this).apply {
+            tag = TAB_SWITCHER_CHECK_UPDATES_BUTTON_TAG
+            text = "Check for Updates"
+            contentDescription = "Check for signed Rust-browser app updates"
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isAllCaps = false
+            minHeight = touchMinPx
+            minWidth = touchMinPx
+            setTextColor(palette.inkPrimary)
+            background = makeDialogActionPillBackground(palette)
+            stateListAnimator = null
+            setOnClickListener {
+                tabDialog.dismiss()
+                checkForAppUpdate()
+            }
+        }
+        actionsFooter.addView(
+            checkUpdatesButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpToPx(8)
+            }
+        )
+    }
+
+    private fun attachPrivacySettingsUpdateCard(
+        dialog: AlertDialog,
+        palette: AndroidChromePalette
+    ) {
+        val container = dialog.window?.decorView
+            ?.findViewWithTag<LinearLayout>(PRIVACY_SETTINGS_CONTAINER_TAG)
+            ?: return
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
+        val updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeDialogActionPillBackground(palette)
+            setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(12))
+        }
+        val titleView = TextView(this).apply {
+            text = "App Updates"
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(palette.inkPrimary)
+            isFocusable = true
+        }
+        val descriptionView = TextView(this).apply {
+            tag = PRIVACY_UPDATE_STATUS_TAG
+            text = "Check for a signed Rust-browser update over HTTPS."
+            textSize = 13f
+            setTextColor(palette.inkMuted)
+            setPadding(0, dpToPx(4), 0, dpToPx(10))
+            isFocusable = true
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val checkUpdatesButton = Button(this).apply {
+            tag = PRIVACY_CHECK_UPDATES_BUTTON_TAG
+            text = "Check for Updates"
+            contentDescription = "Check for signed Rust-browser app updates"
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            isAllCaps = false
+            minHeight = touchMinPx
+            minWidth = touchMinPx
+            setTextColor(palette.inkPrimary)
+            background = makeDialogActionPillBackground(palette)
+            stateListAnimator = null
+            setOnClickListener {
+                dialog.dismiss()
+                checkForAppUpdate()
+            }
+        }
+        updateCard.addView(
+            titleView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        updateCard.addView(
+            descriptionView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        updateCard.addView(
+            checkUpdatesButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        container.addView(
+            updateCard,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dpToPx(10)
+            }
+        )
+    }
 
     internal fun showPrivacySettingsDialog(): AlertDialog {
         val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
@@ -2495,6 +2621,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        attachPrivacySettingsUpdateCard(controller.dialog, palette)
 
         runOnFfiThread {
             val latest = parseAdblockStatusFromSummaryJson(bridge.statusSummaryJson())
@@ -2510,6 +2637,10 @@ class MainActivity : Activity() {
     internal fun checkForAppUpdate(
         channel: Int = BrowserFfiBridge.UPDATE_CHANNEL_STABLE
     ) {
+        if (!updateCheckInFlight.compareAndSet(false, true)) {
+            showStatusBanner("Already checking for updates...", isError = false)
+            return
+        }
         val currentVersion = try {
             @Suppress("DEPRECATION")
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
@@ -2517,19 +2648,31 @@ class MainActivity : Activity() {
             "0.1.0"
         }
         showStatusBanner("Checking for updates...", isError = false)
-        runOnFfiThread {
-            val result = bridge.checkUpdateJson(channel = channel, currentVersion = currentVersion)
-            when (val parsed = parseUpdateCheckResult(result.status, result.json)) {
-                is ParsedUpdateCheck.UpToDate -> postToUi {
-                    showStatusBanner("You're up to date (${parsed.currentVersion}).", isError = false)
+        val scheduled = runOnFfiThread {
+            try {
+                val result = bridge.checkUpdateJson(channel = channel, currentVersion = currentVersion)
+                when (val parsed = parseUpdateCheckResult(result.status, result.json)) {
+                    is ParsedUpdateCheck.UpToDate -> {
+                        val versionLabel = parsed.currentVersion.ifBlank { currentVersion }
+                        postToUi {
+                            showStatusBanner("You're up to date ($versionLabel).", isError = false)
+                        }
+                    }
+                    is ParsedUpdateCheck.UpdateAvailable -> postToUi {
+                        showStatusBanner("Update ${parsed.version} is available.", isError = false)
+                        showUpdateAvailableDialog(parsed)
+                    }
+                    is ParsedUpdateCheck.Error -> postToUi {
+                        showStatusBanner(parsed.message, isError = true)
+                    }
                 }
-                is ParsedUpdateCheck.UpdateAvailable -> postToUi {
-                    showUpdateAvailableDialog(parsed)
-                }
-                is ParsedUpdateCheck.Error -> postToUi {
-                    showStatusBanner(parsed.message, isError = true)
-                }
+            } finally {
+                updateCheckInFlight.set(false)
             }
+        }
+        if (!scheduled) {
+            updateCheckInFlight.set(false)
+            showStatusBanner("Couldn't check for updates right now. Please try again.", isError = true)
         }
     }
 
@@ -3265,6 +3408,9 @@ class MainActivity : Activity() {
         internal const val LEGAL_DOCUMENT_SCROLL_TAG = "legal_document_scroll"
         internal const val LEGAL_DOCUMENT_BODY_TAG = "legal_document_body"
         internal const val AGENT_SNAPSHOT_BODY_TAG = "agent_snapshot_body"
+        internal const val PRIVACY_CHECK_UPDATES_BUTTON_TAG = "privacy_check_updates_button"
+        internal const val PRIVACY_UPDATE_STATUS_TAG = "privacy_update_status"
+        internal const val TAB_SWITCHER_CHECK_UPDATES_BUTTON_TAG = "tab_switcher_check_updates_button"
 
         @Volatile
         internal var testStartupUrlOverride: String? = null

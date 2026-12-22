@@ -12,6 +12,7 @@ This document describes how **Rust-browser** (`Gui100000/Rust-browser`) handles 
 
 - **Zero Built-In Telemetry:** Rust-browser collects **no** usage analytics, crash reports, behavioral tracking, or remote diagnostics.
 - **No Remote Phone-Home:** Neither the 9 workspace crates nor the `browser-app` CLI transmit telemetry to project maintainers or third-party analytics endpoints.
+- **User-Initiated Network Transfers Only:** Rust-browser does not transfer telemetry or user data to third-party networked systems unless explicitly requested or configured by the user or operator (such as navigating to a URL with `--features net`, invoking `--check-update`/`--apply-update`, or connecting an external MCP/CDP/LLM client).
 
 ---
 

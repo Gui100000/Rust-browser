@@ -14,6 +14,8 @@ A **100% Pure Rust** (Rust 2024, zero C/C++ `-sys` crates) AI-native hybrid brow
 
 > **Pre-Built Downloads (No Compilation Required):** Grab ready-to-run [Windows x86_64 (`v0.1.0-pre.2-windows`)](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-windows) or [Android ARM64 (`v0.1.0-pre.2-android`)](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-android) prereleases on [GitHub Releases](https://github.com/Gui100000/Rust-browser/releases).
 > Or launch a zero-install cloud workspace in [GitHub Codespaces](https://codespaces.new/Gui100000/Rust-browser) ([`.devcontainer/devcontainer.json`](./.devcontainer/devcontainer.json): Rust `1.100.1`, ports `8787` & `9222` pre-forwarded).
+> **Code Signing & Policies:** Current Windows prerelease builds are unsigned while Windows Authenticode code signing is in onboarding (verify `SHA256SUMS.txt` before running; see [`SECURITY.md`](./SECURITY.md) and [`PRIVACY.md`](./PRIVACY.md)).
+> Once onboarding is active, Windows releases will be signed via SignPath Foundation. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 ### Quickstart (Runnable Today on `main`)
 

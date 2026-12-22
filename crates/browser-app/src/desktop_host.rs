@@ -27,10 +27,12 @@ use crate::desktop_background_nav::{
 use crate::desktop_host_commands::drain_live_shell_commands;
 pub use crate::desktop_host_sync::sync_shell_from_app;
 use crate::desktop_host_sync::{
-    desktop_display_status, format_desktop_host_startup_error, format_display_preflight_error,
-    prepare_desktop_live_shell, sync_media_editor_reset_state,
+    apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
+    format_desktop_host_startup_error, format_display_preflight_error, prepare_desktop_live_shell,
+    sync_media_editor_reset_state,
 };
 use crate::desktop_hotswap::{ActiveLoopbackBridge, detach_to_background, handle_host_event};
+use crate::live_session::AsyncHandoffResolutionRequest;
 use crate::{BrowserApp, BrowserAppSession};
 
 static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -172,9 +174,18 @@ pub fn process_desktop_frame_with_coordinator(
     host_proxy: Option<&WgpuHostProxy>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
 ) {
-    process_desktop_frame_internal(app, live_shell, actions, host_proxy, nav_coordinator, None);
+    process_desktop_frame_internal(
+        app,
+        live_shell,
+        actions,
+        host_proxy,
+        nav_coordinator,
+        None,
+        None,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_desktop_frame_internal(
     app: &mut BrowserApp,
     live_shell: &mut HeadlessUiShell,
@@ -182,6 +193,7 @@ fn process_desktop_frame_internal(
     host_proxy: Option<&WgpuHostProxy>,
     mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     mut loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+    mut pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
 ) {
     let mut errors: Vec<String> = Vec::new();
     let mut status_announcements: Vec<String> = Vec::new();
@@ -203,16 +215,26 @@ fn process_desktop_frame_internal(
 
     for action in actions {
         if pre_auth_resolved_via_command
-            && matches!(action, ChromeRenderAction::ResolveSafetyPrompt { .. })
+            && let ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth } = action
         {
+            if let Some(pending) = pending_async_resolutions.as_deref_mut()
+                && let Some(req) = async_handoff_request_for_prompt(
+                    *action,
+                    *pre_auth,
+                    app.tabs().session_id().0.clone(),
+                )
+            {
+                pending.push(req);
+            }
             continue;
         }
-        if apply_chrome_action_collecting_errors(
+        if apply_chrome_action_internal(
             app,
             action,
             host_proxy,
             nav_coordinator.as_deref_mut(),
             loopback_bridge.as_deref_mut(),
+            pending_async_resolutions.as_deref_mut(),
             &mut errors,
         ) {
             needs_viewport_frame_refresh = true;
@@ -278,6 +300,27 @@ pub(crate) fn apply_chrome_action_collecting_errors(
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     errors: &mut Vec<String>,
 ) -> bool {
+    apply_chrome_action_internal(
+        app,
+        action,
+        host_proxy,
+        nav_coordinator,
+        loopback_bridge,
+        None,
+        errors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_chrome_action_internal(
+    app: &mut BrowserApp,
+    action: &ChromeRenderAction,
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+    pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
+    errors: &mut Vec<String>,
+) -> bool {
     match action {
         ChromeRenderAction::SelectTab(tab_id) => {
             dispatch_select_tab(app, *tab_id, host_proxy, nav_coordinator, errors)
@@ -340,6 +383,15 @@ pub(crate) fn apply_chrome_action_collecting_errors(
                         &err.to_string(),
                     ));
                 }
+                if let Some(pending) = pending_async_resolutions
+                    && let Some(req) = async_handoff_request_for_prompt(
+                        *action,
+                        *pre_auth,
+                        app.tabs().session_id().0.clone(),
+                    )
+                {
+                    pending.push(req);
+                }
             } else {
                 match action {
                     SafetyPromptActionKind::TakeManualControl => {
@@ -374,6 +426,15 @@ pub(crate) fn apply_chrome_action_collecting_errors(
                         app.ui_mut().sync_handoff(handoff_state);
                         let tabs = app.tabs().list_tabs();
                         app.ui_mut().sync_tabs(&tabs);
+                        if let Some(pending) = pending_async_resolutions
+                            && let Some(req) = async_handoff_request_for_prompt(
+                                *action,
+                                None,
+                                app.tabs().session_id().0.clone(),
+                            )
+                        {
+                            pending.push(req);
+                        }
                     }
                     SafetyPromptActionKind::ResumeAgent => {
                         if matches!(
@@ -400,6 +461,15 @@ pub(crate) fn apply_chrome_action_collecting_errors(
                         app.ui_mut().sync_handoff(handoff_state);
                         let tabs = app.tabs().list_tabs();
                         app.ui_mut().sync_tabs(&tabs);
+                        if let Some(pending) = pending_async_resolutions
+                            && let Some(req) = async_handoff_request_for_prompt(
+                                *action,
+                                None,
+                                app.tabs().session_id().0.clone(),
+                            )
+                        {
+                            pending.push(req);
+                        }
                     }
                     SafetyPromptActionKind::Approve | SafetyPromptActionKind::Deny => {
                         if matches!(
@@ -433,6 +503,15 @@ pub(crate) fn apply_chrome_action_collecting_errors(
                             }
                         } else {
                             app.ui_mut().dismiss_safety_prompt();
+                        }
+                        if let Some(pending) = pending_async_resolutions
+                            && let Some(req) = async_handoff_request_for_prompt(
+                                *action,
+                                None,
+                                app.tabs().session_id().0.clone(),
+                            )
+                        {
+                            pending.push(req);
                         }
                     }
                     SafetyPromptActionKind::Dismiss => {
@@ -608,9 +687,11 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
         on_boot_ready,
         nav_coordinator,
         None,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_desktop_loop_event_internal(
     app: &mut BrowserApp,
     shell: &mut HeadlessUiShell,
@@ -619,6 +700,7 @@ fn handle_desktop_loop_event_internal(
     on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+    pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
 ) {
     match event {
         DesktopLoopCallbackEvent::ProxyReady => {
@@ -661,6 +743,7 @@ fn handle_desktop_loop_event_internal(
                 Some(proxy),
                 nav_coordinator,
                 loopback_bridge,
+                pending_async_resolutions,
             );
         }
         DesktopLoopCallbackEvent::ViewportResized(viewport) => {
@@ -709,6 +792,40 @@ fn handle_desktop_loop_event_internal(
         DesktopLoopCallbackEvent::HostEvent(host_event) => {
             handle_host_event(app, shell, host_event, proxy, loopback_bridge);
         }
+    }
+}
+
+/// Dispatches a single desktop event-loop callback event against a shared [`BrowserAppSession`],
+/// reconciling async orchestrator handoff transitions before `BackgroundWakeup` and forwarding
+/// any GUI safety-prompt resolutions to `session.async_orchestrator()` strictly after releasing
+/// the [`BrowserApp`] mutex to prevent lock-order deadlocks.
+pub fn handle_desktop_session_loop_event(
+    session: &BrowserAppSession,
+    shell: &mut HeadlessUiShell,
+    event: DesktopLoopCallbackEvent<'_>,
+    proxy: &WgpuHostProxy,
+    on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+) {
+    if matches!(event, DesktopLoopCallbackEvent::BackgroundWakeup) {
+        let _ = session.reconcile_from_async_orchestrator();
+    }
+    let mut pending_async_resolutions = Vec::new();
+    if let Ok(mut app) = session.app().lock() {
+        handle_desktop_loop_event_internal(
+            &mut app,
+            shell,
+            event,
+            proxy,
+            on_boot_ready,
+            nav_coordinator,
+            loopback_bridge,
+            Some(&mut pending_async_resolutions),
+        );
+    }
+    if !pending_async_resolutions.is_empty() {
+        apply_async_handoff_resolutions(session, &pending_async_resolutions, shell);
     }
 }
 
@@ -775,17 +892,15 @@ pub fn run_desktop_gui_session(
                     let _ = shutdown_proxy.send_command(UiHostCommand::Shutdown);
                 })));
             }
-            if let Ok(mut app) = session_for_loop.app().lock() {
-                handle_desktop_loop_event_internal(
-                    &mut app,
-                    shell,
-                    event,
-                    proxy,
-                    &mut on_boot_ready,
-                    Some(&mut nav_coordinator),
-                    Some(&mut loopback_bridge),
-                );
-            }
+            handle_desktop_session_loop_event(
+                &session_for_loop,
+                shell,
+                event,
+                proxy,
+                &mut on_boot_ready,
+                Some(&mut nav_coordinator),
+                Some(&mut loopback_bridge),
+            );
         });
 
     session.set_wakeup_callback(None);
@@ -842,6 +957,7 @@ pub fn run_desktop_gui(
             &mut on_boot_ready,
             Some(&mut nav_coordinator),
             Some(&mut loopback_bridge),
+            None,
         );
     }) {
         Ok(()) => std::process::ExitCode::SUCCESS,

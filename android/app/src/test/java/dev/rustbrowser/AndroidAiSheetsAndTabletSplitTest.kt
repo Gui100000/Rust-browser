@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Looper
 import android.text.InputType
 import android.view.View
@@ -19,11 +21,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.ArrayDeque
+import java.util.concurrent.AbstractExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * End-to-end Robolectric UI tests covering:
@@ -638,9 +647,18 @@ class AndroidAiSheetsAndTabletSplitTest {
                 }
             }
 
+            val directExecutor = object : AbstractExecutorService() {
+                override fun shutdown() {}
+                override fun shutdownNow(): MutableList<Runnable> = mutableListOf()
+                override fun isShutdown(): Boolean = false
+                override fun isTerminated(): Boolean = false
+                override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = true
+                override fun execute(command: Runnable) = command.run()
+            }
             val drawer = BrowsingDrawerController(
                 activity = harness.activity,
                 bridge = richBridge,
+                ffiExecutor = directExecutor,
                 onNavigateUrl = {},
                 onStatusFeedback = {}
             )
@@ -686,6 +704,301 @@ class AndroidAiSheetsAndTabletSplitTest {
                 drawer.statusView.text.toString().contains("Revoked 2")
             )
             assertNull("Revoke All button should hide when no active grants remain", findButtonByText(drawer.contentContainer, "Revoke All"))
+        }
+    }
+
+    @Test
+    fun sheetControllersAndTabletRailOffloadBridgeCallsOffUiThreadAndDiscardStaleResponses() {
+        val queuedExecutor = QueuedTestExecutorService()
+        val bridgeCalls = AtomicInteger(0)
+        val baseBridge = FakeBrowserBridge()
+        baseBridge.aiActivityStream.add("Initial stream item")
+        baseBridge.actionLogEntries.add(
+            FakeBrowserBridge.FakeActionLogEntry(
+                1L, BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN, "Human", "navigate", "https://example.com", "Success"
+            )
+        )
+        baseBridge.bookmarks.add(
+            FakeBrowserBridge.FakeBookmark(1L, "Rust", "https://www.rust-lang.org")
+        )
+        val countingBridge = object : BrowserBridge by baseBridge {
+            override fun pendingPreAuthJson(): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.pendingPreAuthJson()
+            }
+            override fun submitPreAuthDecisionWithMessage(
+                origin: String,
+                actionKind: String,
+                decision: Int,
+                allowTimesCount: Int,
+                maxRiskLevel: Int,
+                rationale: String,
+                humanMessage: String?
+            ): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.submitPreAuthDecisionWithMessage(
+                    origin, actionKind, decision, allowTimesCount, maxRiskLevel, rationale, humanMessage
+                )
+            }
+            override fun aiInspectorSnapshotJson(): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.aiInspectorSnapshotJson()
+            }
+            override fun aiInspectorPause(reason: String): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.aiInspectorPause(reason)
+            }
+            override fun actionLogQueryJson(segmentFilter: Int, search: String?): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.actionLogQueryJson(segmentFilter, search)
+            }
+            override fun browsingDrawersJson(search: String?): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.browsingDrawersJson(search)
+            }
+            override fun listPreAuthGrantsJson(): String? {
+                bridgeCalls.incrementAndGet()
+                return baseBridge.listPreAuthGrantsJson()
+            }
+        }
+
+        RuntimeEnvironment.setQualifiers(DeviceProfile.TABLET_PORTRAIT.qualifier)
+        MainActivity.testBridgeFactory = { countingBridge }
+        MainActivity.testExecutorFactory = { queuedExecutor }
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+            .create()
+            .start()
+            .resume()
+            .visible()
+        try {
+            val activity = controller.get()
+            // Drain startup tasks (including UI-posted geometry/rail refreshes) until quiescent
+            while (queuedExecutor.pendingCount() > 0) {
+                queuedExecutor.drainAll()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            bridgeCalls.set(0)
+
+            // 1. Opening AI Inspector modal renders loading skeleton immediately with 0 UI-thread FFI calls
+            val inspector = activity.aiInspectorController
+            inspector.showModalSheet()
+            assertEquals("Opening AI Inspector must not call bridge synchronously on UI thread", 0, bridgeCalls.get())
+            assertEquals("Status: Loading...", inspector.statusBanner.text.toString())
+            assertTrue("Expected queued FFI task for AI Inspector refresh", queuedExecutor.pendingCount() >= 1)
+
+            // Dismissing the dialog before queued FFI task runs discards the stale response
+            inspector.activeDialog?.dismiss()
+            shadowOf(Looper.getMainLooper()).idle()
+            queuedExecutor.drainAll()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, bridgeCalls.get())
+            assertEquals(
+                "Stale snapshot after dismissal must be discarded",
+                "Status: Loading...",
+                inspector.statusBanner.text.toString()
+            )
+
+            // 2. Action Log modal: rapid second refresh discards first stale response
+            bridgeCalls.set(0)
+            val logSheet = activity.actionLogController
+            logSheet.showModalSheet()
+            assertEquals("Opening Action Log must not call bridge synchronously on UI thread", 0, bridgeCalls.get())
+            assertEquals("Error analysis: Loading...", logSheet.analysisSummaryView.text.toString())
+            val firstLogTask = queuedExecutor.popNext()!!
+
+            // Trigger a newer search refresh before the first task completes
+            logSheet.searchInput.setText("navigate")
+            logSheet.searchButton.performClick()
+            assertEquals(0, bridgeCalls.get())
+            val secondLogTask = queuedExecutor.popNext()!!
+
+            // Running stale first task must NOT overwrite UI because generation advanced
+            firstLogTask.run()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                "Stale Action Log response must be discarded",
+                "Error analysis: Loading...",
+                logSheet.analysisSummaryView.text.toString()
+            )
+
+            // Running latest second task populates the UI
+            secondLogTask.run()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(
+                "Latest Action Log response should populate analysis summary",
+                logSheet.analysisSummaryView.text.toString().startsWith("Analysis:")
+            )
+            logSheet.activeDialog?.dismiss()
+
+            // 3. Browsing Drawer Settings tab: both browsingDrawersJson & listPreAuthGrantsJson run off UI thread
+            bridgeCalls.set(0)
+            val drawer = activity.browsingDrawerController
+            drawer.showModalSheet(BrowsingDrawerController.DrawerTab.SETTINGS)
+            assertEquals("Opening Browsing Drawer Settings must not call bridge synchronously", 0, bridgeCalls.get())
+            queuedExecutor.drainAll()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Expected browsingDrawersJson + listPreAuthGrantsJson on ffiExecutor", 2, bridgeCalls.get())
+            drawer.activeDialog?.dismiss()
+
+            // 4. PreAuthModalController: poll and submit both offload onto ffiExecutor
+            bridgeCalls.set(0)
+            baseBridge.pendingPreAuth = FakeBrowserBridge.FakePreAuthPending(
+                origin = "https://checkout.example.com",
+                actionKind = "SubmitPayment",
+                riskLevel = "High",
+                agentMessage = "Confirm checkout"
+            )
+            val preAuth = activity.preAuthModalController
+            preAuth.pollAndShowIfPending()
+            assertEquals("pollAndShowIfPending must not block UI thread", 0, bridgeCalls.get())
+            assertNull("Dialog should not open until ffiExecutor completes", preAuth.activeDialog)
+            queuedExecutor.drainAll()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, bridgeCalls.get())
+            assertTrue("Dialog should open after ffiExecutor completes", preAuth.activeDialog?.isShowing == true)
+
+            bridgeCalls.set(0)
+            preAuth.allowOnceButton!!.performClick()
+            assertEquals("submitDecision must not block UI thread", 0, bridgeCalls.get())
+            queuedExecutor.drainAll()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, bridgeCalls.get())
+            assertNull("Dialog should dismiss after async decision completes", preAuth.activeDialog)
+
+            // 5. Tablet side-rail tab switch is non-blocking on UI thread
+            bridgeCalls.set(0)
+            val coord = activity.responsiveLayoutCoordinator
+            coord.selectSidePaneTab(ResponsiveLayoutCoordinator.SidePaneTab.ACTION_LOG)
+            coord.selectSidePaneTab(ResponsiveLayoutCoordinator.SidePaneTab.LIBRARY)
+            assertEquals("Switching tablet side rail tabs must not call bridge synchronously", 0, bridgeCalls.get())
+            queuedExecutor.drainAll()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("Queued rail refreshes should have run on ffiExecutor", bridgeCalls.get() >= 1)
+
+            // 6. RejectedExecutionException handling when executor is shut down
+            queuedExecutor.shutdown()
+            inspector.refresh()
+            logSheet.refresh()
+            drawer.refresh()
+            assertFalse(preAuth.pollAndShowIfPending())
+        } finally {
+            controller.pause().stop().destroy()
+            MainActivity.testBridgeFactory = null
+            MainActivity.testExecutorFactory = null
+        }
+    }
+
+    @Test
+    fun themeSwitchLiveUpdatesVisibleSheetsAndTabletSideRailAcrossAllFourPalettes() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.TABLET_PORTRAIT).use { harness ->
+            val activity = harness.activity
+            val coord = activity.responsiveLayoutCoordinator
+            val inspector = activity.aiInspectorController
+            val logSheet = activity.actionLogController
+            val drawer = activity.browsingDrawerController
+            val preAuth = activity.preAuthModalController
+
+            // Populate all panels & show a PreAuth dialog so we can assert live re-theming
+            inspector.buildPanelView()
+            logSheet.buildPanelView()
+            drawer.buildPanelView()
+            preAuth.showPrompt(
+                PreAuthModalController.PendingPreAuthPrompt(
+                    origin = "https://theme.example.com",
+                    actionKind = "Click",
+                    riskLevel = "Medium",
+                    agentMessage = "Theme verification"
+                )
+            )
+
+            // Verify live propagation via Activity.onConfigurationChanged (Light -> Dark)
+            val darkConfig = Configuration(activity.resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+            }
+            activity.onConfigurationChanged(darkConfig)
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurface,
+                (coord.tabletSideRail.background as ColorDrawable).color
+            )
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurfaceElevated,
+                (coord.phoneToolsBar.background as ColorDrawable).color
+            )
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurface,
+                (inspector.rootView.background as ColorDrawable).color
+            )
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurface,
+                (logSheet.rootView.background as ColorDrawable).color
+            )
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurface,
+                (drawer.rootView.background as ColorDrawable).color
+            )
+            assertEquals(
+                AndroidChromePalette.DARK.sheetSurface,
+                (preAuth.dialogContainer!!.background as ColorDrawable).color
+            )
+
+            // Verify explicit applyPalette across all 4 palettes
+            for (palette in listOf(
+                AndroidChromePalette.LIGHT,
+                AndroidChromePalette.DARK,
+                AndroidChromePalette.LIGHT_HIGH_CONTRAST,
+                AndroidChromePalette.DARK_HIGH_CONTRAST
+            )) {
+                coord.applyPalette(palette)
+                inspector.applyPalette(palette)
+                logSheet.applyPalette(palette)
+                drawer.applyPalette(palette)
+                preAuth.applyPalette(palette)
+
+                assertEquals(palette.sheetSurface, (coord.tabletSideRail.background as ColorDrawable).color)
+                assertEquals(palette.sheetSurfaceElevated, (coord.phoneToolsBar.background as ColorDrawable).color)
+                assertEquals(palette.sheetSurface, (inspector.rootView.background as ColorDrawable).color)
+                assertEquals(palette.sheetSurface, (logSheet.rootView.background as ColorDrawable).color)
+                assertEquals(palette.sheetSurface, (drawer.rootView.background as ColorDrawable).color)
+                assertEquals(palette.sheetSurface, (preAuth.dialogContainer!!.background as ColorDrawable).color)
+            }
+            preAuth.dismiss()
+        }
+    }
+
+    private class QueuedTestExecutorService : AbstractExecutorService() {
+        private val queue = ArrayDeque<Runnable>()
+
+        @Volatile
+        private var shutdown = false
+
+        override fun shutdown() {
+            shutdown = true
+        }
+
+        override fun shutdownNow(): MutableList<Runnable> {
+            shutdown = true
+            val remaining = queue.toMutableList()
+            queue.clear()
+            return remaining
+        }
+
+        override fun isShutdown(): Boolean = shutdown
+        override fun isTerminated(): Boolean = shutdown && queue.isEmpty()
+        override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = isTerminated
+
+        override fun execute(command: Runnable) {
+            if (shutdown) throw RejectedExecutionException("Executor shut down")
+            queue.addLast(command)
+        }
+
+        fun pendingCount(): Int = queue.size
+
+        fun popNext(): Runnable? = if (queue.isEmpty()) null else queue.removeFirst()
+
+        fun drainAll() {
+            while (queue.isNotEmpty()) {
+                queue.removeFirst().run()
+            }
         }
     }
 

@@ -128,6 +128,7 @@ impl BrowserApp {
         match self.orchestrator.navigate_human(url, tab_id) {
             Ok(final_url) => {
                 self.sync_viewport_accessibility_if_needed();
+                self.sync_compatibility_notices();
                 Ok(final_url)
             }
             Err(agent_err) => {
@@ -153,6 +154,7 @@ impl BrowserApp {
                         .engine_mut()
                         .load_html("about:error", &error_html);
                     self.sync_viewport_accessibility_if_needed();
+                    self.sync_compatibility_notices();
                 }
                 Err(core_err)
             }
@@ -234,6 +236,7 @@ impl BrowserApp {
                 self.ui.sync_tabs(&self.tabs.list_tabs());
                 self.sync_active_tab_navigation_state();
                 self.sync_active_tab_context_panel();
+                self.sync_compatibility_notices();
                 return Err(err);
             }
         };
@@ -244,6 +247,7 @@ impl BrowserApp {
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
         self.sync_viewport_accessibility_if_needed();
+        self.sync_compatibility_notices();
         Ok(tab_id)
     }
 
@@ -278,6 +282,7 @@ impl BrowserApp {
                 self.ui.sync_tabs(&self.tabs.list_tabs());
                 self.sync_active_tab_navigation_state();
                 self.sync_active_tab_context_panel();
+                self.sync_compatibility_notices();
                 return Err(err);
             }
         };
@@ -288,6 +293,7 @@ impl BrowserApp {
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
         self.sync_viewport_accessibility_if_needed();
+        self.sync_compatibility_notices();
         Ok(tab_id)
     }
 
@@ -321,6 +327,7 @@ impl BrowserApp {
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
         self.sync_viewport_accessibility_if_needed();
+        self.sync_compatibility_notices();
         Ok(())
     }
 
@@ -355,6 +362,7 @@ impl BrowserApp {
             let _ = self.orchestrator.set_active_tab(id);
             self.orchestrator.engine_mut().set_viewport_zoom(1.0);
             self.sync_viewport_accessibility_if_needed();
+            self.sync_compatibility_notices();
             self.ui.sync_tabs(&self.tabs.list_tabs());
             self.sync_active_tab_navigation_state();
             self.sync_active_tab_context_panel();
@@ -370,6 +378,7 @@ impl BrowserApp {
             }
         }
         self.sync_viewport_accessibility_if_needed();
+        self.sync_compatibility_notices();
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
@@ -408,6 +417,7 @@ impl BrowserApp {
                     .load_html("about:blank", BLANK_DOCUMENT_HTML);
             }
             self.sync_viewport_accessibility_if_needed();
+            self.sync_compatibility_notices();
             None
         };
         self.ui.sync_tabs(&self.tabs.list_tabs());
@@ -427,6 +437,7 @@ impl BrowserApp {
             let _ = self.tabs.update_tab_url(active_id, &final_url);
         }
         self.sync_viewport_accessibility_if_needed();
+        self.sync_compatibility_notices();
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
         self.sync_active_tab_context_panel();
@@ -440,6 +451,7 @@ impl BrowserApp {
         if let Some((active_id, url)) = self.close_tab_deferring_network_sync(id)? {
             self.sync_closed_tab_fallback_locally(active_id, &url);
         }
+        self.sync_compatibility_notices();
         Ok(())
     }
 
@@ -509,6 +521,7 @@ impl BrowserApp {
                 .engine_mut()
                 .load_html("about:error", &error_html);
             self.sync_viewport_accessibility_if_needed();
+            self.sync_compatibility_notices();
         }
         self.ui.sync_tabs(&self.tabs.list_tabs());
         self.sync_active_tab_navigation_state();
@@ -533,6 +546,7 @@ impl BrowserApp {
             Ok(_) => {
                 let final_url = self.orchestrator.engine().current_url().to_owned();
                 self.sync_viewport_accessibility_if_needed();
+                self.sync_compatibility_notices();
                 Ok(if final_url.is_empty() {
                     requested_url.to_owned()
                 } else {

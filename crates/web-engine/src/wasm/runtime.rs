@@ -1,4 +1,6 @@
 #[cfg(feature = "wasmi")]
+use std::collections::HashSet;
+#[cfg(feature = "wasmi")]
 use std::time::{Duration, Instant};
 
 use crate::backend::EngineError;
@@ -210,8 +212,204 @@ impl wasmi::ResourceLimiter for AggregateStoreLimiter {
 #[cfg(feature = "wasmi")]
 const WASMI_DEADLINE_FUEL_SLICE: u64 = 10_000;
 
+#[cfg(feature = "wasmi")]
+const WASM_SECTION_EXPORT: u8 = 7;
+#[cfg(feature = "wasmi")]
+const WASM_SECTION_START: u8 = 8;
+#[cfg(feature = "wasmi")]
+const INTERNAL_START_EXPORT_PREFIX: &str = "__rust_browser_internal_start__";
+
+#[cfg(feature = "wasmi")]
+fn read_leb_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..5 {
+        let byte = *bytes.get(*cursor)?;
+        *cursor += 1;
+        result |= u32::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[cfg(feature = "wasmi")]
+fn write_leb_u32(mut value: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "wasmi")]
+fn parse_export_section_names(payload: &[u8]) -> Option<(u32, usize, HashSet<String>)> {
+    let mut cursor = 0usize;
+    let count = read_leb_u32(payload, &mut cursor)?;
+    let count_len = cursor;
+    let mut names = HashSet::with_capacity((count as usize).min(1024));
+    for _ in 0..count {
+        let name_len = read_leb_u32(payload, &mut cursor)? as usize;
+        let name_end = cursor.checked_add(name_len)?;
+        let name_bytes = payload.get(cursor..name_end)?;
+        cursor = name_end;
+        // Skip export kind (1 byte) + export index (LEB128 u32).
+        let _kind = *payload.get(cursor)?;
+        cursor += 1;
+        let _index = read_leb_u32(payload, &mut cursor)?;
+        names.insert(String::from_utf8_lossy(name_bytes).into_owned());
+    }
+    Some((count, count_len, names))
+}
+
+#[cfg(feature = "wasmi")]
+fn append_func_export_entry(out: &mut Vec<u8>, name: &str, func_idx: u32) {
+    write_leb_u32(name.len() as u32, out);
+    out.extend_from_slice(name.as_bytes());
+    out.push(0x00); // ExportKind::Func
+    write_leb_u32(func_idx, out);
+}
+
+/// If `wasm_bytes` contains a Core WebAssembly `(start)` section (id `8`), strips it and exports
+/// the start function under a guaranteed-unique synthetic export name so `WasmiRuntime` can
+/// execute `(start)` via `call_resumable` with chunked fuel slices and `timeout_ms` enforcement.
+///
+/// Returns `None` with zero allocation when no `(start)` section is present.
+#[cfg(feature = "wasmi")]
+fn extract_start_section_as_export(wasm_bytes: &[u8]) -> Option<(Vec<u8>, String)> {
+    if wasm_bytes.len() < 8 || &wasm_bytes[..8] != b"\0asm\x01\x00\x00\x00" {
+        return None;
+    }
+
+    let mut cursor = 8usize;
+    let mut start_func_idx: Option<u32> = None;
+    let mut export_payload_range: Option<(usize, usize)> = None;
+    let mut sections: Vec<(u8, usize, usize, usize)> = Vec::new();
+
+    while cursor < wasm_bytes.len() {
+        let section_start = cursor;
+        let section_id = *wasm_bytes.get(cursor)?;
+        cursor += 1;
+        let payload_len = read_leb_u32(wasm_bytes, &mut cursor)? as usize;
+        let payload_start = cursor;
+        let payload_end = payload_start.checked_add(payload_len)?;
+        if payload_end > wasm_bytes.len() {
+            return None;
+        }
+        cursor = payload_end;
+
+        if section_id == WASM_SECTION_EXPORT {
+            export_payload_range = Some((payload_start, payload_end));
+        } else if section_id == WASM_SECTION_START {
+            let mut start_cursor = payload_start;
+            let func_idx = read_leb_u32(wasm_bytes, &mut start_cursor)?;
+            if start_cursor != payload_end {
+                return None;
+            }
+            start_func_idx = Some(func_idx);
+        }
+        sections.push((section_id, section_start, payload_start, payload_end));
+    }
+
+    let start_func_idx = start_func_idx?;
+
+    let existing_exports = if let Some((exp_start, exp_end)) = export_payload_range {
+        Some(parse_export_section_names(&wasm_bytes[exp_start..exp_end])?)
+    } else {
+        None
+    };
+
+    let mut synthetic_name = INTERNAL_START_EXPORT_PREFIX.to_owned();
+    if let Some((_, _, ref names)) = existing_exports {
+        let mut suffix: u32 = 0;
+        while names.contains(&synthetic_name) {
+            synthetic_name = format!("{INTERNAL_START_EXPORT_PREFIX}{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    let mut rewritten = Vec::with_capacity(wasm_bytes.len() + synthetic_name.len() + 16);
+    rewritten.extend_from_slice(&wasm_bytes[..8]);
+
+    let mut export_written = false;
+    for (section_id, section_start, payload_start, payload_end) in sections {
+        if section_id == WASM_SECTION_EXPORT {
+            let (count, count_len, _) = existing_exports.as_ref()?;
+            let new_count = count.checked_add(1)?;
+            let mut new_payload =
+                Vec::with_capacity((payload_end - payload_start) + synthetic_name.len() + 12);
+            write_leb_u32(new_count, &mut new_payload);
+            new_payload.extend_from_slice(&wasm_bytes[payload_start + *count_len..payload_end]);
+            append_func_export_entry(&mut new_payload, &synthetic_name, start_func_idx);
+
+            rewritten.push(WASM_SECTION_EXPORT);
+            write_leb_u32(new_payload.len() as u32, &mut rewritten);
+            rewritten.extend_from_slice(&new_payload);
+            export_written = true;
+        } else if section_id == WASM_SECTION_START {
+            if !export_written {
+                let mut new_payload = Vec::with_capacity(synthetic_name.len() + 12);
+                write_leb_u32(1, &mut new_payload);
+                append_func_export_entry(&mut new_payload, &synthetic_name, start_func_idx);
+
+                rewritten.push(WASM_SECTION_EXPORT);
+                write_leb_u32(new_payload.len() as u32, &mut rewritten);
+                rewritten.extend_from_slice(&new_payload);
+                export_written = true;
+            }
+            // Omit the Start section so instantiation does not run it unboundedly.
+        } else {
+            rewritten.extend_from_slice(&wasm_bytes[section_start..payload_end]);
+        }
+    }
+
+    Some((rewritten, synthetic_name))
+}
+
+#[cfg(feature = "wasmi")]
+fn compile_with_deferred_start(
+    engine: &wasmi::Engine,
+    wasm_bytes: &[u8],
+) -> Result<(wasmi::Module, Option<String>), EngineError> {
+    if let Some((rewritten, start_export)) = extract_start_section_as_export(wasm_bytes) {
+        // Validate the original bytes first so invalid start sections produce exact wasmi errors.
+        wasmi::Module::validate(engine, wasm_bytes).map_err(|err| {
+            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
+        })?;
+        let module = wasmi::Module::new(engine, &rewritten).map_err(|err| {
+            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
+        })?;
+        Ok((module, Some(start_export)))
+    } else {
+        let module = wasmi::Module::new(engine, wasm_bytes).map_err(|err| {
+            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
+        })?;
+        Ok((module, None))
+    }
+}
+
+#[cfg(feature = "wasmi")]
+fn compute_deadline(timeout_ms: u64) -> (Instant, u64) {
+    let clamped_timeout_ms = timeout_ms.clamp(
+        WasmExecutionLimits::MIN_TIMEOUT_MS,
+        WasmExecutionLimits::MAX_TIMEOUT_MS_CAP,
+    );
+    (
+        Instant::now() + Duration::from_millis(clamped_timeout_ms),
+        clamped_timeout_ms,
+    )
+}
+
 /// Executes a zero-arg `wasmi::Func` using `call_resumable` fuel slices, enforcing both the
-/// remaining `fuel_budget` and the wall-clock `timeout_ms` deadline.
+/// remaining `fuel_budget` and the shared wall-clock `deadline`.
 ///
 /// Returns `(formatted_output, fuel_consumed, optional_proc_exit_code)`.
 #[cfg(feature = "wasmi")]
@@ -219,13 +417,15 @@ fn call_resumable_with_deadline<T>(
     func: &wasmi::Func,
     store: &mut wasmi::Store<T>,
     mut remaining_budget: u64,
-    timeout_ms: u64,
+    deadline: Instant,
+    clamped_timeout_ms: u64,
 ) -> Result<(Option<String>, u64, Option<i32>), EngineError> {
-    let clamped_timeout_ms = timeout_ms.clamp(
-        WasmExecutionLimits::MIN_TIMEOUT_MS,
-        WasmExecutionLimits::MAX_TIMEOUT_MS_CAP,
-    );
-    let deadline = Instant::now() + Duration::from_millis(clamped_timeout_ms);
+    if Instant::now() >= deadline {
+        return Err(EngineError::WasmError(format!(
+            "WebAssembly execution timed out after {clamped_timeout_ms} ms"
+        )));
+    }
+
     let func_ty = func.ty(&*store);
     let mut results = vec![wasmi::Val::I32(0); func_ty.results().len()];
 
@@ -295,6 +495,54 @@ fn call_resumable_with_deadline<T>(
                 })?;
             }
         }
+    }
+}
+
+/// Instantiates `module` and executes any deferred `(start)` function under chunked fuel slices
+/// and the shared wall-clock `deadline`.
+///
+/// Returns `(instance, start_fuel_consumed, remaining_fuel_budget, optional_start_proc_exit)`.
+#[cfg(feature = "wasmi")]
+fn instantiate_and_start_with_deadline<T>(
+    linker: &wasmi::Linker<T>,
+    store: &mut wasmi::Store<T>,
+    module: &wasmi::Module,
+    start_export: Option<&str>,
+    fuel_budget: u64,
+    deadline: Instant,
+    clamped_timeout_ms: u64,
+) -> Result<(wasmi::Instance, u64, u64, Option<i32>), EngineError> {
+    store.set_fuel(fuel_budget).map_err(|err| {
+        EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
+    })?;
+
+    let instance = linker
+        .instantiate_and_start(&mut *store, module)
+        .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
+
+    let remaining_after_init = store.get_fuel().map_err(|err| {
+        EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
+    })?;
+    let init_fuel = fuel_budget.saturating_sub(remaining_after_init);
+
+    if let Some(export_name) = start_export {
+        let start_func = instance.get_func(&*store, export_name).ok_or_else(|| {
+            EngineError::WasmError(
+                "wasmi instantiation failed: deferred start function export missing".to_owned(),
+            )
+        })?;
+        let (_, start_exec_fuel, proc_exit) = call_resumable_with_deadline(
+            &start_func,
+            store,
+            remaining_after_init,
+            deadline,
+            clamped_timeout_ms,
+        )?;
+        let total_start_fuel = init_fuel.saturating_add(start_exec_fuel);
+        let remaining_after_start = remaining_after_init.saturating_sub(start_exec_fuel);
+        Ok((instance, total_start_fuel, remaining_after_start, proc_exit))
+    } else {
+        Ok((instance, init_fuel, remaining_after_init, None))
     }
 }
 
@@ -369,9 +617,7 @@ impl WasmiRuntime {
         let mut config = wasmi::Config::default();
         config.consume_fuel(true);
         let engine = wasmi::Engine::new(&config);
-        let module = wasmi::Module::new(&engine, wasm_bytes).map_err(|err| {
-            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
-        })?;
+        let (module, start_export) = compile_with_deferred_start(&engine, wasm_bytes)?;
 
         let mut parsed_wasi_imports = ScannedWasiImports::default();
         for import in module.imports() {
@@ -396,9 +642,6 @@ impl WasmiRuntime {
         let state = WasiStoreState::new(limits, host_config);
         let mut store = wasmi::Store::new(&engine, state);
         store.limiter(|state| &mut state.limiter);
-        store.set_fuel(limits.max_fuel).map_err(|err| {
-            EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
-        })?;
 
         let mut linker = wasmi::Linker::<WasiStoreState>::new(&engine);
         register_wasi_preview1(&mut linker).map_err(|err| {
@@ -407,26 +650,33 @@ impl WasmiRuntime {
             ))
         })?;
 
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
+        let (deadline, clamped_timeout_ms) = compute_deadline(limits.timeout_ms);
+        let (instance, start_fuel, remaining_after_start, start_proc_exit) =
+            instantiate_and_start_with_deadline(
+                &linker,
+                &mut store,
+                &module,
+                start_export.as_deref(),
+                limits.max_fuel,
+                deadline,
+                clamped_timeout_ms,
+            )?;
 
-        let remaining_after_start = store.get_fuel().map_err(|err| {
-            EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
-        })?;
-        let start_fuel = limits.max_fuel.saturating_sub(remaining_after_start);
-
-        let (output, call_fuel, proc_exit_code) =
-            if let Some(func) = find_zero_arg_entrypoint(&instance, &store) {
-                call_resumable_with_deadline(
-                    &func,
-                    &mut store,
-                    remaining_after_start,
-                    limits.timeout_ms,
-                )?
-            } else {
-                (None, 0, None)
-            };
+        let (output, call_fuel, proc_exit_code) = if let Some(exit_code) = start_proc_exit {
+            (None, 0, Some(exit_code))
+        } else if let Some(func) =
+            find_zero_arg_entrypoint(&instance, &store, start_export.as_deref())
+        {
+            call_resumable_with_deadline(
+                &func,
+                &mut store,
+                remaining_after_start,
+                deadline,
+                clamped_timeout_ms,
+            )?
+        } else {
+            (None, 0, None)
+        };
 
         let fuel_consumed = start_fuel.saturating_add(call_fuel);
         let (stdout, stderr, truncated, recorded_exit) = store.into_data().take_output();
@@ -501,9 +751,7 @@ impl WasmRuntime for WasmiRuntime {
         let mut config = wasmi::Config::default();
         config.consume_fuel(true);
         let engine = wasmi::Engine::new(&config);
-        let module = wasmi::Module::new(&engine, wasm_bytes).map_err(|err| {
-            EngineError::WasmError(format!("wasmi module validation/compilation failed: {err}"))
-        })?;
+        let (module, start_export) = compile_with_deferred_start(&engine, wasm_bytes)?;
 
         // Secondary check via `wasmi`'s parsed module imports in case custom sections preceded
         // the import section or exceeded the lightweight scanner cap.
@@ -525,27 +773,28 @@ impl WasmRuntime for WasmiRuntime {
         let limiter = AggregateStoreLimiter::from_limits(limits);
         let mut store = wasmi::Store::new(&engine, limiter);
         store.limiter(|state| state);
-        store.set_fuel(limits.max_fuel).map_err(|err| {
-            EngineError::WasmError(format!("failed to configure wasmi fuel budget: {err}"))
-        })?;
 
         let linker = wasmi::Linker::<AggregateStoreLimiter>::new(&engine);
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|err| EngineError::WasmError(format!("wasmi instantiation failed: {err}")))?;
+        let (deadline, clamped_timeout_ms) = compute_deadline(limits.timeout_ms);
+        let (instance, start_fuel, remaining_after_start, _) = instantiate_and_start_with_deadline(
+            &linker,
+            &mut store,
+            &module,
+            start_export.as_deref(),
+            limits.max_fuel,
+            deadline,
+            clamped_timeout_ms,
+        )?;
 
-        let remaining_after_start = store.get_fuel().map_err(|err| {
-            EngineError::WasmError(format!("failed to read wasmi remaining fuel: {err}"))
-        })?;
-        let start_fuel = limits.max_fuel.saturating_sub(remaining_after_start);
-
-        let (output, call_fuel, _) = if let Some(func) = find_zero_arg_entrypoint(&instance, &store)
+        let (output, call_fuel, _) = if let Some(func) =
+            find_zero_arg_entrypoint(&instance, &store, start_export.as_deref())
         {
             call_resumable_with_deadline(
                 &func,
                 &mut store,
                 remaining_after_start,
-                limits.timeout_ms,
+                deadline,
+                clamped_timeout_ms,
             )?
         } else {
             (None, 0, None)
@@ -568,8 +817,12 @@ impl WasmRuntime for WasmiRuntime {
 fn find_zero_arg_entrypoint<T>(
     instance: &wasmi::Instance,
     store: &wasmi::Store<T>,
+    excluded_export: Option<&str>,
 ) -> Option<wasmi::Func> {
     for name in ["_start", "main", "run"] {
+        if excluded_export == Some(name) {
+            continue;
+        }
         if let Some(wasmi::Extern::Func(func)) = instance.get_export(store, name)
             && func.ty(store).params().is_empty()
         {
@@ -577,6 +830,9 @@ fn find_zero_arg_entrypoint<T>(
         }
     }
     for export in instance.exports(store) {
+        if excluded_export == Some(export.name()) {
+            continue;
+        }
         if let wasmi::Extern::Func(func) = export.into_extern()
             && func.ty(store).params().is_empty()
         {
@@ -669,3 +925,7 @@ impl WasmRuntime for ValidatingWasmRuntime {
         })
     }
 }
+
+#[cfg(all(test, feature = "wasmi"))]
+#[path = "runtime_start_tests.rs"]
+mod start_timeout_tests;

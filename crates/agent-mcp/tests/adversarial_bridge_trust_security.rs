@@ -107,10 +107,15 @@ fn untrusted_mcp_caller_cannot_register_human_or_elevate_trust_or_clear_watermar
         ))
         .expect("UserDirect may register Human");
     sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent_desc("worker-1", TrustLevel::ExternalToolOutput),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent_desc("worker-1", TrustLevel::ExternalToolOutput),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "worker-1".to_owned(),
+            }),
+        )
         .expect("ExternalToolOutput may register AiAgent within ceiling");
 
     // Seed UntrustedWebContent taint watermark on channel `main`.
@@ -245,10 +250,15 @@ fn anti_overwrite_blocks_replacing_human_higher_trust_active_banned_and_terminat
 
     // Even same-trust caller cannot silently overwrite an active participant.
     let overwrite_same = orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent_desc("legit-agent", TrustLevel::ExternalToolOutput),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent_desc("legit-agent", TrustLevel::ExternalToolOutput),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "legit-agent".to_owned(),
+            }),
+        )
         .expect_err("must not overwrite active participant");
     assert!(matches!(
         overwrite_same,
@@ -456,15 +466,25 @@ fn legitimate_human_agent_and_llm_succeed_while_cross_role_spoofing_fails() {
         TrustLevel::UserDirect,
     ))
     .expect("register human");
-    orch.handle_tool_call(McpToolCall::bridge_register_participant(
-        &agent_desc("agent-1", TrustLevel::ExternalToolOutput),
-        TrustLevel::ExternalToolOutput,
-    ))
+    orch.handle_tool_call(
+        McpToolCall::bridge_register_participant(
+            &agent_desc("agent-1", TrustLevel::ExternalToolOutput),
+            TrustLevel::ExternalToolOutput,
+        )
+        .with_actor(ActorIdentity::AutonomousAgent {
+            agent_id: "agent-1".to_owned(),
+        }),
+    )
     .expect("register agent");
-    orch.handle_tool_call(McpToolCall::bridge_register_participant(
-        &llm_desc("llm-1", TrustLevel::ExternalToolOutput),
-        TrustLevel::ExternalToolOutput,
-    ))
+    orch.handle_tool_call(
+        McpToolCall::bridge_register_participant(
+            &llm_desc("llm-1", TrustLevel::ExternalToolOutput),
+            TrustLevel::ExternalToolOutput,
+        )
+        .with_actor(ActorIdentity::HeadlessGrounding {
+            client_id: "llm-1".to_owned(),
+        }),
+    )
     .expect("register llm");
 
     let ch = BridgeChannelId::new("collab");

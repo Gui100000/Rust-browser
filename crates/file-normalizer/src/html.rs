@@ -1675,4 +1675,33 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn normalizes_html_with_multibyte_utf8_css_lengths_and_env_edge_cases_without_panicking() {
+        let html = concat!(
+            r#"<html><body>"#,
+            r#"<div style="width: a😀">hello</div>"#,
+            r#"<div style="width: env(😀)">emoji-env</div>"#,
+            r#"<div style="width: ENV(safe-area-inset-top, 12px)">valid-env</div>"#,
+            r#"<div style="width: env()">empty-env</div>"#,
+            r#"</body></html>"#,
+        );
+
+        let fc = HtmlNormalizer
+            .normalize_four_channel(&html_input(html))
+            .expect("HTML with multi-byte UTF-8 CSS length values should normalize without panic");
+
+        assert!(
+            fc.bundle.markdown.contains("hello"),
+            "expected markdown to preserve div text, got:\n{}",
+            fc.bundle.markdown
+        );
+        assert!(
+            fc.bundle.markdown.contains("emoji-env")
+                && fc.bundle.markdown.contains("valid-env")
+                && fc.bundle.markdown.contains("empty-env"),
+            "expected markdown to preserve all div text, got:\n{}",
+            fc.bundle.markdown
+        );
+    }
 }

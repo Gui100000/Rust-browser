@@ -10,7 +10,7 @@ use crate::toml_parser::{TomlValue, parse_toml};
 
 use super::adr_sync::{
     check_adr_0001_sync, check_adr_0003_integrity, check_adr_0004_msrv_sync,
-    check_adr_index_registration,
+    check_adr_0005_tls_release_policy, check_adr_index_registration,
 };
 use super::ci_parity::{
     check_agent_mcp_transport_contract, check_ci_manifest_parity,
@@ -279,6 +279,7 @@ pub fn validate_repo_state(
             errors.extend(check_cancellable_io_interrupted(repo_root));
             errors.extend(check_adr_0001_sync(repo_root));
             errors.extend(check_adr_0004_msrv_sync(repo_root));
+            errors.extend(check_adr_0005_tls_release_policy(repo_root));
         }
     }
 

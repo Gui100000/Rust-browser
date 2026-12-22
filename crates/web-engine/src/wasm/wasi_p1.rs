@@ -15,11 +15,18 @@ use super::{WasiHostConfig, WasmExecutionLimits};
 const WASI_ESUCCESS: i32 = 0;
 const WASI_EACCES: i32 = 2;
 const WASI_EBADF: i32 = 8;
+const WASI_EFAULT: i32 = 21;
 const WASI_EINVAL: i32 = 28;
 const WASI_ENAMETOOLONG: i32 = 37;
 const WASI_ENOENT: i32 = 44;
 const WASI_ENOSYS: i32 = 52;
 const WASI_ENOTCAPABLE: i32 = 76;
+
+/// Maximum number of iovec entries accepted by a single `fd_write` call.
+const MAX_WASI_IOVS: usize = 1024;
+/// Deterministic fuel charged per iovec entry in `fd_write` so hostile zero-length or
+/// output-capped iovec arrays cannot spin CPU without yielding to fuel/deadline checks.
+const WASI_FD_WRITE_IOV_FUEL_COST: u64 = 4;
 
 const WASI_FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const WASI_FILETYPE_DIRECTORY: u8 = 3;
@@ -171,19 +178,6 @@ fn write_u64_le(
         .map_err(|_| WASI_EINVAL)
 }
 
-fn read_u32_le(
-    memory: wasmi::Memory,
-    caller: &wasmi::Caller<'_, WasiStoreState>,
-    ptr: i32,
-) -> Result<u32, i32> {
-    let offset = usize::try_from(ptr).map_err(|_| WASI_EINVAL)?;
-    let mut buf = [0u8; 4];
-    memory
-        .read(caller, offset, &mut buf)
-        .map_err(|_| WASI_EINVAL)?;
-    Ok(u32::from_le_bytes(buf))
-}
-
 fn write_string_table(
     memory: wasmi::Memory,
     caller: &mut wasmi::Caller<'_, WasiStoreState>,
@@ -324,40 +318,92 @@ pub(super) fn register_wasi_preview1(
             let Ok(iov_count) = usize::try_from(iovs_len) else {
                 return WASI_EINVAL;
             };
+            if iov_count > MAX_WASI_IOVS {
+                return WASI_EINVAL;
+            }
+
+            // Charge per-iovec fuel so hostile zero-length or output-capped iovec arrays
+            // cannot spin CPU without burning fuel and hitting wall-clock deadline checks.
+            if iov_count > 0
+                && let Ok(current_fuel) = caller.get_fuel()
+            {
+                let iov_fuel = (iov_count as u64).saturating_mul(WASI_FD_WRITE_IOV_FUEL_COST);
+                let _ = caller.set_fuel(current_fuel.saturating_sub(iov_fuel));
+            }
+
+            let iovs_ptr_u32 = iovs_ptr as u32;
+            let nwritten_ptr_u32 = nwritten_ptr as u32;
+
+            let (mem, state) = memory.data_and_store_mut(&mut caller);
+            let mem_len = mem.len();
+
+            // Validate `nwritten_ptr` (4-byte u32) up front with u32 + usize overflow checks.
+            let Some(nwritten_end_u32) = nwritten_ptr_u32.checked_add(4) else {
+                return WASI_EFAULT;
+            };
+            let nwritten_base = nwritten_ptr_u32 as usize;
+            let Some(nwritten_end) = nwritten_base.checked_add(4) else {
+                return WASI_EFAULT;
+            };
+            if (nwritten_end_u32 as usize) > mem_len || nwritten_end > mem_len {
+                return WASI_EFAULT;
+            }
+
+            // Validate the entire iovec array `[iovs_ptr .. iovs_ptr + iov_count * 8]`.
+            let Some(iovs_byte_len) = iov_count.checked_mul(8) else {
+                return WASI_EFAULT;
+            };
+            let Ok(iovs_byte_len_u32) = u32::try_from(iovs_byte_len) else {
+                return WASI_EFAULT;
+            };
+            let Some(iovs_end_u32) = iovs_ptr_u32.checked_add(iovs_byte_len_u32) else {
+                return WASI_EFAULT;
+            };
+            let iovs_base = iovs_ptr_u32 as usize;
+            let Some(iovs_end) = iovs_base.checked_add(iovs_byte_len) else {
+                return WASI_EFAULT;
+            };
+            if (iovs_end_u32 as usize) > mem_len || iovs_end > mem_len {
+                return WASI_EFAULT;
+            }
+
             let mut total_written: u32 = 0;
             for idx in 0..iov_count {
-                let Some(offset_bytes) = idx.checked_mul(8) else {
-                    return WASI_EINVAL;
+                let Some(entry_offset) = idx
+                    .checked_mul(8)
+                    .and_then(|off| iovs_base.checked_add(off))
+                else {
+                    return WASI_EFAULT;
                 };
-                let Ok(offset_i32) = i32::try_from(offset_bytes) else {
-                    return WASI_EINVAL;
+                let Some(entry_end) = entry_offset.checked_add(8) else {
+                    return WASI_EFAULT;
                 };
-                let Some(entry_ptr) = iovs_ptr.checked_add(offset_i32) else {
-                    return WASI_EINVAL;
+                let Some(entry) = mem.get(entry_offset..entry_end) else {
+                    return WASI_EFAULT;
                 };
-                let Ok(buf_ptr) = read_u32_le(memory, &caller, entry_ptr) else {
-                    return WASI_EINVAL;
-                };
-                let Some(len_ptr) = entry_ptr.checked_add(4) else {
-                    return WASI_EINVAL;
-                };
-                let Ok(buf_len) = read_u32_le(memory, &caller, len_ptr) else {
-                    return WASI_EINVAL;
-                };
-                let mut chunk = vec![0u8; buf_len as usize];
-                if memory.read(&caller, buf_ptr as usize, &mut chunk).is_err() {
-                    return WASI_EINVAL;
+                let buf_ptr = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+                let buf_len = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+
+                if buf_ptr.checked_add(buf_len).is_none() {
+                    return WASI_EFAULT;
                 }
+                let buf_start = buf_ptr as usize;
+                let Some(buf_end) = buf_start.checked_add(buf_len as usize) else {
+                    return WASI_EFAULT;
+                };
+                let Some(chunk) = mem.get(buf_start..buf_end) else {
+                    return WASI_EFAULT;
+                };
+
                 if fd == 1 {
-                    caller.data_mut().output.write_stdout(&chunk);
+                    state.output.write_stdout(chunk);
                 } else {
-                    caller.data_mut().output.write_stderr(&chunk);
+                    state.output.write_stderr(chunk);
                 }
                 total_written = total_written.saturating_add(buf_len);
             }
-            if let Err(code) = write_u32_le(memory, &mut caller, nwritten_ptr, total_written) {
-                return code;
-            }
+
+            mem[nwritten_base..nwritten_end].copy_from_slice(&total_written.to_le_bytes());
             WASI_ESUCCESS
         },
     )?;
@@ -548,4 +594,285 @@ pub(super) fn register_wasi_preview1(
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm::WasmiRuntime;
+
+    fn push_uleb(out: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_sleb_i32(out: &mut Vec<u8>, mut val: i32) {
+        loop {
+            let byte = (val & 0x7f) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_uleb(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        push_uleb(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Builds a 1-page (64 KiB) WASI module whose `main() -> i32` initializes optional data
+    /// bytes at offset `0` and invokes `fd_write(fd, iovs_ptr, iovs_len, nwritten_ptr)`,
+    /// returning the WASI errno.
+    fn build_fd_write_probe_module(
+        fd: i32,
+        iovs_ptr: u32,
+        iovs_len: i32,
+        nwritten_ptr: u32,
+        initial_mem_at_0: &[u8],
+    ) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section: 0 = (i32, i32, i32, i32) -> i32, 1 = () -> i32
+        push_section(
+            &mut wasm,
+            1,
+            &[
+                2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f,
+            ],
+        );
+        // Import section: func 0 = wasi_snapshot_preview1::fd_write (type 0)
+        let mut imports = vec![1];
+        push_str(&mut imports, "wasi_snapshot_preview1");
+        push_str(&mut imports, "fd_write");
+        imports.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut wasm, 2, &imports);
+        // Function section: func 1 = main (type 1)
+        push_section(&mut wasm, 3, &[1, 1]);
+        // Memory section: 1 memory, min 1 page (65536 bytes)
+        push_section(&mut wasm, 5, &[1, 0x00, 1]);
+        // Export section: "memory" -> mem 0, "main" -> func 1
+        let mut exports = vec![2];
+        push_str(&mut exports, "memory");
+        exports.extend_from_slice(&[0x02, 0x00]);
+        push_str(&mut exports, "main");
+        exports.extend_from_slice(&[0x00, 0x01]);
+        push_section(&mut wasm, 7, &exports);
+        // Code section: call fd_write(fd, iovs_ptr, iovs_len, nwritten_ptr)
+        let mut body = vec![0x00]; // 0 locals
+        body.push(0x41);
+        push_sleb_i32(&mut body, fd);
+        body.push(0x41);
+        push_sleb_i32(&mut body, iovs_ptr as i32);
+        body.push(0x41);
+        push_sleb_i32(&mut body, iovs_len);
+        body.push(0x41);
+        push_sleb_i32(&mut body, nwritten_ptr as i32);
+        body.extend_from_slice(&[0x10, 0x00, 0x0b]); // call 0, end
+        let mut code = vec![1];
+        push_uleb(&mut code, body.len() as u32);
+        code.extend_from_slice(&body);
+        push_section(&mut wasm, 10, &code);
+        // Data section: active segment at offset 0
+        if !initial_mem_at_0.is_empty() {
+            let mut data = vec![1, 0x00, 0x41, 0x00, 0x0b];
+            push_uleb(&mut data, initial_mem_at_0.len() as u32);
+            data.extend_from_slice(initial_mem_at_0);
+            push_section(&mut wasm, 11, &data);
+        }
+        wasm
+    }
+
+    fn iovec_bytes(buf_ptr: u32, buf_len: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&buf_ptr.to_le_bytes());
+        out[4..8].copy_from_slice(&buf_len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn fd_write_rejects_huge_buf_len_with_efault_without_allocating() {
+        // 1-page module passing buf_len = 0x7FFF_FFFF (2 GiB - 1) must return WASI_EFAULT
+        // with zero host heap allocation.
+        let iov = iovec_bytes(0, 0x7FFF_FFFF);
+        let wasm = build_fd_write_probe_module(1, 0, 1, 16, &iov);
+        let report = WasmiRuntime::new()
+            .execute_wasi_module(
+                &wasm,
+                &WasmExecutionLimits::default(),
+                &WasiHostConfig::default(),
+            )
+            .expect("host call should return WASI errno cleanly");
+        assert_eq!(report.output.as_deref(), Some("21")); // WASI_EFAULT
+        assert!(report.stdout.is_empty());
+    }
+
+    #[test]
+    fn fd_write_rejects_excessive_and_negative_iov_count_with_einval() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default();
+        let host = WasiHostConfig::default();
+
+        for bad_iovs_len in [1_000_000i32, (MAX_WASI_IOVS as i32) + 1, -1, i32::MIN] {
+            let wasm = build_fd_write_probe_module(1, 0, bad_iovs_len, 16, &[]);
+            let report = runtime
+                .execute_wasi_module(&wasm, &limits, &host)
+                .expect("excessive iov_count must return WASI_EINVAL cleanly");
+            assert_eq!(
+                report.output.as_deref(),
+                Some("28"), // WASI_EINVAL
+                "expected WASI_EINVAL for iovs_len={bad_iovs_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn fd_write_handles_zero_length_iovecs_at_valid_and_boundary_offsets() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default();
+        let host = WasiHostConfig::default();
+
+        // buf_len == 0 at offset 0 -> WASI_ESUCCESS
+        let iov_zero = iovec_bytes(0, 0);
+        let report_zero = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0, 1, 16, &iov_zero),
+                &limits,
+                &host,
+            )
+            .expect("zero-length iovec at offset 0 should succeed");
+        assert_eq!(report_zero.output.as_deref(), Some("0"));
+        assert!(report_zero.stdout.is_empty());
+
+        // buf_len == 0 at exact end of 1-page memory (65536) -> WASI_ESUCCESS
+        let iov_end = iovec_bytes(65_536, 0);
+        let report_end = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0, 1, 16, &iov_end),
+                &limits,
+                &host,
+            )
+            .expect("zero-length iovec at exact end-of-memory should succeed");
+        assert_eq!(report_end.output.as_deref(), Some("0"));
+
+        // buf_len == 0 past end of 1-page memory (65537) -> WASI_EFAULT
+        let iov_past = iovec_bytes(65_537, 0);
+        let report_past = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0, 1, 16, &iov_past),
+                &limits,
+                &host,
+            )
+            .expect("zero-length iovec past end-of-memory should return EFAULT");
+        assert_eq!(report_past.output.as_deref(), Some("21"));
+
+        // iov_count == 0 at exact end-of-memory (65536) -> WASI_ESUCCESS
+        let report_empty_end = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 65_536, 0, 16, &[]),
+                &limits,
+                &host,
+            )
+            .expect("empty iov array at end-of-memory should succeed");
+        assert_eq!(report_empty_end.output.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn fd_write_rejects_u32_overflow_in_buf_iovs_and_nwritten_pointers() {
+        let runtime = WasmiRuntime::new();
+        let limits = WasmExecutionLimits::default();
+        let host = WasiHostConfig::default();
+
+        // buf_ptr + buf_len wraps u32 (0xFFFF_FFF0 + 0x20)
+        let iov_wrap = iovec_bytes(0xFFFF_FFF0, 0x20);
+        let r1 = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0, 1, 16, &iov_wrap),
+                &limits,
+                &host,
+            )
+            .expect("u32 overflow on buf_ptr + buf_len must return EFAULT");
+        assert_eq!(r1.output.as_deref(), Some("21"));
+
+        // iovs_ptr + i * 8 wraps u32 (0xFFFF_FFFC + 8)
+        let r2 = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0xFFFF_FFFC, 1, 16, &[]),
+                &limits,
+                &host,
+            )
+            .expect("u32 overflow on iovs_ptr + 8 must return EFAULT");
+        assert_eq!(r2.output.as_deref(), Some("21"));
+
+        // nwritten_ptr + 4 wraps u32 (0xFFFF_FFFE + 4)
+        let r3 = runtime
+            .execute_wasi_module(
+                &build_fd_write_probe_module(1, 0, 0, 0xFFFF_FFFE, &[]),
+                &limits,
+                &host,
+            )
+            .expect("u32 overflow on nwritten_ptr + 4 must return EFAULT");
+        assert_eq!(r3.output.as_deref(), Some("21"));
+    }
+
+    #[test]
+    fn fd_write_preserves_valid_multi_iovec_writes_and_charges_per_iovec_fuel() {
+        let runtime = WasmiRuntime::new();
+        // Memory layout: [0..8] iov0 -> (32, 5) "hello", [8..16] iov1 -> (37, 6) " world",
+        // [16..20] nwritten, [32..43] "hello world".
+        let mut mem = vec![0u8; 43];
+        mem[0..8].copy_from_slice(&iovec_bytes(32, 5));
+        mem[8..16].copy_from_slice(&iovec_bytes(37, 6));
+        mem[32..43].copy_from_slice(b"hello world");
+
+        let wasm = build_fd_write_probe_module(1, 0, 2, 16, &mem);
+        let report = runtime
+            .execute_wasi_module(
+                &wasm,
+                &WasmExecutionLimits::default(),
+                &WasiHostConfig {
+                    max_output_bytes: 8,
+                    ..WasiHostConfig::default()
+                },
+            )
+            .expect("valid multi-iovec write should succeed");
+        assert_eq!(report.output.as_deref(), Some("0"));
+        assert_eq!(report.stdout, "hello wo");
+        assert!(report.truncated);
+
+        // Verify per-iovec fuel charging: 1024 zero-length iovecs must consume at least
+        // 1024 * WASI_FD_WRITE_IOV_FUEL_COST fuel in a single call.
+        let zero_iovs_wasm = build_fd_write_probe_module(1, 0, MAX_WASI_IOVS as i32, 16, &[]);
+        let fuel_report = runtime
+            .execute_wasi_module(
+                &zero_iovs_wasm,
+                &WasmExecutionLimits::default(),
+                &WasiHostConfig::default(),
+            )
+            .expect("1024 zero-length iovecs within budget should succeed");
+        assert_eq!(fuel_report.output.as_deref(), Some("0"));
+        assert!(
+            fuel_report.fuel_consumed >= (MAX_WASI_IOVS as u64) * WASI_FD_WRITE_IOV_FUEL_COST,
+            "expected per-iovec fuel >= {}, got {}",
+            (MAX_WASI_IOVS as u64) * WASI_FD_WRITE_IOV_FUEL_COST,
+            fuel_report.fuel_consumed
+        );
+    }
 }

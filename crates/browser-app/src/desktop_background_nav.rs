@@ -537,7 +537,7 @@ impl BackgroundNavigationCoordinator {
                 live_shell.set_navigation_state(nav);
             }
             if let Some(last_error) = errors.last() {
-                live_shell.announce_polite_status(last_error.clone());
+                live_shell.announce_error_status(last_error.clone());
             }
         }
 

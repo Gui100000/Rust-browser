@@ -229,7 +229,7 @@ fn process_desktop_frame_internal(
     }
 
     if let Some(last_error) = errors.last() {
-        live_shell.announce_polite_status(last_error.clone());
+        live_shell.announce_error_status(last_error.clone());
     } else if let Some(last_status) = status_announcements.last() {
         live_shell.announce_polite_status(last_status.clone());
     }

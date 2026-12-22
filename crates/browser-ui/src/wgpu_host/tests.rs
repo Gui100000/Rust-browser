@@ -3637,3 +3637,117 @@ fn dispatch_surface_initialized_events_requests_redraw_even_without_os_theme() {
     assert_eq!(theme_events, vec![true]);
     assert_eq!(redraw_requests, 2);
 }
+
+#[test]
+fn desktop_status_bar_renders_high_contrast_error_pill_and_dismisses_without_stealing_focus() {
+    use crate::accessibility::{
+        AccessibleRole, AnnouncementSeverity, ChromeFocusTarget, LivePoliteness,
+    };
+    use crate::wgpu_host::theme::{ChromePalette, wcag_contrast_ratio};
+
+    assert_eq!(AnnouncementSeverity::default(), AnnouncementSeverity::Info);
+
+    fn find_text_shape_rect_and_color(
+        shapes: &[egui::epaint::ClippedShape],
+        label: &str,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::epaint::Shape, label: &str) -> Option<(egui::Rect, egui::Color32)> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    let color = text.galley.job.sections.first().map_or(
+                        text.override_text_color
+                            .unwrap_or(egui::Color32::TRANSPARENT),
+                        |s| s.format.color,
+                    );
+                    Some((rect, color))
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    children.iter().find_map(|child| walk(child, label))
+                }
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, label))
+    }
+
+    let error_copy =
+        "Navigation blocked by security policy. Check the address and try a public HTTPS URL.";
+
+    // Verify error pill renders with WCAG 2.2 AA contrast across all four ChromePalette themes.
+    for (is_dark, high_contrast) in [(false, false), (true, false), (false, true), (true, true)] {
+        let palette = ChromePalette::resolve(is_dark, high_contrast);
+        assert!(
+            wcag_contrast_ratio(palette.error_text, palette.window_bg) >= 4.5,
+            "error pill text must satisfy WCAG 2.2 AA 4.5:1 on pill fill"
+        );
+        assert!(
+            wcag_contrast_ratio(palette.error_text, palette.surface_container_low) >= 3.0,
+            "error pill border must satisfy WCAG 2.2 AA 3.0:1 on status bar fill"
+        );
+
+        let mut shell = sample_desktop_shell();
+        shell.set_system_prefers_dark(Some(is_dark));
+        shell.settings_mut().high_contrast_mode = high_contrast;
+        shell.announce_error_status(error_copy);
+
+        let mut host = WgpuEguiUiHost::default();
+        let (mut out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1600.0, 900.0));
+        let (_, msg_color) = find_text_shape_rect_and_color(&out.shapes, error_copy)
+            .expect("error pill message must be rendered in status bar");
+        assert_eq!(msg_color, palette.error_text);
+
+        let (_, dismiss_color) = find_text_shape_rect_and_color(&out.shapes, "Dismiss")
+            .expect("Dismiss button must be rendered inside error pill");
+        assert_eq!(dismiss_color, palette.error_text);
+        out.textures_delta.clear();
+    }
+
+    // Verify assertive metadata, focus preservation, and clicking Dismiss clears the error pill.
+    let mut shell = sample_desktop_shell();
+    shell.set_focus(ChromeFocusTarget::UrlBar);
+    let focus_rev_before = shell.focus_revision();
+    let seq_before = shell.announcement_sequence();
+
+    shell.announce_error_status(error_copy);
+    assert_eq!(shell.announcement_sequence(), seq_before + 1);
+    assert_eq!(shell.latest_announcement().role, AccessibleRole::Alert);
+    assert_eq!(
+        shell.latest_announcement().politeness,
+        LivePoliteness::Assertive
+    );
+    assert_eq!(
+        shell.latest_announcement().severity,
+        AnnouncementSeverity::Error
+    );
+    assert_eq!(shell.focus_state().active_target, ChromeFocusTarget::UrlBar);
+    assert_eq!(shell.focus_revision(), focus_rev_before);
+
+    let mut host = WgpuEguiUiHost::default();
+    let _ = click_top_bar_button(&mut host, &mut shell, "Dismiss");
+
+    assert_eq!(
+        shell.latest_announcement().severity,
+        AnnouncementSeverity::Info
+    );
+    assert_eq!(
+        shell.latest_announcement().politeness,
+        LivePoliteness::Polite
+    );
+    assert_eq!(shell.latest_announcement().role, AccessibleRole::Status);
+    assert!(shell.latest_announcement().message.is_empty());
+    assert_eq!(
+        shell.focus_state().active_target,
+        ChromeFocusTarget::UrlBar,
+        "dismissing status bar error pill must not steal keyboard focus"
+    );
+    assert_eq!(shell.focus_revision(), focus_rev_before);
+
+    // Subsequent frame omits the dismissed error text and Dismiss button.
+    let (mut after_out, _) = host.render_chrome_frame(&mut shell, desktop_raw_input(1600.0, 900.0));
+    assert!(find_text_center_in_shapes(&after_out.shapes, error_copy).is_none());
+    assert!(find_text_center_in_shapes(&after_out.shapes, "Dismiss").is_none());
+    after_out.textures_delta.clear();
+}

@@ -4,7 +4,9 @@
 
 use browser_core::TrustLevel;
 
-use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, ViewportBounds};
+use crate::accessibility::{
+    AccessKitBridge, AnnouncementSeverity, ChromeFocusTarget, ViewportBounds,
+};
 use crate::host::SurfaceAttachmentState;
 use crate::safety_prompt::{PreAuthDecisionCommand, SafetyPromptActionKind};
 use crate::shell::HeadlessUiShell;
@@ -240,11 +242,15 @@ pub(crate) fn render_safety_prompt_modal(
 
 pub(crate) fn render_status_bar(
     ui: &mut egui::Ui,
-    shell: &HeadlessUiShell,
+    shell: &mut HeadlessUiShell,
     palette: &ChromePalette,
     attachment: SurfaceAttachmentState,
     viewport_binding: Option<ViewportSurfaceBinding>,
 ) {
+    let mut dismiss_clicked = false;
+    let status_severity = shell.latest_announcement().severity;
+    let status_msg = shell.latest_announcement().message.trim().to_owned();
+
     ui.horizontal(|ui| {
         let (dot_color, surface_label) = match (attachment, viewport_binding) {
             (
@@ -269,10 +275,59 @@ pub(crate) fn render_status_bar(
             "AI Translation: {}",
             shell.translation_override().active_mode_badge()
         ));
-        let status_msg = shell.latest_announcement().message.trim();
         if !status_msg.is_empty() {
             ui.separator();
-            ui.weak(status_msg);
+            match status_severity {
+                AnnouncementSeverity::Error => {
+                    let stroke_width = if palette.is_high_contrast { 1.5 } else { 1.0 };
+                    egui::Frame::NONE
+                        .fill(palette.window_bg)
+                        .stroke(egui::Stroke::new(stroke_width, palette.error_text))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (err_dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(10.0, 10.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    err_dot.center(),
+                                    4.0,
+                                    palette.error_text,
+                                );
+                                ui.label(
+                                    egui::RichText::new(&status_msg)
+                                        .color(palette.error_text)
+                                        .strong(),
+                                );
+                                let dismiss_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Dismiss")
+                                                .color(palette.error_text)
+                                                .strong(),
+                                        )
+                                        .min_size(egui::vec2(MIN_TARGET_PX, MIN_TARGET_PX)),
+                                    )
+                                    .on_hover_text("Dismiss error message");
+                                if dismiss_btn.clicked() {
+                                    dismiss_clicked = true;
+                                }
+                            });
+                        });
+                }
+                AnnouncementSeverity::Warning => {
+                    ui.label(
+                        egui::RichText::new(&status_msg)
+                            .color(palette.notice_border)
+                            .strong(),
+                    );
+                }
+                AnnouncementSeverity::Info => {
+                    ui.weak(&status_msg);
+                }
+            }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -284,6 +339,10 @@ pub(crate) fn render_status_bar(
             ui.weak(a11y_label);
         });
     });
+
+    if dismiss_clicked {
+        shell.dismiss_status_announcement();
+    }
 }
 
 #[cfg(test)]

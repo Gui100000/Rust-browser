@@ -17,8 +17,10 @@ use browser_ui::{
 use crate::live_session::AsyncHandoffResolutionRequest;
 use crate::{BrowserApp, BrowserAppSession};
 
-const DESKTOP_NAVIGATION_FAILED_STATUS: &str =
-    "Unable to load page. Check your connection or select Reload.";
+#[path = "desktop_host_errors.rs"]
+mod desktop_host_errors;
+
+pub(crate) use desktop_host_errors::DesktopErrorFormatter;
 
 /// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
 /// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
@@ -42,16 +44,16 @@ pub fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) ->
 }
 
 /// Records a redacted desktop GUI action error in [`BrowserApp::action_log_store`] and returns
-/// the user-facing redacted status message for live-region / status-bar announcement.
+/// concise plain-language user copy for assertive live-region / status-bar announcement.
 pub(crate) fn record_redacted_desktop_error(
     app: &mut BrowserApp,
     action_kind: &str,
     raw_error: &str,
 ) -> String {
     let redacted = redact_sensitive_text(raw_error.trim());
-    let summary = format!("Desktop action '{action_kind}' failed: {redacted}");
-    record_desktop_error_log_entry(app, action_kind, summary.clone());
-    summary
+    let log_summary = format!("Desktop action '{action_kind}' failed: {redacted}");
+    record_desktop_error_log_entry(app, action_kind, log_summary);
+    DesktopErrorFormatter::format_action_error(action_kind, raw_error).to_owned()
 }
 
 fn record_desktop_error_log_entry(app: &mut BrowserApp, action_kind: &str, summary: String) {
@@ -79,17 +81,10 @@ pub(crate) fn record_desktop_core_error(
     action_kind: &str,
     err: &CoreError,
 ) -> String {
-    if matches!(err, CoreError::NavigationFailed(_)) {
-        let redacted = redact_sensitive_text(err.to_string().trim());
-        record_desktop_error_log_entry(
-            app,
-            action_kind,
-            format!("{DESKTOP_NAVIGATION_FAILED_STATUS} ({redacted})"),
-        );
-        DESKTOP_NAVIGATION_FAILED_STATUS.to_owned()
-    } else {
-        record_redacted_desktop_error(app, action_kind, &err.to_string())
-    }
+    let redacted = redact_sensitive_text(err.to_string().trim());
+    let user_message = DesktopErrorFormatter::format_core_error(err);
+    record_desktop_error_log_entry(app, action_kind, format!("{user_message} ({redacted})"));
+    user_message.to_owned()
 }
 
 fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
@@ -605,7 +600,7 @@ pub(crate) fn apply_async_handoff_resolutions(
         }
         sync_shell_from_app(&app, shell);
         if let Some(status) = last_status {
-            shell.announce_polite_status(status);
+            shell.announce_error_status(status);
         }
     }
 }

@@ -98,10 +98,11 @@ pub mod wgpu_host;
 #[cfg(feature = "accesskit")]
 pub use accessibility::AccessKitBridge;
 pub use accessibility::{
-    AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, ChromeFocusTarget, FocusState,
-    FocusVisibleMode, LivePoliteness, NoopAccessibilityBridge, RecordingAccessibilityBridge,
-    StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel, VIEWPORT_NODE_ID_BASE,
-    ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds, ViewportNodeRole,
+    AccessibilityBridge, AccessibilitySnapshot, AccessibleRole, AnnouncementSeverity,
+    ChromeFocusTarget, FocusState, FocusVisibleMode, LivePoliteness, NoopAccessibilityBridge,
+    RecordingAccessibilityBridge, StatusAnnouncement, TabTreeModel, TabTreeNode, UrlBarModel,
+    VIEWPORT_NODE_ID_BASE, ViewportAccessibilityNode, ViewportAccessibilitySubtree, ViewportBounds,
+    ViewportNodeRole,
 };
 pub use action_log_ui::{ActionLogCommand, ActionLogViewerModel};
 pub use ai_inspector::{

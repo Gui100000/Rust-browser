@@ -90,6 +90,23 @@ fn map_engine_error(err: &EngineError) -> CoreError {
     }
 }
 
+fn map_agent_error(agent_err: &agent_mcp::AgentError) -> (CoreError, String) {
+    match agent_err {
+        agent_mcp::AgentError::Engine(engine_err) => {
+            (map_engine_error(engine_err), engine_err.to_string())
+        }
+        agent_mcp::AgentError::Core(core_err) => (core_err.clone(), core_err.to_string()),
+        agent_mcp::AgentError::NavigationBlocked(reason) => (
+            CoreError::NavigationBlocked(redact_sensitive_text(reason)),
+            reason.clone(),
+        ),
+        other => (
+            CoreError::NavigationFailed(redact_sensitive_text(&other.to_string())),
+            other.to_string(),
+        ),
+    }
+}
+
 impl BrowserApp {
     fn should_sync_viewport_accessibility(&self) -> bool {
         self.config.execution_mode == ExecutionMode::Gui
@@ -167,22 +184,7 @@ impl BrowserApp {
                 Ok(final_url)
             }
             Err(agent_err) => {
-                let (core_err, raw_reason) = match &agent_err {
-                    agent_mcp::AgentError::Engine(engine_err) => {
-                        (map_engine_error(engine_err), engine_err.to_string())
-                    }
-                    agent_mcp::AgentError::Core(core_err) => {
-                        (core_err.clone(), core_err.to_string())
-                    }
-                    agent_mcp::AgentError::NavigationBlocked(reason) => (
-                        CoreError::NavigationBlocked(redact_sensitive_text(reason)),
-                        reason.clone(),
-                    ),
-                    other => (
-                        CoreError::NavigationFailed(redact_sensitive_text(&other.to_string())),
-                        other.to_string(),
-                    ),
-                };
+                let (core_err, raw_reason) = map_agent_error(&agent_err);
                 if matches!(core_err, CoreError::NavigationFailed(_)) {
                     let error_html = build_navigation_error_html(url, &raw_reason);
                     self.orchestrator
@@ -398,13 +400,13 @@ impl BrowserApp {
         Ok(())
     }
 
-    /// Navigates [`web_engine::PureRustWebEngine`] before activating `id` and returns the engine
-    /// navigation result so callers (such as FFI shells) can render a network-error fallback page
-    /// when offline without triggering a duplicate network fetch.
+    /// Navigates [`agent_mcp::SharedStateOrchestrator::navigate_human`] before activating `id`
+    /// and returns the engine navigation result so callers (such as FFI shells) can render a
+    /// network-error fallback page when offline without triggering a duplicate network fetch.
     ///
-    /// If engine navigation fails with a policy block (`err.is_policy_block()`), the active tab
-    /// in [`browser_core::InMemoryTabManager`], [`agent_mcp::SharedStateOrchestrator`], and the
-    /// UI URL bar remains on the previously active tab.
+    /// If navigation fails with a policy block (`err.is_policy_block()`), the active tab in
+    /// [`browser_core::InMemoryTabManager`], [`agent_mcp::SharedStateOrchestrator`], and the UI
+    /// URL bar remains on the previously active tab.
     pub fn activate_tab_with_engine_result(
         &mut self,
         id: TabId,
@@ -414,38 +416,58 @@ impl BrowserApp {
             .get_tab(id)
             .map(|tab| tab.url.clone())
             .ok_or(CoreError::TabNotFound(id))?;
-        let partition = self.human_cookie_partition_for_tab(Some(id));
-        let engine_result = if url.trim().is_empty() {
-            Ok(())
+        let nav_outcome: Result<Option<String>, EngineError> = if url.trim().is_empty() {
+            Ok(None)
         } else {
+            let partition = self.human_cookie_partition_for_tab(Some(id));
             self.orchestrator
                 .engine_mut()
-                .navigate_in_partition(&url, partition)
+                .set_cookie_partition(partition);
+            let nav_res = self.orchestrator.navigate_human(&url, Some(id));
+            self.orchestrator.engine_mut().set_cookie_partition(None);
+            match nav_res {
+                Ok(final_url) => Ok(Some(final_url)),
+                Err(agent_mcp::AgentError::Engine(err)) => Err(err),
+                Err(agent_mcp::AgentError::NavigationBlocked(reason)) => {
+                    Err(EngineError::NavigationFailed {
+                        url: "<redacted>".to_owned(),
+                        reason: redact_sensitive_text(&reason),
+                    })
+                }
+                Err(agent_mcp::AgentError::Core(err)) => return Err(err),
+                Err(other) => Err(EngineError::NavigationFailed {
+                    url: redact_sensitive_text(&url),
+                    reason: redact_sensitive_text(&other.to_string()),
+                }),
+            }
         };
-        if let Err(err) = engine_result {
-            if err.is_policy_block() {
+        let final_url = match nav_outcome {
+            Ok(final_url) => final_url,
+            Err(err) => {
+                if err.is_policy_block() {
+                    self.ui.sync_tabs(&self.tabs.list_tabs());
+                    self.sync_active_tab_navigation_state();
+                    return Ok(Err(err));
+                }
+                self.tabs.activate_tab(id)?;
+                let _ = self.orchestrator.set_active_tab(id);
+                self.orchestrator.engine_mut().set_viewport_zoom(1.0);
+                self.sync_viewport_accessibility_if_needed();
+                self.sync_compatibility_notices();
                 self.ui.sync_tabs(&self.tabs.list_tabs());
                 self.sync_active_tab_navigation_state();
+                self.sync_active_tab_context_panel();
                 return Ok(Err(err));
             }
-            self.tabs.activate_tab(id)?;
-            let _ = self.orchestrator.set_active_tab(id);
-            self.orchestrator.engine_mut().set_viewport_zoom(1.0);
-            self.sync_viewport_accessibility_if_needed();
-            self.sync_compatibility_notices();
-            self.ui.sync_tabs(&self.tabs.list_tabs());
-            self.sync_active_tab_navigation_state();
-            self.sync_active_tab_context_panel();
-            return Ok(Err(err));
-        }
+        };
         self.tabs.activate_tab(id)?;
         let _ = self.orchestrator.set_active_tab(id);
         self.orchestrator.engine_mut().set_viewport_zoom(1.0);
-        if !url.trim().is_empty() {
-            let final_url = self.orchestrator.engine().current_url().to_owned();
-            if !final_url.is_empty() && final_url != url {
-                let _ = self.tabs.update_tab_url(id, &final_url);
-            }
+        if let Some(final_url) = final_url
+            && !final_url.is_empty()
+            && final_url != url
+        {
+            let _ = self.tabs.update_tab_url(id, &final_url);
         }
         self.sync_viewport_accessibility_if_needed();
         self.sync_compatibility_notices();
@@ -588,17 +610,17 @@ impl BrowserApp {
         feature = "gui-wgpu",
         not(any(target_os = "android", target_os = "ios"))
     ))]
-    pub(crate) fn apply_background_navigation_error(
+    fn finish_background_navigation_error(
         &mut self,
         tab_id: TabId,
         requested_url: &str,
-        engine_err: &EngineError,
+        core_err: CoreError,
+        raw_reason: &str,
     ) -> CoreError {
         let _ = self.tabs.set_tab_loading(tab_id, false);
-        let core_err = map_engine_error(engine_err);
         let is_active_tab = self.tabs.active_tab().is_some_and(|tab| tab.id == tab_id);
         if is_active_tab && matches!(core_err, CoreError::NavigationFailed(_)) {
-            let error_html = build_navigation_error_html(requested_url, &engine_err.to_string());
+            let error_html = build_navigation_error_html(requested_url, raw_reason);
             self.orchestrator
                 .engine_mut()
                 .load_html("about:error", &error_html);
@@ -614,6 +636,27 @@ impl BrowserApp {
         feature = "gui-wgpu",
         not(any(target_os = "android", target_os = "ios"))
     ))]
+    pub(crate) fn apply_background_navigation_error(
+        &mut self,
+        tab_id: TabId,
+        requested_url: &str,
+        engine_err: &EngineError,
+    ) -> CoreError {
+        self.orchestrator
+            .record_human_navigation_failure(Some(tab_id), requested_url, engine_err);
+        let core_err = map_engine_error(engine_err);
+        self.finish_background_navigation_error(
+            tab_id,
+            requested_url,
+            core_err,
+            &engine_err.to_string(),
+        )
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
     pub(crate) fn commit_background_page(
         &mut self,
         tab_id: TabId,
@@ -622,11 +665,9 @@ impl BrowserApp {
     ) -> Result<String, CoreError> {
         match self
             .orchestrator
-            .engine_mut()
-            .commit_prepared_document(requested_url, prepared)
+            .commit_human_fetched_page(Some(tab_id), requested_url, prepared)
         {
-            Ok(_) => {
-                let final_url = self.orchestrator.engine().current_url().to_owned();
+            Ok(final_url) => {
                 self.sync_viewport_accessibility_if_needed();
                 self.sync_compatibility_notices();
                 Ok(if final_url.is_empty() {
@@ -635,8 +676,14 @@ impl BrowserApp {
                     final_url
                 })
             }
-            Err(engine_err) => {
-                Err(self.apply_background_navigation_error(tab_id, requested_url, &engine_err))
+            Err(agent_err) => {
+                let (core_err, raw_reason) = map_agent_error(&agent_err);
+                Err(self.finish_background_navigation_error(
+                    tab_id,
+                    requested_url,
+                    core_err,
+                    &raw_reason,
+                ))
             }
         }
     }
@@ -1217,5 +1264,269 @@ mod tests {
             .find(|t| t.active)
             .expect("fallback tab active in orchestrator");
         assert_eq!(app.web_engine().current_url(), active_after.url);
+    }
+
+    #[test]
+    fn activate_tab_with_engine_result_routes_through_navigate_human_for_success_policy_and_errors()
+    {
+        use browser_core::{
+            ActionActorSegment, ActionLogFilter, ActionOutcome, AuditEventKind, AuditOutcome,
+            InMemoryAuditSink,
+        };
+
+        let fetcher = Arc::new(MockNavFetcher::new());
+        fetcher.set_html(
+            "https://alpha.example/start",
+            "https://alpha.example/final",
+            "<html><head><title>Alpha</title></head><body><h1>Alpha</h1></body></html>",
+        );
+        fetcher.set_html(
+            "https://beta.example/home",
+            "https://beta.example/home",
+            "<html><head><title>Beta</title></head><body><h1>Beta</h1></body></html>",
+        );
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        )
+        .with_audit_sink(Box::new(InMemoryAuditSink::new()));
+        app.with_http_fetcher(Arc::clone(&fetcher) as Arc<dyn HttpFetcher>);
+
+        let alpha_id = app
+            .open_tab("https://alpha.example/start")
+            .expect("open alpha tab");
+        let beta_id = app
+            .open_tab("https://beta.example/home")
+            .expect("open beta tab");
+
+        // 1. Successful switch to alpha updates governance snapshot, Action Log, and audit trail.
+        fetcher.set_html(
+            "https://alpha.example/final",
+            "https://alpha.example/final-v2",
+            "<html><head><title>Alpha V2</title></head><body><h1>Alpha V2</h1></body></html>",
+        );
+        let actions_before = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before = app.audit_sink().snapshot().len();
+
+        let switch_res = app
+            .activate_tab_with_engine_result(alpha_id)
+            .expect("tab lookup succeeds");
+        assert!(switch_res.is_ok(), "tab switch should succeed");
+
+        let alpha_snap = app
+            .orchestrator()
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == alpha_id)
+            .expect("alpha tab snapshot present");
+        assert!(alpha_snap.active);
+        assert_eq!(alpha_snap.url, "https://alpha.example/final-v2");
+
+        let actions_after_ok = app.query_action_logs(&ActionLogFilter::default());
+        assert_eq!(actions_after_ok.len(), actions_before + 1);
+        let last_action = actions_after_ok.last().expect("new action log entry");
+        assert_eq!(last_action.segment, ActionActorSegment::Human);
+        assert_eq!(last_action.action_kind, "navigate_human");
+        assert_eq!(last_action.tab_id, Some(alpha_id.0));
+        assert_eq!(last_action.outcome, ActionOutcome::Succeeded);
+
+        let audit_after_ok = app.audit_sink().snapshot();
+        assert_eq!(audit_after_ok.len(), audit_before + 1);
+        let last_audit = audit_after_ok.last().expect("new audit entry");
+        assert_eq!(last_audit.event, AuditEventKind::Navigation);
+        assert_eq!(last_audit.tab_id, Some(alpha_id));
+        assert_eq!(last_audit.outcome, AuditOutcome::Allowed);
+
+        // 2. Policy block (HTTPS->HTTP downgrade) keeps alpha active and logs an error audit entry.
+        fetcher.set_html(
+            "https://beta.example/home",
+            "http://beta.example/insecure",
+            "<html><body>Insecure</body></html>",
+        );
+        let actions_before_block = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before_block = app.audit_sink().snapshot().len();
+
+        let blocked_err = app
+            .activate_tab_with_engine_result(beta_id)
+            .expect("tab lookup succeeds")
+            .expect_err("downgrade redirect must be policy-blocked");
+        assert!(blocked_err.is_policy_block());
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(alpha_id));
+        assert_eq!(
+            app.query_action_logs(&ActionLogFilter::default()).len(),
+            actions_before_block + 1
+        );
+        assert_eq!(app.audit_sink().snapshot().len(), audit_before_block + 1);
+
+        // 3. Transport failure activates beta and logs Action Log + AuditEventKind::Navigation.
+        fetcher.set_error(
+            "https://beta.example/home",
+            HttpFetchError::DnsResolutionFailed {
+                redacted_url: "https://beta.example/home".to_owned(),
+                reason: "offline".to_owned(),
+            },
+        );
+        let actions_before_err = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before_err = app.audit_sink().snapshot().len();
+
+        let transport_err = app
+            .activate_tab_with_engine_result(beta_id)
+            .expect("tab lookup succeeds")
+            .expect_err("transport error must be returned");
+        assert!(!transport_err.is_policy_block());
+        assert_eq!(app.tabs().active_tab().map(|t| t.id), Some(beta_id));
+
+        let actions_after_err = app.query_action_logs(&ActionLogFilter::default());
+        assert_eq!(actions_after_err.len(), actions_before_err + 1);
+        assert_eq!(
+            actions_after_err.last().expect("transport action").outcome,
+            ActionOutcome::Failed
+        );
+        let audit_after_err = app.audit_sink().snapshot();
+        assert_eq!(audit_after_err.len(), audit_before_err + 1);
+        let last_err_audit = audit_after_err.last().expect("transport audit");
+        assert_eq!(last_err_audit.event, AuditEventKind::Navigation);
+        assert_eq!(last_err_audit.tab_id, Some(beta_id));
+        assert!(matches!(last_err_audit.outcome, AuditOutcome::Error { .. }));
+    }
+
+    #[cfg(all(
+        feature = "gui-wgpu",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn commit_background_page_and_error_populate_governance_action_log_and_audit() {
+        use browser_core::{
+            ActionActorSegment, ActionLogFilter, ActionOutcome, AuditEventKind, AuditOutcome,
+            InMemoryAuditSink,
+        };
+        use web_engine::{
+            DomDocument, EngineError, FetchedPageMetadata, FetchedSubresourceBundle,
+            PreparedDocument,
+        };
+
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig::default(),
+            ViewportSize::new(1280, 800, 1.0),
+        )
+        .with_audit_sink(Box::new(InMemoryAuditSink::new()));
+
+        let tab_id = app
+            .tabs()
+            .active_tab()
+            .map(|t| t.id)
+            .expect("initial active tab");
+
+        let make_prepared = |final_url: &str, html: &str| PreparedDocument {
+            dom: DomDocument::parse_html_uncomputed(html),
+            page_metadata: FetchedPageMetadata {
+                response: HttpResponseMetadata {
+                    final_url: final_url.to_owned(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    content_language: None,
+                    x_robots_tag: None,
+                    tdm_reservation: None,
+                    tdm_policy: None,
+                    headers: BTreeMap::new(),
+                    raw_headers: Vec::new(),
+                },
+                robots_txt: None,
+            },
+            subresources: FetchedSubresourceBundle::default(),
+        };
+
+        // 1. Successful background commit updates governance snapshot, Action Log, and audit.
+        let actions_before = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before = app.audit_sink().snapshot().len();
+
+        let committed_url = app
+            .commit_background_page(
+                tab_id,
+                "https://bg.example/start",
+                make_prepared(
+                    "https://bg.example/final",
+                    "<html><head><title>BG</title></head><body><h1>Background Page</h1></body></html>",
+                ),
+            )
+            .expect("commit_background_page should succeed");
+        assert_eq!(committed_url, "https://bg.example/final");
+
+        let snap = app
+            .orchestrator()
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == tab_id)
+            .expect("tab snapshot present");
+        assert_eq!(snap.url, "https://bg.example/final");
+
+        let actions_after_ok = app.query_action_logs(&ActionLogFilter::default());
+        assert_eq!(actions_after_ok.len(), actions_before + 1);
+        let ok_action = actions_after_ok.last().expect("ok action");
+        assert_eq!(ok_action.segment, ActionActorSegment::Human);
+        assert_eq!(ok_action.action_kind, "navigate_human");
+        assert_eq!(ok_action.outcome, ActionOutcome::Succeeded);
+
+        let audit_after_ok = app.audit_sink().snapshot();
+        assert_eq!(audit_after_ok.len(), audit_before + 1);
+        let ok_audit = audit_after_ok.last().expect("ok audit");
+        assert_eq!(ok_audit.event, AuditEventKind::Navigation);
+        assert_eq!(ok_audit.outcome, AuditOutcome::Allowed);
+
+        // 2. Background commit error (HTTPS->HTTP downgrade) logs once and does not double-log.
+        let actions_before_commit_err = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before_commit_err = app.audit_sink().snapshot().len();
+
+        let commit_err = app
+            .commit_background_page(
+                tab_id,
+                "https://bg.example/secure",
+                make_prepared(
+                    "http://bg.example/insecure",
+                    "<html><body>Insecure</body></html>",
+                ),
+            )
+            .expect_err("downgrade redirect must fail at commit");
+        assert!(matches!(commit_err, CoreError::NavigationBlocked(_)));
+        assert_eq!(
+            app.query_action_logs(&ActionLogFilter::default()).len(),
+            actions_before_commit_err + 1
+        );
+        assert_eq!(
+            app.audit_sink().snapshot().len(),
+            audit_before_commit_err + 1
+        );
+
+        // 3. Background fetch error logs Action Log + AuditEventKind::Navigation and renders about:error.
+        let actions_before_bg_err = app.query_action_logs(&ActionLogFilter::default()).len();
+        let audit_before_bg_err = app.audit_sink().snapshot().len();
+
+        let transport_err = EngineError::NavigationFailed {
+            url: "https://offline.example/bg".to_owned(),
+            reason: "DNS resolution failed: NXDOMAIN".to_owned(),
+        };
+        let core_err = app.apply_background_navigation_error(
+            tab_id,
+            "https://offline.example/bg",
+            &transport_err,
+        );
+        assert!(matches!(core_err, CoreError::NavigationFailed(_)));
+        assert_eq!(app.web_engine().current_url(), "about:error");
+
+        let actions_after_bg_err = app.query_action_logs(&ActionLogFilter::default());
+        assert_eq!(actions_after_bg_err.len(), actions_before_bg_err + 1);
+        assert_eq!(
+            actions_after_bg_err.last().expect("bg err action").outcome,
+            ActionOutcome::Failed
+        );
+        let audit_after_bg_err = app.audit_sink().snapshot();
+        assert_eq!(audit_after_bg_err.len(), audit_before_bg_err + 1);
+        let bg_err_audit = audit_after_bg_err.last().expect("bg err audit");
+        assert_eq!(bg_err_audit.event, AuditEventKind::Navigation);
+        assert_eq!(bg_err_audit.tab_id, Some(tab_id));
+        assert!(matches!(bg_err_audit.outcome, AuditOutcome::Error { .. }));
     }
 }

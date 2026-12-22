@@ -388,6 +388,17 @@ class MainActivity : Activity() {
             dpToPx(6, density)
         )
 
+        findButton.text = "Find"
+        findButton.contentDescription = "Find text in current page"
+        findButton.minHeight = touchMinPx
+        findButton.minWidth = touchMinPx
+        findButton.setPadding(
+            dpToPx(8, density),
+            dpToPx(6, density),
+            dpToPx(8, density),
+            dpToPx(6, density)
+        )
+
         statusBanner.setPadding(
             dpToPx(12, density),
             dpToPx(6, density),
@@ -718,6 +729,16 @@ class MainActivity : Activity() {
             }
         }
 
+        findButton = makeNavButton("Find", "Find text in current page", touchMinPx) {
+            if (::findInPageController.isInitialized && findInPageController.isVisible) {
+                closeFindInPage()
+            } else {
+                openFindInPage()
+            }
+        }.apply {
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+        }
+
         topBar.addView(
             modeBadge,
             LinearLayout.LayoutParams(
@@ -735,6 +756,15 @@ class MainActivity : Activity() {
         )
         topBar.addView(
             goReloadButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        topBar.addView(
+            findButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1055,13 +1085,6 @@ class MainActivity : Activity() {
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
         }
-        findButton = makeNavButton("Find", "Find text in current page", touchMinPx) {
-            if (::findInPageController.isInitialized && findInPageController.isVisible) {
-                closeFindInPage()
-            } else {
-                openFindInPage()
-            }
-        }
         emergencyStopButton = makeNavButton(
             "Stop AI",
             "Emergency Stop: halt autonomous AI agent and take human control",
@@ -1079,7 +1102,6 @@ class MainActivity : Activity() {
             forwardButton,
             tabSwitcherButton,
             newTabButton,
-            findButton,
             emergencyStopButton
         ).forEach { btn ->
             bottomBar.addView(
@@ -1273,7 +1295,7 @@ class MainActivity : Activity() {
         bottomDivider.setBackgroundColor(palette.bottomDivider)
         bottomBar.setBackgroundColor(palette.bottomBarBg)
         bottomBarScrollContainer?.setBackgroundColor(palette.bottomBarBg)
-        listOf(backButton, forwardButton, tabSwitcherButton, newTabButton, findButton).forEach { btn ->
+        listOf(backButton, forwardButton, tabSwitcherButton, newTabButton).forEach { btn ->
             btn.setTextColor(palette.inkPrimary)
             btn.background =
                 makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14, density), density)
@@ -1301,6 +1323,9 @@ class MainActivity : Activity() {
             goReloadButton.setTextColor(palette.aiOnAccent)
             goReloadButton.background =
                 makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(20, density), density)
+            findButton.setTextColor(Color.WHITE)
+            findButton.background =
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14, density), density)
 
             agentModePanel.visibility = View.VISIBLE
             agentModePanel.setBackgroundColor(palette.aiTopBg)
@@ -1334,6 +1359,9 @@ class MainActivity : Activity() {
             goReloadButton.setTextColor(palette.humanOnAccent)
             goReloadButton.background =
                 makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(20, density), density)
+            findButton.setTextColor(palette.inkPrimary)
+            findButton.background =
+                makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14, density), density)
 
             agentModePanel.visibility = View.GONE
         }

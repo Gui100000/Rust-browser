@@ -1,27 +1,32 @@
 //! Pure-Rust portable Netscape HTML bookmark and RFC 4180 CSV import/export.
 //!
 //! This module provides standard browser-interoperable outbound export and inbound
-//! import formats using only the Rust standard library (`#![forbid(unsafe_code)]`,
-//! zero additional dependencies). It is always available on Desktop, Tablet, and
-//! Phone builds (`--no-default-features`).
+//! import formats backed by workspace-locked Pure-Rust `html5ever` and `csv`
+//! (`#![forbid(unsafe_code)]`, `default-features = false`). It is always available
+//! on Desktop, Tablet, and Phone builds (`--no-default-features`).
 //!
 //! All inbound parsers and outbound exporters enforce [`MAX_PORTABLE_BUNDLE_BYTES`]
 //! and validate every URL via `browser_core::config::validate_safe_url` without ever
 //! leaking raw URLs or titles in error messages. Outbound exporters also scrub
 //! sensitive query and fragment parameters with `browser_core::redact_url_query_secrets`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 
 use browser_core::config::validate_safe_url;
 use browser_core::redact_url_query_secrets;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 
-use crate::bookmark_budget::ExtractedBookmarkBudget;
+use crate::bookmark_budget::{ExtractedBookmarkBudget, MAX_EXTRACTED_BOOKMARKS, MAX_TITLE_BYTES};
 use crate::portable::{
     MAX_PORTABLE_BUNDLE_BYTES, MigrationError, PortableBookmark, PortableHistoryEntry,
 };
 
 const MAX_HTML_FOLDER_DEPTH: usize = 64;
-const MAX_HTML_ENTITY_BYTES: usize = 12;
 
 /// Exports bookmarks to the standard Netscape Bookmark HTML format
 /// (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`).
@@ -134,126 +139,269 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
         });
     }
 
-    let mut bookmarks = Vec::new();
-    let mut budget = ExtractedBookmarkBudget::new();
-    let mut folder_stack: Vec<Option<String>> = Vec::new();
-    let mut pending_folder: Option<String> = None;
-    let mut no_closing_h3 = false;
-    let mut no_closing_a = false;
+    let sink = BookmarkTokenSink::new();
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let buffer = BufferQueue::default();
+    buffer.push_back(StrTendril::from(html));
+    let _ = tokenizer.feed(&buffer);
+    tokenizer.end();
 
-    let bytes = html.as_bytes();
-    let mut pos = 0usize;
+    tokenizer.sink.into_result()
+}
 
-    while pos < bytes.len() {
-        let Some(rel_lt) = html[pos..].find('<') else {
-            break;
-        };
-        let tag_start = pos + rel_lt;
-        let Some(rel_gt) = html[tag_start..].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + rel_gt;
-        let tag_inner = html[tag_start + 1..tag_end].trim();
-        pos = tag_end + 1;
+enum ActiveHtmlElement {
+    H3(String),
+    A {
+        href: String,
+        title: String,
+        had_parse_error: bool,
+    },
+}
 
-        if tag_inner.is_empty() || tag_inner.starts_with('!') || tag_inner.starts_with('?') {
-            continue;
-        }
+struct BookmarkSinkState {
+    bookmarks: Vec<PortableBookmark>,
+    budget: ExtractedBookmarkBudget,
+    folder_stack: Vec<Option<String>>,
+    pending_folder: Option<String>,
+    active: Option<ActiveHtmlElement>,
+    pending_tag_parse_error: bool,
+    error: Option<MigrationError>,
+}
 
-        if let Some(closing) = tag_inner.strip_prefix('/') {
-            let tag_name = closing.split_whitespace().next().unwrap_or_default();
-            if tag_name.eq_ignore_ascii_case("dl") {
-                folder_stack.pop();
-                pending_folder = None;
-            }
-            continue;
-        }
+struct BookmarkTokenSink {
+    state: RefCell<BookmarkSinkState>,
+}
 
-        let (tag_name, attr_str) = split_tag_name_and_attrs(tag_inner);
-
-        if tag_name.eq_ignore_ascii_case("dl") {
-            if folder_stack.len() >= MAX_HTML_FOLDER_DEPTH {
-                return Err(MigrationError::Validation(format!(
-                    "HTML bookmark folder nesting exceeds maximum depth of {MAX_HTML_FOLDER_DEPTH}"
-                )));
-            }
-            folder_stack.push(pending_folder.take());
-        } else if tag_name.eq_ignore_ascii_case("h3") {
-            if !no_closing_h3 {
-                if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "h3") {
-                    let decoded = unescape_html_entities(text.trim());
-                    budget.check_folder_len("HTML bookmarks", decoded.len())?;
-                    pending_folder = if decoded.is_empty() {
-                        None
-                    } else {
-                        Some(decoded)
-                    };
-                    pos = next_pos;
-                } else {
-                    no_closing_h3 = true;
-                }
-            }
-        } else if tag_name.eq_ignore_ascii_case("a") {
-            let Some(raw_href) = extract_html_attr(attr_str, "href") else {
-                continue;
-            };
-            let url = unescape_html_entities(raw_href.trim());
-            let title = if no_closing_a {
-                String::new()
-            } else if let Some((text, next_pos)) = read_until_closing_tag(html, pos, "a") {
-                pos = next_pos;
-                unescape_html_entities(text.trim())
-            } else {
-                no_closing_a = true;
-                String::new()
-            };
-
-            let index = bookmarks.len();
-            validate_safe_url(&url).map_err(|err| {
-                MigrationError::Validation(format!(
-                    "disallowed HTML bookmark URL at index {index}: {err}"
-                ))
-            })?;
-
-            let mut folder_len = 0usize;
-            let mut folder_parts_count = 0usize;
-            for part in folder_stack
-                .iter()
-                .filter_map(|opt| opt.as_deref())
-                .filter(|s| !s.is_empty())
-            {
-                if folder_parts_count > 0 {
-                    folder_len = folder_len.saturating_add(1);
-                }
-                folder_len = folder_len.saturating_add(part.len());
-                folder_parts_count += 1;
-            }
-
-            budget.reserve("HTML bookmarks", title.len(), url.len(), folder_len)?;
-
-            let folder = if folder_parts_count == 0 {
-                None
-            } else {
-                let mut joined = String::with_capacity(folder_len);
-                for (part_idx, part) in folder_stack
-                    .iter()
-                    .filter_map(|opt| opt.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .enumerate()
-                {
-                    if part_idx > 0 {
-                        joined.push('/');
-                    }
-                    joined.push_str(part);
-                }
-                Some(joined)
-            };
-
-            bookmarks.push(PortableBookmark { title, url, folder });
+impl BookmarkTokenSink {
+    fn new() -> Self {
+        Self {
+            state: RefCell::new(BookmarkSinkState {
+                bookmarks: Vec::new(),
+                budget: ExtractedBookmarkBudget::new(),
+                folder_stack: Vec::new(),
+                pending_folder: None,
+                active: None,
+                pending_tag_parse_error: false,
+                error: None,
+            }),
         }
     }
 
-    Ok(bookmarks)
+    fn into_result(self) -> Result<Vec<PortableBookmark>, MigrationError> {
+        let mut state = self.state.into_inner();
+        state.finalize_active();
+        if let Some(err) = state.error {
+            return Err(err);
+        }
+        Ok(state.bookmarks)
+    }
+}
+
+impl BookmarkSinkState {
+    fn finalize_active(&mut self) {
+        if self.error.is_some() {
+            self.active = None;
+            return;
+        }
+        let Some(active) = self.active.take() else {
+            return;
+        };
+
+        match active {
+            ActiveHtmlElement::H3(raw_text) => {
+                let decoded = raw_text.trim();
+                if let Err(err) = self
+                    .budget
+                    .check_folder_len("HTML bookmarks", decoded.len())
+                {
+                    self.error = Some(err);
+                    return;
+                }
+                self.pending_folder = if decoded.is_empty() {
+                    None
+                } else {
+                    Some(decoded.to_owned())
+                };
+            }
+            ActiveHtmlElement::A {
+                href,
+                title,
+                had_parse_error,
+            } => {
+                let url = href.trim().to_owned();
+                let title = title.trim().to_owned();
+                let index = self.bookmarks.len();
+
+                // WHATWG HTML5 replaces raw NUL (`\0`) or `&#0;` inside attributes with
+                // `U+FFFD` while emitting a parse error. Fail closed so NUL-injected URLs
+                // cannot bypass `validate_safe_url`'s control-character check.
+                if had_parse_error && url.contains('\u{FFFD}') {
+                    self.error = Some(MigrationError::Validation(format!(
+                        "disallowed HTML bookmark URL at index {index}: URL must not contain control characters or whitespace"
+                    )));
+                    return;
+                }
+
+                if let Err(err) = validate_safe_url(&url) {
+                    self.error = Some(MigrationError::Validation(format!(
+                        "disallowed HTML bookmark URL at index {index}: {err}"
+                    )));
+                    return;
+                }
+
+                let mut folder_len = 0usize;
+                let mut folder_parts_count = 0usize;
+                for part in self
+                    .folder_stack
+                    .iter()
+                    .filter_map(|opt| opt.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
+                    if folder_parts_count > 0 {
+                        folder_len = folder_len.saturating_add(1);
+                    }
+                    folder_len = folder_len.saturating_add(part.len());
+                    folder_parts_count += 1;
+                }
+
+                if let Err(err) =
+                    self.budget
+                        .reserve("HTML bookmarks", title.len(), url.len(), folder_len)
+                {
+                    self.error = Some(err);
+                    return;
+                }
+
+                let folder = if folder_parts_count == 0 {
+                    None
+                } else {
+                    let mut joined = String::with_capacity(folder_len);
+                    for (part_idx, part) in self
+                        .folder_stack
+                        .iter()
+                        .filter_map(|opt| opt.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .enumerate()
+                    {
+                        if part_idx > 0 {
+                            joined.push('/');
+                        }
+                        joined.push_str(part);
+                    }
+                    Some(joined)
+                };
+
+                self.bookmarks.push(PortableBookmark { title, url, folder });
+            }
+        }
+    }
+
+    fn handle_tag(&mut self, tag: Tag) {
+        let had_parse_error = std::mem::take(&mut self.pending_tag_parse_error);
+        let tag_name: &str = &tag.name;
+
+        match tag.kind {
+            TagKind::StartTag => {
+                if tag_name.eq_ignore_ascii_case("dl") {
+                    self.finalize_active();
+                    if self.error.is_some() {
+                        return;
+                    }
+                    if self.folder_stack.len() >= MAX_HTML_FOLDER_DEPTH {
+                        self.error = Some(MigrationError::Validation(format!(
+                            "HTML bookmark folder nesting exceeds maximum depth of {MAX_HTML_FOLDER_DEPTH}"
+                        )));
+                        return;
+                    }
+                    let next_folder = self.pending_folder.take();
+                    self.folder_stack.push(next_folder);
+                } else if tag_name.eq_ignore_ascii_case("dt") {
+                    self.finalize_active();
+                } else if tag_name.eq_ignore_ascii_case("h3") {
+                    self.finalize_active();
+                    if self.error.is_some() {
+                        return;
+                    }
+                    self.active = Some(ActiveHtmlElement::H3(String::new()));
+                } else if tag_name.eq_ignore_ascii_case("a") {
+                    self.finalize_active();
+                    if self.error.is_some() {
+                        return;
+                    }
+                    let href = tag
+                        .attrs
+                        .iter()
+                        .find(|attr| str::eq_ignore_ascii_case(&attr.name.local, "href"))
+                        .map(|attr| attr.value.to_string());
+                    if let Some(href) = href {
+                        self.active = Some(ActiveHtmlElement::A {
+                            href,
+                            title: String::new(),
+                            had_parse_error,
+                        });
+                    }
+                }
+            }
+            TagKind::EndTag => {
+                if tag_name.eq_ignore_ascii_case("dl") {
+                    self.finalize_active();
+                    if self.error.is_some() {
+                        return;
+                    }
+                    self.folder_stack.pop();
+                    self.pending_folder = None;
+                } else if tag_name.eq_ignore_ascii_case("h3") {
+                    if matches!(self.active, Some(ActiveHtmlElement::H3(_))) {
+                        self.finalize_active();
+                    }
+                } else if tag_name.eq_ignore_ascii_case("a")
+                    && matches!(self.active, Some(ActiveHtmlElement::A { .. }))
+                {
+                    self.finalize_active();
+                }
+            }
+        }
+    }
+}
+
+impl TokenSink for BookmarkTokenSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        let mut state = self.state.borrow_mut();
+        if state.error.is_some() {
+            return TokenSinkResult::Continue;
+        }
+
+        match token {
+            Token::ParseError(_) => {
+                state.pending_tag_parse_error = true;
+            }
+            Token::TagToken(tag) => {
+                state.handle_tag(tag);
+            }
+            Token::CharacterTokens(text) => {
+                state.pending_tag_parse_error = false;
+                match state.active.as_mut() {
+                    Some(ActiveHtmlElement::H3(buf)) => buf.push_str(&text),
+                    Some(ActiveHtmlElement::A { title, .. }) => title.push_str(&text),
+                    None => {}
+                }
+            }
+            Token::EOFToken => {
+                state.finalize_active();
+            }
+            Token::CommentToken(_) | Token::DoctypeToken(_) | Token::NullCharacterToken => {
+                state.pending_tag_parse_error = false;
+            }
+        }
+
+        TokenSinkResult::Continue
+    }
+
+    fn end(&self) {
+        self.state.borrow_mut().finalize_active();
+    }
 }
 
 /// Exports bookmarks to RFC 4180 CSV format with header `title,url,folder`.
@@ -275,7 +423,9 @@ pub fn import_bookmarks_html(html: &str) -> Result<Vec<PortableBookmark>, Migrat
 /// assert_eq!(parsed, bookmarks);
 /// ```
 pub fn export_bookmarks_csv(bookmarks: &[PortableBookmark]) -> Result<String, MigrationError> {
-    let mut out = String::from("title,url,folder\r\n");
+    let mut writer = new_bounded_csv_writer();
+    write_csv_record(&mut writer, ["title", "url", "folder"])?;
+
     for (index, bm) in bookmarks.iter().enumerate() {
         validate_safe_url(&bm.url).map_err(|err| {
             MigrationError::Validation(format!(
@@ -283,22 +433,17 @@ pub fn export_bookmarks_csv(bookmarks: &[PortableBookmark]) -> Result<String, Mi
             ))
         })?;
         let safe_url = redact_url_query_secrets(&bm.url);
-        push_csv_field(&mut out, &bm.title);
-        out.push(',');
-        push_csv_field(&mut out, &safe_url);
-        out.push(',');
-        push_csv_field(&mut out, bm.folder.as_deref().unwrap_or_default());
-        out.push_str("\r\n");
+        write_csv_record(
+            &mut writer,
+            [
+                bm.title.as_str(),
+                safe_url.as_str(),
+                bm.folder.as_deref().unwrap_or_default(),
+            ],
+        )?;
     }
 
-    if out.len() > MAX_PORTABLE_BUNDLE_BYTES {
-        return Err(MigrationError::PayloadTooLarge {
-            actual_bytes: out.len(),
-            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
-        });
-    }
-
-    Ok(out)
+    finish_csv_writer(writer)
 }
 
 /// Imports bookmarks from an RFC 4180 CSV document with header `title,url,folder`.
@@ -306,45 +451,73 @@ pub fn export_bookmarks_csv(bookmarks: &[PortableBookmark]) -> Result<String, Mi
 /// Enforces [`MAX_PORTABLE_BUNDLE_BYTES`] and validates every URL with
 /// `validate_safe_url`.
 pub fn import_bookmarks_csv(csv: &str) -> Result<Vec<PortableBookmark>, MigrationError> {
-    let rows = parse_rfc4180_csv(csv)?;
-    let Some((header, data_rows)) = rows.split_first() else {
+    let input = prepare_csv_input(csv)?;
+    if input.is_empty() {
         return Err(MigrationError::Validation(
             "bookmarks CSV is empty (missing header row)".to_owned(),
         ));
-    };
+    }
 
-    if header.len() != 3
-        || !header[0].trim().eq_ignore_ascii_case("title")
-        || !header[1].trim().eq_ignore_ascii_case("url")
-        || !header[2].trim().eq_ignore_ascii_case("folder")
+    let mut reader = new_csv_reader(input);
+    let mut record = csv::StringRecord::new();
+    let has_header = reader
+        .read_record(&mut record)
+        .map_err(|_| MigrationError::Validation("failed to parse bookmarks CSV".to_owned()))?;
+    if !has_header {
+        return Err(MigrationError::Validation(
+            "bookmarks CSV is empty (missing header row)".to_owned(),
+        ));
+    }
+
+    if record.len() != 3
+        || !record
+            .get(0)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("title"))
+        || !record
+            .get(1)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("url"))
+        || !record
+            .get(2)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("folder"))
     {
         return Err(MigrationError::Validation(
             "bookmarks CSV header must be 'title,url,folder'".to_owned(),
         ));
     }
 
-    let mut bookmarks = Vec::with_capacity(data_rows.len());
-    for (index, row) in data_rows.iter().enumerate() {
-        if row.len() != 3 {
+    let mut bookmarks = Vec::new();
+    let mut budget = ExtractedBookmarkBudget::new();
+    let mut index = 0usize;
+
+    while reader
+        .read_record(&mut record)
+        .map_err(|_| MigrationError::Validation("failed to parse bookmarks CSV".to_owned()))?
+    {
+        if record.len() != 3 {
             return Err(MigrationError::Validation(format!(
                 "bookmarks CSV row {index} has {} columns (expected 3)",
-                row.len()
+                record.len()
             )));
         }
 
-        let title = row[0].clone();
-        let url = row[1].clone();
-        let folder = if row[2].is_empty() {
+        let title = record.get(0).unwrap_or_default().to_owned();
+        let url = record.get(1).unwrap_or_default().to_owned();
+        let folder_raw = record.get(2).unwrap_or_default();
+        let folder = if folder_raw.is_empty() {
             None
         } else {
-            Some(row[2].clone())
+            Some(folder_raw.to_owned())
         };
 
         validate_safe_url(&url).map_err(|err| {
             MigrationError::Validation(format!("disallowed CSV bookmark URL at row {index}: {err}"))
         })?;
 
+        let folder_len = folder.as_deref().map_or(0, str::len);
+        budget.reserve("CSV bookmarks", title.len(), url.len(), folder_len)?;
+
         bookmarks.push(PortableBookmark { title, url, folder });
+        index += 1;
     }
 
     Ok(bookmarks)
@@ -370,7 +543,9 @@ pub fn import_bookmarks_csv(csv: &str) -> Result<Vec<PortableBookmark>, Migratio
 /// assert_eq!(parsed, history);
 /// ```
 pub fn export_history_csv(history: &[PortableHistoryEntry]) -> Result<String, MigrationError> {
-    let mut out = String::from("url,title,visit_count\r\n");
+    let mut writer = new_bounded_csv_writer();
+    write_csv_record(&mut writer, ["url", "title", "visit_count"])?;
+
     for (index, entry) in history.iter().enumerate() {
         validate_safe_url(&entry.url).map_err(|err| {
             MigrationError::Validation(format!(
@@ -378,22 +553,14 @@ pub fn export_history_csv(history: &[PortableHistoryEntry]) -> Result<String, Mi
             ))
         })?;
         let safe_url = redact_url_query_secrets(&entry.url);
-        push_csv_field(&mut out, &safe_url);
-        out.push(',');
-        push_csv_field(&mut out, &entry.title);
-        out.push(',');
-        out.push_str(&entry.visit_count.to_string());
-        out.push_str("\r\n");
+        let visits = entry.visit_count.to_string();
+        write_csv_record(
+            &mut writer,
+            [safe_url.as_str(), entry.title.as_str(), visits.as_str()],
+        )?;
     }
 
-    if out.len() > MAX_PORTABLE_BUNDLE_BYTES {
-        return Err(MigrationError::PayloadTooLarge {
-            actual_bytes: out.len(),
-            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
-        });
-    }
-
-    Ok(out)
+    finish_csv_writer(writer)
 }
 
 /// Imports browsing history entries from an RFC 4180 CSV document with header
@@ -402,49 +569,101 @@ pub fn export_history_csv(history: &[PortableHistoryEntry]) -> Result<String, Mi
 /// Enforces [`MAX_PORTABLE_BUNDLE_BYTES`] and validates every URL with
 /// `validate_safe_url`.
 pub fn import_history_csv(csv: &str) -> Result<Vec<PortableHistoryEntry>, MigrationError> {
-    let rows = parse_rfc4180_csv(csv)?;
-    let Some((header, data_rows)) = rows.split_first() else {
+    let input = prepare_csv_input(csv)?;
+    if input.is_empty() {
         return Err(MigrationError::Validation(
             "history CSV is empty (missing header row)".to_owned(),
         ));
-    };
+    }
 
-    if header.len() != 3
-        || !header[0].trim().eq_ignore_ascii_case("url")
-        || !header[1].trim().eq_ignore_ascii_case("title")
-        || !header[2].trim().eq_ignore_ascii_case("visit_count")
+    let mut reader = new_csv_reader(input);
+    let mut record = csv::StringRecord::new();
+    let has_header = reader
+        .read_record(&mut record)
+        .map_err(|_| MigrationError::Validation("failed to parse history CSV".to_owned()))?;
+    if !has_header {
+        return Err(MigrationError::Validation(
+            "history CSV is empty (missing header row)".to_owned(),
+        ));
+    }
+
+    if record.len() != 3
+        || !record
+            .get(0)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("url"))
+        || !record
+            .get(1)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("title"))
+        || !record
+            .get(2)
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case("visit_count"))
     {
         return Err(MigrationError::Validation(
             "history CSV header must be 'url,title,visit_count'".to_owned(),
         ));
     }
 
-    let mut history = Vec::with_capacity(data_rows.len());
-    for (index, row) in data_rows.iter().enumerate() {
-        if row.len() != 3 {
+    let mut history = Vec::new();
+    let mut retained_bytes = 0usize;
+    let mut index = 0usize;
+
+    while reader
+        .read_record(&mut record)
+        .map_err(|_| MigrationError::Validation("failed to parse history CSV".to_owned()))?
+    {
+        if record.len() != 3 {
             return Err(MigrationError::Validation(format!(
                 "history CSV row {index} has {} columns (expected 3)",
-                row.len()
+                record.len()
             )));
         }
 
-        let url = row[0].clone();
-        let title = row[1].clone();
-        let visit_count = row[2].trim().parse::<u64>().map_err(|_| {
-            MigrationError::Validation(format!(
-                "invalid visit_count integer in history CSV at row {index}"
-            ))
-        })?;
+        if history.len() >= MAX_EXTRACTED_BOOKMARKS {
+            return Err(MigrationError::Validation(format!(
+                "CSV history exceeds maximum supported count of {MAX_EXTRACTED_BOOKMARKS}"
+            )));
+        }
+
+        let url = record.get(0).unwrap_or_default().to_owned();
+        let title = record.get(1).unwrap_or_default().to_owned();
+        let visit_count = record
+            .get(2)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| {
+                MigrationError::Validation(format!(
+                    "invalid visit_count integer in history CSV at row {index}"
+                ))
+            })?;
+
+        if title.len() > MAX_TITLE_BYTES {
+            return Err(MigrationError::Validation(format!(
+                "CSV history title exceeds maximum length of {MAX_TITLE_BYTES} bytes"
+            )));
+        }
+
+        let next_bytes = retained_bytes
+            .saturating_add(url.len())
+            .saturating_add(title.len());
+        if next_bytes > MAX_PORTABLE_BUNDLE_BYTES {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes: next_bytes,
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            });
+        }
 
         validate_safe_url(&url).map_err(|err| {
             MigrationError::Validation(format!("disallowed CSV history URL at row {index}: {err}"))
         })?;
 
+        retained_bytes = next_bytes;
         history.push(PortableHistoryEntry {
             url,
             title,
             visit_count,
         });
+        index += 1;
     }
 
     Ok(history)
@@ -473,160 +692,108 @@ fn push_html_escaped(out: &mut String, input: &str) {
     }
 }
 
-fn unescape_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(amp_idx) = rest.find('&') {
-        out.push_str(&rest[..amp_idx]);
-        let after_amp = &rest[amp_idx + 1..];
-        let lookahead_len = after_amp.len().min(MAX_HTML_ENTITY_BYTES);
-        if let Some(semi_idx) = after_amp.as_bytes()[..lookahead_len]
-            .iter()
-            .position(|&b| b == b';')
-        {
-            let entity = &after_amp[..semi_idx];
-            if let Some(decoded) = decode_html_entity(entity) {
-                out.push(decoded);
-                rest = &after_amp[semi_idx + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-
-    out.push_str(rest);
-    out
+struct BoundedCsvWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    exceeded: Option<usize>,
 }
 
-fn decode_html_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => {
-            let num = entity.strip_prefix('#')?;
-            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                num.parse::<u32>().ok()?
-            };
-            char::from_u32(code)
+impl BoundedCsvWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            exceeded: None,
         }
     }
 }
 
-fn split_tag_name_and_attrs(tag_inner: &str) -> (&str, &str) {
-    match tag_inner.find(|c: char| c.is_ascii_whitespace()) {
-        Some(idx) => (&tag_inner[..idx], tag_inner[idx..].trim()),
-        None => (tag_inner, ""),
+impl Write for BoundedCsvWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let new_len = self.buf.len().saturating_add(data.len());
+        if new_len > self.max_bytes {
+            self.exceeded = Some(new_len);
+            return Err(io::Error::other(
+                "CSV export exceeds MAX_PORTABLE_BUNDLE_BYTES",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-fn extract_html_attr<'a>(attrs: &'a str, target_name: &str) -> Option<&'a str> {
-    let bytes = attrs.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1; // skip '='
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-
-        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                i += 1;
-            }
-            let val = &attrs[val_start..i];
-            if i < bytes.len() {
-                i += 1; // skip closing quote
-            }
-            val
-        } else {
-            let val_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &attrs[val_start..i]
-        };
-
-        if name.eq_ignore_ascii_case(target_name) {
-            return Some(value);
-        }
-    }
-
-    None
+fn new_bounded_csv_writer() -> csv::Writer<BoundedCsvWriter> {
+    csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(BoundedCsvWriter::new(MAX_PORTABLE_BUNDLE_BYTES))
 }
 
-fn read_until_closing_tag<'a>(
-    html: &'a str,
-    start: usize,
-    tag_name: &str,
-) -> Option<(&'a str, usize)> {
-    let mut cursor = start;
-    while let Some(rel_lt) = html[cursor..].find('<') {
-        let lt_pos = cursor + rel_lt;
-        let Some(rel_gt) = html[lt_pos..].find('>') else {
-            break;
-        };
-        let gt_pos = lt_pos + rel_gt;
-        let inner = html[lt_pos + 1..gt_pos].trim();
-        if let Some(closing) = inner.strip_prefix('/') {
-            let name = closing.split_whitespace().next().unwrap_or_default();
-            if name.eq_ignore_ascii_case(tag_name) {
-                return Some((&html[start..lt_pos], gt_pos + 1));
-            }
+fn write_csv_record<I, T>(
+    writer: &mut csv::Writer<BoundedCsvWriter>,
+    record: I,
+) -> Result<(), MigrationError>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<[u8]>,
+{
+    if writer.write_record(record).is_err() {
+        if let Some(actual_bytes) = writer.get_ref().exceeded {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes,
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            });
         }
-        cursor = gt_pos + 1;
+        return Err(MigrationError::Validation(
+            "failed to serialize CSV record".to_owned(),
+        ));
     }
-    None
+    Ok(())
 }
 
-fn push_csv_field(out: &mut String, field: &str) {
-    let needs_quotes = field.contains([',', '"', '\r', '\n']);
-    if needs_quotes {
-        out.push('"');
-        for ch in field.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
-            } else {
-                out.push(ch);
-            }
+fn finish_csv_writer(mut writer: csv::Writer<BoundedCsvWriter>) -> Result<String, MigrationError> {
+    if writer.flush().is_err() {
+        if let Some(actual_bytes) = writer.get_ref().exceeded {
+            return Err(MigrationError::PayloadTooLarge {
+                actual_bytes,
+                max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+            });
         }
-        out.push('"');
-    } else {
-        out.push_str(field);
+        return Err(MigrationError::Validation(
+            "failed to flush CSV export".to_owned(),
+        ));
     }
+
+    let inner = match writer.into_inner() {
+        Ok(inner) => inner,
+        Err(err) => {
+            if let Some(actual_bytes) = err.into_inner().get_ref().exceeded {
+                return Err(MigrationError::PayloadTooLarge {
+                    actual_bytes,
+                    max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+                });
+            }
+            return Err(MigrationError::Validation(
+                "failed to finalize CSV export".to_owned(),
+            ));
+        }
+    };
+
+    if let Some(actual_bytes) = inner.exceeded {
+        return Err(MigrationError::PayloadTooLarge {
+            actual_bytes,
+            max_bytes: MAX_PORTABLE_BUNDLE_BYTES,
+        });
+    }
+
+    String::from_utf8(inner.buf)
+        .map_err(|_| MigrationError::Validation("CSV export produced invalid UTF-8".to_owned()))
 }
 
-fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, MigrationError> {
+fn prepare_csv_input(input: &str) -> Result<&str, MigrationError> {
     if input.len() > MAX_PORTABLE_BUNDLE_BYTES {
         return Err(MigrationError::PayloadTooLarge {
             actual_bytes: input.len(),
@@ -634,53 +801,43 @@ fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, MigrationError> {
         });
     }
 
-    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    if input.is_empty() {
-        return Ok(Vec::new());
+    let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    if !stripped.is_empty() {
+        validate_rfc4180_quotes(stripped)?;
     }
+    Ok(stripped)
+}
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut chars = input.chars().peekable();
+fn new_csv_reader(input: &str) -> csv::Reader<&[u8]> {
+    csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(input.as_bytes())
+}
+
+fn validate_rfc4180_quotes(input: &str) -> Result<(), MigrationError> {
     let mut in_quotes = false;
-    let mut field_started = false;
+    let mut at_field_start = true;
     let mut just_closed_quote = false;
+    let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    field.push('"');
                 } else {
                     in_quotes = false;
                     just_closed_quote = true;
                 }
-            } else {
-                field.push(ch);
             }
-        } else if just_closed_quote {
+            continue;
+        }
+        if just_closed_quote {
             match ch {
-                ',' => {
-                    current_row.push(std::mem::take(&mut field));
-                    field_started = false;
+                ',' | '\r' | '\n' => {
                     just_closed_quote = false;
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                    field_started = false;
-                    just_closed_quote = false;
-                }
-                '\n' => {
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                    field_started = false;
-                    just_closed_quote = false;
+                    at_field_start = true;
                 }
                 _ => {
                     return Err(MigrationError::Validation(
@@ -688,38 +845,24 @@ fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, MigrationError> {
                     ));
                 }
             }
-        } else {
-            match ch {
-                '"' => {
-                    if field_started {
-                        return Err(MigrationError::Validation(
-                            "unexpected quote inside unquoted CSV field".to_owned(),
-                        ));
-                    }
+            continue;
+        }
+        match ch {
+            '"' => {
+                if at_field_start {
                     in_quotes = true;
-                    field_started = true;
+                    at_field_start = false;
+                } else {
+                    return Err(MigrationError::Validation(
+                        "unexpected quote inside unquoted CSV field".to_owned(),
+                    ));
                 }
-                ',' => {
-                    current_row.push(std::mem::take(&mut field));
-                    field_started = false;
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                    field_started = false;
-                }
-                '\n' => {
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                    field_started = false;
-                }
-                other => {
-                    field.push(other);
-                    field_started = true;
-                }
+            }
+            ',' | '\r' | '\n' => {
+                at_field_start = true;
+            }
+            _ => {
+                at_field_start = false;
             }
         }
     }
@@ -729,13 +872,7 @@ fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, MigrationError> {
             "unterminated quoted field in CSV input".to_owned(),
         ));
     }
-
-    if field_started || just_closed_quote || !current_row.is_empty() {
-        current_row.push(field);
-        rows.push(current_row);
-    }
-
-    Ok(rows)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -751,8 +888,13 @@ mod tests {
             escaped,
             "Rust &lt;2026&gt; &amp; &quot;Cargo&quot; &#39;Tools&#39;"
         );
-        assert_eq!(unescape_html_entities(&escaped), raw);
-        assert_eq!(unescape_html_entities("&#x41;&#66;&apos;"), "AB'");
+        let html = format!(
+            "<DL><DT><A HREF=\"https://example.org/\">{escaped}</A><DT><A HREF=\"https://example.org/2\">&#x41;&#66;&apos;</A></DL>"
+        );
+        let parsed = import_bookmarks_html(&html).expect("HTML entity round-trip should succeed");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, raw);
+        assert_eq!(parsed[1].title, "AB'");
     }
 
     #[test]
@@ -925,19 +1067,23 @@ mod tests {
     }
 
     #[test]
-    fn unescape_html_entities_handles_unmatched_ampersands_and_multibyte_utf8_in_linear_time() {
-        let mut raw = "&".repeat(40_000);
-        raw.push_str("&éééééééé;&amp;&#x1F600;");
+    fn html_import_handles_unmatched_ampersands_and_multibyte_utf8_in_linear_time() {
+        let body_amps = "&".repeat(40_000);
+        let title_amps = "&".repeat(2_000);
+        let html = format!(
+            "<DL><p>{body_amps}<DT><A HREF=\"https://example.org/\">{title_amps}&éééééééé;&amp;&#x1F600;</A></DL>"
+        );
 
         let start = std::time::Instant::now();
-        let decoded = unescape_html_entities(&raw);
+        let parsed = import_bookmarks_html(&html).expect("unmatched ampersands should parse");
         let elapsed = start.elapsed();
 
-        assert!(decoded.starts_with(&"&".repeat(40_000)));
-        assert!(decoded.ends_with("&éééééééé;&😀"));
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].title.starts_with(&title_amps));
+        assert!(parsed[0].title.ends_with("&éééééééé;&😀"));
         assert!(
             elapsed < std::time::Duration::from_secs(2),
-            "expected linear-time entity decode for 40,000 ampersands, took {elapsed:?}"
+            "expected linear-time entity decode for 40,000+ ampersands, took {elapsed:?}"
         );
     }
 

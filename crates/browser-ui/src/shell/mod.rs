@@ -207,6 +207,8 @@ pub struct HeadlessUiShell {
     tab_tree: TabTreeModel,
     url_bar: UrlBarModel,
     focus_state: FocusState,
+    focus_revision: u64,
+    last_synced_app_focus_revision: Option<u64>,
     active_safety_prompt: Option<SafetyPromptModel>,
     pre_auth_grants: Vec<PreAuthGrantSummary>,
     compatibility_notices: Vec<CompatibilityNotice>,
@@ -249,6 +251,11 @@ impl fmt::Debug for HeadlessUiShell {
             .field("tab_tree", &self.tab_tree)
             .field("url_bar", &self.url_bar)
             .field("focus_state", &self.focus_state)
+            .field("focus_revision", &self.focus_revision)
+            .field(
+                "last_synced_app_focus_revision",
+                &self.last_synced_app_focus_revision,
+            )
             .field("active_safety_prompt", &self.active_safety_prompt)
             .field("pre_auth_grants", &self.pre_auth_grants)
             .field("compatibility_notices", &self.compatibility_notices)
@@ -293,6 +300,10 @@ impl Clone for HeadlessUiShell {
             tab_tree: self.tab_tree.clone(),
             url_bar: self.url_bar.clone(),
             focus_state: self.focus_state.clone(),
+            focus_revision: self.focus_revision,
+            last_synced_app_focus_revision: self
+                .last_synced_app_focus_revision
+                .or(Some(self.focus_revision)),
             active_safety_prompt: self.active_safety_prompt.clone(),
             pre_auth_grants: self.pre_auth_grants.clone(),
             compatibility_notices: self.compatibility_notices.clone(),

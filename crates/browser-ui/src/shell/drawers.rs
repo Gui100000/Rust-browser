@@ -272,6 +272,7 @@ impl HeadlessUiShell {
         }
         let target = Self::drawer_focus_target(drawer);
         self.focus_state.enter_overlay(target);
+        self.bump_focus_revision();
         self.url_bar.is_focused = false;
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
         let lang = self.settings.sanitized_ui_language();
@@ -294,6 +295,7 @@ impl HeadlessUiShell {
         };
         if self.focus_state.overlay_active && self.active_safety_prompt.is_none() {
             self.focus_state.dismiss_overlay();
+            self.bump_focus_revision();
         } else if matches!(
             self.focus_state.active_target,
             ChromeFocusTarget::BookmarksDrawer
@@ -304,6 +306,7 @@ impl HeadlessUiShell {
         ) {
             self.focus_state
                 .move_to(self.layout.focus_landmarks()[0], FocusVisibleMode::Keyboard);
+            self.bump_focus_revision();
         }
         self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
@@ -780,6 +783,7 @@ impl HeadlessUiShell {
         self.tab_context_panel_open = true;
         self.focus_state
             .enter_overlay(ChromeFocusTarget::TabContextPanel);
+        self.bump_focus_revision();
         self.url_bar.is_focused = false;
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);
         let lang = self.settings.sanitized_ui_language();
@@ -803,9 +807,11 @@ impl HeadlessUiShell {
         self.tab_context_panel_open = false;
         if self.focus_state.overlay_active && self.active_safety_prompt.is_none() {
             self.focus_state.dismiss_overlay();
+            self.bump_focus_revision();
         } else if self.focus_state.active_target == ChromeFocusTarget::TabContextPanel {
             self.focus_state
                 .move_to(self.layout.focus_landmarks()[0], FocusVisibleMode::Keyboard);
+            self.bump_focus_revision();
         }
         self.url_bar.is_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
         self.announcement_sequence = self.announcement_sequence.saturating_add(1);

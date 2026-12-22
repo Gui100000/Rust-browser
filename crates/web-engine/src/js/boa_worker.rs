@@ -347,10 +347,6 @@ pub(super) struct BoaContextEngine {
 }
 
 impl BoaContextEngine {
-    pub(super) fn new(limits: JsExecutionLimits) -> Result<Self, EngineError> {
-        Self::with_webauthn_host(limits, None)
-    }
-
     pub(super) fn with_webauthn_host(
         limits: JsExecutionLimits,
         webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,

@@ -117,7 +117,13 @@ pub(crate) fn build_web_engine(
     js_worker_executable: Option<&Path>,
     privacy_signals: &SharedPrivacySignals,
 ) -> PureRustWebEngine {
+    let webauthn_host: Arc<dyn web_engine::js::JsWebAuthnHost> =
+        Arc::new(crate::BrowserWebAuthnHost::new(
+            crate::default_webauthn_provider(),
+            TrustLevel::UntrustedWebContent,
+        ));
     let mut engine = PureRustWebEngine::new()
+        .with_webauthn_host(webauthn_host)
         .with_adblock(config.privacy.adblock_enabled)
         .with_navigation_policy(to_engine_navigation_policy(&config.navigation))
         .with_privacy_signals(privacy_signals.clone());
@@ -134,10 +140,14 @@ pub(crate) fn build_web_engine(
         let worker_exe = js_worker_executable
             .map(Path::to_path_buf)
             .or_else(resolve_default_desktop_js_worker_executable);
-        engine = engine.with_js_runtime(web_engine::SubprocessJsRuntime::new_or_fallback(
-            worker_exe,
-            web_engine::JsExecutionLimits::default(),
-        ));
+        let webauthn_handle = engine.webauthn_host_handle();
+        engine = engine.with_js_runtime(
+            web_engine::SubprocessJsRuntime::new_or_fallback_with_webauthn(
+                worker_exe,
+                web_engine::JsExecutionLimits::default(),
+                Some(webauthn_handle),
+            ),
+        );
     }
     #[cfg(not(feature = "js"))]
     let _ = (host_target, js_worker_executable);
@@ -441,8 +451,9 @@ impl BrowserApp {
         self.js_worker_executable = Some(path.into());
         #[cfg(feature = "js")]
         if self.host_target == AppHostTarget::Desktop {
+            let existing_webauthn = self.orchestrator.engine().webauthn_host();
             let media_preferences = self.orchestrator.engine().media_query_context();
-            let replacement = build_web_engine(
+            let mut replacement = build_web_engine(
                 self.host_target,
                 &self.config,
                 &self.ui.layout(),
@@ -451,6 +462,9 @@ impl BrowserApp {
                 self.js_worker_executable.as_deref(),
                 &self.privacy_signals,
             );
+            if existing_webauthn.is_some() {
+                replacement.set_webauthn_host(existing_webauthn);
+            }
             let _ = self.orchestrator.replace_engine(replacement);
         }
         self

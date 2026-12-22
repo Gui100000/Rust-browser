@@ -4,20 +4,25 @@ use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::boa_worker::{BoaContextEngine, BoaJsRuntime};
+use super::boa_worker::BoaJsRuntime;
 use super::protocol::{
-    BatchScriptOutcome, MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse, read_frame, write_frame,
+    BatchScriptOutcome, ChannelWebAuthnHost, IpcWebAuthnError, IpcWebAuthnErrorKind,
+    IpcWebAuthnReply, MAX_IPC_FRAME_BYTES, WorkerRequest, WorkerResponse,
+    dispatch_ipc_webauthn_request, mutation_payload_bytes, read_frame, run_boa_worker_thread,
+    write_frame,
 };
+use super::webauthn_bridge::JsWebAuthnHost;
 use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
 use crate::backend::{DomMutation, EngineError, MutationJournal};
 
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const WORKER_STARTUP_TIMEOUT_FLOOR_MS: u64 = 10_000;
+const MAX_WEBAUTHN_CALLBACKS_PER_EVAL: usize = 32;
 
 pub(super) const fn worker_startup_timeout_ms(execution_timeout_ms: u64) -> u64 {
     if execution_timeout_ms > WORKER_STARTUP_TIMEOUT_FLOOR_MS {
@@ -53,166 +58,84 @@ impl SubprocessJsWorkerConfig {
 /// Runs the Pure-Rust `boa_engine` worker loop over arbitrary `reader` and `writer` streams.
 ///
 /// Exchanges length-prefixed `serde_json` `WorkerRequest` and `WorkerResponse` frames until
-/// `WorkerRequest::Shutdown` or clean `EOF` is received.
+/// `WorkerRequest::Shutdown` or clean `EOF` is received, forwarding any synchronous WebAuthn
+/// host callbacks back to the parent process.
 pub fn run_js_worker_loop<R: Read, W: Write>(reader: R, writer: W) -> io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut writer = BufWriter::new(writer);
-    let mut engine: Option<BoaContextEngine> = None;
 
-    while let Some(request) = read_frame::<_, WorkerRequest>(&mut reader, MAX_IPC_FRAME_BYTES)? {
-        match request {
-            WorkerRequest::Init { limits } => match BoaContextEngine::new(limits) {
-                Ok(fresh) => {
-                    engine = Some(fresh);
-                    write_frame(&mut writer, &WorkerResponse::Ack, MAX_IPC_FRAME_BYTES)?;
-                }
-                Err(err) => {
-                    write_frame(
-                        &mut writer,
-                        &WorkerResponse::Error {
-                            message: err.to_string(),
-                        },
-                        MAX_IPC_FRAME_BYTES,
-                    )?;
-                }
-            },
-            WorkerRequest::Eval { script, page } => {
-                let eng = match engine.as_mut() {
-                    Some(existing) => existing,
-                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
-                        Ok(fresh) => engine.insert(fresh),
-                        Err(err) => {
-                            write_frame(
-                                &mut writer,
-                                &WorkerResponse::Error {
-                                    message: err.to_string(),
-                                },
-                                MAX_IPC_FRAME_BYTES,
-                            )?;
-                            continue;
-                        }
-                    },
-                };
-                let response = match eng.eval(&script, &page) {
-                    Ok(output) => WorkerResponse::EvalResult { output },
-                    Err(err) => WorkerResponse::Error {
-                        message: err.to_string(),
-                    },
-                };
-                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
-            }
-            WorkerRequest::EvalWithJournal { script, page } => {
-                let eng = match engine.as_mut() {
-                    Some(existing) => existing,
-                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
-                        Ok(fresh) => engine.insert(fresh),
-                        Err(err) => {
-                            write_frame(
-                                &mut writer,
-                                &WorkerResponse::Error {
-                                    message: err.to_string(),
-                                },
-                                MAX_IPC_FRAME_BYTES,
-                            )?;
-                            continue;
-                        }
-                    },
-                };
-                let response = match eng.eval_with_mutations(&script, &page) {
-                    Ok((output, mutations)) => {
-                        WorkerResponse::EvalWithJournalResult { output, mutations }
-                    }
-                    Err(err) => WorkerResponse::Error {
-                        message: err.to_string(),
-                    },
-                };
-                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
-            }
-            WorkerRequest::EvalBatchWithJournal { scripts, page } => {
-                let eng = match engine.as_mut() {
-                    Some(existing) => existing,
-                    None => match BoaContextEngine::new(JsExecutionLimits::default()) {
-                        Ok(fresh) => engine.insert(fresh),
-                        Err(err) => {
-                            write_frame(
-                                &mut writer,
-                                &WorkerResponse::Error {
-                                    message: err.to_string(),
-                                },
-                                MAX_IPC_FRAME_BYTES,
-                            )?;
-                            continue;
-                        }
-                    },
-                };
-                let limits = eng.limits();
-                let mut results = Vec::with_capacity(scripts.len());
-                let mut all_mutations: Vec<DomMutation> = Vec::new();
-                let mut total_mutation_bytes = 0usize;
+    let (req_tx, req_rx) = mpsc::sync_channel::<WorkerRequest>(1);
+    let (out_tx, out_rx) = mpsc::sync_channel::<WorkerResponse>(1);
+    let (cb_tx, cb_rx) = mpsc::sync_channel::<IpcWebAuthnReply>(1);
+    let ipc_host: Arc<dyn JsWebAuthnHost> =
+        Arc::new(ChannelWebAuthnHost::new(out_tx.clone(), cb_rx));
 
-                for script in &scripts {
-                    match eng.eval_with_mutations(script, &page) {
-                        Ok((output, script_mutations)) => {
-                            let script_bytes = script_mutations.iter().fold(0usize, |acc, m| {
-                                acc.saturating_add(mutation_payload_bytes(m))
-                            });
-                            let next_count =
-                                all_mutations.len().saturating_add(script_mutations.len());
-                            let next_bytes = total_mutation_bytes.saturating_add(script_bytes);
-                            if next_count > limits.max_pending_mutations {
-                                results.push(BatchScriptOutcome::Err {
-                                    message: format!(
-                                        "pending DOM mutation count exceeds limit of {}",
-                                        limits.max_pending_mutations
-                                    ),
-                                });
-                            } else if next_bytes > limits.max_pending_mutation_bytes {
-                                results.push(BatchScriptOutcome::Err {
-                                    message: format!(
-                                        "pending DOM mutation byte budget exceeds limit of {} bytes",
-                                        limits.max_pending_mutation_bytes
-                                    ),
-                                });
-                            } else {
-                                total_mutation_bytes = next_bytes;
-                                all_mutations.extend(script_mutations);
-                                results.push(BatchScriptOutcome::Ok { output });
+    thread::scope(|scope| -> io::Result<()> {
+        let _boa_handle = scope.spawn(move || run_boa_worker_thread(req_rx, out_tx, ipc_host));
+
+        let mut req_tx = Some(req_tx);
+        let mut cb_tx = Some(cb_tx);
+
+        let res: io::Result<()> = (|| {
+            while let Some(request) =
+                read_frame::<_, WorkerRequest>(&mut reader, MAX_IPC_FRAME_BYTES)?
+            {
+                let is_shutdown = matches!(request, WorkerRequest::Shutdown);
+                let Some(tx) = req_tx.as_ref() else {
+                    break;
+                };
+                if tx.send(request).is_err() {
+                    break;
+                }
+
+                loop {
+                    let Ok(msg) = out_rx.recv() else {
+                        return Ok(());
+                    };
+                    match msg {
+                        WorkerResponse::WebAuthnRequest { request } => {
+                            write_frame(
+                                &mut writer,
+                                &WorkerResponse::WebAuthnRequest { request },
+                                MAX_IPC_FRAME_BYTES,
+                            )?;
+                            let reply = match read_frame::<_, WorkerRequest>(
+                                &mut reader,
+                                MAX_IPC_FRAME_BYTES,
+                            )? {
+                                Some(WorkerRequest::WebAuthnReply { reply }) => reply,
+                                Some(_) => IpcWebAuthnReply::Error(IpcWebAuthnError {
+                                    kind: IpcWebAuthnErrorKind::Unknown,
+                                    message: "WebAuthn IPC protocol desynchronized.".to_owned(),
+                                }),
+                                None => return Ok(()),
+                            };
+                            if let Some(reply_tx) = cb_tx.as_ref()
+                                && reply_tx.send(reply).is_err()
+                            {
+                                return Ok(());
                             }
                         }
-                        Err(err) => {
-                            results.push(BatchScriptOutcome::Err {
-                                message: err.to_string(),
-                            });
+                        final_resp => {
+                            if is_shutdown {
+                                let _ = write_frame(&mut writer, &final_resp, MAX_IPC_FRAME_BYTES);
+                                return Ok(());
+                            }
+                            write_frame(&mut writer, &final_resp, MAX_IPC_FRAME_BYTES)?;
+                            break;
                         }
                     }
                 }
+            }
+            Ok(())
+        })();
 
-                let response = WorkerResponse::EvalBatchWithJournalResult {
-                    results,
-                    mutations: all_mutations,
-                };
-                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
-            }
-            WorkerRequest::Reset => {
-                let response = match engine.as_mut() {
-                    Some(existing) => match existing.reset() {
-                        Ok(()) => WorkerResponse::Ack,
-                        Err(err) => WorkerResponse::Error {
-                            message: err.to_string(),
-                        },
-                    },
-                    None => WorkerResponse::Ack,
-                };
-                write_frame(&mut writer, &response, MAX_IPC_FRAME_BYTES)?;
-            }
-            WorkerRequest::Shutdown => {
-                let _ = write_frame(&mut writer, &WorkerResponse::Ack, MAX_IPC_FRAME_BYTES);
-                break;
-            }
-        }
-    }
-
-    Ok(())
+        // Drop senders before exiting scope so any blocked worker thread unblocks cleanly.
+        drop(cb_tx.take());
+        drop(req_tx.take());
+        drop(out_rx);
+        res
+    })
 }
 
 /// Runs the Pure-Rust `boa_engine` worker loop over process `stdin` and `stdout`.
@@ -278,23 +201,6 @@ impl ActiveWorker {
     }
 }
 
-fn mutation_payload_bytes(mutation: &DomMutation) -> usize {
-    match mutation {
-        DomMutation::InsertNode { node, .. } => {
-            let mut total = node.text.len();
-            for (k, v) in &node.attributes {
-                total = total.saturating_add(k.len()).saturating_add(v.len());
-            }
-            total
-        }
-        DomMutation::SetAttribute { name, value, .. } => name
-            .len()
-            .saturating_add(value.as_ref().map_or(0, String::len)),
-        DomMutation::SetText { text, .. } => text.len(),
-        DomMutation::RemoveNode { .. } | DomMutation::MoveNode { .. } => 0,
-    }
-}
-
 fn validate_eval_output(output: &str, limits: JsExecutionLimits) -> Result<(), EngineError> {
     if output.len() > limits.max_output_bytes {
         return Err(EngineError::ScriptError(format!(
@@ -338,6 +244,7 @@ fn validate_eval_mutations(
 /// any crash, OOM kill, timeout, or IPC framing error.
 pub struct SubprocessJsRuntime {
     config: SubprocessJsWorkerConfig,
+    webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
     worker: Mutex<Option<ActiveWorker>>,
 }
 
@@ -350,6 +257,7 @@ impl fmt::Debug for SubprocessJsRuntime {
             .unwrap_or(false);
         f.debug_struct("SubprocessJsRuntime")
             .field("config", &self.config)
+            .field("webauthn_attached", &self.webauthn_host.is_some())
             .field("worker_active", &active)
             .finish()
     }
@@ -364,8 +272,17 @@ impl SubprocessJsRuntime {
         config.limits = config.limits.clamped();
         Self {
             config,
+            webauthn_host: None,
             worker: Mutex::new(None),
         }
+    }
+
+    /// Attaches a parent-process [`JsWebAuthnHost`] callback to service WebAuthn IPC requests
+    /// forwarded from the isolated JS worker subprocess.
+    #[must_use]
+    pub fn with_webauthn_host(mut self, host: Arc<dyn JsWebAuthnHost>) -> Self {
+        self.webauthn_host = Some(host);
+        self
     }
 
     /// Creates a [`SubprocessJsRuntime`] for an explicit worker executable, arguments, and limits.
@@ -394,18 +311,41 @@ impl SubprocessJsRuntime {
         worker_executable: Option<PathBuf>,
         limits: JsExecutionLimits,
     ) -> Box<dyn JsRuntime> {
+        Self::new_or_fallback_with_webauthn(worker_executable, limits, None)
+    }
+
+    /// Creates a [`SubprocessJsRuntime`] (or fallback [`BoaJsRuntime`]) with an optional
+    /// parent-process [`JsWebAuthnHost`] attached to both subprocess and fallback paths.
+    #[must_use]
+    pub fn new_or_fallback_with_webauthn(
+        worker_executable: Option<PathBuf>,
+        limits: JsExecutionLimits,
+        webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
+    ) -> Box<dyn JsRuntime> {
         let clamped = limits.clamped();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             let _ = worker_executable;
-            Box::new(BoaJsRuntime::with_limits(clamped))
+            let mut rt = BoaJsRuntime::with_limits(clamped);
+            if let Some(host) = webauthn_host {
+                rt = rt.with_webauthn_host(host);
+            }
+            Box::new(rt)
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             if let Some(exe) = worker_executable.filter(|p| p.is_file()) {
-                Box::new(Self::new(SubprocessJsWorkerConfig::new(exe, clamped)))
+                let mut rt = Self::new(SubprocessJsWorkerConfig::new(exe, clamped));
+                if let Some(host) = webauthn_host {
+                    rt = rt.with_webauthn_host(host);
+                }
+                Box::new(rt)
             } else {
-                Box::new(BoaJsRuntime::with_limits(clamped))
+                let mut rt = BoaJsRuntime::with_limits(clamped);
+                if let Some(host) = webauthn_host {
+                    rt = rt.with_webauthn_host(host);
+                }
+                Box::new(rt)
             }
         }
     }
@@ -434,6 +374,7 @@ impl SubprocessJsRuntime {
         let terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let runtime = Self {
             config: SubprocessJsWorkerConfig::new(PathBuf::from("mock-js-worker"), limits),
+            webauthn_host: None,
             worker: Mutex::new(Some(ActiveWorker::Mock(MockWorker {
                 pid,
                 terminated: std::sync::Arc::clone(&terminated),
@@ -572,6 +513,13 @@ impl SubprocessJsRuntime {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let pid = worker.child.id();
+        let allow_webauthn_callbacks = matches!(
+            request,
+            WorkerRequest::Eval { .. }
+                | WorkerRequest::EvalWithJournal { .. }
+                | WorkerRequest::EvalBatchWithJournal { .. }
+        );
+        let mut webauthn_callbacks = 0usize;
 
         loop {
             let now = Instant::now();
@@ -584,6 +532,31 @@ impl SubprocessJsRuntime {
             let wait_slice = remaining.min(WATCHDOG_POLL_INTERVAL);
 
             match worker.response_rx.recv_timeout(wait_slice) {
+                Ok(Ok(Some(WorkerResponse::WebAuthnRequest { request: cb_req }))) => {
+                    if !allow_webauthn_callbacks {
+                        return Err(EngineError::ScriptError(
+                            "JavaScript worker sent unexpected WebAuthn callback outside evaluation"
+                                .to_owned(),
+                        ));
+                    }
+                    webauthn_callbacks = webauthn_callbacks.saturating_add(1);
+                    if webauthn_callbacks > MAX_WEBAUTHN_CALLBACKS_PER_EVAL {
+                        return Err(EngineError::ScriptError(format!(
+                            "JavaScript worker exceeded maximum WebAuthn callbacks per evaluation ({MAX_WEBAUTHN_CALLBACKS_PER_EVAL})"
+                        )));
+                    }
+                    let reply =
+                        dispatch_ipc_webauthn_request(self.webauthn_host.as_deref(), &cb_req);
+                    if let Err(err) = write_frame(
+                        &mut worker.stdin,
+                        &WorkerRequest::WebAuthnReply { reply },
+                        MAX_IPC_FRAME_BYTES,
+                    ) {
+                        return Err(EngineError::ScriptError(format!(
+                            "JS worker IPC WebAuthn reply write failed: {err}"
+                        )));
+                    }
+                }
                 Ok(Ok(Some(response))) => return Ok(response),
                 Ok(Ok(None)) => {
                     return Err(EngineError::ScriptError(

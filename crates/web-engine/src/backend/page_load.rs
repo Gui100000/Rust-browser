@@ -6,12 +6,17 @@
 //! `pure_rust.rs` strictly below the 1,000-line module cap.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use crate::adblock::ContentBlocker;
 use crate::diagnostics::{
     CompatibilityAnalyzer, CompatibilityDiagnostic, CompatibilitySeverity, WebFeatureCategory,
 };
 use crate::dom::{DomDocument, DomNodeId, ScriptResource, apply_dom_mutations};
+use crate::js::{
+    DisabledJsWebAuthnHost, JsWebAuthnAssertionRequest, JsWebAuthnAssertionResponse,
+    JsWebAuthnCreationRequest, JsWebAuthnCreationResponse, JsWebAuthnError, JsWebAuthnHost,
+};
 use crate::layout::{LayoutBoundsMap, compute_layout_with_scale};
 use crate::net::{FetchCancellation, FetchedPageMetadata, HttpFetcher, redact_url_for_error};
 use crate::semantic::{NodeIdRegistry, extract_semantic_graph_with_dom_map_unhashed};
@@ -60,7 +65,94 @@ fn collect_ordered_load_scripts(
     ordered_scripts
 }
 
+/// Lock-guarded, hot-swappable [`JsWebAuthnHost`] indirection shared by [`PureRustWebEngine`]
+/// and its attached JavaScript runtimes (`BoaJsRuntime` / `SubprocessJsRuntime`).
+pub(super) struct SwappableWebAuthnHost {
+    inner: RwLock<Option<Arc<dyn JsWebAuthnHost>>>,
+}
+
+impl SwappableWebAuthnHost {
+    pub(super) fn new(host: Option<Arc<dyn JsWebAuthnHost>>) -> Self {
+        Self {
+            inner: RwLock::new(host),
+        }
+    }
+
+    pub(super) fn set(&self, host: Option<Arc<dyn JsWebAuthnHost>>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = host;
+    }
+
+    pub(super) fn get(&self) -> Option<Arc<dyn JsWebAuthnHost>> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl JsWebAuthnHost for SwappableWebAuthnHost {
+    fn is_available(&self) -> bool {
+        self.get().is_some_and(|host| host.is_available())
+    }
+
+    fn create_credential(
+        &self,
+        request: &JsWebAuthnCreationRequest,
+    ) -> Result<JsWebAuthnCreationResponse, JsWebAuthnError> {
+        match self.get() {
+            Some(host) => host.create_credential(request),
+            None => DisabledJsWebAuthnHost.create_credential(request),
+        }
+    }
+
+    fn get_assertion(
+        &self,
+        request: &JsWebAuthnAssertionRequest,
+    ) -> Result<JsWebAuthnAssertionResponse, JsWebAuthnError> {
+        match self.get() {
+            Some(host) => host.get_assertion(request),
+            None => DisabledJsWebAuthnHost.get_assertion(request),
+        }
+    }
+}
+
 impl PureRustWebEngine {
+    /// Attaches a [`JsWebAuthnHost`] callback to this engine and its active JS runtime.
+    #[must_use]
+    pub fn with_webauthn_host(self, host: Arc<dyn JsWebAuthnHost>) -> Self {
+        self.webauthn_slot.set(Some(host));
+        self
+    }
+
+    /// Replaces or clears the attached [`JsWebAuthnHost`] callback on this engine and its active
+    /// JS runtime.
+    pub fn set_webauthn_host(&mut self, host: Option<Arc<dyn JsWebAuthnHost>>) {
+        self.webauthn_slot.set(host);
+    }
+
+    /// Returns the currently attached [`JsWebAuthnHost`], if any.
+    #[must_use]
+    pub fn webauthn_host(&self) -> Option<Arc<dyn JsWebAuthnHost>> {
+        self.webauthn_slot.get()
+    }
+
+    /// Returns a shared, dynamically-updated [`JsWebAuthnHost`] handle suitable for attaching to
+    /// custom [`crate::js::JsRuntime`] instances such as `SubprocessJsRuntime`.
+    #[must_use]
+    pub fn webauthn_host_handle(&self) -> Arc<dyn JsWebAuthnHost> {
+        Arc::clone(&self.webauthn_slot) as Arc<dyn JsWebAuthnHost>
+    }
+
+    /// Returns `true` when a live, available [`JsWebAuthnHost`] is currently attached.
+    #[must_use]
+    pub fn webauthn_available(&self) -> bool {
+        self.webauthn_slot.is_available()
+    }
+
     /// Executes the remote HTTP/HTTPS document fetch, single-pass `html5ever` parse, best-effort
     /// origin `robots.txt` lookup, and bounded concurrent subresource fetch stage off the main
     /// thread, returning a [`PreparedDocument`] ready for single-parse commit.
@@ -276,9 +368,12 @@ impl PureRustWebEngine {
         // Run CSS cascade once with all inline and external stylesheets attached.
         dom.compute_styles_with_media(&self.media_query_context);
 
-        let mut diagnostics = CompatibilityAnalyzer::analyze_document(&dom);
+        let webauthn_available = self.webauthn_available();
+        let mut diagnostics =
+            CompatibilityAnalyzer::analyze_document_with_webauthn(&dom, webauthn_available);
         for (_, js) in subresources.scripts.values() {
-            for diag in CompatibilityAnalyzer::analyze_script(js) {
+            for diag in CompatibilityAnalyzer::analyze_script_with_webauthn(js, webauthn_available)
+            {
                 push_diagnostic_dedup(&mut diagnostics, diag);
             }
         }

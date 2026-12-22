@@ -199,6 +199,12 @@ class MainActivity : Activity() {
     internal val isViewportLoadingForTesting: Boolean
         get() = viewportOverlayLoading
 
+    internal val safeBottomPxForTesting: Int
+        get() = safeBottomPx
+
+    internal val safeBottomDpForTesting: Int
+        get() = safeBottomDp
+
     private fun setViewportOverlayState(loading: Boolean, errorMessage: String? = null) {
         viewportOverlayLoading = loading
         viewportSurface.setOverlayState(loading = loading, errorMessage = errorMessage)
@@ -307,20 +313,142 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val effectiveDensity = resolveEffectiveDensity(newConfig)
         val nightNow = isNightModeUiMode(newConfig.uiMode)
         if (nightNow != isNightModeActive) {
             isNightModeActive = nightNow
-            applyModeChromeStyling(isAiMode = isAiModeActive)
+        }
+        refreshChromeMetricsAndLabels(newConfig, effectiveDensity)
+        applyModeChromeStyling(isAiMode = isAiModeActive, density = effectiveDensity)
+        if (::viewportSurface.isInitialized) {
+            viewportSurface.refreshTypographyAndDensity(newConfig)
         }
         syncSystemMediaPreferences(newConfig)
-        applyBottomBarFontScaleLayout(newConfig.fontScale)
-        reportViewportGeometry()
+        applyBottomBarFontScaleLayout(newConfig.fontScale, effectiveDensity)
+        safeTopDp = (safeTopPx / effectiveDensity).roundToInt()
+        safeRightDp = (safeRightPx / effectiveDensity).roundToInt()
+        safeBottomDp = (safeBottomPx / effectiveDensity).roundToInt()
+        safeLeftDp = (safeLeftPx / effectiveDensity).roundToInt()
+        reportViewportGeometry(effectiveDensity)
         val label = if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             "Landscape"
         } else {
             "Portrait"
         }
         scheduleViewportRefresh("Orientation: $label", showBanner = false)
+    }
+
+    private fun refreshChromeMetricsAndLabels(newConfig: Configuration, density: Float) {
+        if (!::rootLayout.isInitialized) return
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP, density)
+        val barPadPx = dpToPx(BOTTOM_BAR_HORIZONTAL_PADDING_DP, density)
+
+        title = getString(R.string.app_name)
+        rootLayout.layoutDirection = newConfig.layoutDirection
+
+        topBar.minimumHeight = touchMinPx
+        topBar.elevation = dpToPx(4, density).toFloat()
+        topBar.setPadding(
+            safeLeftPx + dpToPx(10, density),
+            safeTopPx + dpToPx(8, density),
+            safeRightPx + dpToPx(10, density),
+            dpToPx(8, density)
+        )
+
+        modeBadge.minHeight = touchMinPx
+        modeBadge.minWidth = touchMinPx
+        modeBadge.minimumWidth = touchMinPx
+        modeBadge.setPadding(
+            dpToPx(10, density),
+            dpToPx(6, density),
+            dpToPx(10, density),
+            dpToPx(6, density)
+        )
+
+        urlInput.minHeight = touchMinPx
+        urlInput.setPadding(
+            dpToPx(14, density),
+            dpToPx(8, density),
+            dpToPx(14, density),
+            dpToPx(8, density)
+        )
+
+        goReloadButton.text = "Go"
+        goReloadButton.contentDescription = "Navigate to URL or reload active tab"
+        goReloadButton.minHeight = touchMinPx
+        goReloadButton.minWidth = touchMinPx
+        goReloadButton.setPadding(
+            dpToPx(12, density),
+            dpToPx(6, density),
+            dpToPx(12, density),
+            dpToPx(6, density)
+        )
+
+        statusBanner.setPadding(
+            dpToPx(12, density),
+            dpToPx(6, density),
+            dpToPx(12, density),
+            dpToPx(6, density)
+        )
+
+        agentModePanel.setPadding(
+            dpToPx(10, density),
+            dpToPx(6, density),
+            dpToPx(10, density),
+            dpToPx(6, density)
+        )
+        agentRefreshButton.text = "Refresh"
+        agentRefreshButton.contentDescription = "Refresh AI Agent viewport snapshot"
+        agentTakeControlButton.text = "Human"
+        agentTakeControlButton.contentDescription = "Switch from AI Agent mode back to Human browsing mode"
+        agentInspectButton.text = "Inspect"
+        agentInspectButton.contentDescription = "Inspect live AI Agent semantic snapshot and page elements"
+        listOf(agentRefreshButton, agentTakeControlButton, agentInspectButton).forEach { btn ->
+            btn.minHeight = touchMinPx
+            btn.minWidth = dpToPx(60, density)
+            btn.setPadding(
+                dpToPx(10, density),
+                dpToPx(6, density),
+                dpToPx(10, density),
+                dpToPx(6, density)
+            )
+        }
+
+        bottomBar.minimumHeight = touchMinPx
+        bottomBar.elevation = dpToPx(8, density).toFloat()
+        bottomBar.setPadding(
+            safeLeftPx + barPadPx,
+            barPadPx,
+            safeRightPx + barPadPx,
+            safeBottomPx + barPadPx
+        )
+        backButton.text = "<"
+        backButton.contentDescription = "Navigate back"
+        forwardButton.text = ">"
+        forwardButton.contentDescription = "Navigate forward"
+        newTabButton.text = "+Tab"
+        newTabButton.contentDescription = "Open a new browser tab"
+        emergencyStopButton.text = "Stop AI"
+        emergencyStopButton.contentDescription =
+            "Emergency Stop: halt autonomous AI agent and take human control"
+        listOf(backButton, forwardButton, newTabButton, emergencyStopButton).forEach { btn ->
+            btn.minHeight = touchMinPx
+            btn.minWidth = touchMinPx
+            btn.setPadding(
+                dpToPx(4, density),
+                dpToPx(6, density),
+                dpToPx(4, density),
+                dpToPx(6, density)
+            )
+        }
+        tabSwitcherButton.minHeight = touchMinPx
+        tabSwitcherButton.minWidth = touchMinPx
+        tabSwitcherButton.setPadding(
+            dpToPx(2, density),
+            dpToPx(6, density),
+            dpToPx(2, density),
+            dpToPx(6, density)
+        )
     }
 
     override fun onDestroy() {
@@ -571,7 +699,7 @@ class MainActivity : Activity() {
             isAllCaps = false
             minHeight = touchMinPx
             minWidth = touchMinPx
-            setPadding(dpToPx(12), 0, dpToPx(12), 0)
+            setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
             stateListAnimator = null
             setOnClickListener {
                 val entered = urlInput.text.toString().trim()
@@ -664,7 +792,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             minHeight = touchMinPx
             minWidth = dpToPx(60)
-            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             stateListAnimator = null
             setOnClickListener {
                 scheduleViewportRefresh("AI Agent viewport refreshed", showBanner = false)
@@ -679,7 +807,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             minHeight = touchMinPx
             minWidth = dpToPx(60)
-            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             stateListAnimator = null
             setOnClickListener {
                 setControlMode(enableAiMode = false)
@@ -735,7 +863,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
             minHeight = touchMinPx
             minWidth = dpToPx(60)
-            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6))
             stateListAnimator = null
             setOnClickListener {
                 showAgentSemanticSnapshotDialog()
@@ -878,7 +1006,7 @@ class MainActivity : Activity() {
             showTabSwitcherDialog()
         }.apply {
             textSize = 11f
-            setPadding(dpToPx(2), 0, dpToPx(2), 0)
+            setPadding(dpToPx(2), dpToPx(6), dpToPx(2), dpToPx(6))
         }
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
@@ -913,16 +1041,20 @@ class MainActivity : Activity() {
         applyBottomBarFontScaleLayout(resources.configuration.fontScale)
     }
 
-    internal fun applyBottomBarFontScaleLayout(fontScale: Float) {
+    internal fun applyBottomBarFontScaleLayout(
+        fontScale: Float,
+        density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
+    ) {
         if (!::rootLayout.isInitialized || !::bottomBar.isInitialized) return
-        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP)
-        val itemGapPx = dpToPx(BOTTOM_BAR_ITEM_GAP_DP)
+        val touchMinPx = dpToPx(BOTTOM_BAR_MIN_TOUCH_DP, density)
+        val itemGapPx = dpToPx(BOTTOM_BAR_ITEM_GAP_DP, density)
         val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
         val useHorizontalScroll = fontScale.isFinite() && fontScale >= LARGE_FONT_SCALE_THRESHOLD
 
         if (useHorizontalScroll) {
             if (::agentRefreshButton.isInitialized) {
                 listOf(agentRefreshButton, agentTakeControlButton, agentInspectButton).forEach { btn ->
+                    btn.minHeight = touchMinPx
                     (btn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                         if (lp.height != LinearLayout.LayoutParams.WRAP_CONTENT) {
                             lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1030,6 +1162,8 @@ class MainActivity : Activity() {
                 )
             )
             navItems.forEachIndexed { idx, (btn, params) ->
+                btn.minWidth = touchMinPx
+                btn.minHeight = touchMinPx
                 params.marginStart = if (idx == 0) 0 else itemGapPx
                 btn.layoutParams = params
             }
@@ -1055,23 +1189,31 @@ class MainActivity : Activity() {
             isAllCaps = false
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            setPadding(dpToPx(4), dpToPx(6), dpToPx(4), dpToPx(6))
             stateListAnimator = null
             setOnClickListener { onClick() }
         }
     }
 
-    private fun makePillDrawable(fillColor: Int, strokeColor: Int, radiusPx: Int): GradientDrawable =
+    private fun makePillDrawable(
+        fillColor: Int,
+        strokeColor: Int,
+        radiusPx: Int,
+        density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
+    ): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusPx.toFloat()
             setColor(fillColor)
             if (strokeColor != Color.TRANSPARENT) {
-                setStroke(dpToPx(1), strokeColor)
+                setStroke(dpToPx(1, density), strokeColor)
             }
         }
 
-    private fun applyModeChromeStyling(isAiMode: Boolean) {
+    private fun applyModeChromeStyling(
+        isAiMode: Boolean,
+        density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
+    ) {
         isAiModeActive = isAiMode
         val palette = AndroidChromePalette.forTheme(isNightModeActive, isHighContrastActive)
 
@@ -1081,11 +1223,12 @@ class MainActivity : Activity() {
         bottomBarScrollContainer?.setBackgroundColor(palette.bottomBarBg)
         listOf(backButton, forwardButton, tabSwitcherButton, newTabButton).forEach { btn ->
             btn.setTextColor(palette.inkPrimary)
-            btn.background = makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14))
+            btn.background =
+                makePillDrawable(palette.navPillBg, palette.navPillBorder, dpToPx(14, density), density)
         }
         emergencyStopButton.setTextColor(Color.WHITE)
         emergencyStopButton.background =
-            makePillDrawable(palette.crimsonStopBg, Color.TRANSPARENT, dpToPx(14))
+            makePillDrawable(palette.crimsonStopBg, Color.TRANSPARENT, dpToPx(14, density), density)
 
         if (isAiMode) {
             topBar.setBackgroundColor(palette.aiTopBg)
@@ -1094,17 +1237,18 @@ class MainActivity : Activity() {
             modeBadge.text = "AI AGENT"
             modeBadge.contentDescription = "Current control mode: AI Agent. Tap to switch to Human mode"
             modeBadge.setTextColor(palette.aiOnAccent)
-            modeBadge.background = makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(16))
+            modeBadge.background =
+                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(16, density), density)
 
             urlInput.hint = "Agent target URL or task"
             urlInput.setTextColor(Color.WHITE)
             urlInput.setHintTextColor(palette.aiHintText)
             urlInput.background =
-                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(24))
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(24, density), density)
 
             goReloadButton.setTextColor(palette.aiOnAccent)
             goReloadButton.background =
-                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(20))
+                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(20, density), density)
 
             agentModePanel.visibility = View.VISIBLE
             agentModePanel.setBackgroundColor(palette.aiTopBg)
@@ -1112,13 +1256,13 @@ class MainActivity : Activity() {
             agentSemanticSummaryText.setTextColor(palette.aiHintText)
             agentInspectButton.setTextColor(Color.WHITE)
             agentInspectButton.background =
-                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14))
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14, density), density)
             agentRefreshButton.setTextColor(Color.WHITE)
             agentRefreshButton.background =
-                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14))
+                makePillDrawable(palette.aiOmniboxBg, palette.aiOmniboxBorder, dpToPx(14, density), density)
             agentTakeControlButton.setTextColor(palette.aiOnAccent)
             agentTakeControlButton.background =
-                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(14))
+                makePillDrawable(palette.aiAccent, Color.TRANSPARENT, dpToPx(14, density), density)
         } else {
             topBar.setBackgroundColor(palette.humanTopBg)
             topDivider.setBackgroundColor(palette.humanBorder)
@@ -1127,17 +1271,17 @@ class MainActivity : Activity() {
             modeBadge.contentDescription = "Current control mode: Human. Tap to switch to AI Agent mode"
             modeBadge.setTextColor(palette.humanOnAccent)
             modeBadge.background =
-                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(16))
+                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(16, density), density)
 
             urlInput.hint = "Search or enter URL"
             urlInput.setTextColor(palette.inkPrimary)
             urlInput.setHintTextColor(palette.inkMuted)
             urlInput.background =
-                makePillDrawable(palette.humanOmniboxBg, palette.humanBorder, dpToPx(24))
+                makePillDrawable(palette.humanOmniboxBg, palette.humanBorder, dpToPx(24, density), density)
 
             goReloadButton.setTextColor(palette.humanOnAccent)
             goReloadButton.background =
-                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(20))
+                makePillDrawable(palette.humanAccent, Color.TRANSPARENT, dpToPx(20, density), density)
 
             agentModePanel.visibility = View.GONE
         }
@@ -1231,10 +1375,11 @@ class MainActivity : Activity() {
                 val sysInsets = insets.getInsets(
                     WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
                 )
+                val imeInsets = insets.getInsets(WindowInsets.Type.ime())
                 safeTopPx = sysInsets.top
-                safeRightPx = sysInsets.right
-                safeBottomPx = sysInsets.bottom
-                safeLeftPx = sysInsets.left
+                safeRightPx = maxOf(sysInsets.right, imeInsets.right)
+                safeBottomPx = maxOf(sysInsets.bottom, imeInsets.bottom)
+                safeLeftPx = maxOf(sysInsets.left, imeInsets.left)
             } else {
                 @Suppress("DEPRECATION")
                 run {
@@ -1249,19 +1394,20 @@ class MainActivity : Activity() {
             safeBottomDp = (safeBottomPx / density).roundToInt()
             safeLeftDp = (safeLeftPx / density).roundToInt()
 
+            val barPadPx = dpToPx(BOTTOM_BAR_HORIZONTAL_PADDING_DP, density)
             topBar.setPadding(
-                safeLeftPx + dpToPx(10),
-                safeTopPx + dpToPx(8),
-                safeRightPx + dpToPx(10),
-                dpToPx(8)
+                safeLeftPx + dpToPx(10, density),
+                safeTopPx + dpToPx(8, density),
+                safeRightPx + dpToPx(10, density),
+                dpToPx(8, density)
             )
             bottomBar.setPadding(
-                safeLeftPx + dpToPx(6),
-                dpToPx(6),
-                safeRightPx + dpToPx(6),
-                safeBottomPx + dpToPx(6)
+                safeLeftPx + barPadPx,
+                barPadPx,
+                safeRightPx + barPadPx,
+                safeBottomPx + barPadPx
             )
-            reportViewportGeometry()
+            reportViewportGeometry(density)
             insets
         }
     }
@@ -1300,8 +1446,10 @@ class MainActivity : Activity() {
         val orientation: Int
     )
 
-    private fun captureViewportGeometry(): ViewportGeometry {
-        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    private fun captureViewportGeometry(
+        densityOverride: Float? = null
+    ): ViewportGeometry {
+        val density = (densityOverride ?: resources.displayMetrics.density).coerceAtLeast(1f)
         val boundsPx = resolveWindowBoundsPx(
             activity = this,
             rootLayout = if (::rootLayout.isInitialized) rootLayout else null
@@ -1347,9 +1495,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun reportViewportGeometry() {
+    private fun reportViewportGeometry(densityOverride: Float? = null) {
         if (!bridge.isInitialized) return
-        val geometry = captureViewportGeometry()
+        val geometry = captureViewportGeometry(densityOverride)
         lastReportedWindowLogicalWidthDp = geometry.width
         lastReportedWindowLogicalHeightDp = geometry.height
         runOnFfiThread {
@@ -2913,7 +3061,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).roundToInt()
+    private fun resolveEffectiveDensity(config: Configuration = resources.configuration): Float {
+        val dpi = config.densityDpi
+        return if (dpi != Configuration.DENSITY_DPI_UNDEFINED && dpi > 0) {
+            (dpi / 160f).coerceAtLeast(1f)
+        } else {
+            resources.displayMetrics.density.coerceAtLeast(1f)
+        }
+    }
+
+    private fun dpToPx(
+        dp: Int,
+        density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
+    ): Int = (dp * density).roundToInt()
 
     companion object {
         internal const val DEFAULT_HOME_URL = DEFAULT_ANDROID_HOME_URL

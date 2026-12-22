@@ -843,7 +843,8 @@ impl AiInspectorModel {
         } else {
             reason_raw.trim().to_owned()
         };
-        self.silenced_participants.retain(|existing| existing != &id);
+        self.silenced_participants
+            .retain(|existing| existing != &id);
         self.last_moderation_error = None;
         Ok(ChatModerationCommand {
             participant_id: id,

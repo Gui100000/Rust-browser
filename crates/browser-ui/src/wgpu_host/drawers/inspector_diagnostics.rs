@@ -43,9 +43,7 @@ pub(super) fn render_circuit_breaker_telemetry(
             .strong(),
         );
     } else {
-        ui.weak(format!(
-            "Circuit Breaker: Closed{tab_suffix}{limit_suffix}"
-        ));
+        ui.weak(format!("Circuit Breaker: Closed{tab_suffix}{limit_suffix}"));
     }
 }
 

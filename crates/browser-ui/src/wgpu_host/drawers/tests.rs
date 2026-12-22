@@ -1216,25 +1216,27 @@ fn ai_inspector_drawer_renders_circuit_breaker_metadata_unsilence_and_inspected_
         max_repeats: 3,
         tab_id: Some(2),
     };
-    shell.ai_inspector_mut().record_checkpoint(
-        crate::ai_inspector::AgentCheckpointSummary {
+    shell
+        .ai_inspector_mut()
+        .record_checkpoint(crate::ai_inspector::AgentCheckpointSummary {
             checkpoint_id: 11,
             step_index: 4,
             label: "Before form submit".to_owned(),
             created_at_ms: 1_700_000_123,
             url: "https://example.org/checkout".to_owned(),
-        },
-    );
-    shell.ai_inspector_mut().record_activity(AgentActivityEntry {
-        entry_id: 99,
-        timestamp_ms: 1_700_000_456,
-        agent_id: "planner-1".to_owned(),
-        bridge_channel: Some("mcp".to_owned()),
-        kind: AgentActivityKind::ToolCall,
-        summary: "Clicked submit".to_owned(),
-        step_index: 5,
-        redacted: false,
-    });
+        });
+    shell
+        .ai_inspector_mut()
+        .record_activity(AgentActivityEntry {
+            entry_id: 99,
+            timestamp_ms: 1_700_000_456,
+            agent_id: "planner-1".to_owned(),
+            bridge_channel: Some("mcp".to_owned()),
+            kind: AgentActivityKind::ToolCall,
+            summary: "Clicked submit".to_owned(),
+            step_index: 5,
+            redacted: false,
+        });
     let _ = shell
         .ai_inspector_mut()
         .silence_chat_participant("noisy-agent", "rate noise");

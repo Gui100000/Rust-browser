@@ -509,7 +509,9 @@ impl DownloadRegistry {
                     "download is already paused".to_owned(),
                 ));
             }
-            DownloadState::Completed { .. } | DownloadState::Failed { .. } | DownloadState::Canceled => {
+            DownloadState::Completed { .. }
+            | DownloadState::Failed { .. }
+            | DownloadState::Canceled => {
                 return Err(CoreError::InvalidTransition(
                     "cannot pause a finished or canceled download".to_owned(),
                 ));

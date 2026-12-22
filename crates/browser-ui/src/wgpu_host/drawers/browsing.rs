@@ -434,16 +434,16 @@ pub(super) fn render_downloads_drawer(
                                 total_bytes,
                             } = &item.status
                             {
-                                let bar = match download_progress_fraction(
-                                    *received_bytes,
-                                    *total_bytes,
-                                ) {
-                                    Some(fraction) => egui::ProgressBar::new(fraction)
-                                        .show_percentage(),
-                                    None => egui::ProgressBar::new(0.35)
-                                        .animate(true)
-                                        .text("Transferring..."),
-                                };
+                                let bar =
+                                    match download_progress_fraction(*received_bytes, *total_bytes)
+                                    {
+                                        Some(fraction) => {
+                                            egui::ProgressBar::new(fraction).show_percentage()
+                                        }
+                                        None => egui::ProgressBar::new(0.35)
+                                            .animate(true)
+                                            .text("Transferring..."),
+                                    };
                                 ui.add(bar);
                             }
 

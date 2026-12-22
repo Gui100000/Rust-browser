@@ -24,7 +24,9 @@ pub use crate::desktop_background_nav::BackgroundNavigationCoordinator;
 use crate::desktop_background_nav::{
     BackgroundNavigationKind, dispatch_select_tab, try_dispatch_background_navigation,
 };
-use crate::desktop_host_commands::drain_live_shell_commands;
+use crate::desktop_host_commands::{
+    apply_desktop_clear_browsing_data, apply_desktop_clear_history, drain_live_shell_commands,
+};
 pub use crate::desktop_host_sync::sync_shell_from_app;
 use crate::desktop_host_sync::{
     apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
@@ -580,10 +582,7 @@ fn apply_chrome_action_internal(
             }
             false
         }
-        ChromeRenderAction::ClearHistory => {
-            let _removed = app.clear_browsing_history();
-            false
-        }
+        ChromeRenderAction::ClearHistory => apply_desktop_clear_history(app, errors),
         ChromeRenderAction::CancelDownload(id) => {
             if let Err(err) = app.cancel_download(DownloadId(*id)) {
                 errors.push(record_redacted_desktop_error(
@@ -625,8 +624,7 @@ fn apply_chrome_action_internal(
             false
         }
         ChromeRenderAction::ClearBrowsingData(scope) => {
-            let _receipt = app.clear_browsing_data(*scope);
-            !scope.is_empty()
+            apply_desktop_clear_browsing_data(app, *scope, errors)
         }
         ChromeRenderAction::DetachToBackground => {
             detach_to_background(app, host_proxy, loopback_bridge, errors)

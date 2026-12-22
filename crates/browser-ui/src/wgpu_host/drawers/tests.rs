@@ -313,3 +313,147 @@ fn ai_inspector_and_action_log_drawers_virtualize_1000_rows_and_bound_export_pre
         "full export payload must remain intact in ActionLogViewerModel"
     );
 }
+
+#[test]
+fn settings_drawer_clear_browsing_data_separates_history_from_open_tabs_and_emits_scoped_action() {
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+                    Some(text.visual_bounding_rect())
+                }
+                egui::epaint::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    let ctx = egui::Context::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 960, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut drawer_state = ChromeDrawerInputState {
+        settings_open: true,
+        ..ChromeDrawerInputState::default()
+    };
+    assert!(
+        drawer_state.clear_data_scope.history && !drawer_state.clear_data_scope.open_tabs,
+        "default Settings clear_data_scope must keep open tabs unchecked"
+    );
+
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 1200.0));
+    let mut render_result = ChromeRenderResult::default();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            drawer_state.begin_drawer_focus_frame();
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut render_result);
+            });
+        },
+    );
+    output.textures_delta.clear();
+
+    let mut texts = Vec::new();
+    collect_texts(&output.shapes, &mut texts);
+    assert!(
+        texts.iter().any(|t| t == "Clear Browsing Data"),
+        "Settings drawer must render Clear Browsing Data section"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Browsing history (keeps open tabs)")),
+        "history checkbox must explicitly state it keeps open tabs"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Close all open tabs (optional")),
+        "open-tabs checkbox must be explicitly separated and marked optional"
+    );
+    assert!(
+        !drawer_state.focusable_ids.is_empty(),
+        "Settings drawer controls must register keyboard focusable IDs"
+    );
+
+    let btn_rect = find_text_rect(&output.shapes, "Clear Selected Data")
+        .expect("Clear Selected Data button must be rendered");
+    let click_pos = btn_rect.center();
+
+    // Simulate pointer press + release on Clear Selected Data with default scope (open_tabs=false).
+    let mut click_result = ChromeRenderResult::default();
+    for pressed in [true, false] {
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                drawer_state.begin_drawer_focus_frame();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut click_result);
+                });
+            },
+        );
+        frame.textures_delta.clear();
+    }
+    assert_eq!(
+        click_result.actions,
+        vec![ChromeRenderAction::ClearBrowsingData(
+            ClearBrowsingDataScope::session_only()
+        )],
+        "clicking Clear Selected Data with default scope must emit session_only (open_tabs=false)"
+    );
+
+    // Enable open_tabs and verify Clear Selected Data emits ClearBrowsingDataScope::all().
+    drawer_state.clear_data_scope.open_tabs = true;
+    let mut all_result = ChromeRenderResult::default();
+    for pressed in [true, false] {
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                drawer_state.begin_drawer_focus_frame();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut all_result);
+                });
+            },
+        );
+        frame.textures_delta.clear();
+    }
+    assert_eq!(
+        all_result.actions,
+        vec![ChromeRenderAction::ClearBrowsingData(
+            ClearBrowsingDataScope::all()
+        )],
+        "clicking Clear Selected Data with open_tabs checked must emit ClearBrowsingDataScope::all()"
+    );
+}

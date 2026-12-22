@@ -1,7 +1,7 @@
 //! Durable single-file ACID [`TabManager`] backed by Pure-Rust `redb`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
 
@@ -38,6 +38,7 @@ const META_STATE_KEY: &str = "state";
 /// [`TabHistorySnapshot`] stacks, and [`ClearBrowsingDataScope`] session rotations
 /// atomically across process restarts.
 pub struct RedbTabManager {
+    path: PathBuf,
     db: Database,
     base_session_id: String,
     session_generation: u64,
@@ -87,6 +88,7 @@ impl RedbTabManager {
 
         if let Some(loaded) = load_existing_state(&db)? {
             let manager = Self {
+                path: path.to_path_buf(),
                 db,
                 base_session_id: loaded.meta.base_session_id,
                 session_generation: loaded.meta.session_generation,
@@ -113,6 +115,7 @@ impl RedbTabManager {
         } else {
             let base_session_id = default_session_id.into();
             let manager = Self {
+                path: path.to_path_buf(),
                 db,
                 session_id: SessionId(base_session_id.clone()),
                 base_session_id,
@@ -131,6 +134,12 @@ impl RedbTabManager {
             manager.persist_full_state(&manager.current_meta(), &manager.tabs, &manager.history)?;
             Ok(manager)
         }
+    }
+
+    /// Returns the filesystem path of the underlying `tabs.redb` database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Configures the [`NavigationPolicy`] enforced on tab creation and URL updates.

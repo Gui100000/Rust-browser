@@ -2,7 +2,7 @@
 
 use agent_mcp::BridgeChannelId;
 use browser_core::action_log::ActionLogFileFormat;
-use browser_core::{CoreError, TabManager, TrustLevel};
+use browser_core::{ClearBrowsingDataScope, CoreError, TabManager, TrustLevel};
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, HeadlessUiShell, InputEvent,
     PreAuthDecisionCommand, PreAuthDecisionWithMessage, ShellActionCommand, UiCommand,
@@ -368,4 +368,56 @@ fn dispatch_core_ui_command(
         }
         UiCommand::FocusUrlBar => false,
     }
+}
+
+/// Routes desktop `ClearHistory` through [`BrowserApp::try_clear_browsing_data`] for history-only
+/// scope, surfacing any disk commit or backup-cleanup failure via [`record_redacted_desktop_error`].
+pub(crate) fn apply_desktop_clear_history(app: &mut BrowserApp, errors: &mut Vec<String>) -> bool {
+    let scope = ClearBrowsingDataScope {
+        history: true,
+        ..ClearBrowsingDataScope::default()
+    };
+    clear_browsing_data_with_redacted_error(
+        app,
+        scope,
+        "desktop.clear_history",
+        "Could not erase saved browsing history on disk",
+        errors,
+    )
+}
+
+/// Routes desktop Settings `ClearBrowsingData` through [`BrowserApp::try_clear_browsing_data`],
+/// surfacing any disk commit or backup-cleanup failure via [`record_redacted_desktop_error`].
+pub(crate) fn apply_desktop_clear_browsing_data(
+    app: &mut BrowserApp,
+    scope: ClearBrowsingDataScope,
+    errors: &mut Vec<String>,
+) -> bool {
+    clear_browsing_data_with_redacted_error(
+        app,
+        scope,
+        "desktop.clear_browsing_data",
+        "Could not erase selected browsing data on disk",
+        errors,
+    )
+}
+
+fn clear_browsing_data_with_redacted_error(
+    app: &mut BrowserApp,
+    scope: ClearBrowsingDataScope,
+    action_kind: &str,
+    plain_error_prefix: &str,
+    errors: &mut Vec<String>,
+) -> bool {
+    if let Err(err) = app.try_clear_browsing_data(scope) {
+        errors.push(record_redacted_desktop_error(
+            app,
+            action_kind,
+            &format!(
+                "{plain_error_prefix}; please close other browser windows or check storage permissions ({err})"
+            ),
+        ));
+        return false;
+    }
+    !scope.is_empty()
 }

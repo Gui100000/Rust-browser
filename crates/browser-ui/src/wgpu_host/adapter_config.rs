@@ -1,13 +1,43 @@
 //! GPU adapter planning, configuration, diagnostics, error, and event types for [`super::WgpuEguiUiHost`].
 
+use std::fmt;
+
 use browser_core::ViewportSize;
 use thiserror::Error;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use super::runner::CpuRgbaFramePayload;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::host::UiHostCommand;
 use crate::host::{GraphicsStackProfile, UiHostError};
+
+/// Owned CPU RGBA8 frame payload forwarded through [`super::WgpuHostProxy`] to
+/// [`crate::host::UiHost::present_frame`].
+///
+/// Its [`fmt::Debug`] implementation is bounded and never dumps raw pixel bytes.
+#[derive(Clone, PartialEq)]
+pub struct CpuRgbaFramePayload {
+    /// Logical viewport dimensions for this frame.
+    pub viewport: ViewportSize,
+    /// Frame width in physical pixels.
+    pub width: u32,
+    /// Frame height in physical pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba_bytes: Vec<u8>,
+    /// Optional monotonically increasing frame sequence number.
+    pub frame_sequence: Option<u64>,
+}
+
+impl fmt::Debug for CpuRgbaFramePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CpuRgbaFramePayload")
+            .field("viewport", &self.viewport)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self.rgba_bytes.len())
+            .field("frame_sequence", &self.frame_sequence)
+            .finish()
+    }
+}
 
 /// Sanitizes a display scale factor into `[1.0, 10.0]`, replacing non-finite values with `1.0`.
 #[must_use]
@@ -200,6 +230,49 @@ pub enum WgpuHostError {
     Host(#[from] UiHostError),
 }
 
+/// Type-erased main-thread GPU viewport render callback invoked with the live `wgpu 30`
+/// `(device, queue, target_view, width, height, surface_generation)`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub type GpuViewportRenderFn = Box<
+    dyn FnOnce(&wgpu::Device, &wgpu::Queue, &wgpu::TextureView, u32, u32, u64) -> Result<(), String>
+        + Send,
+>;
+
+/// Type-erased CPU RGBA8 fallback rasterizer returning `(width, height, rgba_bytes)` whenever
+/// no live GPU surface is attached or GPU rendering fails.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub type CpuRgbaFallbackFn = Box<dyn FnOnce() -> (u32, u32, Vec<u8>) + Send>;
+
+/// Deferred GPU viewport frame payload forwarded through [`super::WgpuHostProxy`] to
+/// [`super::WgpuEguiUiHost::render_offscreen_gpu_viewport`], with automatic CPU RGBA8 fallback.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct GpuViewportFramePayload {
+    /// Logical viewport dimensions for this frame.
+    pub viewport: ViewportSize,
+    /// Target offscreen texture width in physical pixels.
+    pub width: u32,
+    /// Target offscreen texture height in physical pixels.
+    pub height: u32,
+    /// Optional monotonically increasing frame sequence number.
+    pub frame_sequence: Option<u64>,
+    /// Main-thread GPU scene renderer invoked when a live `wgpu 30` surface is attached.
+    pub render_gpu: GpuViewportRenderFn,
+    /// CPU RGBA8 fallback rasterizer invoked if the GPU path is unavailable or returns an error.
+    pub fallback_cpu_rgba: CpuRgbaFallbackFn,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl std::fmt::Debug for GpuViewportFramePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuViewportFramePayload")
+            .field("viewport", &self.viewport)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("frame_sequence", &self.frame_sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Custom user event delivered into the persistent `winit::EventLoop<WgpuHostEvent>`.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Debug)]
@@ -208,6 +281,8 @@ pub enum WgpuHostEvent {
     UiCommand(UiHostCommand),
     /// Owned CPU RGBA8 viewport frame queued for upload via [`crate::host::UiHost::present_frame`].
     PresentCpuRgbaFrame(CpuRgbaFramePayload),
+    /// Deferred GPU viewport frame queued for offscreen `wgpu::Texture` rendering with CPU fallback.
+    PresentGpuViewportFrame(GpuViewportFramePayload),
     /// OS assistive-technology event emitted by `accesskit_winit::Adapter`.
     AccessKit(accesskit_winit::Event),
     /// Lightweight wakeup signaling that a background worker completed work for the main thread.

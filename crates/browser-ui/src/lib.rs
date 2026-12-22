@@ -171,12 +171,15 @@ pub use translation_ui::{
 pub use wgpu_host::{
     AccessKitForwardingSink, ChromeDrawerInputState, ChromeRenderAction, ChromeRenderResult,
     DesktopAccessKitAdapter, DesktopLoopCallbackEvent, LoopbackControlBridge,
-    RecordingAccessKitSink, ViewportSurfaceBinding, ViewportTextureStore, WgpuEguiUiHost,
-    WgpuHostConfig, WgpuHostError, WgpuHostProxy, format_desktop_window_title,
-    render_desktop_chrome,
+    PRIMARY_GPU_VIEWPORT_HANDLE, RecordingAccessKitSink, ViewportSurfaceBinding,
+    ViewportTextureStore, WgpuEguiUiHost, WgpuHostConfig, WgpuHostError, WgpuHostProxy,
+    format_desktop_window_title, render_desktop_chrome,
 };
 #[cfg(all(
     feature = "gui-wgpu",
     not(any(target_os = "android", target_os = "ios"))
 ))]
-pub use wgpu_host::{WgpuHostEvent, WinitAccessKitSink};
+pub use wgpu_host::{
+    CpuRgbaFallbackFn, GpuViewportFramePayload, GpuViewportRenderFn, OffscreenGpuViewportTexture,
+    WgpuHostEvent, WinitAccessKitSink,
+};

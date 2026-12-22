@@ -29,11 +29,21 @@ pub fn present_active_page_frame_with_buffer(
     host: &mut WgpuEguiUiHost,
     rgba_buffer: &mut Vec<u8>,
 ) -> Result<(), UiHostError> {
+    let seq = next_viewport_frame_sequence();
+    #[cfg(all(
+        feature = "gpu-vello",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    if matches!(
+        crate::desktop_host_gpu::try_present_active_page_gpu(app, host, seq),
+        Ok(true)
+    ) {
+        return Ok(());
+    }
     let viewport = app.ui().layout().viewport;
     let (width, height) = app
         .web_engine()
         .render_viewport_rgba_into(false, rgba_buffer);
-    let seq = next_viewport_frame_sequence();
     let update =
         FrameSurfaceUpdate::cpu_rgba(viewport, width, height, rgba_buffer, Vec::new(), Some(seq));
     host.present_frame(&update)
@@ -67,10 +77,41 @@ pub(crate) fn send_active_page_frame_returning_sequence(
     proxy: &WgpuHostProxy,
 ) -> Result<u64, UiHostError> {
     let viewport = app.ui().layout().viewport;
-    let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
     let seq = next_viewport_frame_sequence();
-    proxy.present_cpu_rgba_frame(viewport, width, height, rgba, Some(seq))?;
-    Ok(seq)
+    #[cfg(all(
+        feature = "gpu-vello",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    {
+        let engine = app.web_engine();
+        let layout_viewport = engine.viewport_metrics();
+        let (scroll_x, scroll_y) = engine.scroll_offset();
+        let viewport_zoom = engine.viewport_zoom();
+        let graph = engine
+            .semantic_graph_ref()
+            .cloned()
+            .unwrap_or_else(|| engine.extract_semantic_graph());
+        let payload = crate::desktop_host_gpu::build_gpu_viewport_frame_payload(
+            viewport,
+            layout_viewport,
+            graph,
+            scroll_x,
+            scroll_y,
+            viewport_zoom,
+            seq,
+        );
+        proxy.present_gpu_viewport_frame(payload)?;
+        Ok(seq)
+    }
+    #[cfg(not(all(
+        feature = "gpu-vello",
+        not(any(target_os = "android", target_os = "ios"))
+    )))]
+    {
+        let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
+        proxy.present_cpu_rgba_frame(viewport, width, height, rgba, Some(seq))?;
+        Ok(seq)
+    }
 }
 
 /// Sends a synchronous viewport frame through `proxy` and supersedes any older pending/in-flight
@@ -270,32 +311,60 @@ impl SharedRasterSlot {
             if job.frame_sequence < latest_before {
                 dropped_stale = true;
             } else {
-                let (width, height, _) = renderer.rasterize_rgba_into_with_scroll(
-                    &job.graph,
-                    None,
-                    job.layout_viewport,
-                    job.scroll_x,
-                    job.scroll_y,
-                    job.viewport_zoom,
-                    &mut rgba_pool,
-                );
-                let latest_after = self.latest_sequence.load(Ordering::Acquire);
-                if job.frame_sequence < latest_after {
-                    dropped_stale = true;
-                } else {
-                    let frame_bytes = rgba_pool.clone();
-                    if job
-                        .proxy
-                        .present_cpu_rgba_frame(
-                            job.viewport,
-                            width,
-                            height,
-                            frame_bytes,
-                            Some(job.frame_sequence),
-                        )
-                        .is_ok()
-                    {
+                #[cfg(all(
+                    feature = "gpu-vello",
+                    not(any(target_os = "android", target_os = "ios"))
+                ))]
+                {
+                    let _ = (&renderer, &mut rgba_pool);
+                    let payload = crate::desktop_host_gpu::build_gpu_viewport_frame_payload(
+                        job.viewport,
+                        job.layout_viewport,
+                        job.graph,
+                        job.scroll_x,
+                        job.scroll_y,
+                        job.viewport_zoom,
+                        job.frame_sequence,
+                    );
+                    let latest_after = self.latest_sequence.load(Ordering::Acquire);
+                    if job.frame_sequence < latest_after {
+                        dropped_stale = true;
+                    } else if job.proxy.present_gpu_viewport_frame(payload).is_ok() {
                         presented = true;
+                    }
+                }
+                #[cfg(not(all(
+                    feature = "gpu-vello",
+                    not(any(target_os = "android", target_os = "ios"))
+                )))]
+                {
+                    let (width, height, _) = renderer.rasterize_rgba_into_with_scroll(
+                        &job.graph,
+                        None,
+                        job.layout_viewport,
+                        job.scroll_x,
+                        job.scroll_y,
+                        job.viewport_zoom,
+                        &mut rgba_pool,
+                    );
+                    let latest_after = self.latest_sequence.load(Ordering::Acquire);
+                    if job.frame_sequence < latest_after {
+                        dropped_stale = true;
+                    } else {
+                        let frame_bytes = rgba_pool.clone();
+                        if job
+                            .proxy
+                            .present_cpu_rgba_frame(
+                                job.viewport,
+                                width,
+                                height,
+                                frame_bytes,
+                                Some(job.frame_sequence),
+                            )
+                            .is_ok()
+                        {
+                            presented = true;
+                        }
                     }
                 }
             }

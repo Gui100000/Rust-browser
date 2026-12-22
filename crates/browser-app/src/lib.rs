@@ -67,6 +67,12 @@ pub mod desktop_host;
 mod desktop_host_commands;
 #[cfg(all(
     feature = "gui-wgpu",
+    feature = "gpu-vello",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod desktop_host_gpu;
+#[cfg(all(
+    feature = "gui-wgpu",
     not(any(target_os = "android", target_os = "ios"))
 ))]
 mod desktop_host_sync;

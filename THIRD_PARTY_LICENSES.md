@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `720`
+- **Total Third-Party Crates:** `732`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,10 +48,10 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 308 |
+| `MIT OR Apache-2.0` | 316 |
 | `MIT` | 144 |
-| `Apache-2.0 OR MIT` | 90 |
-| `MIT/Apache-2.0` | 29 |
+| `Apache-2.0 OR MIT` | 93 |
+| `MIT/Apache-2.0` | 30 |
 | `Apache-2.0` | 26 |
 | `Unicode-3.0` | 25 |
 | `MPL-2.0` | 18 |
@@ -111,6 +111,9 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `allocator-api2` | `0.2.22` | `MIT OR Apache-2.0` | [https://github.com/zakarumych/allocator-api2](https://github.com/zakarumych/allocator-api2) |
 | `ammonia` | `4.2.6` | `MIT OR Apache-2.0` | [https://github.com/rust-ammonia/ammonia](https://github.com/rust-ammonia/ammonia) |
 | `android_system_properties` | `0.1.7` | `MIT OR Apache-2.0` | [https://github.com/nical/android_system_properties](https://github.com/nical/android_system_properties) |
+| `anyrender` | `0.15.1` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
+| `anyrender_vello` | `0.16.1` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
+| `anyrender_vello_cpu` | `0.19.0` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
 | `apple-native-keyring-store` | `1.0.3` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/apple-native-keyring-store.git](https://github.com/open-source-cooperative/apple-native-keyring-store.git) |
 | `arc-swap` | `1.9.5` | `MIT OR Apache-2.0` | [https://github.com/vorner/arc-swap](https://github.com/vorner/arc-swap) |
 | `argon2` | `0.6.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/password-hashes](https://github.com/RustCrypto/password-hashes) |
@@ -229,6 +232,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `dashmap` | `6.2.1` | `MIT` | [https://github.com/xacrimon/dashmap](https://github.com/xacrimon/dashmap) |
 | `data-encoding` | `2.11.1` | `MIT` | [https://github.com/ia0/data-encoding](https://github.com/ia0/data-encoding) |
 | `datasketches` | `0.5.0` | `Apache-2.0` | [https://github.com/apache/datasketches-rust](https://github.com/apache/datasketches-rust) |
+| `debug_timer` | `0.1.3` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/blitz](https://github.com/dioxuslabs/blitz) |
 | `der` | `0.8.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | [https://github.com/jhpratt/deranged](https://github.com/jhpratt/deranged) |
 | `derive_builder` | `0.20.2` | `MIT OR Apache-2.0` | [https://github.com/colin-kiegel/rust-derive-builder](https://github.com/colin-kiegel/rust-derive-builder) |
@@ -304,6 +308,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `futures-concurrency` | `7.7.1` | `MIT OR Apache-2.0` | [https://github.com/yoshuawuyts/futures-concurrency](https://github.com/yoshuawuyts/futures-concurrency) |
 | `futures-core` | `0.3.34` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
 | `futures-executor` | `0.3.34` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
+| `futures-intrusive` | `0.5.0` | `MIT OR Apache-2.0` | [https://github.com/Matthias247/futures-intrusive](https://github.com/Matthias247/futures-intrusive) |
 | `futures-io` | `0.3.34` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
 | `futures-lite` | `2.7.0` | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/futures-lite](https://github.com/smol-rs/futures-lite) |
 | `futures-macro` | `0.3.34` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
@@ -367,6 +372,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `idna_adapter` | `1.2.2` | `Apache-2.0 OR MIT` | [https://github.com/hsivonen/idna_adapter](https://github.com/hsivonen/idna_adapter) |
 | `image` | `0.25.10` | `MIT OR Apache-2.0` | [https://github.com/image-rs/image](https://github.com/image-rs/image) |
 | `image-webp` | `0.2.5` | `MIT OR Apache-2.0` | [https://github.com/image-rs/image-webp](https://github.com/image-rs/image-webp) |
+| `image_filters_types` | `0.1.0` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
 | `indexmap` | `2.15.0` | `Apache-2.0 OR MIT` | [https://github.com/indexmap-rs/indexmap](https://github.com/indexmap-rs/indexmap) |
 | `inout` | `0.2.6` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `intrusive-collections` | `0.10.3` | `MIT OR Apache-2.0` | [https://github.com/Amanieu/intrusive-rs](https://github.com/Amanieu/intrusive-rs) |
@@ -501,6 +507,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/pkg-config-rs](https://github.com/rust-lang/pkg-config-rs) |
 | `png` | `0.18.1` | `MIT OR Apache-2.0` | [https://github.com/image-rs/image-png](https://github.com/image-rs/image-png) |
 | `polling` | `3.12.0` | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/polling](https://github.com/smol-rs/polling) |
+| `pollster` | `1.0.3` | `MIT OR Apache-2.0` | [https://github.com/zesterer/pollster](https://github.com/zesterer/pollster) |
 | `poly1305` | `0.9.1` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/universal-hashes](https://github.com/RustCrypto/universal-hashes) |
 | `polycool` | `0.4.0` | `MIT OR Apache-2.0` | [https://github.com/linebender/kurbo](https://github.com/linebender/kurbo) |
 | `polyval` | `0.7.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/universal-hashes](https://github.com/RustCrypto/universal-hashes) |
@@ -632,6 +639,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `strum_macros` | `0.27.2` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
 | `strum_macros` | `0.28.0` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | [https://github.com/dalek-cryptography/subtle](https://github.com/dalek-cryptography/subtle) |
+| `svg_fmt` | `0.4.5` | `MIT/Apache-2.0` | [https://github.com/nical/rust_debug](https://github.com/nical/rust_debug) |
 | `symphonia` | `0.6.1` | `MPL-2.0` | [https://github.com/pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
 | `symphonia-bundle-flac` | `0.6.1` | `MPL-2.0` | [https://github.com/pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
 | `symphonia-bundle-mp3` | `0.6.1` | `MPL-2.0` | [https://github.com/pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
@@ -719,8 +727,11 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | [https://github.com/hsivonen/utf8_iter](https://github.com/hsivonen/utf8_iter) |
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | [https://github.com/hsivonen/utf_types](https://github.com/hsivonen/utf_types) |
 | `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | [https://github.com/uuid-rs/uuid](https://github.com/uuid-rs/uuid) |
+| `vello` | `0.12.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
 | `vello_common` | `0.4.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
 | `vello_cpu` | `0.4.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
+| `vello_encoding` | `0.12.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
+| `vello_shaders` | `0.12.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/vello](https://github.com/linebender/vello) |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | [https://github.com/SergioBenitez/version_check](https://github.com/SergioBenitez/version_check) |
 | `want` | `0.3.2` | `MIT` | [https://github.com/seanmonstar/want](https://github.com/seanmonstar/want) |
 | `wasmi` | `2.0.6` | `MIT/Apache-2.0` | [https://github.com/wasmi-labs/wasmi](https://github.com/wasmi-labs/wasmi) |
@@ -740,6 +751,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `wgpu-hal` | `30.0.2` | `MIT OR Apache-2.0` | [https://github.com/gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) |
 | `wgpu-naga-bridge` | `30.0.2` | `MIT OR Apache-2.0` | [https://github.com/gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) |
 | `wgpu-types` | `30.0.2` | `MIT OR Apache-2.0` | [https://github.com/gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) |
+| `wgpu_context` | `0.11.0` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
 | `whatlang` | `0.18.0` | `MIT` | [https://github.com/greyblake/whatlang-rs](https://github.com/greyblake/whatlang-rs) |
 | `winapi` | `0.3.9` | `MIT/Apache-2.0` | [https://github.com/retep998/winapi-rs](https://github.com/retep998/winapi-rs) |
 | `windows` | `0.62.2` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |

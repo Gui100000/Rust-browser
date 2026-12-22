@@ -154,6 +154,8 @@ class MainActivity : Activity() {
         private set
     internal lateinit var responsiveLayoutCoordinator: ResponsiveLayoutCoordinator
         private set
+    internal lateinit var apkUpdateController: ApkUpdateController
+        private set
 
     internal var isAiModeActive: Boolean = false
         private set
@@ -242,6 +244,10 @@ class MainActivity : Activity() {
         attachWindowLayoutChangeListener()
         setupBackNavigation()
         setupAccessibilityStateListener()
+        apkUpdateController = ApkUpdateController(this)
+        ApkInstallStatusReceiver.setActiveListener { event ->
+            postToUi { handleApkInstallStatusEvent(event) }
+        }
         applyModeChromeStyling(isAiMode = false)
 
         if (!initialized) {
@@ -305,6 +311,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        ApkInstallStatusReceiver.setActiveListener(null)
         if (::preAuthModalController.isInitialized) preAuthModalController.dismiss()
         if (::aiInspectorController.isInitialized) aiInspectorController.activeDialog?.dismiss()
         if (::actionLogController.isInitialized) actionLogController.activeDialog?.dismiss()
@@ -2138,6 +2145,116 @@ class MainActivity : Activity() {
         }
 
         return controller.dialog
+    }
+
+    internal fun checkForAppUpdate(
+        channel: Int = BrowserFfiBridge.UPDATE_CHANNEL_STABLE
+    ) {
+        val currentVersion = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        } catch (_: Throwable) {
+            "0.1.0"
+        }
+        showStatusBanner("Checking for updates...", isError = false)
+        runOnFfiThread {
+            val result = bridge.checkUpdateJson(channel = channel, currentVersion = currentVersion)
+            when (val parsed = parseUpdateCheckResult(result.status, result.json)) {
+                is ParsedUpdateCheck.UpToDate -> postToUi {
+                    showStatusBanner("You're up to date (${parsed.currentVersion}).", isError = false)
+                }
+                is ParsedUpdateCheck.UpdateAvailable -> postToUi {
+                    showUpdateAvailableDialog(parsed)
+                }
+                is ParsedUpdateCheck.Error -> postToUi {
+                    showStatusBanner(parsed.message, isError = true)
+                }
+            }
+        }
+    }
+
+    private fun showUpdateAvailableDialog(update: ParsedUpdateCheck.UpdateAvailable) {
+        AlertDialog.Builder(this)
+            .setTitle("Update available (${update.version})")
+            .setMessage("A signed update for Rust-browser (${update.version}) is ready to download and verify.")
+            .setPositiveButton("Update") { _, _ ->
+                downloadAndInstallVerifiedUpdate(update)
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    internal fun downloadAndInstallVerifiedUpdate(update: ParsedUpdateCheck.UpdateAvailable) {
+        if (!apkUpdateController.canRequestPackageInstalls()) {
+            val settingsIntent = apkUpdateController.buildUnknownSourcesSettingsIntent()
+            AlertDialog.Builder(this)
+                .setTitle("Allow app updates")
+                .setMessage("Allow Rust-browser to install app updates in Android Settings, then try again.")
+                .setPositiveButton("Open Settings") { _, _ ->
+                    try {
+                        startActivity(settingsIntent)
+                    } catch (_: Throwable) {
+                        showStatusBanner("Unable to open Android install settings.", isError = true)
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+
+        showStatusBanner("Downloading and verifying update ${update.version}...", isError = false)
+        val destFile = apkUpdateController.stagedApkFile()
+        runOnFfiThread {
+            val downloadResult = bridge.downloadVerifiedUpdateApk(
+                artifactUrl = update.url,
+                expectedSha256 = update.sha256,
+                expectedSizeBytes = update.sizeBytes,
+                destPath = destFile.absolutePath
+            )
+            if (downloadResult.status != BrowserFfiBridge.FFI_OK) {
+                destFile.delete()
+                val msg = if (downloadResult.status == BrowserFfiBridge.FFI_ERR_POLICY_DENIED) {
+                    "Update verification failed. The downloaded file was discarded for your safety."
+                } else {
+                    "Couldn't download update. ${formatFfiStatusMessage(downloadResult.status)}"
+                }
+                postToUi { showStatusBanner(msg, isError = true) }
+                return@runOnFfiThread
+            }
+            val handoff = apkUpdateController.installVerifiedApk(destFile)
+            postToUi {
+                when (handoff) {
+                    is ApkInstallHandoffResult.PermissionRequired -> {
+                        showStatusBanner(handoff.userMessage, isError = false)
+                    }
+                    is ApkInstallHandoffResult.SessionCommitted -> {
+                        showStatusBanner("Preparing Android installer...", isError = false)
+                    }
+                    is ApkInstallHandoffResult.Failed -> {
+                        showStatusBanner(handoff.userMessage, isError = true)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun handleApkInstallStatusEvent(event: ApkInstallStatusEvent) {
+        when (event) {
+            is ApkInstallStatusEvent.PendingUserAction -> {
+                showStatusBanner(event.userMessage, isError = false)
+                try {
+                    startActivity(event.confirmIntent)
+                } catch (_: Throwable) {
+                    showStatusBanner("Couldn't open the Android install prompt. Please try again.", isError = true)
+                }
+            }
+            is ApkInstallStatusEvent.Success -> {
+                showStatusBanner(event.userMessage, isError = false)
+            }
+            is ApkInstallStatusEvent.Failure -> {
+                showStatusBanner(event.userMessage, isError = true)
+            }
+        }
     }
 
     internal fun showOpenSourceLicensesDialog(

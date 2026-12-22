@@ -1,9 +1,11 @@
 //! Pure-Rust document converters (`yolowdoc`, `yolowpdf`), optional image OCR (`ocrs`),
 //! and unified `file://` / byte-stream dispatcher ([`UniversalNormalizer`]).
 
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::audio::{AudioDecodeLimits, default_audio_decoder};
 use crate::bundle::{
@@ -171,14 +173,25 @@ impl YolowPdfNormalizer {
 pub const DEFAULT_MAX_INGESTION_BYTES: usize = 32 * 1024 * 1024;
 
 /// Unified Pure-Rust dispatcher normalizing HTML, Markdown/plain text, Office/CSV (`yolowdoc`),
-/// PDF (`yolowpdf`), and `file://` local files into 4-channel bundles.
+/// PDF (`yolowpdf`), raster images (`image` + [`OcrTranscriber`]), and `file://` local files into
+/// 4-channel bundles.
 ///
 /// Enforces regular-file validation, a bounded maximum payload size (defaulting to
 /// [`DEFAULT_MAX_INGESTION_BYTES`]), and an optional canonical allowed-root directory boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct UniversalNormalizer {
     max_bytes: usize,
     allowed_root: Option<PathBuf>,
+    ocr_transcriber: Arc<dyn OcrTranscriber>,
+}
+
+impl fmt::Debug for UniversalNormalizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UniversalNormalizer")
+            .field("max_bytes", &self.max_bytes)
+            .field("allowed_root", &self.allowed_root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for UniversalNormalizer {
@@ -186,6 +199,7 @@ impl Default for UniversalNormalizer {
         Self {
             max_bytes: DEFAULT_MAX_INGESTION_BYTES,
             allowed_root: None,
+            ocr_transcriber: Arc::new(NoopOcrTranscriber),
         }
     }
 }
@@ -203,7 +217,15 @@ impl UniversalNormalizer {
         Self {
             max_bytes,
             allowed_root,
+            ocr_transcriber: Arc::new(NoopOcrTranscriber),
         }
+    }
+
+    /// Returns a copy of this normalizer configured with a custom [`OcrTranscriber`].
+    #[must_use]
+    pub fn with_ocr_transcriber(mut self, transcriber: Arc<dyn OcrTranscriber>) -> Self {
+        self.ocr_transcriber = transcriber;
+        self
     }
 
     /// Returns a copy of this normalizer with a custom maximum payload size in bytes.
@@ -382,6 +404,16 @@ impl UniversalNormalizer {
             return Ok(FourChannelBundle { bundle, manifests });
         }
 
+        if crate::image_ocr::is_supported_image_mime(&clean_mime) {
+            return crate::image_ocr::normalize_image_bytes_with_provenance(
+                provenance,
+                &clean_mime,
+                bytes,
+                self.max_bytes,
+                self.ocr_transcriber.as_ref(),
+            );
+        }
+
         if clean_mime.starts_with("audio/") {
             let decoder = default_audio_decoder();
             let limits = AudioDecodeLimits {
@@ -512,6 +544,7 @@ impl DocumentNormalizer for UniversalNormalizer {
         let lower = canonicalize_mime_type(mime_type);
         if HtmlNormalizer.supports_mime(&lower)
             || PlainTextNormalizer.supports_mime(&lower)
+            || crate::image_ocr::is_supported_image_mime(&lower)
             || lower.starts_with("video/")
         {
             return true;
@@ -664,6 +697,11 @@ fn infer_mime_from_path(path: &Path) -> String {
         Some("mov") => "video/quicktime".to_owned(),
         Some("webm") => "video/webm".to_owned(),
         Some("mkv") => "video/x-matroska".to_owned(),
+        Some("png") => "image/png".to_owned(),
+        Some("jpg" | "jpeg") => "image/jpeg".to_owned(),
+        Some("webp") => "image/webp".to_owned(),
+        Some("gif") => "image/gif".to_owned(),
+        Some("pnm") => "image/x-portable-anymap".to_owned(),
         _ => "application/octet-stream".to_owned(),
     }
 }
@@ -897,6 +935,11 @@ mod tests {
             "text/html; charset=utf-8",
             "text/plain",
             "text/markdown",
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "image/x-portable-anymap",
             "video/mp4",
             "video/webm",
             "audio/wav",
@@ -948,7 +991,7 @@ mod tests {
 
         // Never supported.
         assert!(!normalizer.supports_mime("application/octet-stream"));
-        assert!(!normalizer.supports_mime("image/png"));
+        assert!(!normalizer.supports_mime("image/bmp"));
 
         // Preserve existing error contract: compressed audio without `media` still yields ConversionFailed.
         #[cfg(not(feature = "media"))]

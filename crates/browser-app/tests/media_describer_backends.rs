@@ -217,12 +217,20 @@ fn candle_feature_helpers_wire_captioning_seam_and_preserve_untrusted_boundaries
     let metadata = sample_image_metadata("https://example.org/scene.png", Some("Mountain View"));
     let rgb_payload = MediaPayload::rgb8(4, 4, vec![64; 4 * 4 * 3]).expect("valid 4x4 RGB8");
 
-    // Valid RGB8 payload prepares CPU tensor and returns untrusted metadata fallback description.
-    let desc = block_on_ready(app.describe_media_with_payload(&metadata, Some(&rgb_payload)))
-        .expect("candle captioning seam succeeds on valid RGB8 payload");
-    assert_eq!(desc.summary, "Mountain View");
-    assert_eq!(desc.trust, TrustLevel::UntrustedWebContent);
-    assert_eq!(desc.provenance, "https://example.org/scene.png");
+    // Metadata-only describe succeeds and preserves untrusted provenance.
+    let meta_desc = block_on_ready(app.describe_media(&metadata))
+        .expect("candle metadata-only describe succeeds");
+    assert_eq!(meta_desc.summary, "Mountain View");
+    assert_eq!(meta_desc.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(meta_desc.provenance, "https://example.org/scene.png");
+
+    // Valid RGB8 image payload validates tensor then fails closed because no model is loaded.
+    let cap_err = block_on_ready(app.describe_media_with_payload(&metadata, Some(&rgb_payload)))
+        .expect_err("candle captioning seam must fail closed on image payload without a model");
+    assert!(
+        matches!(cap_err, MediaError::CaptioningFailed(_)),
+        "expected MediaError::CaptioningFailed, got {cap_err:?}"
+    );
 
     // Non-RGB8 encoded payload is rejected.
     let encoded = MediaPayload::encoded(vec![0xFF, 0xD8, 0xFF]).expect("valid encoded");
@@ -242,11 +250,57 @@ fn candle_feature_helpers_wire_captioning_seam_and_preserve_untrusted_boundaries
         "expected MediaError::InvalidUri, got {uri_err:?}"
     );
 
-    // Runtime setters work cleanly.
+    // Runtime setters work cleanly and preserve fail-closed behavior on image payloads.
     app.set_candle_media_describer(CandleCaptioningSeam::new_cpu());
     app.set_candle_captioning_seam();
-    let after_set = block_on_ready(app.describe_media_with_payload(&metadata, Some(&rgb_payload)))
-        .expect("candle seam succeeds after runtime setter");
-    assert_eq!(after_set.summary, "Mountain View");
-    assert_eq!(after_set.trust, TrustLevel::UntrustedWebContent);
+    let after_set_err =
+        block_on_ready(app.describe_media_with_payload(&metadata, Some(&rgb_payload)))
+            .expect_err("candle seam fails closed after runtime setter");
+    assert!(matches!(after_set_err, MediaError::CaptioningFailed(_)));
+    let after_set_meta = block_on_ready(app.describe_media(&metadata))
+        .expect("candle metadata describe succeeds after runtime setter");
+    assert_eq!(after_set_meta.summary, "Mountain View");
+    assert_eq!(after_set_meta.trust, TrustLevel::UntrustedWebContent);
+}
+
+#[test]
+fn with_ocr_transcriber_wires_orchestrator_normalizer_end_to_end() {
+    use file_normalizer::{NormalizationInput, NormalizerError, OcrTranscriber};
+
+    struct FixedOcrTranscriber(&'static str);
+
+    impl OcrTranscriber for FixedOcrTranscriber {
+        fn transcribe_rgb8(
+            &self,
+            width: u32,
+            height: u32,
+            rgb: &[u8],
+        ) -> Result<String, NormalizerError> {
+            assert_eq!(width, 2);
+            assert_eq!(height, 2);
+            assert_eq!(rgb.len(), 2 * 2 * 3);
+            Ok(self.0.to_owned())
+        }
+    }
+
+    let app = make_app().with_ocr_transcriber(Arc::new(FixedOcrTranscriber("Order #1024 Paid")));
+    // ASCII P3 PPM is valid UTF-8 and decodes cleanly through the Pure-Rust `image` crate.
+    let ppm_p3 = "P3\n2 2\n255\n255 0 0  0 255 0\n0 0 255  255 255 255\n";
+    let input = NormalizationInput {
+        source_uri: "https://example.org/receipt.pnm".to_owned(),
+        mime_type: "image/x-portable-anymap".to_owned(),
+        content: ppm_p3.to_owned(),
+    };
+
+    let bundle = app
+        .normalize_document(&input)
+        .expect("BrowserApp::normalize_document should run injected OcrTranscriber");
+    assert_eq!(bundle.trust, TrustLevel::UntrustedWebContent);
+    assert_eq!(bundle.provenance, "https://example.org/receipt.pnm");
+    assert_eq!(bundle.raw.mime_type, "image/x-portable-anymap");
+    assert!(
+        bundle.markdown.contains("Order #1024 Paid"),
+        "normalized markdown should contain OCR text: {}",
+        bundle.markdown
+    );
 }

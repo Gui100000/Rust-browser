@@ -3,8 +3,8 @@
 
 use browser_core::{
     AccessibilityConfig, ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ControlMode,
-    CoreError, DefaultTaintFirewall, ExecutionMode, HandoffState, TabManager, TabState,
-    ThemePreference, TrustLevel, ViewportSize,
+    CoreError, DefaultTaintFirewall, DeviceFormFactor, ExecutionMode, HandoffState, TabManager,
+    TabState, ThemePreference, TrustLevel, ViewportSize,
 };
 use browser_ui::{
     CompatibilityNotice, GranularSettingsModel, HeadlessUiShell, HostBridgeState, InputEvent,
@@ -12,6 +12,7 @@ use browser_ui::{
     SafetyPromptModel, ShellActionCommand, SurfaceAttachmentState, UiCommand, UiHostCommand,
     UiHostEvent, UiShell,
 };
+use web_engine::dom::{CssSafeAreaInsets, ViewportEnvironment};
 use web_engine::{
     LayoutViewport, MediaQueryContext, PreferredColorScheme, PreferredContrast,
     PreferredReducedMotion, PureRustWebEngine, WebEngineBackend, WebFeatureCategory,
@@ -549,26 +550,35 @@ impl BrowserApp {
     }
 
     /// Forwards this application's current logical viewport dimensions, display `scale_factor`,
-    /// and accessibility `font_scale` to an external [`PureRustWebEngine`] via
-    /// [`PureRustWebEngine::set_viewport_metrics`].
+    /// accessibility `font_scale`, interaction capabilities derived from [`DeviceFormFactor`],
+    /// and [`SafeAreaInsets`] to an external [`PureRustWebEngine`] via
+    /// [`PureRustWebEngine::set_viewport_metrics_with_environment`].
     pub fn sync_web_engine_metrics(&self, engine: &mut PureRustWebEngine) {
         let layout = self.ui.layout();
-        engine.set_viewport_metrics(
-            layout.viewport.width,
-            layout.viewport.height,
-            layout.scale_metrics.scale_factor,
-            layout.scale_metrics.font_scale,
+        engine.set_viewport_metrics_with_environment(
+            LayoutViewport::new(
+                layout.viewport.width,
+                layout.viewport.height,
+                layout.scale_metrics.scale_factor,
+                layout.scale_metrics.font_scale,
+            ),
+            viewport_environment_for_layout(&layout),
         );
     }
 
     pub(crate) fn sync_web_engine_viewport_metrics(&mut self) {
         let layout = self.ui.layout();
-        self.orchestrator.engine_mut().set_viewport_metrics(
-            layout.viewport.width,
-            layout.viewport.height,
-            layout.scale_metrics.scale_factor,
-            layout.scale_metrics.font_scale,
-        );
+        self.orchestrator
+            .engine_mut()
+            .set_viewport_metrics_with_environment(
+                LayoutViewport::new(
+                    layout.viewport.width,
+                    layout.viewport.height,
+                    layout.scale_metrics.scale_factor,
+                    layout.scale_metrics.font_scale,
+                ),
+                viewport_environment_for_layout(&layout),
+            );
     }
 
     pub(crate) fn sync_web_engine_accessibility_media_preferences(&mut self) {
@@ -654,4 +664,19 @@ impl BrowserApp {
             adblock_enabled: adblock_available && self.config.privacy.adblock_enabled,
         }
     }
+}
+
+#[must_use]
+fn viewport_environment_for_layout(layout: &ResponsiveLayout) -> ViewportEnvironment {
+    let base = match layout.form_factor {
+        DeviceFormFactor::Desktop => ViewportEnvironment::desktop(),
+        DeviceFormFactor::Tablet => ViewportEnvironment::tablet(),
+        DeviceFormFactor::Phone => ViewportEnvironment::phone(),
+    };
+    base.with_safe_area_insets(CssSafeAreaInsets::new(
+        layout.safe_area.top as f32,
+        layout.safe_area.right as f32,
+        layout.safe_area.bottom as f32,
+        layout.safe_area.left as f32,
+    ))
 }

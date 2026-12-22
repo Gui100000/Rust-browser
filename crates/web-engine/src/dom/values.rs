@@ -1,6 +1,8 @@
 //! Pure-Rust panic-free CSS visual value parsers (colors, lengths, font weights, opacity, and
 //! border/background shorthands).
 
+use super::media_interaction::CssSafeAreaInsets;
+
 /// Minimum allowed computed CSS `font-size` in logical pixels.
 pub(super) const MIN_FONT_SIZE_PX: f32 = 1.0;
 
@@ -81,9 +83,101 @@ pub(super) fn parse_css_color_or_current(value: &str) -> Option<CssColorValue> {
     parse_css_color(value).map(CssColorValue::Rgba)
 }
 
-/// Parses a non-negative CSS length (`0`, `px`, `em`, or `rem`) into logical CSS pixels.
+/// Parses a non-negative CSS length (`0`, `px`, `em`, `rem`, or `env(...)` with a valid
+/// fallback length) into logical CSS pixels.
 #[must_use]
 pub fn parse_css_length_px(
+    value: &str,
+    parent_font_size_px: f32,
+    root_font_size_px: f32,
+) -> Option<f32> {
+    parse_css_length_px_with_env(value, parent_font_size_px, root_font_size_px, None)
+}
+
+/// Parses a non-negative CSS length (`0`, `px`, `em`, `rem`, or
+/// `env(safe-area-inset-{top,right,bottom,left}[, <fallback>])`) into logical CSS pixels.
+///
+/// Rejects negative, non-finite, malformed, or unsupported `calc(...)` expressions cleanly.
+#[must_use]
+pub fn parse_css_length_px_with_env(
+    value: &str,
+    parent_font_size_px: f32,
+    root_font_size_px: f32,
+    safe_area_insets: Option<CssSafeAreaInsets>,
+) -> Option<f32> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("env(") && trimmed.ends_with(')') {
+        return parse_env_length_px(
+            &trimmed[4..trimmed.len() - 1],
+            parent_font_size_px,
+            root_font_size_px,
+            safe_area_insets,
+        );
+    }
+    parse_plain_css_length_px(trimmed, parent_font_size_px, root_font_size_px)
+}
+
+#[must_use]
+fn parse_env_length_px(
+    inner: &str,
+    parent_font_size_px: f32,
+    root_font_size_px: f32,
+    safe_area_insets: Option<CssSafeAreaInsets>,
+) -> Option<f32> {
+    // Reject nested functions/parentheses (e.g. `calc()` or nested `env()`) fail-closed.
+    if inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    let (raw_name, fallback_px) = if let Some((name_part, rest)) = inner.split_once(',') {
+        if rest.contains(',') {
+            return None;
+        }
+        let fallback_trimmed = rest.trim();
+        if fallback_trimmed.is_empty() {
+            return None;
+        }
+        let px =
+            parse_plain_css_length_px(fallback_trimmed, parent_font_size_px, root_font_size_px)?;
+        (name_part.trim(), Some(px))
+    } else {
+        (inner.trim(), None)
+    };
+
+    if !is_valid_css_env_ident(raw_name) {
+        return None;
+    }
+
+    let known_inset = safe_area_insets.and_then(|raw| {
+        let insets = raw.sanitized();
+        match raw_name {
+            "safe-area-inset-top" => Some(insets.top_px),
+            "safe-area-inset-right" => Some(insets.right_px),
+            "safe-area-inset-bottom" => Some(insets.bottom_px),
+            "safe-area-inset-left" => Some(insets.left_px),
+            _ => None,
+        }
+    });
+
+    known_inset.or(fallback_px)
+}
+
+#[must_use]
+fn is_valid_css_env_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'-' || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[must_use]
+fn parse_plain_css_length_px(
     value: &str,
     parent_font_size_px: f32,
     root_font_size_px: f32,
@@ -176,6 +270,7 @@ pub(super) fn parse_border_width_px(
     value: &str,
     parent_font_size_px: f32,
     root_font_size_px: f32,
+    safe_area_insets: CssSafeAreaInsets,
 ) -> Option<f32> {
     let first = split_css_value_tokens(value).into_iter().next()?;
     let lower = first.to_ascii_lowercase();
@@ -184,7 +279,12 @@ pub(super) fn parse_border_width_px(
         "medium" => 3.0,
         "thick" => 5.0,
         "none" | "hidden" => 0.0,
-        _ => parse_css_length_px(first, parent_font_size_px, root_font_size_px)?,
+        _ => parse_css_length_px_with_env(
+            first,
+            parent_font_size_px,
+            root_font_size_px,
+            Some(safe_area_insets),
+        )?,
     };
     Some(raw.clamp(0.0, MAX_BORDER_WIDTH_PX))
 }
@@ -195,6 +295,7 @@ pub(super) fn parse_border_shorthand(
     value: &str,
     parent_font_size_px: f32,
     root_font_size_px: f32,
+    safe_area_insets: CssSafeAreaInsets,
 ) -> (Option<f32>, Option<CssColorValue>, bool) {
     let mut width = None;
     let mut color = None;
@@ -214,7 +315,12 @@ pub(super) fn parse_border_shorthand(
             continue;
         }
         if width.is_none()
-            && let Some(w) = parse_border_width_px(token, parent_font_size_px, root_font_size_px)
+            && let Some(w) = parse_border_width_px(
+                token,
+                parent_font_size_px,
+                root_font_size_px,
+                safe_area_insets,
+            )
         {
             width = Some(w);
             continue;

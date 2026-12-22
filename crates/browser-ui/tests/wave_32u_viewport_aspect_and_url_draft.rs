@@ -150,19 +150,35 @@ fn same_tab_background_sync_preserves_unsaved_draft_and_focus() {
     assert!(!shell.url_bar().is_loading);
     assert!(!shell.url_bar().is_secure);
 
-    // 2. When the URL bar is focused (even with has_unsaved_draft == false), same-tab background
-    //    syncs must preserve `self.value`.
+    // 2. When the URL bar is focused with NO unsaved draft (such as default startup focus before
+    //    the user types), committed same-tab navigations must still sync `self.value` so
+    //    programmatic, omnibox, and MCP navigations never display a stale URL.
     assert!(shell.revert_url_bar_draft());
     assert_eq!(shell.url_bar().value, "http://background.example/redirect");
     assert!(!shell.url_bar().has_unsaved_draft);
     shell.set_focus(ChromeFocusTarget::UrlBar);
     assert!(shell.url_bar().is_focused);
 
-    tabs.navigate_tab(tab_id, "https://background.example/poll")
-        .expect("background poll");
+    tabs.navigate_tab(tab_id, "https://background.example/committed")
+        .expect("committed navigation while focused without draft");
     shell.sync_tabs(&tabs.list_tabs());
-    assert_eq!(shell.url_bar().value, "http://background.example/redirect");
+    assert_eq!(
+        shell.url_bar().value,
+        "https://background.example/committed"
+    );
     assert!(shell.url_bar().is_secure);
+
+    // 3. Once the user begins typing while focused, `has_unsaved_draft` protects the draft from
+    //    subsequent same-tab syncs.
+    shell.set_url_bar_draft("https://typing.example/in-progress");
+    assert!(shell.url_bar().is_focused);
+    assert!(shell.url_bar().has_unsaved_draft);
+    tabs.navigate_tab(tab_id, "http://background.example/poll")
+        .expect("background poll while user is typing");
+    shell.sync_tabs(&tabs.list_tabs());
+    assert_eq!(shell.url_bar().value, "https://typing.example/in-progress");
+    assert!(shell.url_bar().has_unsaved_draft);
+    assert!(!shell.url_bar().is_secure);
 }
 
 #[test]

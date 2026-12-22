@@ -352,25 +352,22 @@ impl UrlBarModel {
 
     /// Synchronizes URL bar text, active tab ID, loading state, and TLS indicator from the active [`TabSummary`].
     ///
-    /// During same-tab background syncs, preserves `self.value` whenever the user holds focus
-    /// (`is_focused`) or has an unsaved edit draft (`has_unsaved_draft`), except when a
-    /// navigation finishes (`is_loading` transitions from `true` to `false`) with no unsaved
-    /// draft. Switching tabs or clearing the active tab always resets `has_unsaved_draft` and
-    /// synchronizes `self.value` to the newly active tab.
+    /// During same-tab background syncs, preserves `self.value` whenever the user has an unsaved
+    /// edit draft (`has_unsaved_draft`). When there is no unsaved draft (including when `UrlBar`
+    /// holds default startup focus), committed tab navigations update `self.value` so programmatic,
+    /// omnibox, and MCP navigations never leave a stale URL displayed. Switching tabs or clearing
+    /// the active tab always resets `has_unsaved_draft` and synchronizes `self.value` to the newly
+    /// active tab.
     pub fn sync_from_active_tab(&mut self, active_tab: Option<&TabSummary>) {
         if let Some(tab) = active_tab {
             let same_tab = self.active_tab_id == Some(tab.id);
-            let was_loading = self.is_loading;
-            let now_loading = matches!(tab.state, TabState::Loading);
             self.active_tab_id = Some(tab.id);
             self.is_secure = tab.url.starts_with("https://");
-            self.is_loading = now_loading;
+            self.is_loading = matches!(tab.state, TabState::Loading);
             if !same_tab {
                 self.has_unsaved_draft = false;
                 self.value.clone_from(&tab.url);
-            } else if (!self.is_focused && !self.has_unsaved_draft)
-                || (was_loading && !now_loading && !self.has_unsaved_draft)
-            {
+            } else if !self.has_unsaved_draft {
                 self.value.clone_from(&tab.url);
             }
         } else {

@@ -9,7 +9,7 @@ use crate::net::codec::{
     ReadResponseError, read_http1_response_with_stream, request_headers_connection_close,
     write_http1_request,
 };
-use crate::net::cookies::current_epoch_secs;
+use crate::net::cookies::{CookiePartitionKey, canonical_top_level_site, current_epoch_secs};
 #[cfg(feature = "net")]
 use crate::net::hyper_transport::execute_hyper_hop;
 #[cfg(not(feature = "net"))]
@@ -287,6 +287,7 @@ impl PureRustHttpFetcher {
         headers: &BTreeMap<String, String>,
         is_cross_site: bool,
         now_epoch_secs: i64,
+        partition: &CookiePartitionKey,
     ) -> (Option<String>, Option<u64>) {
         if let Some((_, explicit_cookie)) = headers
             .iter()
@@ -295,7 +296,13 @@ impl PureRustHttpFetcher {
             return (None, Some(fingerprint_cookie_header(explicit_cookie)));
         }
         let jar_cookie = self.cookie_jar.as_ref().and_then(|jar| {
-            jar.cookie_header_for_parsed_url(parsed, method, is_cross_site, now_epoch_secs)
+            jar.cookie_header_for_parsed_url_in_partition(
+                parsed,
+                method,
+                is_cross_site,
+                now_epoch_secs,
+                partition,
+            )
         });
         let fingerprint = jar_cookie.as_deref().map(fingerprint_cookie_header);
         (jar_cookie, fingerprint)
@@ -319,17 +326,32 @@ impl PureRustHttpFetcher {
             });
         }
 
+        let mut cookie_partition = request.cookie_partition.clone().unwrap_or_default();
+        if cookie_partition.top_level_site.is_none()
+            && let Some(ref raw_site) = request.top_level_site
+        {
+            cookie_partition.top_level_site = canonical_top_level_site(raw_site);
+        }
+        let top_level_site_parsed = request
+            .top_level_site
+            .as_deref()
+            .or(cookie_partition.top_level_site.as_deref())
+            .and_then(|raw| ParsedHttpUrl::parse(raw).ok());
+
         let mut method = request.method;
         let mut headers = request.headers.clone();
         let mut body: Option<&[u8]> = request.body.as_deref();
         let mut redirects = 0usize;
-        let mut is_cross_site = false;
+        let mut is_cross_site = top_level_site_parsed
+            .as_ref()
+            .is_some_and(|top| !top.same_site(&current));
         let (mut pending_jar_cookie, initial_cookie_fp) = self.prepare_outbound_cookies(
             &current,
             method,
             &headers,
             is_cross_site,
             current_epoch_secs(),
+            &cookie_partition,
         );
         let mut visited = vec![(current.canonical_url.clone(), method, initial_cookie_fp)];
 
@@ -354,7 +376,12 @@ impl PureRustHttpFetcher {
                     .iter()
                     .filter(|(name, _)| name == "set-cookie")
                     .map(|(_, value)| value.as_str());
-                jar.store_set_cookies_for_url(&current, set_cookies, now);
+                jar.store_set_cookies_for_url_in_partition(
+                    &current,
+                    set_cookies,
+                    now,
+                    &cookie_partition,
+                );
             }
 
             if is_redirect_status(status_code) {
@@ -390,7 +417,11 @@ impl PureRustHttpFetcher {
                 }
                 // Classify cross-registrable-domain hops, IP-literal host changes, and any scheme
                 // transition (upgrade or downgrade) as cross-site for the remainder of the chain.
-                if !current.same_site(&next) {
+                if !current.same_site(&next)
+                    || top_level_site_parsed
+                        .as_ref()
+                        .is_some_and(|top| !top.same_site(&next))
+                {
                     is_cross_site = true;
                 }
 
@@ -418,6 +449,7 @@ impl PureRustHttpFetcher {
                     &headers,
                     is_cross_site,
                     current_epoch_secs(),
+                    &cookie_partition,
                 );
                 if visited.iter().any(|(u, m, fp)| {
                     u == &next.canonical_url && *m == method && *fp == next_cookie_fp

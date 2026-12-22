@@ -260,10 +260,34 @@ impl BrowserApp {
         actor_trust: TrustLevel,
         item: SelectiveCopyItem,
     ) -> Result<SelectiveCopyRecord, AgentError> {
+        let cookie_copy_target = match &item {
+            SelectiveCopyItem::CookiePartitionEntry { domain, name, .. } => {
+                Some((domain.trim().to_owned(), name.trim().to_owned()))
+            }
+            _ => None,
+        };
         let actor = self.actor_for_trust(actor_trust);
         let record =
             self.orchestrator
                 .selective_copy_human_to_agent(tab_id, actor, actor_trust, item)?;
+        if let Some((domain, name)) = cookie_copy_target
+            && let Some(human_partition_id) = self
+                .tabs
+                .get_tab(tab_id)
+                .map(|tab| tab.storage_partition.0.clone())
+            && let Ok(Some(ctx)) = self
+                .orchestrator
+                .tab_context_registry()
+                .get_tab_context(tab_id)
+        {
+            let agent_partition_id = &ctx.agent_profile().oauth_cookie_partition_id;
+            let _ = self.cookie_jar.copy_cookie_between_partitions(
+                &human_partition_id,
+                agent_partition_id,
+                &domain,
+                &name,
+            );
+        }
         self.sync_tab_context_panel_for(tab_id);
         self.sync_action_log_viewer();
         Ok(record)

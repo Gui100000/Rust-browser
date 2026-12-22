@@ -1,8 +1,10 @@
 use browser_core::{
-    ActorIdentity, AuditEventKind, AuditOutcome, CoreError, HandoffState, TrustLevel,
+    ActorIdentity, AuditEventKind, AuditOutcome, CoreError, HandoffState, TabContextMode, TabId,
+    TrustLevel,
 };
 use serde_json::json;
 use web_engine::WebEngineBackend;
+use web_engine::net::CookiePartitionKey;
 
 use crate::governance_core::{
     CapturePageMode, GateOutcome, GovernanceCore, MAX_SUBSCRIPTIONS, SansIoToolOutcome,
@@ -22,6 +24,20 @@ use crate::rollback::RollbackReceiptSummary;
 use super::SharedStateOrchestrator;
 
 impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
+    fn resolve_agent_cookie_partition(&self, tab_id: TabId) -> CookiePartitionKey {
+        if let Ok(Some(ctx)) = self.services.tab_context_registry.get_tab_context(tab_id) {
+            if ctx.mode() == TabContextMode::UnifiedShared {
+                let human_id = match self.services.active_session_id() {
+                    Some(sid) if !sid.is_empty() => format!("{sid}:tab-{}", tab_id.0),
+                    _ => format!("tab-{}", tab_id.0),
+                };
+                return CookiePartitionKey::new(human_id);
+            }
+            return CookiePartitionKey::new(ctx.agent_profile().oauth_cookie_partition_id.clone());
+        }
+        CookiePartitionKey::new(format!("agent-oauth-tab-{}", tab_id.0))
+    }
+
     /// Dispatches an inbound [`McpToolCall`] using the non-blocking MCP `2026-07-28`
     /// [`McpToolOutcome`] contract.
     ///
@@ -457,8 +473,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                     validated_agent_message.as_deref(),
                 ))?;
 
+                let cookie_partition = self.resolve_agent_cookie_partition(target_tab);
                 self.sync_outbound_disclosure_header();
-                let nav_res = self.engine.navigate(prepared.validated_url.as_str());
+                let nav_res = self
+                    .engine
+                    .navigate_in_partition(prepared.validated_url.as_str(), Some(cookie_partition));
                 self.engine.set_outbound_disclosure_header(None);
                 nav_res?;
                 let current_url = self.engine.current_url().to_owned();
@@ -698,8 +717,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         );
         let prepared = self.unwrap_gate(prep_outcome)?;
 
+        let cookie_partition = self.resolve_agent_cookie_partition(target_tab);
         self.sync_outbound_disclosure_header();
-        let nav_res = self.engine.navigate(prepared.validated_url.as_str());
+        let nav_res = self
+            .engine
+            .navigate_in_partition(prepared.validated_url.as_str(), Some(cookie_partition));
         self.engine.set_outbound_disclosure_header(None);
         nav_res?;
         let current_url = self.engine.current_url().to_owned();

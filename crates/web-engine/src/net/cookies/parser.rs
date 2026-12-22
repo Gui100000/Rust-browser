@@ -7,7 +7,7 @@ use super::matching::{
     default_cookie_path, domain_matches_normalized, is_common_public_suffix, is_valid_cookie_name,
     starts_with_ignore_ascii_case,
 };
-use super::{SameSite, StoredCookie};
+use super::{CookiePartitionKey, SameSite, StoredCookie};
 
 pub(super) fn parse_set_cookie(
     url: &ParsedHttpUrl,
@@ -15,6 +15,7 @@ pub(super) fn parse_set_cookie(
     host_is_ip: bool,
     raw_header: &str,
     now_epoch_secs: i64,
+    partition_key: CookiePartitionKey,
 ) -> Option<StoredCookie> {
     if raw_header
         .bytes()
@@ -25,13 +26,36 @@ pub(super) fn parse_set_cookie(
 
     #[cfg(feature = "net")]
     {
-        parse_set_cookie_with_cookie_store(url, host_lower, host_is_ip, raw_header, now_epoch_secs)
+        parse_set_cookie_with_cookie_store(
+            url,
+            host_lower,
+            host_is_ip,
+            raw_header,
+            now_epoch_secs,
+            partition_key,
+        )
     }
 
     #[cfg(not(feature = "net"))]
     {
-        parse_set_cookie_minimal(url, host_lower, host_is_ip, raw_header, now_epoch_secs)
+        parse_set_cookie_minimal(
+            url,
+            host_lower,
+            host_is_ip,
+            raw_header,
+            now_epoch_secs,
+            partition_key,
+        )
     }
+}
+
+#[cfg(feature = "net")]
+fn has_partitioned_attr(raw_header: &str) -> bool {
+    raw_header.split(';').skip(1).any(|part| {
+        let trimmed = part.trim();
+        let attr_name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k.trim());
+        attr_name.eq_ignore_ascii_case("partitioned")
+    })
 }
 
 #[cfg(feature = "net")]
@@ -58,6 +82,7 @@ fn parse_set_cookie_with_cookie_store(
     host_is_ip: bool,
     raw_header: &str,
     now_epoch_secs: i64,
+    partition_key: CookiePartitionKey,
 ) -> Option<StoredCookie> {
     use cookie_store::{Cookie as StoreCookie, CookieDomain, CookieExpiration, RawCookie};
 
@@ -121,6 +146,7 @@ fn parse_set_cookie_with_cookie_store(
 
     let secure = raw_cookie.secure().unwrap_or(false);
     let http_only = raw_cookie.http_only().unwrap_or(false);
+    let partitioned = has_partitioned_attr(raw_header);
     let same_site = match raw_cookie.same_site() {
         Some(ss) => match format!("{ss:?}").to_ascii_lowercase().as_str() {
             "strict" => SameSite::Strict,
@@ -152,6 +178,11 @@ fn parse_set_cookie_with_cookie_store(
         return None;
     }
 
+    // RFC 6265bis (CHIPS): `Partitioned` cookies MUST also specify `Secure` over HTTPS.
+    if partitioned && (!secure || url.scheme != HttpScheme::Https) {
+        return None;
+    }
+
     // `Max-Age` takes precedence over `Expires` per RFC 6265 §5.3, anchored to `now_epoch_secs`
     // for deterministic evaluation.
     let expires_epoch_secs = if let Some(max_age) = raw_cookie.max_age() {
@@ -178,6 +209,8 @@ fn parse_set_cookie_with_cookie_store(
         http_only,
         same_site,
         expires_epoch_secs,
+        partition_key,
+        partitioned,
     })
 }
 
@@ -201,6 +234,7 @@ fn parse_set_cookie_minimal(
     host_is_ip: bool,
     raw_header: &str,
     now_epoch_secs: i64,
+    partition_key: CookiePartitionKey,
 ) -> Option<StoredCookie> {
     let mut parts = raw_header.split(';');
     let name_value = parts.next()?.trim();
@@ -217,6 +251,7 @@ fn parse_set_cookie_minimal(
     let mut path = default_cookie_path(&url.request_target);
     let mut secure = false;
     let mut http_only = false;
+    let mut partitioned = false;
     let mut same_site = SameSite::Lax;
     let mut max_age_secs: Option<i64> = None;
     let mut expires_secs: Option<i64> = None;
@@ -270,6 +305,9 @@ fn parse_set_cookie_minimal(
             }
             "httponly" => {
                 http_only = true;
+            }
+            "partitioned" => {
+                partitioned = true;
             }
             "samesite" => {
                 if let Some(val) = attr_val {
@@ -325,6 +363,11 @@ fn parse_set_cookie_minimal(
         return None;
     }
 
+    // RFC 6265bis (CHIPS): `Partitioned` cookies MUST also specify `Secure` over HTTPS.
+    if partitioned && (!secure || url.scheme != HttpScheme::Https) {
+        return None;
+    }
+
     // `Max-Age` takes precedence over `Expires` per RFC 6265 §5.3.
     let expires_epoch_secs = max_age_secs.or(expires_secs);
 
@@ -338,5 +381,7 @@ fn parse_set_cookie_minimal(
         http_only,
         same_site,
         expires_epoch_secs,
+        partition_key,
+        partitioned,
     })
 }

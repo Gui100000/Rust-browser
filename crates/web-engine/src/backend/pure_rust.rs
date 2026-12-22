@@ -16,8 +16,8 @@ use crate::dom::{
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::net::{
-    FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetchLimits, HttpFetcher,
-    HttpRequest, SharedPrivacySignals, origin_robots_txt_url, redact_url_for_error,
+    CookiePartitionKey, FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetchLimits,
+    HttpFetcher, HttpRequest, SharedPrivacySignals, origin_robots_txt_url, redact_url_for_error,
 };
 use crate::recorder::ViewportRecorder;
 use crate::render::{MAX_RENDER_DIMENSION, RenderedFrame};
@@ -83,6 +83,7 @@ pub struct PureRustWebEngine {
     pub(super) last_page_metadata: Option<FetchedPageMetadata>,
     pub(super) last_loaded_document: Option<LoadedDocumentSnapshot>,
     outbound_disclosure_header: Option<String>,
+    cookie_partition: Option<CookiePartitionKey>,
     pub(super) viewport_recorder: ViewportRecorder,
     pub(super) active_granular_video: Option<GranularVideoRequest>,
     pub(super) last_granular_capture: Option<GranularCaptureCacheKey>,
@@ -149,6 +150,7 @@ impl PureRustWebEngine {
             last_page_metadata: None,
             last_loaded_document: None,
             outbound_disclosure_header: None,
+            cookie_partition: None,
             viewport_recorder: ViewportRecorder::new(),
             active_granular_video: None,
             last_granular_capture: None,
@@ -386,6 +388,9 @@ impl PureRustWebEngine {
         let mut req = HttpRequest::get(&validated_url);
         if let Some(hdr) = hdr {
             req = req.with_header("Agent-Disclosure", hdr);
+        }
+        if let Some(partition) = self.cookie_partition.clone() {
+            req = req.with_cookie_partition(partition);
         }
         let resp = fetcher
             .fetch_cancellable(&req, &cancellation)
@@ -968,6 +973,10 @@ impl WebEngineBackend for PureRustWebEngine {
 
     fn set_outbound_disclosure_header(&mut self, header: Option<String>) {
         self.outbound_disclosure_header = header;
+    }
+
+    fn set_cookie_partition(&mut self, partition: Option<CookiePartitionKey>) {
+        self.cookie_partition = partition;
     }
 }
 

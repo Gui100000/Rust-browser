@@ -1265,3 +1265,152 @@ fn latest_merged_pr_field_validator_enforces_positive_integer_matching_milestone
         "expected mismatch error, got: {mismatch_errors:?}"
     );
 }
+
+#[test]
+fn readme_prerelease_tag_parity_accepts_aligned_manifest_tags() {
+    let manifest = r#"{
+  "version": "0.1.0-pre.2",
+  "windows": { "enabled": true, "tag": "v0.1.0-pre.2-windows" },
+  "android": { "enabled": true, "tag": "v0.1.0-pre.2-android" }
+}"#;
+    let readme = "> **Pre-Built Downloads:** [Windows](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-windows) or [Android](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-android) on [GitHub Releases](https://github.com/Gui100000/Rust-browser/releases).\n";
+
+    let mut errors = Vec::new();
+    validate_readme_prerelease_tags(readme, manifest, &mut errors);
+    assert!(
+        errors.is_empty(),
+        "expected aligned prerelease tags to pass, got: {errors:?}"
+    );
+}
+
+#[test]
+fn readme_prerelease_tag_parity_rejects_stale_and_missing_tags() {
+    let manifest = r#"{
+  "version": "0.1.0-pre.2",
+  "windows": { "enabled": true, "tag": "v0.1.0-pre.2-windows" },
+  "android": { "enabled": true, "tag": "v0.1.0-pre.2-android" }
+}"#;
+
+    let stale_readme = "> [Windows](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.3-windows) and [Android](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.3-android)\n";
+    let mut stale_errors = Vec::new();
+    validate_readme_prerelease_tags(stale_readme, manifest, &mut stale_errors);
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("stale prerelease tag") && e.contains("v0.1.0-pre.3-windows")),
+        "expected stale Windows tag error, got: {stale_errors:?}"
+    );
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("stale prerelease tag") && e.contains("v0.1.0-pre.3-android")),
+        "expected stale Android tag error, got: {stale_errors:?}"
+    );
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("missing a prerelease download link")
+                && e.contains("v0.1.0-pre.2-windows")),
+        "expected missing Windows tag error, got: {stale_errors:?}"
+    );
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("missing a prerelease download link")
+                && e.contains("v0.1.0-pre.2-android")),
+        "expected missing Android tag error, got: {stale_errors:?}"
+    );
+
+    let missing_android_readme = "> [Windows](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-windows)\n";
+    let mut missing_errors = Vec::new();
+    validate_readme_prerelease_tags(missing_android_readme, manifest, &mut missing_errors);
+    assert_eq!(
+        missing_errors.len(),
+        1,
+        "expected exactly one missing Android tag error, got: {missing_errors:?}"
+    );
+    assert!(
+        missing_errors[0].contains("v0.1.0-pre.2-android")
+            && missing_errors[0].contains("`android`"),
+        "unexpected error: {missing_errors:?}"
+    );
+}
+
+#[test]
+fn readme_prerelease_tag_parity_respects_disabled_platforms_and_fences() {
+    let manifest = r#"{
+  "version": "0.1.0-pre.2",
+  "windows": { "enabled": true, "tag": "v0.1.0-pre.2-windows" },
+  "android": { "enabled": false, "tag": "v0.1.0-pre.2-android" }
+}"#;
+    let readme = r#"
+> [Windows](https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-windows)
+
+```bash
+curl -I https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.3-windows
+```
+~~~text
+https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-android
+~~~
+"#;
+    let mut errors = Vec::new();
+    validate_readme_prerelease_tags(readme, manifest, &mut errors);
+    assert!(
+        errors.is_empty(),
+        "expected disabled android platform and fenced examples to pass, got: {errors:?}"
+    );
+
+    let fenced_only_readme = r#"
+```bash
+curl -I https://github.com/Gui100000/Rust-browser/releases/tag/v0.1.0-pre.2-windows
+```
+"#;
+    let mut fenced_only_errors = Vec::new();
+    validate_readme_prerelease_tags(fenced_only_readme, manifest, &mut fenced_only_errors);
+    assert!(
+        fenced_only_errors
+            .iter()
+            .any(|e| e.contains("missing a prerelease download link")
+                && e.contains("v0.1.0-pre.2-windows")),
+        "expected tag only inside fenced code block to fail, got: {fenced_only_errors:?}"
+    );
+}
+
+#[test]
+fn readme_prerelease_tag_parity_reports_malformed_or_missing_manifest() {
+    let mut malformed_errors = Vec::new();
+    validate_readme_prerelease_tags("README", "{not-json", &mut malformed_errors);
+    assert!(
+        malformed_errors
+            .iter()
+            .any(|e| e.contains("Failed to parse `.github/prerelease-manifest.json`")),
+        "expected malformed JSON error, got: {malformed_errors:?}"
+    );
+
+    let empty_tag_manifest = r#"{
+  "version": "0.1.0-pre.2",
+  "windows": { "enabled": true, "tag": "   " },
+  "android": { "enabled": false, "tag": "" }
+}"#;
+    let mut empty_tag_errors = Vec::new();
+    validate_readme_prerelease_tags("README", empty_tag_manifest, &mut empty_tag_errors);
+    assert!(
+        empty_tag_errors
+            .iter()
+            .any(|e| e.contains("missing a non-empty `windows.tag` string")),
+        "expected empty windows.tag error, got: {empty_tag_errors:?}"
+    );
+
+    let mut missing_file_errors = Vec::new();
+    check_readme_prerelease_tag_parity(
+        Path::new("/nonexistent-repo-root-for-prerelease-check"),
+        "README",
+        &mut missing_file_errors,
+    );
+    assert!(
+        missing_file_errors
+            .iter()
+            .any(|e| e.contains("Failed to read `.github/prerelease-manifest.json`")),
+        "expected missing manifest file error, got: {missing_file_errors:?}"
+    );
+}

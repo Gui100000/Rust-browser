@@ -26,7 +26,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   workspace-matrix:

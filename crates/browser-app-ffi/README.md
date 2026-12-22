@@ -24,11 +24,11 @@ Pure-Rust, panic-safe **C-ABI FFI bridge** for embedding [`browser-app`](../brow
 | `persistence` | No | Opts into `browser-app/persistence` (`redb`) for persistent tab, audit, and unified profile (`profile.redb`) stores. |
 | `adblock` | No | Opts into `browser-app/adblock` (isolated `MPL-2.0` content blocker). |
 | `wasmi` | No | Opts into `browser-app/wasmi` (`wasmi 2.0` W^X-safe Pure-Rust WebAssembly runtime). |
-| `updater` | No | Opts into `browser-app/updater` for Ed25519 signed self-update manifest verification. |
+| `updater` | No | Opts into `browser-app/updater` for Ed25519 signed self-update manifest checks and verified APK downloads (returns `FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` when omitted under `--no-default-features`). |
 
 ## Exported C-ABI Entrypoints
 
-All 68 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
+All 70 functions are declared in [`include/browser_app_ffi.h`](./include/browser_app_ffi.h), validate pointer and enum arguments, catch Rust panics with `std::panic::catch_unwind`, and return explicit `int32_t` status codes (`BROWSER_APP_FFI_OK == 0`):
 
 | Symbol | Responsibility |
 | --- | --- |
@@ -99,6 +99,8 @@ All 68 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_clear_history` | Clears all browsing history entries and optionally reports the cleared count. |
 | `browser_app_cancel_download` | Cancels an active tracked download by numeric `download_id` and returns updated `DownloadItem` JSON. |
 | `browser_app_remove_download` | Removes a tracked download by numeric `download_id`. |
+| `browser_app_check_update_json` | Checks a signed update manifest for `BROWSER_APP_UPDATE_CHANNEL_*` (`STABLE = 0`, `PRERELEASE = 1`) against `UpdateKeyRing::default_pinned()` and returns outcome JSON; requires `updater` (`FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` under `--no-default-features`). |
+| `browser_app_download_verified_update_apk` | Downloads an update APK over strict HTTPS with streaming byte-length and SHA-256 verification and `.apk.part` cleanup on mismatch; requires `updater` (`FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` under `--no-default-features`). |
 | `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 
 ## Header Maintenance Note

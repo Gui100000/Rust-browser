@@ -37,7 +37,7 @@ env:
   CARGO_CYCLONEDX_VERSION: "0.5.10"
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"
   DESKTOP_HEADLESS_FEATURES: "desktop-profiles,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"
-  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   desktop-artifacts:

@@ -17,6 +17,7 @@ internal const val FFI_STATUS_ERR_INTERNAL = 7
 internal const val FFI_STATUS_ERR_NAVIGATION_FAILED = 8
 internal const val FFI_STATUS_ERR_POLICY_DENIED = 9
 internal const val FFI_STATUS_ERR_FEATURE_DISABLED = 10
+internal const val FFI_STATUS_ERR_UNSUPPORTED = 11
 internal const val FFI_STATUS_ERR_PANIC = 255
 
 internal const val BOTTOM_BAR_MIN_TOUCH_DP = 48
@@ -62,6 +63,7 @@ internal fun formatFfiStatusMessage(code: Int): String = when (code) {
     FFI_STATUS_ERR_NAVIGATION_FAILED -> "Unable to load page. Check your connection or select Reload."
     FFI_STATUS_ERR_POLICY_DENIED -> "Offline mode: Live HTTPS is disabled by this build's security policy."
     FFI_STATUS_ERR_FEATURE_DISABLED -> "Offline mode: Live HTTPS networking is not included in this build."
+    FFI_STATUS_ERR_UNSUPPORTED -> "This feature is not supported in this build."
     FFI_STATUS_ERR_PANIC -> "The browser ran into an unexpected problem. Please try again."
     else -> "Something went wrong. Please try again."
 }

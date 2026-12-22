@@ -845,4 +845,111 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeSetViewportZoom(
     return (jfloat)applied;
 }
 
+static void write_optional_status(JNIEnv *env, jintArray out_status, int32_t status) {
+    if (out_status == NULL || (*env)->ExceptionCheck(env)) {
+        return;
+    }
+    jsize len = (*env)->GetArrayLength(env, out_status);
+    if ((*env)->ExceptionCheck(env) || len < 1) {
+        return;
+    }
+    jint val = (jint)status;
+    (*env)->SetIntArrayRegion(env, out_status, 0, 1, &val);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeCheckUpdateJson(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint channel,
+    jbyteArray current_version_utf8,
+    jintArray out_status
+) {
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        write_optional_status(env, out_status, BROWSER_APP_FFI_ERR_NULL_POINTER);
+        return NULL;
+    }
+    if (channel < 0) {
+        write_optional_status(env, out_status, BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    char *version_cstr = NULL;
+    int32_t copy_status = copy_jbyte_array_to_cstr(env, current_version_utf8, &version_cstr);
+    if (copy_status != BROWSER_APP_FFI_OK) {
+        write_optional_status(env, out_status, copy_status);
+        return NULL;
+    }
+    char *json_ptr = NULL;
+    int32_t status = browser_app_check_update_json(
+        ptr,
+        (uint32_t)channel,
+        version_cstr,
+        &json_ptr
+    );
+    free(version_cstr);
+    write_optional_status(env, out_status, status);
+    return consume_ffi_json(env, status, json_ptr);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jbyteArray artifact_url_utf8,
+    jbyteArray expected_sha256_utf8,
+    jlong expected_size_bytes,
+    jbyteArray dest_path_utf8,
+    jintArray out_status
+) {
+    (void)thiz;
+    BrowserAppHandle *ptr = handle_from_jlong(handle);
+    if (ptr == NULL) {
+        write_optional_status(env, out_status, BROWSER_APP_FFI_ERR_NULL_POINTER);
+        return NULL;
+    }
+    if (expected_size_bytes <= 0) {
+        write_optional_status(env, out_status, BROWSER_APP_FFI_ERR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    char *url_cstr = NULL;
+    int32_t url_status = copy_jbyte_array_to_cstr(env, artifact_url_utf8, &url_cstr);
+    if (url_status != BROWSER_APP_FFI_OK) {
+        write_optional_status(env, out_status, url_status);
+        return NULL;
+    }
+    char *sha_cstr = NULL;
+    int32_t sha_status = copy_jbyte_array_to_cstr(env, expected_sha256_utf8, &sha_cstr);
+    if (sha_status != BROWSER_APP_FFI_OK) {
+        free(url_cstr);
+        write_optional_status(env, out_status, sha_status);
+        return NULL;
+    }
+    char *dest_cstr = NULL;
+    int32_t dest_status = copy_jbyte_array_to_cstr(env, dest_path_utf8, &dest_cstr);
+    if (dest_status != BROWSER_APP_FFI_OK) {
+        free(url_cstr);
+        free(sha_cstr);
+        write_optional_status(env, out_status, dest_status);
+        return NULL;
+    }
+    char *json_ptr = NULL;
+    int32_t status = browser_app_download_verified_update_apk(
+        ptr,
+        url_cstr,
+        sha_cstr,
+        (uint64_t)expected_size_bytes,
+        dest_cstr,
+        &json_ptr
+    );
+    free(url_cstr);
+    free(sha_cstr);
+    free(dest_cstr);
+    write_optional_status(env, out_status, status);
+    return consume_ffi_json(env, status, json_ptr);
+}
+
 #include "browser_jni_oversight.h"

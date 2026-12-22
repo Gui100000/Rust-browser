@@ -51,7 +51,7 @@ env:
   CARGO_CYCLONEDX_VERSION: "0.5.10"
   RUST_BROWSER_BUILD_CHANNEL: "prerelease"
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,net,persistence,desktop-keyring,media,vector-render,updater,adblock"
-  MOBILE_FFI_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   ensure-prerelease-cleanup:

@@ -6,8 +6,10 @@
 
 mod async_adapter;
 mod async_factory;
+mod async_mock;
 mod capture_helpers;
 mod mock;
+mod offload_pool;
 mod page_load;
 pub(crate) mod policy;
 mod pure_rust;
@@ -33,11 +35,12 @@ use crate::render::{CpuSoftwareRenderer, RenderedFrame};
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
 
 pub use self::async_adapter::{
-    AsyncMockWebEngine, AsyncMockWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool,
-    BlockingSpawner, BoxFuture, SyncToAsyncEngine, WebEngineFactory, default_blocking_pool,
+    AsyncWebEngineBackend, BoxFuture, SyncToAsyncEngine, WebEngineFactory,
 };
 pub use self::async_factory::{AsyncPureRustWebEngine, AsyncPureRustWebEngineFactory};
+pub use self::async_mock::{AsyncMockWebEngine, AsyncMockWebEngineFactory};
 pub use self::mock::MockWebEngine;
+pub use self::offload_pool::{BlockingOffloadPool, BlockingSpawner, default_blocking_pool};
 pub use self::page_load::PreparedDocument;
 pub use self::policy::EngineNavigationPolicy;
 pub use self::pure_rust::PureRustWebEngine;

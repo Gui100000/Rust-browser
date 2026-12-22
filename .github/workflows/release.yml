@@ -20,8 +20,8 @@ env:
   DESKTOP_FEATURES: "desktop-profiles,gui-wgpu,wasmi,persistence,desktop-keyring,media,vector-render,updater,adblock"
   DESKTOP_FFI_FEATURES: "desktop-profiles,vector-render,layout,js,persistence,adblock,wasmi,updater"
   DESKTOP_FFI_PREVIEW_NET_FEATURES: "desktop-profiles,net,vector-render,layout,js,persistence,adblock,wasmi,updater"
-  MOBILE_FFI_FEATURES: "vector-render,layout,js,persistence,adblock,wasmi"
-  MOBILE_FFI_PREVIEW_NET_FEATURES: "net,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_FEATURES: "updater,vector-render,layout,js,persistence,adblock,wasmi"
+  MOBILE_FFI_PREVIEW_NET_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi"
 
 jobs:
   build:
@@ -679,16 +679,79 @@ jobs:
             fi
           fi
 
-      - name: Build Android APKs (debug-signed + unsigned release)
+      - name: Resolve monotonic Android versionCode and versionName
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG"]
+          version_name = tag[1:] if tag.startswith("v") else tag
+          prerelease_code = 0
+          manifest_path = pathlib.Path(".github/prerelease-manifest.json")
+          if manifest_path.is_file():
+              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+              prerelease_code = int(data.get("android", {}).get("version_code", 0))
+
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", version_name)
+          semver_code = (
+              int(m.group(1)) * 10000 + int(m.group(2)) * 100 + int(m.group(3))
+              if m else 1
+          )
+          version_code = max(prerelease_code + 1, semver_code)
+          if version_code <= prerelease_code:
+              raise SystemExit(
+                  f"ERROR: Stable versionCode ({version_code}) must be strictly greater than prerelease version_code ({prerelease_code})"
+              )
+          print(f"ANDROID_VERSION_CODE={version_code}")
+          print(f"ANDROID_VERSION_NAME={version_name}")
+          PY
+
+      - name: Configure fail-closed Android release signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] \
+            || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] \
+            || [ -z "${ANDROID_KEY_ALIAS}" ] \
+            || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "ERROR: Stable release APKs require ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets (fail-closed)." >&2
+            exit 1
+          fi
+          keystore_path="${RUNNER_TEMP}/rust-browser-release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+          chmod 600 "${keystore_path}"
+          echo "ANDROID_KEYSTORE_PATH=${keystore_path}" >> "$GITHUB_ENV"
+
+      - name: Build Android APKs (debug + V2/V3 signed release)
         shell: bash
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           max_attempts=3
           delay=15
           for attempt in $(seq 1 "${max_attempts}"); do
-            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
-            if ./gradlew --no-daemon --max-workers=2 -PrustBrowserRequireStagedLegal=true assembleDebug assembleRelease; then
+            echo "Gradle APK build attempt ${attempt}/${max_attempts} (versionCode=${ANDROID_VERSION_CODE}, versionName=${ANDROID_VERSION_NAME})..."
+            if ./gradlew --no-daemon --max-workers=2 \
+              -PrustBrowserVersionCode="${ANDROID_VERSION_CODE}" \
+              -PrustBrowserVersionName="${ANDROID_VERSION_NAME}" \
+              -PrustBrowserRequireStagedLegal=true \
+              assembleDebug assembleRelease; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then
@@ -700,17 +763,22 @@ jobs:
           echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
           exit 1
 
-      - name: Verify APK archive structure and aapt2 metadata
+      - name: Remove temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/rust-browser-release.jks"
+
+      - name: Verify APK archive structure, aapt2 metadata, and V2/V3 signature
         shell: bash
         run: |
           set -euo pipefail
-          debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -s "${debug_apk}" ]; then
-            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+          signed_apk="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${signed_apk}" ]; then
+            echo "ERROR: Expected V2/V3 signed release APK not found or empty at ${signed_apk}" >&2
             exit 1
           fi
 
-          python3 - "${debug_apk}" <<'PY'
+          python3 - "${signed_apk}" <<'PY'
           import sys
           import zipfile
 
@@ -738,11 +806,27 @@ jobs:
             echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
             exit 1
           fi
-          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          badging="$("${aapt2_bin}" dump badging "${signed_apk}")"
           echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+          echo "${badging}" | grep -q "versionName='${ANDROID_VERSION_NAME}'"
           echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
           echo "${badging}" | grep -q "targetSdkVersion:'36'"
           echo "${badging}" | grep -q "arm64-v8a"
+
+          apksigner_bin="$(ls "${ANDROID_HOME}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${apksigner_bin}" ] || [ ! -x "${apksigner_bin}" ]; then
+            echo "ERROR: apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+          cert_out="$("${apksigner_bin}" verify --verbose --print-certs "${signed_apk}")"
+          echo "${cert_out}"
+          echo "${cert_out}" | grep -Eq "Verified using v[23] scheme \(APK Signature Scheme v[23]\): true"
+          signing_cert_sha256="$(echo "${cert_out}" | awk '/certificate SHA-256 digest:/ {print $NF; exit}' | tr -d '[:space:]')"
+          if ! printf '%s' "${signing_cert_sha256}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "ERROR: Failed to extract SHA-256 certificate digest from apksigner output" >&2
+            exit 1
+          fi
 
       - name: Package Android APK offline release archive and matching SBOM
         shell: bash
@@ -757,11 +841,8 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk \
             "${stage_dir}/rust-browser-${TAG}-android-arm64-offline-debug.apk"
 
-          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          if [ -s "${release_apk}" ]; then
-            cp "${release_apk}" \
-              "${stage_dir}/rust-browser-${TAG}-android-arm64-offline-release-unsigned.apk"
-          fi
+          cp android/app/build/outputs/apk/release/app-release.apk \
+            "${stage_dir}/rust-browser-${TAG}-android-arm64-offline-release.apk"
 
           cp LICENSE README.md \
             dist/staging-mobile-ffi-android-offline/THIRD_PARTY_LICENSES.txt \
@@ -851,16 +932,79 @@ jobs:
             fi
           fi
 
-      - name: Build Android APKs (debug-signed + unsigned release)
+      - name: Resolve monotonic Android versionCode and versionName
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG"]
+          version_name = tag[1:] if tag.startswith("v") else tag
+          prerelease_code = 0
+          manifest_path = pathlib.Path(".github/prerelease-manifest.json")
+          if manifest_path.is_file():
+              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+              prerelease_code = int(data.get("android", {}).get("version_code", 0))
+
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", version_name)
+          semver_code = (
+              int(m.group(1)) * 10000 + int(m.group(2)) * 100 + int(m.group(3))
+              if m else 1
+          )
+          version_code = max(prerelease_code + 1, semver_code)
+          if version_code <= prerelease_code:
+              raise SystemExit(
+                  f"ERROR: Stable versionCode ({version_code}) must be strictly greater than prerelease version_code ({prerelease_code})"
+              )
+          print(f"ANDROID_VERSION_CODE={version_code}")
+          print(f"ANDROID_VERSION_NAME={version_name}")
+          PY
+
+      - name: Configure fail-closed Android release signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] \
+            || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] \
+            || [ -z "${ANDROID_KEY_ALIAS}" ] \
+            || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "ERROR: Stable release APKs require ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets (fail-closed)." >&2
+            exit 1
+          fi
+          keystore_path="${RUNNER_TEMP}/rust-browser-release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+          chmod 600 "${keystore_path}"
+          echo "ANDROID_KEYSTORE_PATH=${keystore_path}" >> "$GITHUB_ENV"
+
+      - name: Build Android APKs (debug + V2/V3 signed release)
         shell: bash
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           max_attempts=3
           delay=15
           for attempt in $(seq 1 "${max_attempts}"); do
-            echo "Gradle APK build attempt ${attempt}/${max_attempts}..."
-            if ./gradlew --no-daemon --max-workers=2 -PrustBrowserRequireStagedLegal=true assembleDebug assembleRelease; then
+            echo "Gradle APK build attempt ${attempt}/${max_attempts} (versionCode=${ANDROID_VERSION_CODE}, versionName=${ANDROID_VERSION_NAME})..."
+            if ./gradlew --no-daemon --max-workers=2 \
+              -PrustBrowserVersionCode="${ANDROID_VERSION_CODE}" \
+              -PrustBrowserVersionName="${ANDROID_VERSION_NAME}" \
+              -PrustBrowserRequireStagedLegal=true \
+              assembleDebug assembleRelease; then
               exit 0
             fi
             if [ "${attempt}" -lt "${max_attempts}" ]; then
@@ -872,17 +1016,22 @@ jobs:
           echo "ERROR: Gradle APK build failed after ${max_attempts} attempts" >&2
           exit 1
 
-      - name: Verify APK archive structure and aapt2 metadata
+      - name: Remove temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/rust-browser-release.jks"
+
+      - name: Verify APK archive structure, aapt2 metadata, and V2/V3 signature
         shell: bash
         run: |
           set -euo pipefail
-          debug_apk="android/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -s "${debug_apk}" ]; then
-            echo "ERROR: Expected debug APK not found or empty at ${debug_apk}" >&2
+          signed_apk="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${signed_apk}" ]; then
+            echo "ERROR: Expected V2/V3 signed release APK not found or empty at ${signed_apk}" >&2
             exit 1
           fi
 
-          python3 - "${debug_apk}" <<'PY'
+          python3 - "${signed_apk}" <<'PY'
           import sys
           import zipfile
 
@@ -910,13 +1059,29 @@ jobs:
             echo "ERROR: aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
             exit 1
           fi
-          badging="$("${aapt2_bin}" dump badging "${debug_apk}")"
+          badging="$("${aapt2_bin}" dump badging "${signed_apk}")"
           echo "${badging}" | grep -q "package: name='dev.rustbrowser'"
+          echo "${badging}" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+          echo "${badging}" | grep -q "versionName='${ANDROID_VERSION_NAME}'"
           echo "${badging}" | grep -Eq "(minSdkVersion|sdkVersion):'26'"
           echo "${badging}" | grep -q "targetSdkVersion:'36'"
           echo "${badging}" | grep -q "arm64-v8a"
 
-      - name: Package Android APK preview-net release archive and matching SBOM
+          apksigner_bin="$(ls "${ANDROID_HOME}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${apksigner_bin}" ] || [ ! -x "${apksigner_bin}" ]; then
+            echo "ERROR: apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+            exit 1
+          fi
+          cert_out="$("${apksigner_bin}" verify --verbose --print-certs "${signed_apk}")"
+          echo "${cert_out}"
+          echo "${cert_out}" | grep -Eq "Verified using v[23] scheme \(APK Signature Scheme v[23]\): true"
+          signing_cert_sha256="$(echo "${cert_out}" | awk '/certificate SHA-256 digest:/ {print $NF; exit}' | tr -d '[:space:]')"
+          if ! printf '%s' "${signing_cert_sha256}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "ERROR: Failed to extract SHA-256 certificate digest from apksigner output" >&2
+            exit 1
+          fi
+
+      - name: Package Android APK preview-net release archive, standalone APK, and matching SBOM
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
@@ -929,11 +1094,11 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk \
             "${stage_dir}/rust-browser-${TAG}-android-arm64-preview-net-debug.apk"
 
-          release_apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          if [ -s "${release_apk}" ]; then
-            cp "${release_apk}" \
-              "${stage_dir}/rust-browser-${TAG}-android-arm64-preview-net-release-unsigned.apk"
-          fi
+          cp android/app/build/outputs/apk/release/app-release.apk \
+            "${stage_dir}/rust-browser-${TAG}-android-arm64-preview-net-release.apk"
+
+          cp android/app/build/outputs/apk/release/app-release.apk \
+            "dist/rust-browser-${TAG}-android-arm64-release.apk"
 
           cp LICENSE README.md \
             dist/staging-mobile-ffi-android-preview-net/THIRD_PARTY_LICENSES.txt \
@@ -944,11 +1109,12 @@ jobs:
           cp dist/staging-mobile-ffi-android-preview-net/android-ffi.cdx.json \
             "dist/rust-browser-${TAG}-android-arm64-apk-preview-net.cdx.json"
 
-      - name: Upload Android APK preview-net release artifact and SBOM
+      - name: Upload Android APK preview-net release artifact, standalone APK, and SBOM
         uses: actions/upload-artifact@v7
         with:
           name: release-android-arm64-apk-preview-net
           path: |
+            dist/rust-browser-${{ github.ref_name }}-android-arm64-release.apk
             dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-preview-net.tar.gz
             dist/rust-browser-${{ github.ref_name }}-android-arm64-apk-preview-net.cdx.json
 
@@ -1000,6 +1166,7 @@ jobs:
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
           bin_gzs=(*.bin.gz)
+          apks=(*.apk)
           sboms=(*.cdx.json)
           if [ "${#archives[@]}" -eq 0 ]; then
             echo "ERROR: No platform release archives found in release-assets/" >&2
@@ -1007,6 +1174,10 @@ jobs:
           fi
           if [ "${#bin_gzs[@]}" -eq 0 ]; then
             echo "ERROR: No standalone desktop .bin.gz updater assets found in release-assets/" >&2
+            exit 1
+          fi
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "ERROR: No standalone signed Android release APK found in release-assets/" >&2
             exit 1
           fi
           if [ "${#sboms[@]}" -eq 0 ]; then
@@ -1049,8 +1220,21 @@ jobs:
                   "archive_format": "bin.gz",
               }
 
+          apk_name = f"rust-browser-{tag}-android-arm64-release.apk"
+          apk_path = pathlib.Path(apk_name)
+          if not apk_path.is_file() or apk_path.stat().st_size == 0:
+              raise SystemExit(f"ERROR: Missing or empty signed Android release APK: {apk_name}")
+          apk_data = apk_path.read_bytes()
+          artifacts["aarch64-linux-android"] = {
+              "target": "aarch64-linux-android",
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "sha256": hashlib.sha256(apk_data).hexdigest(),
+              "size_bytes": len(apk_data),
+              "archive_format": "bin",
+          }
+
           if not artifacts:
-              raise SystemExit("ERROR: No desktop .bin.gz artifacts discovered for update-manifest.json")
+              raise SystemExit("ERROR: No release artifacts discovered for update-manifest.json")
 
           manifest = {
               "schema_version": 1,
@@ -1072,7 +1256,7 @@ jobs:
             --output release-assets/update-manifest.json.sig
 
           pushd release-assets >/dev/null
-          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${sboms[@]}" update-manifest.json update-manifest.json.sig > SHA256SUMS.txt
+          sha256sum "${archives[@]}" "${bin_gzs[@]}" "${apks[@]}" "${sboms[@]}" update-manifest.json update-manifest.json.sig > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
           popd >/dev/null

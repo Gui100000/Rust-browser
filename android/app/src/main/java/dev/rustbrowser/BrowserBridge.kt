@@ -165,4 +165,19 @@ internal interface BrowserBridge : Closeable {
     fun cancelDownload(downloadId: Long): String?
 
     fun removeDownload(downloadId: Long): Int
+
+    // In-App Signed Updater
+    fun checkUpdateJson(
+        channel: Int = BrowserFfiBridge.UPDATE_CHANNEL_STABLE,
+        currentVersion: String
+    ): BrowserFfiBridge.UpdaterFfiResult =
+        BrowserFfiBridge.UpdaterFfiResult(BrowserFfiBridge.FFI_ERR_UNSUPPORTED, null)
+
+    fun downloadVerifiedUpdateApk(
+        artifactUrl: String,
+        expectedSha256: String,
+        expectedSizeBytes: Long,
+        destPath: String
+    ): BrowserFfiBridge.UpdaterFfiResult =
+        BrowserFfiBridge.UpdaterFfiResult(BrowserFfiBridge.FFI_ERR_UNSUPPORTED, null)
 }

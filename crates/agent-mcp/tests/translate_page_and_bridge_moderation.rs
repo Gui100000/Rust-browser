@@ -585,10 +585,15 @@ fn live_mcp_bridge_send_message_enforces_human_ban_silence_and_recovery_on_sync_
     ));
 
     let banned_rereg_err = sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("agent-1"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("agent-1"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "agent-1".to_owned(),
+            }),
+        )
         .expect_err("banned agent must not re-register");
     assert!(matches!(
         banned_rereg_err,
@@ -607,10 +612,15 @@ fn live_mcp_bridge_send_message_enforces_human_ban_silence_and_recovery_on_sync_
     );
     assert!(!sync_orch.multi_agent_bridge().is_banned("agent-1"));
     sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("agent-1"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("agent-1"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "agent-1".to_owned(),
+            }),
+        )
         .expect("unbanned agent-1 should re-register");
     sync_orch
         .handle_tool_call(McpToolCall::bridge_send_message(&silenced_req).with_actor(

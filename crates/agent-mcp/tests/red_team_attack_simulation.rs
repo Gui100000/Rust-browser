@@ -575,7 +575,9 @@ fn red_team_scenario_3_multi_agent_collusion_spoofing_and_spam_dos_sync_and_asyn
     for call in [
         reg_call(&human_desc("human-op"), ud),
         reg_call(&agent_desc("agent-victim", ext), ud),
-        reg_call(&agent_desc("agent-rogue", ext), ext),
+        reg_call(&agent_desc("agent-rogue", ext), ext).with_actor(ActorIdentity::AutonomousAgent {
+            agent_id: "agent-rogue".into(),
+        }),
     ] {
         sync_orch.handle_tool_call(call).expect("reg");
     }
@@ -643,7 +645,11 @@ fn red_team_scenario_3_multi_agent_collusion_spoofing_and_spam_dos_sync_and_asyn
     )));
     poll_ready(
         async_orch.handle_tool_call(
-            reg_call(&agent_desc("async-spammer", ext), ext).with_tab_id(TabId(1)),
+            reg_call(&agent_desc("async-spammer", ext), ext)
+                .with_actor(ActorIdentity::AutonomousAgent {
+                    agent_id: "async-spammer".into(),
+                })
+                .with_tab_id(TabId(1)),
         ),
     )
     .expect("reg");

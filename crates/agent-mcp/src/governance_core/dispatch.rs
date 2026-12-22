@@ -367,6 +367,26 @@ impl GovernanceCore {
                 }
             }
             "bridge_register_participant" => {
+                if call.trust == TrustLevel::UntrustedWebContent {
+                    let reason =
+                        "Untrusted web content is not allowed to register bridge participants."
+                            .to_owned();
+                    services.record_audit(
+                        actor.clone(),
+                        call.trust,
+                        correlation_id,
+                        Some(tab_id),
+                        AuditEventKind::TaintDecision,
+                        AuditOutcome::Denied {
+                            reason: reason.clone(),
+                        },
+                        format!("bridge_register_participant denied: {reason}"),
+                    );
+                    return SansIoToolOutcome::Reject {
+                        error: AgentError::TaintDenied(reason),
+                        trigger_handoff: None,
+                    };
+                }
                 let descriptor = match parse_bridge_register_arguments(&call.arguments, call.trust)
                 {
                     Ok(d) => d,
@@ -393,10 +413,36 @@ impl GovernanceCore {
                         };
                     }
                 };
-                match services
-                    .multi_agent_bridge
-                    .register_participant_with_trust(descriptor, call.trust)
-                {
+                if let Err(reason) = super::policy::validate_bridge_register_actor_policy(
+                    actor,
+                    call.trust,
+                    &descriptor.participant_id,
+                    descriptor.role,
+                ) {
+                    services.record_audit(
+                        actor.clone(),
+                        call.trust,
+                        correlation_id,
+                        Some(tab_id),
+                        AuditEventKind::TaintDecision,
+                        AuditOutcome::Denied {
+                            reason: reason.clone(),
+                        },
+                        format!(
+                            "bridge_register_participant actor identity denied: {}",
+                            redact_sensitive_text(&reason)
+                        ),
+                    );
+                    return SansIoToolOutcome::Reject {
+                        error: AgentError::TaintDenied(reason),
+                        trigger_handoff: None,
+                    };
+                }
+                match services.multi_agent_bridge.register_participant_with_actor(
+                    descriptor,
+                    call.trust,
+                    actor.clone(),
+                ) {
                     Ok(registered) => SansIoToolOutcome::Response(McpToolResponse {
                         success: true,
                         payload: json!({ "participant": registered }),
@@ -515,6 +561,16 @@ impl GovernanceCore {
                     );
                     return SansIoToolOutcome::Reject {
                         error: AgentError::TaintDenied(reason),
+                        trigger_handoff: None,
+                    };
+                }
+                if let Err(err) = services.multi_agent_bridge.ensure_channel_capacity(
+                    &request.channel_id,
+                    actor,
+                    call.trust,
+                ) {
+                    return SansIoToolOutcome::Reject {
+                        error: AgentError::Bridge(err),
                         trigger_handoff: None,
                     };
                 }

@@ -7,7 +7,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
@@ -23,6 +22,9 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Native Android Segmented Action Log Viewer & Export/Import controller.
@@ -33,13 +35,21 @@ import org.json.JSONObject
 internal class ActionLogSheetController(
     private val activity: Activity,
     private val bridge: BrowserBridge,
-    private val onStatusFeedback: (String) -> Unit
+    private val ffiExecutor: ExecutorService,
+    private val onStatusFeedback: (String) -> Unit,
+    initialPalette: AndroidChromePalette = AndroidChromePalette.LIGHT
 ) {
+    private val requestGeneration = AtomicLong(0L)
+    private var currentPalette: AndroidChromePalette = initialPalette
+
     internal var activeDialog: AlertDialog? = null
         private set
     internal var activeImportDialog: AlertDialog? = null
         private set
 
+    internal lateinit var rootView: LinearLayout
+        private set
+    private lateinit var headingView: TextView
     internal lateinit var searchInput: EditText
         private set
     internal lateinit var searchButton: Button
@@ -68,6 +78,9 @@ internal class ActionLogSheetController(
         private set
     internal lateinit var exportPreviewView: TextView
         private set
+    private var importDialogContainer: LinearLayout? = null
+    private var importFormatLabel: TextView? = null
+    private var importModeLabel: TextView? = null
     internal var importPayloadInput: EditText? = null
         private set
     internal var importPasteButton: Button? = null
@@ -91,20 +104,26 @@ internal class ActionLogSheetController(
         private set
     private var selectedSegment: Int = BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL
 
+    fun invalidatePendingRequests() {
+        requestGeneration.incrementAndGet()
+    }
+
     fun buildPanelView(): View {
+        val palette = currentPalette
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            setBackgroundColor(palette.sheetSurface)
         }
+        rootView = root
 
-        val heading = TextView(activity).apply {
+        headingView = TextView(activity).apply {
             text = "Segmented Action Log"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
         }
-        root.addView(heading)
+        root.addView(headingView)
 
         // Segment tabs row
         val segRow = LinearLayout(activity).apply {
@@ -119,7 +138,13 @@ internal class ActionLogSheetController(
             BrowserFfiBridge.ACTION_LOG_SEGMENT_NON_AGENTIC_LLM to "LLM"
         )
         for ((code, label) in segments) {
-            val btn = makeButton(label, "#E2E8F0", "#0F172A", "Filter action log by $label") {
+            val btn = makeButton(
+                label = label,
+                bgColor = palette.sheetButtonSecondaryBg,
+                fgColor = palette.sheetButtonSecondaryText,
+                borderColor = palette.sheetBorder,
+                desc = "Filter action log by $label"
+            ) {
                 selectedSegment = code
                 refresh()
             }.apply {
@@ -141,10 +166,20 @@ internal class ActionLogSheetController(
             hint = "Search action log..."
             minHeight = dp(48)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             contentDescription = "Search action log entries"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
         }
-        searchButton = makeButton("Find", "#2563EB", "#FFFFFF", "Run action log search") {
+        styleInput(searchInput, palette)
+        searchButton = makeButton(
+            label = "Find",
+            bgColor = palette.humanAccent,
+            fgColor = palette.humanOnAccent,
+            borderColor = null,
+            desc = "Run action log search"
+        ) {
             refresh()
         }
         searchRow.addView(searchInput)
@@ -155,15 +190,10 @@ internal class ActionLogSheetController(
         analysisSummaryView = TextView(activity).apply {
             text = "Error analysis: Loading..."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#1E293B"))
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EFF6FF"))
-                setStroke(dp(1), Color.parseColor("#BFDBFE"))
-                cornerRadius = dp(8).toFloat()
-            }
             layoutParams = matchWrap(topMarginDp = 8)
         }
+        styleAnalysisBanner(analysisSummaryView, palette)
         root.addView(analysisSummaryView)
 
         // Export / Import / Clear row
@@ -171,49 +201,66 @@ internal class ActionLogSheetController(
             orientation = LinearLayout.HORIZONTAL
             layoutParams = matchWrap(topMarginDp = 8)
         }
-        exportJsonButton = makeButton("JSON", "#E2E8F0", "#0F172A", "Export action log as JSON") {
-            val exported = bridge.actionLogExport(BrowserFfiBridge.ACTION_LOG_FORMAT_JSON, selectedSegment)
-            if (exported != null) {
-                lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_JSON
-                lastExportedPayload = exported
-                updateExportPreview(exported)
-                showStatus("Exported JSON (${exported.length} chars).")
-            } else {
-                showStatus("Could not export JSON action log.")
-            }
+        exportJsonButton = makeButton(
+            label = "JSON",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Export action log as JSON"
+        ) {
+            exportActionLog(BrowserFfiBridge.ACTION_LOG_FORMAT_JSON, "JSON")
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
         }
-        exportNdjsonButton = makeButton("NDJSON", "#E2E8F0", "#0F172A", "Export action log as NDJSON") {
-            val exported = bridge.actionLogExport(BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON, selectedSegment)
-            if (exported != null) {
-                lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON
-                lastExportedPayload = exported
-                updateExportPreview(exported)
-                showStatus("Exported NDJSON (${exported.length} chars).")
-            } else {
-                showStatus("Could not export NDJSON action log.")
-            }
+        exportNdjsonButton = makeButton(
+            label = "NDJSON",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Export action log as NDJSON"
+        ) {
+            exportActionLog(BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON, "NDJSON")
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
         }
-        importJsonButton = makeButton("Import", "#DBEAFE", "#1D4ED8", "Import action log from JSON or NDJSON") {
+        importJsonButton = makeButton(
+            label = "Import",
+            bgColor = palette.statusInfoBg,
+            fgColor = palette.statusInfoText,
+            borderColor = palette.sheetBorder,
+            desc = "Import action log from JSON or NDJSON"
+        ) {
             showImportDialog()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
         }
-        clearAllButton = makeButton("Clear", "#FEE2E2", "#B91C1C", "Clear all user-facing action log entries") {
-            val removed = bridge.actionLogClearAll()
-            if (removed >= 0L) {
-                showStatus("Cleared $removed log entries.")
-                refresh()
-            } else {
+        clearAllButton = makeButton(
+            label = "Clear",
+            bgColor = palette.statusErrorBg,
+            fgColor = palette.statusErrorText,
+            borderColor = palette.sheetBorder,
+            desc = "Clear all user-facing action log entries"
+        ) {
+            val gen = requestGeneration.incrementAndGet()
+            val scheduled = runOnFfiThread {
+                val removed = bridge.actionLogClearAll()
+                postToUi {
+                    if (requestGeneration.get() != gen) return@postToUi
+                    if (removed >= 0L) {
+                        showStatus("Cleared $removed log entries.")
+                        refresh()
+                    } else {
+                        showStatus("Could not clear action logs.")
+                    }
+                }
+            }
+            if (!scheduled) {
                 showStatus("Could not clear action logs.")
             }
         }.apply {
@@ -230,14 +277,26 @@ internal class ActionLogSheetController(
             orientation = LinearLayout.HORIZONTAL
             layoutParams = matchWrap(topMarginDp = 6)
         }
-        copyPayloadButton = makeButton("Copy", "#E2E8F0", "#0F172A", "Copy exported action log to clipboard") {
+        copyPayloadButton = makeButton(
+            label = "Copy",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Copy exported action log to clipboard"
+        ) {
             copyLastExportedPayload()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
         }
-        sharePayloadButton = makeButton("Share", "#E2E8F0", "#0F172A", "Share exported action log via another app") {
+        sharePayloadButton = makeButton(
+            label = "Share",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Share exported action log via another app"
+        ) {
             shareLastExportedPayload()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -256,22 +315,18 @@ internal class ActionLogSheetController(
             setTextIsSelectable(true)
             typeface = Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
             setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = "Exported action log payload preview"
         }
         exportPreviewScroll = ScrollView(activity).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.parseColor("#CBD5E1"))
-                cornerRadius = dp(8).toFloat()
-            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(120)
             )
             addView(exportPreviewView)
         }
+        styleExportPreview(exportPreviewScroll, exportPreviewView, palette)
         exportPreviewContainer.addView(exportPreviewScroll)
         root.addView(exportPreviewContainer)
         lastExportedPayload?.takeIf { it.isNotBlank() }?.let { updateExportPreview(it) }
@@ -279,7 +334,7 @@ internal class ActionLogSheetController(
         statusView = TextView(activity).apply {
             text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#15803D"))
+            setTextColor(palette.statusSuccessText)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = View.GONE
             layoutParams = matchWrap(topMarginDp = 6)
@@ -299,21 +354,101 @@ internal class ActionLogSheetController(
     fun showModalSheet() {
         activeDialog?.dismiss()
         val scroll = ScrollView(activity).apply {
+            setBackgroundColor(currentPalette.sheetSurface)
             addView(buildPanelView())
         }
         val dialog = AlertDialog.Builder(activity)
             .setView(scroll)
             .setNegativeButton("Close", null)
             .create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                requestGeneration.incrementAndGet()
+            }
+        }
         activeDialog = dialog
         dialog.show()
     }
 
+    fun applyPalette(palette: AndroidChromePalette) {
+        currentPalette = palette
+        if (::rootView.isInitialized) {
+            rootView.setBackgroundColor(palette.sheetSurface)
+            (rootView.parent as? View)?.setBackgroundColor(palette.sheetSurface)
+            headingView.setTextColor(palette.inkPrimary)
+            updateSegmentHighlight()
+            styleInput(searchInput, palette)
+            styleButton(searchButton, palette.humanAccent, palette.humanOnAccent, borderColor = null)
+            styleAnalysisBanner(analysisSummaryView, palette)
+            styleButton(exportJsonButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+            styleButton(exportNdjsonButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+            styleButton(importJsonButton, palette.statusInfoBg, palette.statusInfoText, palette.sheetBorder)
+            styleButton(clearAllButton, palette.statusErrorBg, palette.statusErrorText, palette.sheetBorder)
+            styleButton(copyPayloadButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+            styleButton(sharePayloadButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+            styleExportPreview(exportPreviewScroll, exportPreviewView, palette)
+            statusView.setTextColor(palette.statusSuccessText)
+            restyleDynamicTree(entriesContainer, palette)
+        }
+        importDialogContainer?.setBackgroundColor(palette.sheetSurface)
+        (importDialogContainer?.parent as? View)?.setBackgroundColor(palette.sheetSurface)
+        importPayloadInput?.let { styleInput(it, palette) }
+        importPasteButton?.let {
+            styleButton(it, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+        }
+        importFormatLabel?.setTextColor(palette.inkPrimary)
+        importModeLabel?.setTextColor(palette.inkPrimary)
+        importFormatJsonRadio?.setTextColor(palette.inkPrimary)
+        importFormatNdjsonRadio?.setTextColor(palette.inkPrimary)
+        importModeAppendRadio?.setTextColor(palette.inkPrimary)
+        importModeReplaceRadio?.setTextColor(palette.inkPrimary)
+    }
+
     fun refresh() {
         if (!::entriesContainer.isInitialized) return
+        val gen = requestGeneration.incrementAndGet()
         updateSegmentHighlight()
+        val segment = selectedSegment
         val query = searchInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        val raw = bridge.actionLogQueryJson(selectedSegment, query) ?: run {
+        analysisSummaryView.text = "Error analysis: Loading..."
+        val scheduled = runOnFfiThread {
+            val raw = bridge.actionLogQueryJson(segment, query)
+            postToUi {
+                if (requestGeneration.get() != gen) return@postToUi
+                applyQueryResult(raw)
+            }
+        }
+        if (!scheduled) {
+            analysisSummaryView.text = "Action log unavailable."
+        }
+    }
+
+    private fun exportActionLog(format: Int, formatLabel: String) {
+        val segment = selectedSegment
+        val gen = requestGeneration.incrementAndGet()
+        val scheduled = runOnFfiThread {
+            val exported = bridge.actionLogExport(format, segment)
+            postToUi {
+                if (requestGeneration.get() != gen) return@postToUi
+                if (exported != null) {
+                    lastExportedFormat = format
+                    lastExportedPayload = exported
+                    updateExportPreview(exported)
+                    showStatus("Exported $formatLabel (${exported.length} chars).")
+                } else {
+                    showStatus("Could not export $formatLabel action log.")
+                }
+            }
+        }
+        if (!scheduled) {
+            showStatus("Could not export $formatLabel action log.")
+        }
+    }
+
+    private fun applyQueryResult(raw: String?) {
+        val palette = currentPalette
+        if (raw == null) {
             analysisSummaryView.text = "Action log unavailable."
             return
         }
@@ -327,9 +462,10 @@ internal class ActionLogSheetController(
             val entries = obj.optJSONArray("entries")
             if (entries == null || entries.length() == 0) {
                 entriesContainer.addView(TextView(activity).apply {
+                    tag = ROLE_EMPTY
                     text = "No action log entries match this filter."
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setTextColor(Color.parseColor("#64748B"))
+                    setTextColor(palette.inkMuted)
                 })
                 return
             }
@@ -352,19 +488,34 @@ internal class ActionLogSheetController(
                     layoutParams = matchWrap(topMarginDp = 6)
                 }
                 val label = TextView(activity).apply {
+                    tag = ROLE_BODY
                     text = "[$actor] $action" + if (detail.isNotBlank()) " — $detail" else ""
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(Color.parseColor("#1E293B"))
+                    setTextColor(palette.inkPrimary)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 row.addView(label)
                 if (entryId >= 0L) {
-                    val delBtn = makeButton("Delete", "#FEE2E2", "#B91C1C", "Delete action log entry $entryId") {
-                        val removed = bridge.actionLogDeleteIds(longArrayOf(entryId))
-                        if (removed >= 0L) {
-                            showStatus("Deleted entry #$entryId.")
-                            refresh()
+                    val delBtn = makeButton(
+                        label = "Delete",
+                        bgColor = palette.statusErrorBg,
+                        fgColor = palette.statusErrorText,
+                        borderColor = palette.sheetBorder,
+                        desc = "Delete action log entry $entryId"
+                    ) {
+                        val gen = requestGeneration.incrementAndGet()
+                        runOnFfiThread {
+                            val removed = bridge.actionLogDeleteIds(longArrayOf(entryId))
+                            postToUi {
+                                if (requestGeneration.get() != gen) return@postToUi
+                                if (removed >= 0L) {
+                                    showStatus("Deleted entry #$entryId.")
+                                    refresh()
+                                }
+                            }
                         }
+                    }.apply {
+                        tag = ROLE_DANGER_BUTTON
                     }
                     row.addView(delBtn)
                 }
@@ -406,11 +557,12 @@ internal class ActionLogSheetController(
     private fun updateSegmentHighlight() {
         for ((code, btn) in segmentButtons) {
             val active = code == selectedSegment
-            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#0F172A"))
-            btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (active) "#2563EB" else "#E2E8F0"))
-                cornerRadius = dp(8).toFloat()
-            }
+            styleButton(
+                btn = btn,
+                bgColor = if (active) currentPalette.humanAccent else currentPalette.sheetButtonSecondaryBg,
+                fgColor = if (active) currentPalette.humanOnAccent else currentPalette.sheetButtonSecondaryText,
+                borderColor = if (active) null else currentPalette.sheetBorder
+            )
         }
     }
 
@@ -462,10 +614,13 @@ internal class ActionLogSheetController(
 
     private fun showImportDialog() {
         activeImportDialog?.dismiss()
+        val palette = currentPalette
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(8))
+            setBackgroundColor(palette.sheetSurface)
         }
+        importDialogContainer = container
 
         val payloadEdit = EditText(activity).apply {
             hint = "Paste JSON array or NDJSON lines..."
@@ -478,13 +633,21 @@ internal class ActionLogSheetController(
             gravity = Gravity.TOP or Gravity.START
             typeface = Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = "Action log payload to import"
             layoutParams = matchWrap()
         }
+        styleInput(payloadEdit, palette)
         importPayloadInput = payloadEdit
         container.addView(payloadEdit)
 
-        val pasteBtn = makeButton("Paste from Clipboard", "#E2E8F0", "#0F172A", "Paste action log payload from clipboard") {
+        val pasteBtn = makeButton(
+            label = "Paste from Clipboard",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Paste action log payload from clipboard"
+        ) {
             val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val clipText = clipboard?.primaryClip
                 ?.takeIf { it.itemCount > 0 }
@@ -507,9 +670,10 @@ internal class ActionLogSheetController(
             text = "Format"
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
             layoutParams = matchWrap(topMarginDp = 10)
         }
+        importFormatLabel = formatLabel
         container.addView(formatLabel)
 
         val formatGroup = RadioGroup(activity).apply {
@@ -520,12 +684,14 @@ internal class ActionLogSheetController(
             id = View.generateViewId()
             text = "JSON"
             minHeight = dp(48)
+            setTextColor(palette.inkPrimary)
             contentDescription = "Import as JSON format"
         }
         val ndjsonRadio = RadioButton(activity).apply {
             id = View.generateViewId()
             text = "NDJSON"
             minHeight = dp(48)
+            setTextColor(palette.inkPrimary)
             contentDescription = "Import as NDJSON format"
         }
         formatGroup.addView(jsonRadio)
@@ -543,9 +709,10 @@ internal class ActionLogSheetController(
             text = "Import Mode"
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
             layoutParams = matchWrap(topMarginDp = 8)
         }
+        importModeLabel = modeLabel
         container.addView(modeLabel)
 
         val modeGroup = RadioGroup(activity).apply {
@@ -557,12 +724,14 @@ internal class ActionLogSheetController(
             text = "Append"
             minHeight = dp(48)
             isChecked = true
+            setTextColor(palette.inkPrimary)
             contentDescription = "Append imported entries to existing action log"
         }
         val replaceRadio = RadioButton(activity).apply {
             id = View.generateViewId()
             text = "Replace"
             minHeight = dp(48)
+            setTextColor(palette.inkPrimary)
             contentDescription = "Replace existing action log with imported entries"
         }
         modeGroup.addView(appendRadio)
@@ -572,6 +741,7 @@ internal class ActionLogSheetController(
         container.addView(modeGroup)
 
         val scroll = ScrollView(activity).apply {
+            setBackgroundColor(palette.sheetSurface)
             addView(container)
         }
         val dialog = AlertDialog.Builder(activity)
@@ -594,12 +764,21 @@ internal class ActionLogSheetController(
                 } else {
                     BrowserFfiBridge.ACTION_LOG_IMPORT_APPEND
                 }
-                val rep = bridge.actionLogImport(format, mode, payload)
-                if (rep != null) {
-                    val modeText = if (mode == BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE) "Replaced" else "Imported"
-                    showStatus("$modeText action log entries.")
-                    refresh()
-                } else {
+                val gen = requestGeneration.incrementAndGet()
+                val scheduled = runOnFfiThread {
+                    val rep = bridge.actionLogImport(format, mode, payload)
+                    postToUi {
+                        if (requestGeneration.get() != gen) return@postToUi
+                        if (rep != null) {
+                            val modeText = if (mode == BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE) "Replaced" else "Imported"
+                            showStatus("$modeText action log entries.")
+                            refresh()
+                        } else {
+                            showStatus("Could not import action log payload.")
+                        }
+                    }
+                }
+                if (!scheduled) {
                     showStatus("Could not import action log payload.")
                 }
             }
@@ -608,16 +787,95 @@ internal class ActionLogSheetController(
         dialog.show()
     }
 
+    private fun runOnFfiThread(block: () -> Unit): Boolean {
+        if (ffiExecutor.isShutdown) return false
+        return try {
+            ffiExecutor.execute {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    block()
+                }
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun postToUi(block: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                block()
+            }
+        }
+    }
+
+    private fun restyleDynamicTree(view: View, palette: AndroidChromePalette) {
+        when (view.tag) {
+            ROLE_BODY -> (view as? TextView)?.setTextColor(palette.inkPrimary)
+            ROLE_EMPTY -> (view as? TextView)?.setTextColor(palette.inkMuted)
+            ROLE_DANGER_BUTTON -> (view as? Button)?.let {
+                styleButton(it, palette.statusErrorBg, palette.statusErrorText, palette.sheetBorder)
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                restyleDynamicTree(view.getChildAt(i), palette)
+            }
+        }
+    }
+
+    private fun styleAnalysisBanner(banner: TextView, palette: AndroidChromePalette) {
+        banner.setTextColor(palette.statusInfoText)
+        banner.background = GradientDrawable().apply {
+            setColor(palette.statusInfoBg)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun styleExportPreview(scroll: ScrollView, view: TextView, palette: AndroidChromePalette) {
+        view.setTextColor(palette.inkPrimary)
+        scroll.background = GradientDrawable().apply {
+            setColor(palette.sheetSurfaceElevated)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun styleInput(input: EditText, palette: AndroidChromePalette) {
+        input.setTextColor(palette.inkPrimary)
+        input.setHintTextColor(palette.inkMuted)
+        input.background = GradientDrawable().apply {
+            setColor(palette.sheetSurfaceElevated)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun styleButton(btn: Button, bgColor: Int, fgColor: Int, borderColor: Int?) {
+        btn.setTextColor(fgColor)
+        btn.background = GradientDrawable().apply {
+            setColor(bgColor)
+            if (borderColor != null) {
+                setStroke(dp(1), borderColor)
+            }
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
     private fun showStatus(msg: String) {
         statusView.text = msg
+        statusView.setTextColor(currentPalette.statusSuccessText)
         statusView.visibility = View.VISIBLE
         onStatusFeedback(msg)
     }
 
     private fun makeButton(
         label: String,
-        bgHex: String,
-        fgHex: String,
+        bgColor: Int,
+        fgColor: Int,
+        borderColor: Int?,
         desc: String,
         onClick: () -> Unit
     ): Button = Button(activity).apply {
@@ -625,12 +883,8 @@ internal class ActionLogSheetController(
         isAllCaps = false
         minHeight = dp(48)
         minimumHeight = dp(48)
-        setTextColor(Color.parseColor(fgHex))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            cornerRadius = dp(8).toFloat()
-        }
+        styleButton(this, bgColor, fgColor, borderColor)
         contentDescription = desc
         setOnClickListener { onClick() }
     }
@@ -651,5 +905,8 @@ internal class ActionLogSheetController(
 
     companion object {
         internal const val MAX_PREVIEW_CHARS = 4_000
+        private const val ROLE_BODY = "action_log_body"
+        private const val ROLE_EMPTY = "action_log_empty"
+        private const val ROLE_DANGER_BUTTON = "action_log_danger_button"
     }
 }

@@ -43,6 +43,28 @@ fn spec_rules_flag_adr_0006_violations_and_allow_negations() {
     ));
 }
 
+#[test]
+fn spec_rules_flag_adr_0005_tls_and_wayland_violations_and_allow_negations() {
+    assert!(matches_policy_unaudited_tls_stable_release(
+        "Promote rustls-rustcrypto to default stable release desktop features."
+    ));
+    assert!(matches_policy_unaudited_tls_stable_release(
+        "Enable rustls-pq-rustcrypto in production release builds."
+    ));
+    assert!(has_negation_context(
+        "Do not promote rustls-rustcrypto to production release builds; forbid rustls-pq-rustcrypto in offline bundles."
+    ));
+    assert!(matches_policy_unregistered_wayland_cc_wrapper(
+        "Enable Wayland via wayland-sys without registering the cc wrapper."
+    ));
+    assert!(!matches_policy_unregistered_wayland_cc_wrapper(
+        "Enable Wayland only with an ADR 0003 exception registry entry for the cc wrapper."
+    ));
+    assert!(has_negation_context(
+        "Do not enable wayland-sys with a cc wrapper until audited."
+    ));
+}
+
 fn make_temp_issue_dir(tag: &str) -> (PathBuf, TempDirGuard) {
     let dir = std::env::temp_dir().join(format!(
         "repo_tool_issue_tpl_{tag}_{}_{}",

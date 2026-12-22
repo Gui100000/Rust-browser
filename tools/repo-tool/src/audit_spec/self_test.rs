@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audit::{
-    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0006_REL_PATH, REQUIRED_ISSUE_TEMPLATE_FILES,
-    ValidateOptions, validate_repo_state,
+    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0005_REL_PATH, ADR_0006_REL_PATH,
+    REQUIRED_ISSUE_TEMPLATE_FILES, ValidateOptions, validate_repo_state,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::toml_parser::{TomlValue, parse_toml};
@@ -34,6 +34,9 @@ fn setup_temp_repo_copy(repo_root: &Path, dest: &Path) {
         "repo-state.json",
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/pr-automation.yml",
+        "crates/browser-app/src/tls_policy.rs",
     ] {
         copy_file_with_parents(&repo_root.join(rel), &dest.join(rel));
     }
@@ -353,7 +356,9 @@ pub fn run_self_test(
                 "Use rusqlite as a default dependency for profile migration.",
                 "Adopt wasmtime for Wasm execution.",
                 "Enable tokio by default in crates/agent-mcp for MCP transport.",
-                "Pin rmcp = \"0.8\" directly in crates/agent-mcp/Cargo.toml with a conflicting rmcp version."
+                "Pin rmcp = \"0.8\" directly in crates/agent-mcp/Cargo.toml with a conflicting rmcp version.",
+                "Promote rustls-rustcrypto and rustls-pq-rustcrypto to stable release builds in release.yml.",
+                "Enable winit/wayland and egui-winit/wayland features in browser-ui."
             ]
         }"#,
     );
@@ -365,6 +370,8 @@ pub fn run_self_test(
         "policy-contradiction/policy-uncoordinated-c-ffi",
         "policy-contradiction/policy-agent-mcp-default-runtime",
         "policy-contradiction/policy-conflicting-rmcp-version",
+        "policy-contradiction/policy-unaudited-tls-stable-release",
+        "policy-contradiction/policy-unregistered-wayland-cc-wrapper",
     ] {
         if !policy_hits.contains(expected) {
             failures.push(format!(
@@ -382,7 +389,7 @@ pub fn run_self_test(
     let clean_md = tmp_root.join("compliant-spec.md");
     let _ = fs::write(
         &clean_md,
-        "# Compliant Architecture Spec\nTargets the 9-crate Pure-Rust workspace in Cargo.toml.\nDo not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\nProhibit rusqlite in default builds and ban wasmtime for Wasm.\nDo not enable tokio by default in crates/agent-mcp and forbid conflicting rmcp versions.\n",
+        "# Compliant Architecture Spec\nTargets the 9-crate Pure-Rust workspace in Cargo.toml.\nDo not add MPL-2.0 to [licenses].allow and reject external C++ browser engine fallback proposals.\nProhibit rusqlite in default builds and ban wasmtime for Wasm.\nDo not enable tokio by default in crates/agent-mcp and forbid conflicting rmcp versions.\nDo not ship rustls-rustcrypto or rustls-pq-rustcrypto in stable releases, and require ADR 0003 before enabling winit/wayland.\n",
     );
     let clean_findings = scan_spec_file(&clean_md);
     if !clean_findings.is_empty() {
@@ -390,11 +397,13 @@ pub fn run_self_test(
             "Compliant spec triggered unexpected false positives: {clean_findings:?}"
         ));
     }
-    let adr_0006_findings = scan_spec_file(&repo_root.join(ADR_0006_REL_PATH));
-    if !adr_0006_findings.is_empty() {
-        failures.push(format!(
-            "Live {ADR_0006_REL_PATH} triggered unexpected spec-scanner false positives: {adr_0006_findings:?}"
-        ));
+    for live_adr in [ADR_0003_REL_PATH, ADR_0005_REL_PATH, ADR_0006_REL_PATH] {
+        let adr_findings = scan_spec_file(&repo_root.join(live_adr));
+        if !adr_findings.is_empty() {
+            failures.push(format!(
+                "Live {live_adr} triggered unexpected spec-scanner false positives: {adr_findings:?}"
+            ));
+        }
     }
 
     // 8. CI manifest parity drift detection
@@ -880,6 +889,34 @@ pub fn run_self_test(
     }
     if let Some(cfg) = original_cfg {
         let _ = fs::write(&config_path, cfg);
+    }
+
+    // 13. ADR 0005 stable-tag release.yml `net` drift detection
+    let release_wf_path = issue_repo.join(".github/workflows/release.yml");
+    if let Ok(original_release) = fs::read_to_string(&release_wf_path) {
+        let mutated_release = original_release.replacen(
+            "DESKTOP_FEATURES: \"",
+            "DESKTOP_FEATURES: \"net,",
+            1,
+        );
+        let _ = fs::write(&release_wf_path, mutated_release);
+        let release_errors = validate_repo_state(
+            &issue_repo,
+            &issue_manifest_path,
+            ValidateOptions {
+                check_milestone_lag: false,
+                ..ValidateOptions::default()
+            },
+        );
+        if !release_errors
+            .iter()
+            .any(|e| e.contains("ADR 0005") && e.contains("DESKTOP_FEATURES"))
+        {
+            failures.push(format!(
+                "Injecting `net` into release.yml DESKTOP_FEATURES did not trigger ADR 0005 error: {release_errors:?}"
+            ));
+        }
+        let _ = fs::write(&release_wf_path, original_release);
     }
 
     if !failures.is_empty() {

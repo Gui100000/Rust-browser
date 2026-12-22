@@ -327,7 +327,7 @@ fn open_with_profile_internal(
         VaultKeyBootstrapMode::ExplicitMasterKey(master_key) => {
             #[cfg(feature = "persistence")]
             {
-                app = app.with_oauth_vault_master_key(master_key)?;
+                app.configure_oauth_vault_master_key(master_key)?;
             }
             #[cfg(not(feature = "persistence"))]
             {

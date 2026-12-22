@@ -2,11 +2,11 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -15,6 +15,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Native Android Live AI Inspector & Rollback controller.
@@ -26,14 +29,24 @@ import org.json.JSONObject
 internal class AiInspectorSheetController(
     private val activity: Activity,
     private val bridge: BrowserBridge,
+    private val ffiExecutor: ExecutorService,
     private val onEmergencyStop: () -> Unit,
-    private val onStatusFeedback: (String) -> Unit
+    private val onStatusFeedback: (String) -> Unit,
+    initialPalette: AndroidChromePalette = AndroidChromePalette.LIGHT
 ) {
+    private val requestGeneration = AtomicLong(0L)
+    private var currentPalette: AndroidChromePalette = initialPalette
+    private var lastValidationIsError: Boolean = true
+
     internal var activeDialog: AlertDialog? = null
         private set
 
     internal lateinit var rootView: LinearLayout
         private set
+    private lateinit var headingView: TextView
+    private lateinit var rollbackHeaderView: TextView
+    private lateinit var checkpointsHeaderView: TextView
+    private lateinit var activityHeaderView: TextView
     internal lateinit var statusBanner: TextView
         private set
     internal lateinit var pauseResumeButton: Button
@@ -61,34 +74,35 @@ internal class AiInspectorSheetController(
 
     private var isPaused: Boolean = false
 
+    fun invalidatePendingRequests() {
+        requestGeneration.incrementAndGet()
+    }
+
     fun buildPanelView(): View {
+        val palette = currentPalette
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            setBackgroundColor(palette.sheetSurface)
         }
         rootView = root
 
-        val heading = TextView(activity).apply {
+        headingView = TextView(activity).apply {
             text = "Live AI Inspector"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
         }
-        root.addView(heading)
+        root.addView(headingView)
 
         statusBanner = TextView(activity).apply {
-            text = "Status: Ready"
+            text = "Status: Loading..."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#1E293B"))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E2E8F0"))
-                cornerRadius = dp(8).toFloat()
-            }
             layoutParams = matchWrap(topMarginDp = 8)
         }
+        styleStatusBanner(statusBanner, palette)
         root.addView(statusBanner)
 
         // Pause / Resume + Emergency Stop row
@@ -96,32 +110,54 @@ internal class AiInspectorSheetController(
             orientation = LinearLayout.HORIZONTAL
             layoutParams = matchWrap(topMarginDp = 8)
         }
-        pauseResumeButton = makeButton("Pause AI", "#2563EB", "#FFFFFF", "Pause or resume the AI agent") {
-            if (isPaused) {
-                val res = bridge.aiInspectorResume()
-                if (res != null) {
-                    showFeedback("AI agent resumed.")
-                    refresh()
+        pauseResumeButton = makeButton(
+            label = "Pause AI",
+            bgColor = palette.humanAccent,
+            fgColor = palette.humanOnAccent,
+            borderColor = null,
+            desc = "Pause or resume the AI agent"
+        ) {
+            val currentlyPaused = isPaused
+            val reason = rollbackReasonInput.text?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
+                ?: "Paused from Android AI Inspector"
+            val gen = requestGeneration.incrementAndGet()
+            val scheduled = runOnFfiThread {
+                val res = if (currentlyPaused) {
+                    bridge.aiInspectorResume()
                 } else {
-                    showError("Could not resume the AI agent.")
+                    bridge.aiInspectorPause(reason)
                 }
-            } else {
-                val reason = rollbackReasonInput.text?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
-                    ?: "Paused from Android AI Inspector"
-                val res = bridge.aiInspectorPause(reason)
-                if (res != null) {
-                    showFeedback("AI agent paused.")
-                    refresh()
-                } else {
-                    showError("Could not pause the AI agent.")
+                postToUi {
+                    if (requestGeneration.get() != gen) return@postToUi
+                    if (res != null) {
+                        showFeedback(if (currentlyPaused) "AI agent resumed." else "AI agent paused.")
+                        refresh()
+                    } else {
+                        showError(
+                            if (currentlyPaused) "Could not resume the AI agent."
+                            else "Could not pause the AI agent."
+                        )
+                    }
                 }
+            }
+            if (!scheduled) {
+                showError(
+                    if (currentlyPaused) "Could not resume the AI agent."
+                    else "Could not pause the AI agent."
+                )
             }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        emergencyStopButton = makeButton("Stop AI", "#DC2626", "#FFFFFF", "Emergency Stop AI immediately") {
+        emergencyStopButton = makeButton(
+            label = "Stop AI",
+            bgColor = palette.crimsonStopBg,
+            fgColor = palette.riskBadgeText,
+            borderColor = null,
+            desc = "Emergency Stop AI immediately"
+        ) {
             onEmergencyStop()
             showFeedback("Emergency Stop triggered. AI actions halted.")
             refresh()
@@ -137,23 +173,40 @@ internal class AiInspectorSheetController(
             hint = "Send steering instruction to AI..."
             minHeight = dp(48)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             contentDescription = "Steering instruction for the AI agent"
             layoutParams = matchWrap(topMarginDp = 10)
         }
+        styleInput(directiveInput, palette)
         root.addView(directiveInput)
 
-        sendDirectiveButton = makeButton("Send Directive", "#0F172A", "#FFFFFF", "Send instruction to AI agent") {
+        sendDirectiveButton = makeButton(
+            label = "Send Directive",
+            bgColor = palette.humanAccent,
+            fgColor = palette.humanOnAccent,
+            borderColor = null,
+            desc = "Send instruction to AI agent"
+        ) {
             val directive = directiveInput.text?.toString()?.trim().orEmpty()
             if (directive.isEmpty()) {
                 showError("Please enter an instruction before sending.")
                 return@makeButton
             }
-            val res = bridge.aiInspectorInjectDirective(directive)
-            if (res != null) {
-                directiveInput.setText("")
-                showFeedback("Instruction sent to AI agent.")
-                refresh()
-            } else {
+            val gen = requestGeneration.incrementAndGet()
+            val scheduled = runOnFfiThread {
+                val res = bridge.aiInspectorInjectDirective(directive)
+                postToUi {
+                    if (requestGeneration.get() != gen) return@postToUi
+                    if (res != null) {
+                        directiveInput.setText("")
+                        showFeedback("Instruction sent to AI agent.")
+                        refresh()
+                    } else {
+                        showError("Could not send instruction to AI agent.")
+                    }
+                }
+            }
+            if (!scheduled) {
                 showError("Could not send instruction to AI agent.")
             }
         }.apply {
@@ -162,28 +215,30 @@ internal class AiInspectorSheetController(
         root.addView(sendDirectiveButton)
 
         // Rollback section with mandatory reason (fail-closed)
-        val rollbackHeader = TextView(activity).apply {
+        rollbackHeaderView = TextView(activity).apply {
             text = "Rollback & Checkpoints"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#0F172A"))
+            setTextColor(palette.inkPrimary)
             layoutParams = matchWrap(topMarginDp = 12)
         }
-        root.addView(rollbackHeader)
+        root.addView(rollbackHeaderView)
 
         rollbackReasonInput = EditText(activity).apply {
             hint = "Rollback reason (required)"
             minHeight = dp(48)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             contentDescription = "Mandatory human reason for rolling back AI actions"
             layoutParams = matchWrap(topMarginDp = 6)
         }
+        styleInput(rollbackReasonInput, palette)
         root.addView(rollbackReasonInput)
 
         val stepsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             isBaselineAligned = false
-            gravity = android.view.Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = matchWrap(topMarginDp = 6)
         }
         rollbackStepsInput = EditText(activity).apply {
@@ -191,16 +246,30 @@ internal class AiInspectorSheetController(
             inputType = InputType.TYPE_CLASS_NUMBER
             minHeight = dp(48)
             minWidth = dp(56)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             contentDescription = "Number of agent steps to roll back"
         }
-        rollbackOneStepButton = makeButton("Undo 1 Step", "#E2E8F0", "#0F172A", "Roll back 1 AI step") {
+        styleInput(rollbackStepsInput, palette)
+        rollbackOneStepButton = makeButton(
+            label = "Undo 1 Step",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Roll back 1 AI step"
+        ) {
             performRollbackSteps(1)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        rollbackNStepsButton = makeButton("Undo N", "#E2E8F0", "#0F172A", "Roll back N AI steps") {
+        rollbackNStepsButton = makeButton(
+            label = "Undo N",
+            bgColor = palette.sheetButtonSecondaryBg,
+            fgColor = palette.sheetButtonSecondaryText,
+            borderColor = palette.sheetBorder,
+            desc = "Roll back N AI steps"
+        ) {
             val steps = rollbackStepsInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
             if (steps <= 0) {
                 showError("Enter a step count of 1 or more.")
@@ -220,35 +289,35 @@ internal class AiInspectorSheetController(
         validationMessageView = TextView(activity).apply {
             text = ""
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#B91C1C"))
+            setTextColor(palette.statusErrorText)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = View.GONE
             layoutParams = matchWrap(topMarginDp = 6)
         }
         root.addView(validationMessageView)
 
-        val cpLabel = TextView(activity).apply {
+        checkpointsHeaderView = TextView(activity).apply {
             text = "Saved Checkpoints"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#334155"))
+            setTextColor(palette.inkMuted)
             layoutParams = matchWrap(topMarginDp = 10)
         }
-        root.addView(cpLabel)
+        root.addView(checkpointsHeaderView)
         checkpointListContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = matchWrap(topMarginDp = 4)
         }
         root.addView(checkpointListContainer)
 
-        val actLabel = TextView(activity).apply {
+        activityHeaderView = TextView(activity).apply {
             text = "Live Activity Stream"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(Color.parseColor("#334155"))
+            setTextColor(palette.inkMuted)
             layoutParams = matchWrap(topMarginDp = 10)
         }
-        root.addView(actLabel)
+        root.addView(activityHeaderView)
         activityListContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = matchWrap(topMarginDp = 4)
@@ -262,19 +331,67 @@ internal class AiInspectorSheetController(
     fun showModalSheet() {
         activeDialog?.dismiss()
         val scroll = ScrollView(activity).apply {
+            setBackgroundColor(currentPalette.sheetSurface)
             addView(buildPanelView())
         }
         val dialog = AlertDialog.Builder(activity)
             .setView(scroll)
             .setNegativeButton("Close", null)
             .create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                requestGeneration.incrementAndGet()
+            }
+        }
         activeDialog = dialog
         dialog.show()
     }
 
+    fun applyPalette(palette: AndroidChromePalette) {
+        currentPalette = palette
+        if (!::rootView.isInitialized) return
+        rootView.setBackgroundColor(palette.sheetSurface)
+        (rootView.parent as? View)?.setBackgroundColor(palette.sheetSurface)
+        headingView.setTextColor(palette.inkPrimary)
+        rollbackHeaderView.setTextColor(palette.inkPrimary)
+        checkpointsHeaderView.setTextColor(palette.inkMuted)
+        activityHeaderView.setTextColor(palette.inkMuted)
+        styleStatusBanner(statusBanner, palette)
+        styleButton(pauseResumeButton, palette.humanAccent, palette.humanOnAccent, borderColor = null)
+        styleButton(emergencyStopButton, palette.crimsonStopBg, palette.riskBadgeText, borderColor = null)
+        styleButton(sendDirectiveButton, palette.humanAccent, palette.humanOnAccent, borderColor = null)
+        styleButton(rollbackOneStepButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+        styleButton(rollbackNStepsButton, palette.sheetButtonSecondaryBg, palette.sheetButtonSecondaryText, palette.sheetBorder)
+        styleInput(directiveInput, palette)
+        styleInput(rollbackReasonInput, palette)
+        styleInput(rollbackStepsInput, palette)
+        validationMessageView.setTextColor(
+            if (lastValidationIsError) palette.statusErrorText else palette.statusSuccessText
+        )
+        restyleDynamicTree(checkpointListContainer, palette)
+        restyleDynamicTree(activityListContainer, palette)
+    }
+
     fun refresh() {
         if (!::statusBanner.isInitialized) return
-        val raw = bridge.aiInspectorSnapshotJson() ?: run {
+        val gen = requestGeneration.incrementAndGet()
+        statusBanner.text = "Status: Loading..."
+        val scheduled = runOnFfiThread {
+            val raw = bridge.aiInspectorSnapshotJson()
+            postToUi {
+                if (requestGeneration.get() != gen) return@postToUi
+                applySnapshotResult(raw)
+            }
+        }
+        if (!scheduled) {
+            statusBanner.text = "Status: Browser session not active."
+        }
+    }
+
+    private fun applySnapshotResult(raw: String?) {
+        val palette = currentPalette
+        if (raw == null) {
             statusBanner.text = "Status: Browser session not active."
             return
         }
@@ -304,13 +421,22 @@ internal class AiInspectorSheetController(
                         layoutParams = matchWrap(topMarginDp = 4)
                     }
                     val text = TextView(activity).apply {
+                        tag = ROLE_BODY
                         text = "#$cpId — $label"
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                        setTextColor(Color.parseColor("#1E293B"))
+                        setTextColor(palette.inkPrimary)
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     }
-                    val restoreBtn = makeButton("Restore", "#DBEAFE", "#1D4ED8", "Restore checkpoint $cpId") {
+                    val restoreBtn = makeButton(
+                        label = "Restore",
+                        bgColor = palette.statusInfoBg,
+                        fgColor = palette.statusInfoText,
+                        borderColor = palette.sheetBorder,
+                        desc = "Restore checkpoint $cpId"
+                    ) {
                         performRestoreCheckpoint(cpId)
+                    }.apply {
+                        tag = ROLE_INFO_BUTTON
                     }
                     row.addView(text)
                     row.addView(restoreBtn)
@@ -330,9 +456,10 @@ internal class AiInspectorSheetController(
                         else -> item?.toString().orEmpty()
                     }
                     val row = TextView(activity).apply {
+                        tag = ROLE_BODY
                         text = "• $summary"
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        setTextColor(Color.parseColor("#334155"))
+                        setTextColor(palette.inkPrimary)
                         layoutParams = matchWrap(topMarginDp = 3)
                     }
                     activityListContainer.addView(row)
@@ -349,12 +476,21 @@ internal class AiInspectorSheetController(
             showError("A reason is required before rolling back AI actions.")
             return
         }
-        val res = bridge.rollbackAgentSteps(steps, reason)
-        if (res != null) {
-            rollbackReasonInput.setText("")
-            showFeedback("Rolled back $steps AI step(s).")
-            refresh()
-        } else {
+        val gen = requestGeneration.incrementAndGet()
+        val scheduled = runOnFfiThread {
+            val res = bridge.rollbackAgentSteps(steps, reason)
+            postToUi {
+                if (requestGeneration.get() != gen) return@postToUi
+                if (res != null) {
+                    rollbackReasonInput.setText("")
+                    showFeedback("Rolled back $steps AI step(s).")
+                    refresh()
+                } else {
+                    showError("Could not roll back $steps step(s). Check available checkpoints.")
+                }
+            }
+        }
+        if (!scheduled) {
             showError("Could not roll back $steps step(s). Check available checkpoints.")
         }
     }
@@ -365,39 +501,120 @@ internal class AiInspectorSheetController(
             showError("A reason is required before restoring a checkpoint.")
             return
         }
-        val res = bridge.restoreCheckpoint(checkpointId, reason)
-        if (res != null) {
-            rollbackReasonInput.setText("")
-            showFeedback("Restored checkpoint #$checkpointId.")
-            refresh()
-        } else {
+        val gen = requestGeneration.incrementAndGet()
+        val scheduled = runOnFfiThread {
+            val res = bridge.restoreCheckpoint(checkpointId, reason)
+            postToUi {
+                if (requestGeneration.get() != gen) return@postToUi
+                if (res != null) {
+                    rollbackReasonInput.setText("")
+                    showFeedback("Restored checkpoint #$checkpointId.")
+                    refresh()
+                } else {
+                    showError("Could not restore checkpoint #$checkpointId.")
+                }
+            }
+        }
+        if (!scheduled) {
             showError("Could not restore checkpoint #$checkpointId.")
         }
     }
 
+    private fun runOnFfiThread(block: () -> Unit): Boolean {
+        if (ffiExecutor.isShutdown) return false
+        return try {
+            ffiExecutor.execute {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    block()
+                }
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun postToUi(block: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                block()
+            }
+        }
+    }
+
+    private fun restyleDynamicTree(view: View, palette: AndroidChromePalette) {
+        when (view.tag) {
+            ROLE_BODY -> (view as? TextView)?.setTextColor(palette.inkPrimary)
+            ROLE_EMPTY -> (view as? TextView)?.setTextColor(palette.inkMuted)
+            ROLE_INFO_BUTTON -> (view as? Button)?.let {
+                styleButton(it, palette.statusInfoBg, palette.statusInfoText, palette.sheetBorder)
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                restyleDynamicTree(view.getChildAt(i), palette)
+            }
+        }
+    }
+
+    private fun styleStatusBanner(banner: TextView, palette: AndroidChromePalette) {
+        banner.setTextColor(palette.inkPrimary)
+        banner.background = GradientDrawable().apply {
+            setColor(palette.sheetSurfaceElevated)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun styleInput(input: EditText, palette: AndroidChromePalette) {
+        input.setTextColor(palette.inkPrimary)
+        input.setHintTextColor(palette.inkMuted)
+        input.background = GradientDrawable().apply {
+            setColor(palette.sheetSurfaceElevated)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun styleButton(btn: Button, bgColor: Int, fgColor: Int, borderColor: Int?) {
+        btn.setTextColor(fgColor)
+        btn.background = GradientDrawable().apply {
+            setColor(bgColor)
+            if (borderColor != null) {
+                setStroke(dp(1), borderColor)
+            }
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
     private fun showError(msg: String) {
+        lastValidationIsError = true
         validationMessageView.text = msg
-        validationMessageView.setTextColor(Color.parseColor("#B91C1C"))
+        validationMessageView.setTextColor(currentPalette.statusErrorText)
         validationMessageView.visibility = View.VISIBLE
     }
 
     private fun showFeedback(msg: String) {
+        lastValidationIsError = false
         validationMessageView.text = msg
-        validationMessageView.setTextColor(Color.parseColor("#15803D"))
+        validationMessageView.setTextColor(currentPalette.statusSuccessText)
         validationMessageView.visibility = View.VISIBLE
         onStatusFeedback(msg)
     }
 
     private fun makeEmptyRow(msg: String): TextView = TextView(activity).apply {
+        tag = ROLE_EMPTY
         text = msg
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        setTextColor(Color.parseColor("#64748B"))
+        setTextColor(currentPalette.inkMuted)
     }
 
     private fun makeButton(
         label: String,
-        bgHex: String,
-        fgHex: String,
+        bgColor: Int,
+        fgColor: Int,
+        borderColor: Int?,
         desc: String,
         onClick: () -> Unit
     ): Button = Button(activity).apply {
@@ -405,12 +622,8 @@ internal class AiInspectorSheetController(
         isAllCaps = false
         minHeight = dp(48)
         minimumHeight = dp(48)
-        setTextColor(Color.parseColor(fgHex))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            cornerRadius = dp(8).toFloat()
-        }
+        styleButton(this, bgColor, fgColor, borderColor)
         contentDescription = desc
         setOnClickListener { onClick() }
     }
@@ -428,4 +641,10 @@ internal class AiInspectorSheetController(
             value.toFloat(),
             activity.resources.displayMetrics
         ).toInt()
+
+    companion object {
+        private const val ROLE_BODY = "ai_inspector_body"
+        private const val ROLE_EMPTY = "ai_inspector_empty"
+        private const val ROLE_INFO_BUTTON = "ai_inspector_info_button"
+    }
 }

@@ -583,22 +583,28 @@ fn handle_connection(
         }
 
         // Fail-closed LaunchSecret bearer authentication re-validated on every request.
-        if let Some(ref secret) = config.launch_secret
-            && !secret.verify_authorization_header(req.header("authorization"))
-        {
-            let _ = write_http_response(
-                &mut stream,
-                401,
-                "Unauthorized",
-                &[
-                    ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
-                    ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
-                ],
-                "application/json",
-                br#"{"error":"missing or invalid Authorization bearer token"}"#,
-            );
-            close_http_gracefully(&mut stream);
-            return;
+        // Rejects missing, malformed, duplicate, or mismatched Authorization headers.
+        if let Some(ref secret) = config.launch_secret {
+            let mut auth_headers = req.header_values("authorization");
+            let auth_ok = match (auth_headers.next(), auth_headers.next()) {
+                (Some(val), None) => secret.verify_authorization_header(Some(val)),
+                _ => false,
+            };
+            if !auth_ok {
+                let _ = write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &[
+                        ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
+                        ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+                    ],
+                    "application/json",
+                    br#"{"error":"missing or invalid Authorization bearer token"}"#,
+                );
+                close_http_gracefully(&mut stream);
+                return;
+            }
         }
 
         if req.path != "/mcp" {

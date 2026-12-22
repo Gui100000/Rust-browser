@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::templates::{leading_spaces, parse_yaml_kv, strip_yaml_inline_comment_and_unquote};
 use super::workflow_policies::{
+    check_pr_automation_cargo_serialization_gate, check_release_dual_ffi_sboms,
     check_release_publish_only_contents_write, check_release_workflow_caches_disabled,
     check_workflow_top_level_read_only_permissions, iter_non_block_raw_lines, parse_job_header_key,
 };
@@ -567,6 +568,38 @@ pub(super) fn run_workflow_policy_self_test() -> Result<(), String> {
     {
         return Err(
             "failed to catch simulated production `paths-ignore` pattern in codeql-config.yml"
+                .into(),
+        );
+    }
+
+    let mut release_pq_sbom_errors = Vec::new();
+    check_release_dual_ffi_sboms(
+        ".github/workflows/release.yml",
+        "name: Release\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n",
+        &mut release_pq_sbom_errors,
+    );
+    if !release_pq_sbom_errors
+        .iter()
+        .any(|e| e.contains("rustls-pq-rustcrypto"))
+    {
+        return Err(
+            "failed to catch simulated missing `rustls-pq-rustcrypto` in release.yml offline SBOM forbidden-crates"
+                .into(),
+        );
+    }
+
+    let mut cargo_gate_errors = Vec::new();
+    check_pr_automation_cargo_serialization_gate(
+        ".github/workflows/pr-automation.yml",
+        "name: PR Automation\njobs:\n  auto-merge:\n    steps:\n      - run: echo unserialized\n",
+        &mut cargo_gate_errors,
+    );
+    if !cargo_gate_errors
+        .iter()
+        .any(|e| e.contains("cargo-lock-queue"))
+    {
+        return Err(
+            "failed to catch simulated missing `cargo-lock-queue` Cargo PR serialization gate in pr-automation.yml"
                 .into(),
         );
     }

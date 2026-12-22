@@ -105,7 +105,7 @@ jobs:
           sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
           label: Rust-browser (browser-app + browser-app-ffi)
           expected-crates: wgpu,wasmi,redb,${{ contains(matrix.target, 'linux') && 'oo7' || 'keyring' }},symphonia,vello_cpu,ed25519-dalek,semver,sha2,adblock
-          forbidden-crates: rustls-rustcrypto
+          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
@@ -121,7 +121,7 @@ jobs:
           sbom-path: dist/rust-browser-${{ github.ref_name }}-${{ matrix.target }}-ffi-offline.cdx.json
           label: Rust-browser (browser-app-ffi offline)
           expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
-          forbidden-crates: rustls-rustcrypto
+          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
@@ -337,7 +337,7 @@ jobs:
           sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-linux-android-ffi-offline.cdx.json
           label: Rust-browser (browser-app-ffi offline)
           expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
-          forbidden-crates: rustls-rustcrypto
+          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 
@@ -516,7 +516,7 @@ jobs:
           sbom-path: dist/rust-browser-${{ github.ref_name }}-aarch64-apple-ios-ffi-offline.cdx.json
           label: Rust-browser (browser-app-ffi offline)
           expected-crates: vello_cpu,taffy,boa_engine,redb,adblock,wasmi
-          forbidden-crates: rustls-rustcrypto
+          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto
           cargo-about-version: ${{ env.CARGO_ABOUT_VERSION }}
           cargo-cyclonedx-version: ${{ env.CARGO_CYCLONEDX_VERSION }}
 

@@ -1,7 +1,8 @@
+use super::super::media_interaction::CssSafeAreaInsets;
 use super::super::values::{
     CssColorValue, MAX_BORDER_RADIUS_PX, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX, is_current_color,
     parse_background_shorthand_color, parse_border_shorthand, parse_border_width_px,
-    parse_css_color, parse_css_color_or_current, parse_css_length_px, parse_font_weight,
+    parse_css_color, parse_css_color_or_current, parse_css_length_px_with_env, parse_font_weight,
     parse_opacity, split_css_value_tokens,
 };
 use super::super::{
@@ -122,10 +123,19 @@ pub(in crate::dom) fn apply_css_declaration(
     style: &mut ComputedStyle,
     parent_font_size_px: f32,
     root_font_size_px: f32,
+    safe_area_insets: CssSafeAreaInsets,
     parent_font_weight: u16,
     parent_color: Option<[u8; 4]>,
     current_color_flags: &mut CurrentColorFlags,
 ) {
+    let parse_len = |raw: &str| {
+        parse_css_length_px_with_env(
+            raw,
+            parent_font_size_px,
+            root_font_size_px,
+            Some(safe_area_insets),
+        )
+    };
     match prop {
         "display" => {
             if let Some(d) = CssDisplay::parse(val) {
@@ -151,12 +161,12 @@ pub(in crate::dom) fn apply_css_declaration(
             }
         }
         "width" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.width_px = Some(px);
             }
         }
         "height" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.height_px = Some(px);
             }
         }
@@ -171,50 +181,40 @@ pub(in crate::dom) fn apply_css_declaration(
         "top" => {
             if val.eq_ignore_ascii_case("auto") {
                 style.top_px = None;
-            } else if let Some(px) =
-                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
-            {
+            } else if let Some(px) = parse_len(val) {
                 style.top_px = Some(px);
             }
         }
         "right" => {
             if val.eq_ignore_ascii_case("auto") {
                 style.right_px = None;
-            } else if let Some(px) =
-                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
-            {
+            } else if let Some(px) = parse_len(val) {
                 style.right_px = Some(px);
             }
         }
         "bottom" => {
             if val.eq_ignore_ascii_case("auto") {
                 style.bottom_px = None;
-            } else if let Some(px) =
-                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
-            {
+            } else if let Some(px) = parse_len(val) {
                 style.bottom_px = Some(px);
             }
         }
         "left" => {
             if val.eq_ignore_ascii_case("auto") {
                 style.left_px = None;
-            } else if let Some(px) =
-                parse_css_length_px(val, parent_font_size_px, root_font_size_px)
-            {
+            } else if let Some(px) = parse_len(val) {
                 style.left_px = Some(px);
             }
         }
         "gap" => {
             let tokens = split_css_value_tokens(val);
             if let Some(first) = tokens.first()
-                && let Some(row_px) =
-                    parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+                && let Some(row_px) = parse_len(first)
             {
                 style.gap_px = row_px;
                 style.row_gap_px = Some(row_px);
                 if let Some(second) = tokens.get(1)
-                    && let Some(col_px) =
-                        parse_css_length_px(second, parent_font_size_px, root_font_size_px)
+                    && let Some(col_px) = parse_len(second)
                 {
                     style.column_gap_px = Some(col_px);
                 } else {
@@ -223,12 +223,12 @@ pub(in crate::dom) fn apply_css_declaration(
             }
         }
         "row-gap" | "grid-row-gap" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.row_gap_px = Some(px);
             }
         }
         "column-gap" | "grid-column-gap" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.column_gap_px = Some(px);
             }
         }
@@ -242,7 +242,7 @@ pub(in crate::dom) fn apply_css_declaration(
         "padding" => {
             let parsed: Vec<f32> = split_css_value_tokens(val)
                 .into_iter()
-                .filter_map(|t| parse_css_length_px(t, parent_font_size_px, root_font_size_px))
+                .filter_map(&parse_len)
                 .collect();
             if let Some((top, right, bottom, left)) = expand_box_shorthand(&parsed) {
                 style.padding_px = top;
@@ -253,29 +253,29 @@ pub(in crate::dom) fn apply_css_declaration(
             }
         }
         "padding-top" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.padding_top_px = Some(px);
             }
         }
         "padding-right" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.padding_right_px = Some(px);
             }
         }
         "padding-bottom" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.padding_bottom_px = Some(px);
             }
         }
         "padding-left" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.padding_left_px = Some(px);
             }
         }
         "margin" => {
             let parsed: Vec<f32> = split_css_value_tokens(val)
                 .into_iter()
-                .filter_map(|t| parse_css_length_px(t, parent_font_size_px, root_font_size_px))
+                .filter_map(&parse_len)
                 .collect();
             if let Some((top, right, bottom, left)) = expand_box_shorthand(&parsed) {
                 style.margin_px = top;
@@ -286,22 +286,22 @@ pub(in crate::dom) fn apply_css_declaration(
             }
         }
         "margin-top" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.margin_top_px = Some(px);
             }
         }
         "margin-right" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.margin_right_px = Some(px);
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.margin_bottom_px = Some(px);
             }
         }
         "margin-left" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.margin_left_px = Some(px);
             }
         }
@@ -347,13 +347,22 @@ pub(in crate::dom) fn apply_css_declaration(
             }
         }
         "border-width" => {
-            if let Some(w) = parse_border_width_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(w) = parse_border_width_px(
+                val,
+                parent_font_size_px,
+                root_font_size_px,
+                safe_area_insets,
+            ) {
                 style.border_width = w;
             }
         }
         "border" => {
-            let (width, color, saw_none) =
-                parse_border_shorthand(val, parent_font_size_px, root_font_size_px);
+            let (width, color, saw_none) = parse_border_shorthand(
+                val,
+                parent_font_size_px,
+                root_font_size_px,
+                safe_area_insets,
+            );
             if saw_none {
                 style.border_width = 0.0;
                 style.border_color = None;
@@ -376,13 +385,13 @@ pub(in crate::dom) fn apply_css_declaration(
         }
         "border-radius" => {
             if let Some(first) = split_css_value_tokens(val).into_iter().next()
-                && let Some(px) = parse_css_length_px(first, parent_font_size_px, root_font_size_px)
+                && let Some(px) = parse_len(first)
             {
                 style.border_radius = px.clamp(0.0, MAX_BORDER_RADIUS_PX);
             }
         }
         "font-size" => {
-            if let Some(px) = parse_css_length_px(val, parent_font_size_px, root_font_size_px) {
+            if let Some(px) = parse_len(val) {
                 style.font_size = Some(px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX));
             }
         }

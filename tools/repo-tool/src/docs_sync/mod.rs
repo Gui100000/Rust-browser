@@ -29,7 +29,7 @@ use parity::{
 };
 use truth_guards::{
     check_capability_truth_invariants, check_cross_device_feature_matrix,
-    check_readme_license_and_cli_hygiene,
+    check_readme_license_and_cli_hygiene, check_readme_prerelease_tag_parity,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -354,6 +354,7 @@ pub fn run_check_docs_sync(
     //     and capability-truth invariants against live manifests
     // -----------------------------------------------------------------------
     check_readme_license_and_cli_hygiene(repo_root, &readme, &mut errors);
+    check_readme_prerelease_tag_parity(repo_root, &readme, &mut errors);
     check_cross_device_feature_matrix(repo_root, &mut errors);
     check_capability_truth_invariants(repo_root, &readme, &mut errors);
 

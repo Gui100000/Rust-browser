@@ -31,6 +31,8 @@ pub enum DesktopLoopCallbackEvent<'a> {
     /// Emitted once immediately before `winit::EventLoop::run_app` begins, exposing the
     /// thread-safe [`WgpuHostProxy`] handle for continuous [`crate::HostBridgeState`] forwarding.
     ProxyReady,
+    /// Emitted once after the desktop window completes its first real GPU frame presentation.
+    FirstFramePresented,
     /// Emitted after a rendered frame produced [`ChromeRenderAction`] items or queued
     /// [`crate::ShellActionCommand`] items on `shell`.
     FrameActions(&'a [ChromeRenderAction]),
@@ -584,6 +586,7 @@ impl WgpuEguiUiHost {
             host_proxy,
             on_event: &mut on_event,
             init_error: None,
+            first_frame_presented: false,
         };
         event_loop
             .run_app(&mut runner)
@@ -629,6 +632,7 @@ struct DesktopEventLoopRunner<'a, F> {
     host_proxy: WgpuHostProxy,
     on_event: &'a mut F,
     init_error: Option<WgpuHostError>,
+    first_frame_presented: bool,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -660,16 +664,16 @@ where
             event_loop.exit();
         } else {
             self.flush_host_events();
-            if let Some(prefers_dark) = self.shell.system_prefers_dark() {
-                (self.on_event)(
-                    self.shell,
-                    DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
-                    &self.host_proxy,
-                );
-                if let Some(gpu) = &self.host.gpu_surface {
-                    gpu.window.request_redraw();
-                }
-            }
+            super::dispatch_surface_initialized_events(
+                self.shell,
+                &self.host_proxy,
+                &mut *self.on_event,
+                || {
+                    if let Some(gpu) = &self.host.gpu_surface {
+                        gpu.window.request_redraw();
+                    }
+                },
+            );
         }
     }
 
@@ -706,16 +710,16 @@ where
                     self.flush_host_events();
                 } else {
                     self.flush_host_events();
-                    if let Some(prefers_dark) = self.shell.system_prefers_dark() {
-                        (self.on_event)(
-                            self.shell,
-                            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
-                            &self.host_proxy,
-                        );
-                    }
-                    if let Some(gpu) = &self.host.gpu_surface {
-                        gpu.window.request_redraw();
-                    }
+                    super::dispatch_surface_initialized_events(
+                        self.shell,
+                        &self.host_proxy,
+                        &mut *self.on_event,
+                        || {
+                            if let Some(gpu) = &self.host.gpu_surface {
+                                gpu.window.request_redraw();
+                            }
+                        },
+                    );
                 }
             }
             WgpuHostEvent::UiCommand(other) => {
@@ -887,10 +891,17 @@ where
                 }
             }
             winit::event::WindowEvent::RedrawRequested => {
-                if let Ok(frame_result) = self.host.render_desktop_gpu_frame(self.shell) {
+                if let Ok(outcome) = self.host.render_desktop_gpu_frame(self.shell) {
+                    let _ = super::dispatch_first_frame_presented_once(
+                        self.shell,
+                        outcome.presented,
+                        &mut self.first_frame_presented,
+                        &self.host_proxy,
+                        &mut *self.on_event,
+                    );
                     let dispatched = self.host.dispatch_post_frame_actions(
                         self.shell,
-                        &frame_result,
+                        &outcome.render_result,
                         &self.host_proxy,
                         &mut *self.on_event,
                     );

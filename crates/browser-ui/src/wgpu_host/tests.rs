@@ -3531,3 +3531,109 @@ fn format_egui_shortcut_combo_formats_macos_bracket_navigation_keys() {
         Some(crate::ShortcutAction::NavigateForward)
     );
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn dispatch_first_frame_presented_once_ignores_skipped_frames_and_fires_once() {
+    use super::{DesktopLoopCallbackEvent, WgpuHostProxy};
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let proxy = WgpuHostProxy::recording();
+    let mut first_frame_presented = false;
+    let mut presented_events = 0usize;
+
+    // Skipped frames (e.g. Timeout, Occluded, Outdated, Lost) must not emit FirstFramePresented.
+    assert!(!super::dispatch_first_frame_presented_once(
+        &mut shell,
+        false,
+        &mut first_frame_presented,
+        &proxy,
+        |_, event, _| {
+            if matches!(event, DesktopLoopCallbackEvent::FirstFramePresented) {
+                presented_events += 1;
+            }
+        },
+    ));
+    assert!(!first_frame_presented);
+    assert_eq!(presented_events, 0);
+
+    // First real presentation emits FirstFramePresented exactly once.
+    assert!(super::dispatch_first_frame_presented_once(
+        &mut shell,
+        true,
+        &mut first_frame_presented,
+        &proxy,
+        |_, event, _| {
+            if matches!(event, DesktopLoopCallbackEvent::FirstFramePresented) {
+                presented_events += 1;
+            }
+        },
+    ));
+    assert!(first_frame_presented);
+    assert_eq!(presented_events, 1);
+
+    // Subsequent presented frames or surface re-attachments remain no-ops.
+    assert!(!super::dispatch_first_frame_presented_once(
+        &mut shell,
+        true,
+        &mut first_frame_presented,
+        &proxy,
+        |_, event, _| {
+            if matches!(event, DesktopLoopCallbackEvent::FirstFramePresented) {
+                presented_events += 1;
+            }
+        },
+    ));
+    assert_eq!(presented_events, 1);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn dispatch_surface_initialized_events_requests_redraw_even_without_os_theme() {
+    use super::{DesktopLoopCallbackEvent, WgpuHostProxy};
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let proxy = WgpuHostProxy::recording();
+
+    // When OS theme detection returns None, redraw must still be requested.
+    shell.set_system_prefers_dark(None);
+    let mut theme_events = Vec::new();
+    let mut redraw_requests = 0usize;
+    super::dispatch_surface_initialized_events(
+        &mut shell,
+        &proxy,
+        |_, event, _| {
+            if let DesktopLoopCallbackEvent::ThemeChanged { prefers_dark } = event {
+                theme_events.push(prefers_dark);
+            }
+        },
+        || redraw_requests += 1,
+    );
+    assert!(theme_events.is_empty());
+    assert_eq!(redraw_requests, 1);
+
+    // When OS theme detection returns Some(true), both ThemeChanged and redraw fire.
+    shell.set_system_prefers_dark(Some(true));
+    super::dispatch_surface_initialized_events(
+        &mut shell,
+        &proxy,
+        |_, event, _| {
+            if let DesktopLoopCallbackEvent::ThemeChanged { prefers_dark } = event {
+                theme_events.push(prefers_dark);
+            }
+        },
+        || redraw_requests += 1,
+    );
+    assert_eq!(theme_events, vec![true]);
+    assert_eq!(redraw_requests, 2);
+}

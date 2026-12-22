@@ -563,7 +563,7 @@ impl WgpuEguiUiHost {
     pub(super) fn render_desktop_gpu_frame(
         &mut self,
         shell: &mut HeadlessUiShell,
-    ) -> Result<ChromeRenderResult, WgpuHostError> {
+    ) -> Result<DesktopFrameRenderOutcome, WgpuHostError> {
         let Some(gpu) = self.gpu_surface.as_mut() else {
             return Err(WgpuHostError::Host(UiHostError::SurfaceDetached));
         };
@@ -605,14 +605,20 @@ impl WgpuEguiUiHost {
                 for id in &textures_to_free {
                     gpu.egui_renderer.free_texture(id);
                 }
-                return Ok(render_result);
+                return Ok(DesktopFrameRenderOutcome {
+                    render_result,
+                    presented: false,
+                });
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 for id in &textures_to_free {
                     gpu.egui_renderer.free_texture(id);
                 }
                 gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                return Ok(render_result);
+                return Ok(DesktopFrameRenderOutcome {
+                    render_result,
+                    presented: false,
+                });
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 for id in &textures_to_free {
@@ -678,8 +684,67 @@ impl WgpuEguiUiHost {
                 .chain(std::iter::once(encoder.finish())),
         );
         gpu.queue.present(output_frame);
-        Ok(render_result)
+        Ok(DesktopFrameRenderOutcome {
+            render_result,
+            presented: true,
+        })
     }
+}
+
+/// Outcome of one desktop `wgpu` render pass, distinguishing an actual surface presentation from
+/// early returns caused by transient `Timeout`, `Occluded`, `Outdated`, or `Lost` surface states.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Debug, Clone, Default)]
+pub(super) struct DesktopFrameRenderOutcome {
+    pub(super) render_result: ChromeRenderResult,
+    pub(super) presented: bool,
+}
+
+/// Emits [`DesktopLoopCallbackEvent::FirstFramePresented`] at most once after a real GPU frame
+/// presentation (`presented == true`), ignoring skipped redraws and later frames.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn dispatch_first_frame_presented_once<F>(
+    shell: &mut HeadlessUiShell,
+    presented: bool,
+    first_frame_presented: &mut bool,
+    host_proxy: &WgpuHostProxy,
+    mut on_event: F,
+) -> bool
+where
+    F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+{
+    if !presented || *first_frame_presented {
+        return false;
+    }
+    *first_frame_presented = true;
+    on_event(
+        shell,
+        DesktopLoopCallbackEvent::FirstFramePresented,
+        host_proxy,
+    );
+    true
+}
+
+/// Forwards any detected OS theme preference and unconditionally requests an initial redraw
+/// after desktop surface initialization succeeds, even when `system_prefers_dark()` is `None`.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn dispatch_surface_initialized_events<F, R>(
+    shell: &mut HeadlessUiShell,
+    host_proxy: &WgpuHostProxy,
+    mut on_event: F,
+    mut request_redraw: R,
+) where
+    F: FnMut(&mut HeadlessUiShell, DesktopLoopCallbackEvent<'_>, &WgpuHostProxy),
+    R: FnMut(),
+{
+    if let Some(prefers_dark) = shell.system_prefers_dark() {
+        on_event(
+            shell,
+            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark },
+            host_proxy,
+        );
+    }
+    request_redraw();
 }
 
 impl UiHost for WgpuEguiUiHost {

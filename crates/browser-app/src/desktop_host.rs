@@ -655,7 +655,8 @@ fn apply_chrome_action_internal(
 }
 
 /// Dispatches a single desktop event-loop callback event and invokes `on_boot_ready` once
-/// when [`DesktopLoopCallbackEvent::ProxyReady`] signals that the desktop window host is ready.
+/// when [`DesktopLoopCallbackEvent::FirstFramePresented`] signals that the first GPU frame
+/// was presented on screen.
 #[cfg(test)]
 pub(crate) fn handle_desktop_loop_event(
     app: &mut BrowserApp,
@@ -731,6 +732,8 @@ fn handle_desktop_loop_event_internal(
             if let Err(err) = send_active_page_frame(app, proxy) {
                 eprintln!("Rust-browser initial viewport frame skipped: {err}");
             }
+        }
+        DesktopLoopCallbackEvent::FirstFramePresented => {
             if let Some(callback) = on_boot_ready.take() {
                 callback();
             }
@@ -920,9 +923,9 @@ pub fn run_desktop_gui_session(
 /// commands, and launches the desktop `winit` event loop when not in dry-run mode and a
 /// display server is available.
 ///
-/// When `on_boot_ready` is provided, it is invoked at most once after the event loop reaches
-/// [`DesktopLoopCallbackEvent::ProxyReady`]. It is never invoked in `dry_run` mode or when
-/// no display server is available.
+/// When `on_boot_ready` is provided, it is invoked at most once after the event loop presents
+/// its first real GPU frame ([`DesktopLoopCallbackEvent::FirstFramePresented`]). It is never
+/// invoked in `dry_run` mode or when no display server is available.
 pub fn run_desktop_gui(
     app: &mut BrowserApp,
     initial_viewport: ViewportSize,
@@ -1017,7 +1020,9 @@ mod boot_check_tests {
     }
 
     #[test]
-    fn handle_desktop_loop_event_invokes_boot_ready_once_on_proxy_ready() {
+    fn handle_desktop_loop_event_invokes_boot_ready_once_on_first_frame_presented() {
+        use browser_ui::UiHostEvent;
+
         let viewport = ViewportSize::new(1280, 800, 1.0);
         let mut app = BrowserApp::new(
             AppHostTarget::Desktop,
@@ -1036,7 +1041,14 @@ mod boot_check_tests {
             calls_clone.fetch_add(1, Ordering::SeqCst);
         }));
 
-        // Non-ProxyReady events must not trigger boot completion.
+        // Pre-presentation events (including ProxyReady) must never trigger boot completion.
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::ProxyReady,
+            &proxy,
+            &mut on_boot_ready,
+        );
         handle_desktop_loop_event(
             &mut app,
             &mut shell,
@@ -1051,9 +1063,94 @@ mod boot_check_tests {
             &proxy,
             &mut on_boot_ready,
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::BackgroundWakeup,
+            &proxy,
+            &mut on_boot_ready,
+        );
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::ThemeChanged { prefers_dark: true },
+            &proxy,
+            &mut on_boot_ready,
+        );
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::HostEvent(UiHostEvent::SurfaceDetached),
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "on_boot_ready must not fire before FirstFramePresented"
+        );
+        assert!(
+            on_boot_ready.is_some(),
+            "on_boot_ready callback must remain armed until FirstFramePresented"
+        );
 
-        // First ProxyReady invokes callback once; subsequent ProxyReady is a no-op.
+        // First FirstFramePresented invokes callback once; subsequent ones are no-ops.
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::FirstFramePresented,
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(on_boot_ready.is_none());
+
+        handle_desktop_loop_event(
+            &mut app,
+            &mut shell,
+            DesktopLoopCallbackEvent::FirstFramePresented,
+            &proxy,
+            &mut on_boot_ready,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pending_upgrade_marker_persists_until_first_frame_presented() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rust-browser-first-frame-boot-check-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp test dir");
+        let marker_path = temp_dir.join("pending-upgrade.json");
+        fs::write(&marker_path, b"{\"boot_attempts\":1}").expect("write pending marker");
+        assert!(marker_path.exists());
+
+        let viewport = ViewportSize::new(1280, 800, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        let mut shell = prepare_desktop_live_shell(&mut app);
+        let proxy = WgpuHostProxy::recording();
+
+        let marker_for_cb = marker_path.clone();
+        let mut on_boot_ready: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
+            let _ = fs::remove_file(&marker_for_cb);
+        }));
+
+        // ProxyReady fires before window/surface init; an early failure before
+        // FirstFramePresented must leave pending-upgrade.json intact on disk.
         handle_desktop_loop_event(
             &mut app,
             &mut shell,
@@ -1061,16 +1158,30 @@ mod boot_check_tests {
             &proxy,
             &mut on_boot_ready,
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            marker_path.exists(),
+            "ProxyReady must leave pending-upgrade.json intact on disk"
+        );
+        assert!(
+            on_boot_ready.is_some(),
+            "on_boot_ready must remain armed until FirstFramePresented"
+        );
 
+        // Once the first GPU frame is actually presented, the boot-ready callback clears it.
         handle_desktop_loop_event(
             &mut app,
             &mut shell,
-            DesktopLoopCallbackEvent::ProxyReady,
+            DesktopLoopCallbackEvent::FirstFramePresented,
             &proxy,
             &mut on_boot_ready,
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !marker_path.exists(),
+            "FirstFramePresented must clear pending-upgrade.json"
+        );
+        assert!(on_boot_ready.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

@@ -1,21 +1,42 @@
-//! Bounded RFC 6455 WebSocket handshake and frame session backed by `tungstenite`.
+//! Bounded RFC 6455 WebSocket handshake and frame session.
+//!
+//! Uses `tungstenite` when the opt-in `cdp-tungstenite` Cargo feature is enabled,
+//! and falls back to the zero-dependency Pure-Rust `sha1` + `ws_frame` codecs otherwise.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::AtomicBool;
 
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::Error as WsError;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::handshake::derive_accept_key;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::WebSocketConfig;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::frame::{CloseFrame, Frame, FrameSocket, Utf8Bytes};
 
+#[cfg(not(feature = "cdp-tungstenite"))]
+pub use super::sha1::compute_websocket_accept;
+#[cfg(not(feature = "cdp-tungstenite"))]
+pub use super::ws_frame::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode};
+
+#[cfg(not(feature = "cdp-tungstenite"))]
+use super::ws_frame::{
+    WsMessageReader, WsReadError, write_server_close, write_server_pong, write_server_text,
+};
+
 /// Default maximum number of fragments permitted in a single reassembled WebSocket message.
+#[cfg(feature = "cdp-tungstenite")]
 pub const DEFAULT_MAX_WS_FRAGMENTS: usize = 64;
 
 /// RFC 6455 WebSocket frame opcode.
+#[cfg(feature = "cdp-tungstenite")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsOpcode {
     /// `0x0` Continuation frame.
@@ -32,6 +53,7 @@ pub enum WsOpcode {
     Pong,
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 impl WsOpcode {
     /// Returns the 4-bit wire opcode byte.
     #[must_use]
@@ -48,6 +70,7 @@ impl WsOpcode {
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for a client `Sec-WebSocket-Key`.
+#[cfg(feature = "cdp-tungstenite")]
 #[must_use]
 pub fn compute_websocket_accept(sec_websocket_key: &str) -> String {
     derive_accept_key(sec_websocket_key.trim().as_bytes())
@@ -65,6 +88,7 @@ pub(crate) enum WsClientEvent {
     Disconnected,
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 struct InFlightText {
     payload: Vec<u8>,
     fragments: usize,
@@ -72,12 +96,14 @@ struct InFlightText {
 
 /// Server-side RFC 6455 WebSocket session backed by `tungstenite::protocol::frame::FrameSocket`
 /// with explicit [`WebSocketConfig`] size/masking limits and fragment flood protection.
+#[cfg(feature = "cdp-tungstenite")]
 pub(crate) struct CdpWsSession {
     socket: FrameSocket<TcpStream>,
     config: WebSocketConfig,
     in_flight: Option<InFlightText>,
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 impl CdpWsSession {
     pub(crate) fn new(stream: TcpStream, max_frame_bytes: usize) -> Self {
         let config = WebSocketConfig::default()
@@ -95,7 +121,7 @@ impl CdpWsSession {
         self.socket.get_mut()
     }
 
-    pub(crate) fn read_event(&mut self) -> WsClientEvent {
+    pub(crate) fn read_event(&mut self, _shutdown: &AtomicBool) -> WsClientEvent {
         loop {
             let frame = match self.socket.read(self.config.max_frame_size) {
                 Ok(Some(frame)) => frame,
@@ -214,6 +240,79 @@ impl CdpWsSession {
         let _ = stream.set_nonblocking(true);
         let mut drain_buf = [0u8; 256];
         let _ = stream.read(&mut drain_buf);
+    }
+}
+
+/// Server-side RFC 6455 WebSocket session backed by the zero-dependency Pure-Rust
+/// `ws_frame` codec when `cdp-tungstenite` is disabled.
+#[cfg(not(feature = "cdp-tungstenite"))]
+pub(crate) struct CdpWsSession {
+    stream: TcpStream,
+    reader: WsMessageReader,
+}
+
+#[cfg(not(feature = "cdp-tungstenite"))]
+impl CdpWsSession {
+    pub(crate) fn new(stream: TcpStream, max_frame_bytes: usize) -> Self {
+        Self {
+            stream,
+            reader: WsMessageReader::new(max_frame_bytes),
+        }
+    }
+
+    pub(crate) fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    pub(crate) fn read_event(&mut self, shutdown: &AtomicBool) -> WsClientEvent {
+        match self.reader.read_message(&mut self.stream, shutdown) {
+            Ok(frame) => match frame.opcode {
+                WsOpcode::Ping => WsClientEvent::Ping(frame.payload),
+                WsOpcode::Pong => WsClientEvent::Pong,
+                WsOpcode::Close => {
+                    WsClientEvent::Close(validate_client_close_payload(&frame.payload))
+                }
+                WsOpcode::Binary | WsOpcode::Continuation => WsClientEvent::Binary,
+                WsOpcode::Text => match String::from_utf8(frame.payload) {
+                    Ok(text) => WsClientEvent::Text(text),
+                    Err(_) => WsClientEvent::ProtocolViolation(1007),
+                },
+            },
+            Err(WsReadError::Io(ref err))
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                WsClientEvent::IdleTick
+            }
+            Err(WsReadError::FrameTooLarge { .. } | WsReadError::TooManyFragments { .. }) => {
+                WsClientEvent::ProtocolViolation(1009)
+            }
+            Err(
+                WsReadError::UnmaskedClientFrame
+                | WsReadError::ProtocolError(_)
+                | WsReadError::InvalidOpcode(_),
+            ) => WsClientEvent::ProtocolViolation(1002),
+            Err(WsReadError::Shutdown | WsReadError::Eof | WsReadError::Io(_)) => {
+                WsClientEvent::Disconnected
+            }
+        }
+    }
+
+    pub(crate) fn send_text(&mut self, text: &str) -> io::Result<()> {
+        write_server_text(&mut self.stream, text)
+    }
+
+    pub(crate) fn send_pong(&mut self, payload: Vec<u8>) -> io::Result<()> {
+        write_server_pong(&mut self.stream, &payload)
+    }
+
+    pub(crate) fn close_gracefully(&mut self, status_code: u16) {
+        let _ = write_server_close(&mut self.stream, status_code);
+        let _ = self.stream.shutdown(Shutdown::Write);
+        // Drain a small bounded amount of already-buffered client bytes so closing
+        // the socket does not emit a TCP RST that clobbers the Close frame.
+        let _ = self.stream.set_nonblocking(true);
+        let mut drain_buf = [0u8; 256];
+        let _ = self.stream.read(&mut drain_buf);
     }
 }
 

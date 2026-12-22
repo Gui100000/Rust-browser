@@ -15,7 +15,11 @@
 #![warn(missing_docs)]
 
 pub mod events;
+#[cfg(not(feature = "cdp-tungstenite"))]
+pub mod sha1;
 pub mod targets;
+#[cfg(not(feature = "cdp-tungstenite"))]
+pub mod ws_frame;
 pub(crate) mod ws_session;
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -737,7 +741,7 @@ fn handle_ws_upgrade(
         let poll_slice = remaining.min(max_slice).max(Duration::from_millis(1));
         let _ = ws.stream_mut().set_read_timeout(Some(poll_slice));
 
-        match ws.read_event() {
+        match ws.read_event(shutdown) {
             WsClientEvent::Ping(payload) => {
                 last_activity = Instant::now();
                 if ws.send_pong(payload).is_err() {

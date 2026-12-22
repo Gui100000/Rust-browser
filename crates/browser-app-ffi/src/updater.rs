@@ -1,6 +1,8 @@
 //! Panic-safe C-ABI updater entrypoints for signed manifest verification and streaming SHA-256
 //! verified APK staging on Android and desktop hosts.
 
+#[cfg(all(test, feature = "updater"))]
+use std::cell::RefCell;
 use std::ffi::c_char;
 use std::ptr;
 
@@ -10,9 +12,16 @@ use std::fs;
 use std::io::{Cursor, ErrorKind};
 #[cfg(feature = "updater")]
 use std::path::{Component, Path, PathBuf};
+#[cfg(all(test, feature = "updater"))]
+use std::sync::Arc;
+#[cfg(feature = "updater")]
+use std::time::Duration;
 
 #[cfg(feature = "updater")]
-use browser_app::{HttpFetcher, HttpRequest};
+use browser_app::{
+    EngineNavigationPolicy, HttpFetchError, HttpFetchLimits, HttpFetcher, HttpRequest,
+    HttpResponse, PureRustHttpFetcher,
+};
 #[cfg(feature = "updater")]
 use browser_core::secure_fs::write_file_atomic;
 #[cfg(feature = "updater")]
@@ -42,6 +51,153 @@ const DEFAULT_PRERELEASE_UPDATE_BASE_URL: &str =
 
 /// Maximum permitted byte length for a downloaded update artifact (256 MiB).
 pub(crate) const MAX_UPDATE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Socket read timeout configured for isolated FFI updater artifact downloads (120 seconds),
+/// matching desktop `UpdaterHttpFetcher`.
+#[cfg(feature = "updater")]
+pub(crate) const UPDATER_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Returns the strict HTTPS-only [`EngineNavigationPolicy`] used by the isolated FFI updater.
+///
+/// Enforces `https_only(true)`, restricts `allowed_schemes` to `["https"]`, disallows
+/// `about:blank`, and preserves fail-closed `block_private_networks` and
+/// `block_https_downgrades` invariants.
+#[cfg(feature = "updater")]
+#[must_use]
+pub(crate) fn updater_https_navigation_policy() -> EngineNavigationPolicy {
+    let mut policy = EngineNavigationPolicy::default().with_https_only(true);
+    policy.allowed_schemes = vec!["https".to_owned()];
+    policy.allow_about_blank = false;
+    policy
+}
+
+/// Returns tight [`HttpFetchLimits`] for `update-manifest.json` fetches (256 KiB).
+#[cfg(feature = "updater")]
+#[must_use]
+pub(crate) fn updater_manifest_http_limits() -> HttpFetchLimits {
+    HttpFetchLimits {
+        max_body_bytes: MAX_UPDATE_MANIFEST_BYTES,
+        read_timeout: UPDATER_READ_TIMEOUT,
+        ..HttpFetchLimits::default()
+    }
+}
+
+/// Returns tight [`HttpFetchLimits`] for `update-manifest.json.sig` fetches (16 KiB).
+#[cfg(feature = "updater")]
+#[must_use]
+pub(crate) fn updater_signature_http_limits() -> HttpFetchLimits {
+    HttpFetchLimits {
+        max_body_bytes: MAX_UPDATE_SIGNATURE_BYTES,
+        read_timeout: UPDATER_READ_TIMEOUT,
+        ..HttpFetchLimits::default()
+    }
+}
+
+/// Returns dedicated [`HttpFetchLimits`] for remote update APK artifact downloads (256 MiB / 120s).
+#[cfg(feature = "updater")]
+#[must_use]
+pub(crate) fn updater_artifact_http_limits() -> HttpFetchLimits {
+    HttpFetchLimits {
+        max_body_bytes: MAX_UPDATE_ARTIFACT_BYTES as usize,
+        read_timeout: UPDATER_READ_TIMEOUT,
+        ..HttpFetchLimits::default()
+    }
+}
+
+/// Constructs an isolated, cookie-free HTTPS-only [`PureRustHttpFetcher`] with custom `limits`.
+#[cfg(feature = "updater")]
+#[must_use]
+pub(crate) fn build_updater_http_fetcher_with_limits(
+    limits: HttpFetchLimits,
+) -> PureRustHttpFetcher {
+    PureRustHttpFetcher::new()
+        .with_navigation_policy(updater_https_navigation_policy())
+        .with_limits(limits)
+}
+
+/// Dedicated, cookie-free Pure-Rust HTTP fetcher for FFI updater manifest, signature, and APK
+/// downloads. Never borrows the browsing session's shared `CookieJar` or navigation limits.
+#[cfg(feature = "updater")]
+pub(crate) struct FfiUpdaterHttpFetcher {
+    pub(crate) manifest: PureRustHttpFetcher,
+    pub(crate) signature: PureRustHttpFetcher,
+    pub(crate) artifact: PureRustHttpFetcher,
+}
+
+#[cfg(feature = "updater")]
+impl FfiUpdaterHttpFetcher {
+    /// Creates a fresh isolated updater fetcher pair for manifest/signature JSON and APK downloads.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            manifest: build_updater_http_fetcher_with_limits(updater_manifest_http_limits()),
+            signature: build_updater_http_fetcher_with_limits(updater_signature_http_limits()),
+            artifact: build_updater_http_fetcher_with_limits(updater_artifact_http_limits()),
+        }
+    }
+
+    /// Selects the appropriately bounded fetcher based on the target resource path.
+    #[must_use]
+    pub(crate) fn select_fetcher(&self, request: &HttpRequest) -> &PureRustHttpFetcher {
+        if request.url.ends_with(".sig") {
+            &self.signature
+        } else if request.url.ends_with(".json") {
+            &self.manifest
+        } else {
+            &self.artifact
+        }
+    }
+}
+
+#[cfg(feature = "updater")]
+impl HttpFetcher for FfiUpdaterHttpFetcher {
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+        self.select_fetcher(request).fetch(request)
+    }
+}
+
+#[cfg(all(test, feature = "updater"))]
+thread_local! {
+    static TEST_UPDATER_FETCHER_OVERRIDE: RefCell<Option<Arc<dyn HttpFetcher>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "updater"))]
+pub(crate) struct ScopedTestUpdaterFetcher {
+    previous: Option<Arc<dyn HttpFetcher>>,
+}
+
+#[cfg(all(test, feature = "updater"))]
+impl Drop for ScopedTestUpdaterFetcher {
+    fn drop(&mut self) {
+        TEST_UPDATER_FETCHER_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Installs a thread-local updater [`HttpFetcher`] override for offline C-ABI unit tests.
+#[cfg(all(test, feature = "updater"))]
+pub(crate) fn install_test_updater_fetcher(
+    fetcher: Arc<dyn HttpFetcher>,
+) -> ScopedTestUpdaterFetcher {
+    let previous = TEST_UPDATER_FETCHER_OVERRIDE.with(|slot| slot.borrow_mut().replace(fetcher));
+    ScopedTestUpdaterFetcher { previous }
+}
+
+/// Executes `op` against the dedicated isolated [`FfiUpdaterHttpFetcher`] (or the thread-local
+/// test override when installed in unit tests).
+#[cfg(feature = "updater")]
+fn with_isolated_updater_fetcher<T>(op: impl FnOnce(&dyn HttpFetcher) -> T) -> T {
+    #[cfg(test)]
+    if let Some(override_fetcher) =
+        TEST_UPDATER_FETCHER_OVERRIDE.with(|slot| slot.borrow().as_ref().map(Arc::clone))
+    {
+        return op(override_fetcher.as_ref());
+    }
+    let isolated_fetcher = FfiUpdaterHttpFetcher::new();
+    op(&isolated_fetcher)
+}
 
 /// Returns the Rust target triple for this compiled `browser-app-ffi` binary.
 #[cfg(feature = "updater")]
@@ -440,10 +596,12 @@ pub unsafe extern "C" fn browser_app_check_update_json(
                 Err(status) => return status,
             };
             // SAFETY: `handle` was verified non-null and points to a live `BrowserAppHandle`.
-            let handle_ref = unsafe { &*handle };
-            let Some(fetcher) = handle_ref.app.http_fetcher() else {
-                return FfiStatus::PolicyDenied;
+            let Some(handle_ref) = (unsafe { handle.as_ref() }) else {
+                return FfiStatus::NullPointer;
             };
+            if !handle_ref.app.has_http_fetcher() {
+                return FfiStatus::PolicyDenied;
+            }
             let key_ring = match UpdateKeyRing::default_pinned() {
                 Ok(ring) => ring,
                 Err(_) => return FfiStatus::PolicyDenied,
@@ -452,14 +610,16 @@ pub unsafe extern "C" fn browser_app_check_update_json(
                 Ok(ts) => ts,
                 Err(_) => return FfiStatus::InternalError,
             };
-            let outcome = match check_update_with_fetcher_and_keyring(
-                fetcher.as_ref(),
-                &key_ring,
-                parsed_channel,
-                current_version,
-                current_ffi_target_triple(),
-                now_utc_ms,
-            ) {
+            let outcome = match with_isolated_updater_fetcher(|fetcher| {
+                check_update_with_fetcher_and_keyring(
+                    fetcher,
+                    &key_ring,
+                    parsed_channel,
+                    current_version,
+                    current_ffi_target_triple(),
+                    now_utc_ms,
+                )
+            }) {
                 Ok(outcome) => outcome,
                 Err((status, _)) => return status,
             };
@@ -538,17 +698,21 @@ pub unsafe extern "C" fn browser_app_download_verified_update_apk(
                 Err(status) => return status,
             };
             // SAFETY: `handle` was verified non-null and points to a live `BrowserAppHandle`.
-            let handle_ref = unsafe { &*handle };
-            let Some(fetcher) = handle_ref.app.http_fetcher() else {
-                return FfiStatus::PolicyDenied;
+            let Some(handle_ref) = (unsafe { handle.as_ref() }) else {
+                return FfiStatus::NullPointer;
             };
-            let verified_bytes = match download_and_verify_apk_with_fetcher(
-                fetcher.as_ref(),
-                artifact_url,
-                expected_sha256,
-                expected_size_bytes,
-                &dest_path,
-            ) {
+            if !handle_ref.app.has_http_fetcher() {
+                return FfiStatus::PolicyDenied;
+            }
+            let verified_bytes = match with_isolated_updater_fetcher(|fetcher| {
+                download_and_verify_apk_with_fetcher(
+                    fetcher,
+                    artifact_url,
+                    expected_sha256,
+                    expected_size_bytes,
+                    &dest_path,
+                )
+            }) {
                 Ok(bytes) => bytes,
                 Err((status, _)) => return status,
             };
@@ -817,5 +981,108 @@ mod tests {
             "only the final APK should remain in the destination directory"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_updater_fetcher_has_no_cookie_jar_and_enforces_256mib_120s_https_only_policy() {
+        use std::time::Duration;
+
+        use browser_core::{MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_SIGNATURE_BYTES};
+
+        use super::{
+            FfiUpdaterHttpFetcher, UPDATER_READ_TIMEOUT, updater_artifact_http_limits,
+            updater_https_navigation_policy, updater_manifest_http_limits,
+            updater_signature_http_limits,
+        };
+
+        let policy = updater_https_navigation_policy();
+        assert!(
+            policy.https_only,
+            "updater policy must enforce https_only(true)"
+        );
+        assert_eq!(
+            policy.allowed_schemes,
+            vec!["https".to_owned()],
+            "updater policy must allow only https scheme"
+        );
+        assert!(
+            !policy.allow_about_blank,
+            "updater policy must disallow about:blank"
+        );
+        assert!(
+            policy.block_private_networks,
+            "updater policy must preserve SSRF private-network blocking"
+        );
+        assert!(
+            policy.block_https_downgrades,
+            "updater policy must reject HTTPS-to-HTTP downgrade redirects"
+        );
+
+        let artifact_limits = updater_artifact_http_limits();
+        assert_eq!(
+            artifact_limits.max_body_bytes,
+            MAX_UPDATE_ARTIFACT_BYTES as usize
+        );
+        assert_eq!(artifact_limits.read_timeout, Duration::from_secs(120));
+        assert_eq!(UPDATER_READ_TIMEOUT, Duration::from_secs(120));
+
+        let manifest_limits = updater_manifest_http_limits();
+        assert_eq!(manifest_limits.max_body_bytes, MAX_UPDATE_MANIFEST_BYTES);
+        assert_eq!(manifest_limits.read_timeout, Duration::from_secs(120));
+
+        let sig_limits = updater_signature_http_limits();
+        assert_eq!(sig_limits.max_body_bytes, MAX_UPDATE_SIGNATURE_BYTES);
+        assert_eq!(sig_limits.read_timeout, Duration::from_secs(120));
+
+        let updater_fetcher = FfiUpdaterHttpFetcher::new();
+        assert!(
+            updater_fetcher.manifest.cookie_jar().is_none(),
+            "manifest updater fetcher must not share a browsing CookieJar"
+        );
+        assert!(
+            updater_fetcher.signature.cookie_jar().is_none(),
+            "signature updater fetcher must not share a browsing CookieJar"
+        );
+        assert!(
+            updater_fetcher.artifact.cookie_jar().is_none(),
+            "artifact updater fetcher must not share a browsing CookieJar"
+        );
+
+        // Verify request routing by suffix.
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&HttpRequest::get(
+                "https://github.com/Gui100000/Rust-browser/releases/latest/download/update-manifest.json"
+            )),
+            &updater_fetcher.manifest
+        ));
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&HttpRequest::get(
+                "https://github.com/Gui100000/Rust-browser/releases/latest/download/update-manifest.json.sig"
+            )),
+            &updater_fetcher.signature
+        ));
+        assert!(std::ptr::eq(
+            updater_fetcher.select_fetcher(&HttpRequest::get(SAMPLE_APK_URL)),
+            &updater_fetcher.artifact
+        ));
+
+        // Plaintext HTTP and private-network URLs must be rejected before any network I/O.
+        let http_err = updater_fetcher
+            .fetch(&HttpRequest::get(
+                "http://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/app.apk",
+            ))
+            .expect_err("isolated updater fetcher must reject non-HTTPS URLs");
+        assert!(
+            matches!(http_err, HttpFetchError::DisallowedScheme { .. }),
+            "expected DisallowedScheme for plaintext HTTP, got: {http_err:?}"
+        );
+
+        let ssrf_err = updater_fetcher
+            .fetch(&HttpRequest::get("https://127.0.0.1/update-manifest.json"))
+            .expect_err("isolated updater fetcher must reject loopback/private SSRF URLs");
+        assert!(
+            matches!(ssrf_err, HttpFetchError::SsrfBlocked { .. }),
+            "expected SsrfBlocked for loopback SSRF URL, got: {ssrf_err:?}"
+        );
     }
 }

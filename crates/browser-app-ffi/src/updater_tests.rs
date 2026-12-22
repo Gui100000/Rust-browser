@@ -149,6 +149,7 @@ mod enabled_tests {
     use std::fs;
     use std::ptr;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use browser_app::{
         HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
@@ -161,7 +162,7 @@ mod enabled_tests {
 
     use crate::updater::{
         check_update_with_fetcher_and_keyring, download_and_verify_apk_with_fetcher,
-        manifest_urls_for_channel, serialize_update_check_outcome,
+        install_test_updater_fetcher, manifest_urls_for_channel, serialize_update_check_outcome,
     };
     use crate::{
         BROWSER_APP_UPDATE_CHANNEL_STABLE, FfiStatus, browser_app_check_update_json,
@@ -189,6 +190,32 @@ mod enabled_tests {
                     BTreeMap::new(),
                 ),
                 body: body.clone(),
+            })
+        }
+    }
+
+    struct CountingBrowsingFetcher {
+        calls: AtomicUsize,
+    }
+
+    impl CountingBrowsingFetcher {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HttpFetcher for CountingBrowsingFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(HttpFetchError::InvalidUrl {
+                redacted_url: request.url.clone(),
+                reason: "browsing fetcher must never be invoked by updater".to_owned(),
             })
         }
     }
@@ -336,9 +363,14 @@ mod enabled_tests {
             responses: good_map,
         });
 
-        // Exercise the live C-ABI entrypoint with an injected HttpFetcher.
+        // Exercise the live C-ABI entrypoint with an isolated updater fetcher while a separate
+        // browsing HttpFetcher is attached on the handle — proving the updater never borrows
+        // the shared browsing fetcher.
         let handle = create_test_handle();
-        unsafe { &mut *handle }.with_http_fetcher_for_testing(good_fetcher);
+        let browsing_fetcher = Arc::new(CountingBrowsingFetcher::new());
+        unsafe { &mut *handle }
+            .with_http_fetcher_for_testing(Arc::clone(&browsing_fetcher) as Arc<dyn HttpFetcher>);
+        let _updater_guard = install_test_updater_fetcher(good_fetcher);
 
         let dest_good = dir.join("verified-update.apk");
         let c_url = CString::new(apk_url).expect("url");
@@ -357,6 +389,11 @@ mod enabled_tests {
             )
         };
         assert_eq!(status, FfiStatus::Ok as i32);
+        assert_eq!(
+            browsing_fetcher.call_count(),
+            0,
+            "updater C-ABI must never borrow or invoke the shared browsing HttpFetcher"
+        );
         assert!(!out_json.is_null());
         let json_str = unsafe { CStr::from_ptr(out_json) }
             .to_str()

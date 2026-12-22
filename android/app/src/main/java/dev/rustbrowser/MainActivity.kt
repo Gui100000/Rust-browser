@@ -923,32 +923,46 @@ class MainActivity : Activity() {
                 scheduleViewportRefresh(null, showBanner = false, preserveExistingBanner = true)
             }
         )
-        preAuthModalController = PreAuthModalController(this, bridge) { message ->
+        preAuthModalController = PreAuthModalController(
+            activity = this,
+            bridge = bridge,
+            ffiExecutor = ffiExecutor,
+            initialPalette = palette
+        ) { message ->
             showStatusBanner(message, isError = false)
         }
         aiInspectorController = AiInspectorSheetController(
             activity = this,
             bridge = bridge,
+            ffiExecutor = ffiExecutor,
             onEmergencyStop = { triggerEmergencyStop() },
-            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) },
+            initialPalette = palette
         )
-        actionLogController = ActionLogSheetController(this, bridge) { message ->
-            showStatusBanner(message, isError = false)
-        }
+        actionLogController = ActionLogSheetController(
+            activity = this,
+            bridge = bridge,
+            ffiExecutor = ffiExecutor,
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) },
+            initialPalette = palette
+        )
         browsingDrawerController = BrowsingDrawerController(
             activity = this,
             bridge = bridge,
+            ffiExecutor = ffiExecutor,
             onNavigateUrl = { targetUrl ->
                 urlInput.setText(targetUrl)
                 navigateToOmniboxUrl()
             },
-            onStatusFeedback = { message -> showStatusBanner(message, isError = false) }
+            onStatusFeedback = { message -> showStatusBanner(message, isError = false) },
+            initialPalette = palette
         )
         responsiveLayoutCoordinator = ResponsiveLayoutCoordinator(
             activity = this,
             aiInspectorController = aiInspectorController,
             actionLogController = actionLogController,
-            browsingDrawerController = browsingDrawerController
+            browsingDrawerController = browsingDrawerController,
+            initialPalette = palette
         )
 
         viewportSplitContainer = LinearLayout(this).apply {
@@ -1291,6 +1305,21 @@ class MainActivity : Activity() {
         }
         viewportSurface.applyTheme(isNightModeActive, isHighContrastActive)
         viewportSurface.setAiAgentMode(isAiMode)
+        if (::responsiveLayoutCoordinator.isInitialized) {
+            responsiveLayoutCoordinator.applyPalette(palette)
+        }
+        if (::preAuthModalController.isInitialized) {
+            preAuthModalController.applyPalette(palette)
+        }
+        if (::aiInspectorController.isInitialized) {
+            aiInspectorController.applyPalette(palette)
+        }
+        if (::actionLogController.isInitialized) {
+            actionLogController.applyPalette(palette)
+        }
+        if (::browsingDrawerController.isInitialized) {
+            browsingDrawerController.applyPalette(palette)
+        }
         applySystemBarAppearance(palette, isAiMode)
     }
 
@@ -3150,6 +3179,18 @@ internal data class AndroidChromePalette(
     val statusInfoText: Int,
     val statusErrorBg: Int,
     val statusErrorText: Int,
+    val statusSuccessText: Int,
+    val sheetSurface: Int,
+    val sheetSurfaceElevated: Int,
+    val sheetHeaderSurface: Int,
+    val sheetBorder: Int,
+    val sheetButtonSecondaryBg: Int,
+    val sheetButtonSecondaryText: Int,
+    val sheetWarningBg: Int,
+    val sheetWarningText: Int,
+    val riskCriticalBg: Int,
+    val riskMediumBg: Int,
+    val riskBadgeText: Int,
     val useLightStatusBarIcons: Boolean,
     val useLightNavBarIcons: Boolean
 ) {
@@ -3190,6 +3231,18 @@ internal data class AndroidChromePalette(
             statusInfoText = 0xFF3525CD.toInt(),
             statusErrorBg = 0xFFFEF2F2.toInt(),
             statusErrorText = 0xFFB91C1C.toInt(),
+            statusSuccessText = 0xFF166534.toInt(),
+            sheetSurface = 0xFFF8FAFC.toInt(),
+            sheetSurfaceElevated = 0xFFFFFFFF.toInt(),
+            sheetHeaderSurface = 0xFFE2E8F0.toInt(),
+            sheetBorder = 0xFF64748B.toInt(),
+            sheetButtonSecondaryBg = 0xFFE2E8F0.toInt(),
+            sheetButtonSecondaryText = 0xFF0F172A.toInt(),
+            sheetWarningBg = 0xFFFEF3C7.toInt(),
+            sheetWarningText = 0xFF78350F.toInt(),
+            riskCriticalBg = 0xFF991B1B.toInt(),
+            riskMediumBg = 0xFFB45309.toInt(),
+            riskBadgeText = 0xFFFFFFFF.toInt(),
             useLightStatusBarIcons = true,
             useLightNavBarIcons = true
         )
@@ -3219,6 +3272,18 @@ internal data class AndroidChromePalette(
             statusInfoText = 0xFFC7D2FE.toInt(),
             statusErrorBg = 0xFF3B1318.toInt(),
             statusErrorText = 0xFFFCA5A5.toInt(),
+            statusSuccessText = 0xFF86EFAC.toInt(),
+            sheetSurface = 0xFF141824.toInt(),
+            sheetSurfaceElevated = 0xFF1C2232.toInt(),
+            sheetHeaderSurface = 0xFF0F131D.toInt(),
+            sheetBorder = 0xFF6B7490.toInt(),
+            sheetButtonSecondaryBg = 0xFF273046.toInt(),
+            sheetButtonSecondaryText = 0xFFF1F3F9.toInt(),
+            sheetWarningBg = 0xFF451A03.toInt(),
+            sheetWarningText = 0xFFFDE68A.toInt(),
+            riskCriticalBg = 0xFF991B1B.toInt(),
+            riskMediumBg = 0xFFB45309.toInt(),
+            riskBadgeText = 0xFFFFFFFF.toInt(),
             useLightStatusBarIcons = false,
             useLightNavBarIcons = false
         )
@@ -3248,6 +3313,18 @@ internal data class AndroidChromePalette(
             statusInfoText = 0xFF1D148A.toInt(),
             statusErrorBg = 0xFFFFF1F2.toInt(),
             statusErrorText = 0xFF881337.toInt(),
+            statusSuccessText = 0xFF14532D.toInt(),
+            sheetSurface = 0xFFFFFFFF.toInt(),
+            sheetSurfaceElevated = 0xFFFFFFFF.toInt(),
+            sheetHeaderSurface = 0xFFF3F4F6.toInt(),
+            sheetBorder = 0xFF111827.toInt(),
+            sheetButtonSecondaryBg = 0xFFFFFFFF.toInt(),
+            sheetButtonSecondaryText = 0xFF000000.toInt(),
+            sheetWarningBg = 0xFFFFFBEB.toInt(),
+            sheetWarningText = 0xFF78350F.toInt(),
+            riskCriticalBg = 0xFF7F1D1D.toInt(),
+            riskMediumBg = 0xFF78350F.toInt(),
+            riskBadgeText = 0xFFFFFFFF.toInt(),
             useLightStatusBarIcons = true,
             useLightNavBarIcons = true
         )
@@ -3277,6 +3354,18 @@ internal data class AndroidChromePalette(
             statusInfoText = 0xFFFFFFFF.toInt(),
             statusErrorBg = 0xFF2B060B.toInt(),
             statusErrorText = 0xFFFFFFFF.toInt(),
+            statusSuccessText = 0xFFBBF7D0.toInt(),
+            sheetSurface = 0xFF000000.toInt(),
+            sheetSurfaceElevated = 0xFF0A0D14.toInt(),
+            sheetHeaderSurface = 0xFF000000.toInt(),
+            sheetBorder = 0xFFFFFFFF.toInt(),
+            sheetButtonSecondaryBg = 0xFF0A0D14.toInt(),
+            sheetButtonSecondaryText = 0xFFFFFFFF.toInt(),
+            sheetWarningBg = 0xFF291400.toInt(),
+            sheetWarningText = 0xFFFFFFFF.toInt(),
+            riskCriticalBg = 0xFF991B1B.toInt(),
+            riskMediumBg = 0xFF78350F.toInt(),
+            riskBadgeText = 0xFFFFFFFF.toInt(),
             useLightStatusBarIcons = false,
             useLightNavBarIcons = false
         )

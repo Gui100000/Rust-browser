@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_mcp::BridgeChannelId;
+use agent_mcp::{BridgeChannelId, ParticipantRole};
 use browser_core::action_log::ActionLogFileFormat;
 use browser_core::path_guard::{ensure_safe_output_dir, open_private_output_file};
 use browser_core::{
@@ -15,8 +15,8 @@ use browser_core::{
 use browser_migrator::ExportSelection;
 use browser_ui::{
     AiInspectorCommand, BrowserControlCommand, ChromeRenderAction, HeadlessUiShell, InputEvent,
-    PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, ShellActionCommand,
-    UiCommand, UiShell, WgpuHostProxy,
+    InspectedParticipantSummary, PreAuthDecisionCommand, PreAuthDecisionWithMessage,
+    SafetyPromptModel, ShellActionCommand, UiCommand, UiShell, WgpuHostProxy,
 };
 
 use crate::desktop_background_nav::{
@@ -26,7 +26,7 @@ use crate::desktop_background_nav::{
 use crate::desktop_host::{
     apply_chrome_action_collecting_errors, record_desktop_core_error, record_redacted_desktop_error,
 };
-use crate::{ActionLogCommandOutcome, BrowserApp};
+use crate::{ActionLogCommandOutcome, BrowserApp, ChatModerationOutcome};
 
 /// Drains all queued [`ShellActionCommand`] variants from `live_shell` and dispatches them to
 /// authoritative [`BrowserApp`] handlers with [`TrustLevel::UserDirect`].
@@ -232,14 +232,38 @@ pub(crate) fn drain_live_shell_commands(
                 }
             }
             ShellActionCommand::MultiAgentChatModeration(moderation_cmd) => {
-                if let Err(err) =
-                    app.handle_chat_moderation_command(moderation_cmd, TrustLevel::UserDirect)
-                {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.multi_agent_chat_moderation",
-                        &err.to_string(),
-                    ));
+                match app.handle_chat_moderation_command(moderation_cmd, TrustLevel::UserDirect) {
+                    Ok(ChatModerationOutcome::Inspected {
+                        participant_id,
+                        role,
+                        is_banned,
+                        is_terminated,
+                        is_silenced,
+                        recent_message_count,
+                    }) => {
+                        let role_label = role.map(|r| match r {
+                            ParticipantRole::Human => "Human".to_owned(),
+                            ParticipantRole::AiAgent => "AI Agent".to_owned(),
+                            ParticipantRole::NonAgenticLlm => "Non-Agentic LLM".to_owned(),
+                        });
+                        app.ui_mut().ai_inspector_mut().last_inspected_participant =
+                            Some(InspectedParticipantSummary {
+                                participant_id,
+                                role: role_label,
+                                is_banned,
+                                is_terminated,
+                                is_silenced,
+                                recent_message_count,
+                            });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.multi_agent_chat_moderation",
+                            &err.to_string(),
+                        ));
+                    }
                 }
             }
             ShellActionCommand::ActionLog(action_log_cmd) => {

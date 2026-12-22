@@ -3,13 +3,14 @@ use std::sync::Arc;
 #[cfg(doc)]
 use browser_core::DefaultTaintFirewall;
 use browser_core::{
-    ActorIdentity, AgentConfig, AgentDisclosure, AuditEventKind, AuditOutcome, AuditRecord,
-    AuditSink, BrowserActionLogStore, ByokProviderRef, ControlMode, CoreError, DeviceFormFactor,
-    HandoffResolution, HandoffState, InMemoryHookBus, InMemorySkillRegistry, LifecycleHook,
-    LlmProviderId, NavigationPolicy, PreAuthorizationStore, RightsDecision, RightsMetadata,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, SkillManifest, SkillRegistry, TabId,
-    TaintFirewall, TerminalBackend, TerminalCommandRequest, TerminalCommandResult, TrustLevel,
-    VaultConfig, WasiResourceLimits, WasiSandbox, redact_sensitive_text,
+    ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker, AuditEventKind,
+    AuditOutcome, AuditRecord, AuditSink, BrowserActionLogStore, ByokProviderRef,
+    CircuitBreakerStatus, ControlMode, CoreError, DeviceFormFactor, HandoffResolution,
+    HandoffState, InMemoryHookBus, InMemorySkillRegistry, LifecycleHook, LlmProviderId,
+    NavigationPolicy, PreAuthorizationStore, RightsDecision, RightsMetadata, RightsPolicyEvaluator,
+    SandboxExecutionPolicy, SkillManifest, SkillRegistry, TabId, TaintFirewall, TerminalBackend,
+    TerminalCommandRequest, TerminalCommandResult, TrustLevel, VaultConfig, WasiResourceLimits,
+    WasiSandbox, redact_sensitive_text,
 };
 use file_normalizer::DocumentNormalizer;
 use web_engine::{CompatibilityDiagnostic, WebEngineBackend};
@@ -283,6 +284,23 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
     #[must_use]
     pub const fn active_tab_id(&self) -> TabId {
         self.active_tab_id
+    }
+
+    /// Returns a read-only anti-loop [`CircuitBreakerStatus`] snapshot for `tab_id` (or the
+    /// currently active tab when `tab_id` is `None`), or `None` if the tab is not registered.
+    #[must_use]
+    pub fn circuit_breaker_status(&self, tab_id: Option<TabId>) -> Option<CircuitBreakerStatus> {
+        let target_id = tab_id.unwrap_or(self.active_tab_id);
+        let tab = self.tabs.get(&target_id)?;
+        if tab.gov.circuit_breaker.is_tripped() {
+            Some(CircuitBreakerStatus::Tripped {
+                consecutive_no_op_actions: self.services.config.circuit_breaker_max_repeats,
+            })
+        } else {
+            Some(CircuitBreakerStatus::Closed {
+                consecutive_no_op_actions: 0,
+            })
+        }
     }
 
     /// Returns a chronological (oldest-to-newest) read-only snapshot of recorded action

@@ -86,6 +86,13 @@ pub enum ChatModerationOutcome {
         /// Redacted moderation reason.
         reason: String,
     },
+    /// Participant's outbound chat messages were unsilenced by a direct human operator.
+    Unsilenced {
+        /// Unsilenced participant identifier.
+        participant_id: String,
+        /// Whether the participant had been silenced prior to this request.
+        was_silenced: bool,
+    },
 }
 
 const fn is_bidi_or_format_char(ch: char) -> bool {
@@ -666,6 +673,14 @@ impl BrowserApp {
                 Ok(ChatModerationOutcome::Silenced {
                     participant_id,
                     reason,
+                })
+            }
+            ChatModerationAction::UnsilenceParticipant => {
+                let was_silenced =
+                    self.unsilence_multi_agent_participant(&participant_id, operator_trust)?;
+                Ok(ChatModerationOutcome::Unsilenced {
+                    participant_id,
+                    was_silenced,
                 })
             }
         }

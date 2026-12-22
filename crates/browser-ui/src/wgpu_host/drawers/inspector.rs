@@ -10,6 +10,9 @@ use crate::shell::HeadlessUiShell;
 use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::theme::ChromePalette;
 
+use super::inspector_diagnostics::{
+    activity_kind_label, render_circuit_breaker_telemetry, render_inspected_participant_card,
+};
 use super::{
     ChromeDrawerInputState, MAX_EXPORT_PREVIEW_BYTES, MIN_DRAWER_TARGET_PX, drawer_target_px,
     render_translation_override_section, truncate_utf8_prefix, two_line_drawer_row_height,
@@ -57,6 +60,8 @@ pub(super) fn render_ai_inspector_drawer(
             }
         });
     });
+
+    render_circuit_breaker_telemetry(ui, &shell.ai_inspector().circuit_breaker, &palette);
 
     let available_channels = shell.ai_inspector().available_bridge_channels();
     if !available_channels.is_empty() {
@@ -172,6 +177,9 @@ pub(super) fn render_ai_inspector_drawer(
                         restore_checkpoint_id = Some(cp.checkpoint_id);
                     }
                 });
+                let cp_meta = format!("{} • {} ms", cp.url, cp.created_at_ms);
+                ui.add(egui::Label::new(egui::RichText::new(&cp_meta).weak()).truncate())
+                    .on_hover_text(cp_meta);
             }
         }
     }
@@ -248,9 +256,13 @@ pub(super) fn render_ai_inspector_drawer(
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
+                                                let kind_label = activity_kind_label(entry.kind);
                                                 let header = format!(
-                                                    "[S{}] {}",
-                                                    entry.step_index, entry.agent_id
+                                                    "[S{}] [{}] {} • {} ms",
+                                                    entry.step_index,
+                                                    kind_label,
+                                                    entry.agent_id,
+                                                    entry.timestamp_ms
                                                 );
                                                 ui.add(
                                                     egui::Label::new(
@@ -323,11 +335,35 @@ fn render_multi_agent_chat_controls_section(
         shell.push_chat_moderation_command(cmd);
     }
 
+    let mut unsilence_id: Option<String> = None;
     {
         let silenced = &shell.ai_inspector().silenced_participants;
-        if !silenced.is_empty() {
-            ui.weak(format!("Silenced participants: {}", silenced.join(", ")));
+        ui.add_space(4.0);
+        if silenced.is_empty() {
+            ui.weak("Silenced participants: None");
+        } else {
+            ui.label(format!("Silenced participants ({}):", silenced.len()));
+            for participant_id in silenced {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(participant_id);
+                    let unsilence_resp = ui.add(
+                        egui::Button::new("Unsilence")
+                            .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                    );
+                    drawer_state.record_focusable_response(ui, shell, &palette, &unsilence_resp);
+                    if unsilence_resp.clicked() {
+                        unsilence_id = Some(participant_id.clone());
+                    }
+                });
+            }
         }
+    }
+    if let Some(id) = unsilence_id
+        && let Ok(cmd) = shell
+            .ai_inspector_mut()
+            .unsilence_chat_participant(&id, "Unsilenced from desktop AI Inspector")
+    {
+        shell.push_chat_moderation_command(cmd);
     }
 
     ui.add_space(4.0);
@@ -409,7 +445,26 @@ fn render_multi_agent_chat_controls_section(
                 shell.push_chat_moderation_command(cmd);
             }
         }
+        let unsilence_btn_resp = ui.add(
+            egui::Button::new("Unsilence")
+                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &unsilence_btn_resp);
+        if unsilence_btn_resp.clicked() {
+            let target = shell.ai_inspector().moderation_participant_draft.clone();
+            let reason = shell.ai_inspector().moderation_reason_draft.clone();
+            if let Ok(cmd) = shell
+                .ai_inspector_mut()
+                .unsilence_chat_participant(&target, reason)
+            {
+                shell.push_chat_moderation_command(cmd);
+            }
+        }
     });
+
+    if let Some(summary) = shell.ai_inspector().last_inspected_participant.as_ref() {
+        render_inspected_participant_card(ui, summary);
+    }
 
     if let Some(err) = shell.ai_inspector().last_moderation_error.as_deref() {
         ui.colored_label(palette.error_text, err);

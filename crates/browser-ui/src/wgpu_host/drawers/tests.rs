@@ -1020,3 +1020,273 @@ fn action_log_drawer_severity_outcome_toggles_and_delete_filtered_guardrails() {
         "Delete Filtered must be disabled when all actor segments are off"
     );
 }
+
+#[test]
+fn download_progress_fraction_clamps_and_handles_indeterminate() {
+    assert_eq!(browsing::download_progress_fraction(0, None), None);
+    assert_eq!(browsing::download_progress_fraction(512, None), None);
+    assert_eq!(browsing::download_progress_fraction(0, Some(0)), Some(0.0));
+    assert_eq!(
+        browsing::download_progress_fraction(100, Some(0)),
+        Some(0.0)
+    );
+    assert_eq!(
+        browsing::download_progress_fraction(512, Some(1024)),
+        Some(0.5)
+    );
+    assert_eq!(
+        browsing::download_progress_fraction(4096, Some(1024)),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn downloads_drawer_renders_progress_and_emits_lifecycle_actions() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.downloads_mut().items = vec![
+        DownloadItem {
+            id: 1,
+            filename: "active-known.zip".to_owned(),
+            source_url: "https://example.org/active-known.zip".to_owned(),
+            status: DownloadStatus::InProgress {
+                received_bytes: 512,
+                total_bytes: Some(1024),
+            },
+        },
+        DownloadItem {
+            id: 2,
+            filename: "active-indeterminate.bin".to_owned(),
+            source_url: "https://example.org/active-indeterminate.bin".to_owned(),
+            status: DownloadStatus::InProgress {
+                received_bytes: 256,
+                total_bytes: None,
+            },
+        },
+        DownloadItem {
+            id: 3,
+            filename: "paused-file.iso".to_owned(),
+            source_url: "https://example.org/paused-file.iso".to_owned(),
+            status: DownloadStatus::Paused,
+        },
+        DownloadItem {
+            id: 4,
+            filename: "done-report.pdf".to_owned(),
+            source_url: "https://example.org/done-report.pdf".to_owned(),
+            status: DownloadStatus::Completed,
+        },
+        DownloadItem {
+            id: 5,
+            filename: "failed-upload.tar".to_owned(),
+            source_url: "https://example.org/failed-upload.tar".to_owned(),
+            status: DownloadStatus::Failed {
+                reason: "timeout".to_owned(),
+            },
+        },
+    ];
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let ctx = egui::Context::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 720.0));
+    let mut initial_result = ChromeRenderResult::default();
+    let mut first_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_utility_drawer(
+                    ui,
+                    &mut shell,
+                    BrowserDrawerKind::Downloads,
+                    &mut drawer_state,
+                    &mut initial_result,
+                );
+            });
+        },
+    );
+    first_out.textures_delta.clear();
+
+    let mut texts = Vec::new();
+    collect_texts(&first_out.shapes, &mut texts);
+    assert!(texts.iter().any(|t| t.contains("50%")), "texts={texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("Transferring...")),
+        "texts={texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "Pause"), "texts={texts:?}");
+    assert!(texts.iter().any(|t| t == "Resume"), "texts={texts:?}");
+    assert!(texts.iter().any(|t| t == "Open"), "texts={texts:?}");
+    assert!(texts.iter().any(|t| t == "Retry"), "texts={texts:?}");
+    assert!(texts.iter().any(|t| t == "Cancel"), "texts={texts:?}");
+
+    // Helper to click a button by exact label and capture emitted ChromeRenderActions.
+    let click_label = |label: &str,
+                       shell: &mut HeadlessUiShell,
+                       drawer_state: &mut ChromeDrawerInputState|
+     -> Vec<ChromeRenderAction> {
+        let mut probe_result = ChromeRenderResult::default();
+        let mut probe_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_utility_drawer(
+                        ui,
+                        shell,
+                        BrowserDrawerKind::Downloads,
+                        drawer_state,
+                        &mut probe_result,
+                    );
+                });
+            },
+        );
+        probe_out.textures_delta.clear();
+        let rect = find_exact_text_rect(&probe_out.shapes, label)
+            .unwrap_or_else(|| panic!("expected button `{label}` to be rendered"));
+        let pos = rect.center();
+        let mut actions = Vec::new();
+        for pressed in [true, false] {
+            let mut step_result = ChromeRenderResult::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            };
+            let mut step_out = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_utility_drawer(
+                        ui,
+                        shell,
+                        BrowserDrawerKind::Downloads,
+                        drawer_state,
+                        &mut step_result,
+                    );
+                });
+            });
+            step_out.textures_delta.clear();
+            actions.extend(step_result.actions);
+        }
+        actions
+    };
+
+    assert!(
+        click_label("Pause", &mut shell, &mut drawer_state)
+            .contains(&ChromeRenderAction::PauseDownload(1))
+    );
+    assert!(
+        click_label("Resume", &mut shell, &mut drawer_state)
+            .contains(&ChromeRenderAction::ResumeDownload(3))
+    );
+    assert!(
+        click_label("Open", &mut shell, &mut drawer_state)
+            .contains(&ChromeRenderAction::OpenDownload(4))
+    );
+    assert!(
+        click_label("Retry", &mut shell, &mut drawer_state)
+            .contains(&ChromeRenderAction::RetryDownload(5))
+    );
+}
+
+#[test]
+fn ai_inspector_drawer_renders_circuit_breaker_metadata_unsilence_and_inspected_summary() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 900, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::AutonomousAgent,
+        },
+    );
+    shell.ai_inspector_mut().circuit_breaker = crate::ai_inspector::CircuitBreakerTelemetry {
+        tripped: true,
+        max_repeats: 3,
+        tab_id: Some(2),
+    };
+    shell
+        .ai_inspector_mut()
+        .record_checkpoint(crate::ai_inspector::AgentCheckpointSummary {
+            checkpoint_id: 11,
+            step_index: 4,
+            label: "Before form submit".to_owned(),
+            created_at_ms: 1_700_000_123,
+            url: "https://example.org/checkout".to_owned(),
+        });
+    shell
+        .ai_inspector_mut()
+        .record_activity(AgentActivityEntry {
+            entry_id: 99,
+            timestamp_ms: 1_700_000_456,
+            agent_id: "planner-1".to_owned(),
+            bridge_channel: Some("mcp".to_owned()),
+            kind: AgentActivityKind::ToolCall,
+            summary: "Clicked submit".to_owned(),
+            step_index: 5,
+            redacted: false,
+        });
+    let _ = shell
+        .ai_inspector_mut()
+        .silence_chat_participant("noisy-agent", "rate noise");
+    shell.ai_inspector_mut().last_inspected_participant =
+        Some(crate::ai_inspector::InspectedParticipantSummary {
+            participant_id: "worker-7".to_owned(),
+            role: Some("AI Agent".to_owned()),
+            is_banned: false,
+            is_terminated: false,
+            is_silenced: true,
+            recent_message_count: 12,
+        });
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::AiInspector,
+        &mut drawer_state,
+        1_200.0,
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Circuit Breaker: Tripped (Tab 2)")),
+        "texts={texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("https://example.org/checkout") && t.contains("1700000123")),
+        "texts={texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("[Tool Call]") && t.contains("1700000456")),
+        "texts={texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Unsilence"),
+        "expected Unsilence button in texts={texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Inspected Participant: worker-7")),
+        "texts={texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Recent messages: 12")),
+        "texts={texts:?}"
+    );
+}

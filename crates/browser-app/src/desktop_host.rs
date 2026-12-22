@@ -518,6 +518,12 @@ fn apply_chrome_action_internal(
             false
         }
         ChromeRenderAction::ClearHistory => apply_desktop_clear_history(app, errors),
+        ChromeRenderAction::PauseDownload(_)
+        | ChromeRenderAction::ResumeDownload(_)
+        | ChromeRenderAction::RetryDownload(_)
+        | ChromeRenderAction::OpenDownload(_) => {
+            crate::download_controls::apply_desktop_download_action(app, action, errors)
+        }
         ChromeRenderAction::CancelDownload(id) => {
             if let Err(err) = app.cancel_download(DownloadId(*id)) {
                 errors.push(record_redacted_desktop_error(

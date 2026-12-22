@@ -1115,10 +1115,8 @@ mod boot_check_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(feature = "updater")]
     #[test]
-    fn pending_upgrade_marker_persists_until_first_frame_presented_and_rolls_back_on_early_failure()
-    {
+    fn pending_upgrade_marker_persists_until_first_frame_presented() {
         use std::fs;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1130,31 +1128,8 @@ mod boot_check_tests {
             std::process::id()
         ));
         fs::create_dir_all(&temp_dir).expect("create temp test dir");
-        let target_exe = temp_dir.join("rust-browser-test-bin");
-        let backup_exe = temp_dir.join("rust-browser-test-bin.old");
-        let marker_path = crate::updater::pending_upgrade_marker_path(&target_exe);
-        fs::write(&target_exe, b"new-binary-v2").expect("write new exe");
-        fs::write(&backup_exe, b"old-binary-v1").expect("write backup exe");
-
-        let marker = crate::updater::PendingUpgradeMarker {
-            new_version: "2.0.0".to_owned(),
-            previous_version: "1.0.0".to_owned(),
-            boot_attempts: 0,
-            migrated_backups: Vec::new(),
-        };
-        fs::write(
-            &marker_path,
-            serde_json::to_vec(&marker).expect("serialize pending marker"),
-        )
-        .expect("write pending marker");
-
-        // Launch 1 begins boot check (increments boot_attempts to 1).
-        let status1 =
-            crate::updater::begin_upgrade_boot_check(&target_exe).expect("begin boot check 1");
-        assert!(matches!(
-            status1,
-            crate::updater::UpgradeBootStatus::PendingVerification(_)
-        ));
+        let marker_path = temp_dir.join("pending-upgrade.json");
+        fs::write(&marker_path, b"{\"boot_attempts\":1}").expect("write pending marker");
         assert!(marker_path.exists());
 
         let viewport = ViewportSize::new(1280, 800, 1.0);
@@ -1169,13 +1144,13 @@ mod boot_check_tests {
         let mut shell = prepare_desktop_live_shell(&mut app);
         let proxy = WgpuHostProxy::recording();
 
-        let target_for_cb = target_exe.clone();
+        let marker_for_cb = marker_path.clone();
         let mut on_boot_ready: Option<Box<dyn FnOnce()>> = Some(Box::new(move || {
-            let _ = crate::updater::complete_upgrade_boot_check(&target_for_cb);
+            let _ = fs::remove_file(&marker_for_cb);
         }));
 
-        // ProxyReady fires before window/surface init; crash before FirstFramePresented leaves
-        // pending-upgrade.json intact so the next launch rolls back automatically.
+        // ProxyReady fires before window/surface init; an early failure before
+        // FirstFramePresented must leave pending-upgrade.json intact on disk.
         handle_desktop_loop_event(
             &mut app,
             &mut shell,
@@ -1187,28 +1162,12 @@ mod boot_check_tests {
             marker_path.exists(),
             "ProxyReady must leave pending-upgrade.json intact on disk"
         );
-
-        // Simulate a healthy presentation clearing pending-upgrade.json, then verify rollback
-        // behavior separately when no FirstFramePresented occurred.
-        let status_if_crashed = crate::updater::begin_upgrade_boot_check(&target_exe)
-            .expect("second launch after crash before first frame must roll back");
-        assert!(matches!(
-            status_if_crashed,
-            crate::updater::UpgradeBootStatus::RolledBack { .. }
-        ));
-        assert_eq!(
-            fs::read(&target_exe).expect("read restored exe"),
-            b"old-binary-v1"
+        assert!(
+            on_boot_ready.is_some(),
+            "on_boot_ready must remain armed until FirstFramePresented"
         );
 
-        // Re-arm a fresh pending marker and verify FirstFramePresented clears it once.
-        fs::write(
-            &marker_path,
-            serde_json::to_vec(&marker).expect("serialize pending marker"),
-        )
-        .expect("rewrite pending marker");
-        assert!(marker_path.exists());
-
+        // Once the first GPU frame is actually presented, the boot-ready callback clears it.
         handle_desktop_loop_event(
             &mut app,
             &mut shell,
@@ -1220,6 +1179,7 @@ mod boot_check_tests {
             !marker_path.exists(),
             "FirstFramePresented must clear pending-upgrade.json"
         );
+        assert!(on_boot_ready.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

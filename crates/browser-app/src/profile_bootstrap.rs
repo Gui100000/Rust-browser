@@ -98,6 +98,95 @@ pub(crate) fn validate_profile_dir_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a desktop CLI bookmark migration file path (`--export-bookmarks` /
+/// `--import-bookmarks`), rejecting empty strings, control/bidi characters, NUL bytes,
+/// `..` parent traversal, symbolic links (on the file or any existing ancestor), and
+/// unsupported file extensions.
+pub(crate) fn validate_bookmark_file_path_arg(
+    flag: &str,
+    raw: &str,
+    must_exist: bool,
+) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "missing value for {flag}; expected an .html or .csv file path"
+        ));
+    }
+    if raw.chars().any(is_bidi_or_control_char) {
+        return Err(format!(
+            "invalid {flag}; control and bidirectional override characters are not permitted"
+        ));
+    }
+    let path = PathBuf::from(raw);
+    validate_bookmark_file_path(flag, &path, must_exist)?;
+    Ok(path)
+}
+
+pub(crate) fn validate_bookmark_file_path(
+    flag: &str,
+    path: &Path,
+    must_exist: bool,
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{flag} file path must not be empty"));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(format!("{flag} file path must not contain NUL bytes"));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid {flag}; parent directory traversal ('..') is not permitted"
+        ));
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("html")
+                || ext.eq_ignore_ascii_case("htm")
+                || ext.eq_ignore_ascii_case("csv")
+        });
+    if !ext_ok {
+        return Err(format!(
+            "invalid {flag}; expected a file path ending in .html, .htm, or .csv"
+        ));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "invalid {flag}; symbolic links in parent directories are not permitted"
+            ));
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("invalid {flag}; symbolic links are not permitted"));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "invalid {flag}; path exists and is not a regular file"
+                ));
+            }
+        }
+        Err(_) if must_exist => {
+            return Err(format!(
+                "invalid {flag}; file does not exist or cannot be inspected"
+            ));
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
 /// Resolves the stable OS profile directory using Pure-Rust `std::env::var_os` rules
 /// (`XDG_CONFIG_HOME`/`XDG_DATA_HOME` on Linux, `Library/Application Support` on macOS,
 /// `APPDATA`/`LOCALAPPDATA` on Windows), or validates an explicit `--profile-dir` override.

@@ -457,3 +457,224 @@ fn settings_drawer_clear_browsing_data_separates_history_from_open_tabs_and_emit
         "clicking Clear Selected Data with open_tabs checked must emit ClearBrowsingDataScope::all()"
     );
 }
+
+#[test]
+fn media_editor_empty_state_renders_and_emits_capture_viewport_action() {
+    let ctx = egui::Context::default();
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 640.0));
+
+    // Pass 1: locate the "Capture Current Viewport" button and verify empty-state text.
+    let mut first_result = ChromeRenderResult::default();
+    let mut first_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            drawer_state.begin_drawer_focus_frame();
+            egui::CentralPanel::default().show(ui, |ui| {
+                crate::wgpu_host::media_and_metadata::render_media_editor_drawer(
+                    ui,
+                    &mut shell,
+                    &mut drawer_state,
+                    &mut first_result,
+                );
+            });
+        },
+    );
+    first_out.textures_delta.clear();
+
+    let mut texts = Vec::new();
+    collect_texts(&first_out.shapes, &mut texts);
+    assert!(
+        texts.iter().any(|t| t.contains("Capture Current Viewport")),
+        "empty media editor drawer must show Capture Current Viewport button"
+    );
+
+    let capture_btn_rect = first_out
+        .shapes
+        .iter()
+        .find_map(|clipped| {
+            let mut found = None;
+            fn find_text(shape: &egui::epaint::Shape, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.text().contains("Capture Current Viewport") =>
+                    {
+                        *out = Some(text.visual_bounding_rect());
+                    }
+                    egui::epaint::Shape::Vec(children) => {
+                        for child in children {
+                            find_text(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            find_text(&clipped.shape, &mut found);
+            found
+        })
+        .expect("Capture Current Viewport button text should be rendered");
+
+    // Pass 2: click the button and verify ChromeRenderAction::CaptureViewportToMediaEditor is emitted.
+    let click_pos = capture_btn_rect.center();
+    let mut click_result = ChromeRenderResult::default();
+    for pressed in [true, false] {
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                drawer_state.begin_drawer_focus_frame();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::wgpu_host::media_and_metadata::render_media_editor_drawer(
+                        ui,
+                        &mut shell,
+                        &mut drawer_state,
+                        &mut click_result,
+                    );
+                });
+            },
+        );
+        frame.textures_delta.clear();
+    }
+    assert_eq!(
+        click_result.actions,
+        vec![ChromeRenderAction::CaptureViewportToMediaEditor],
+        "clicking Capture Current Viewport must emit CaptureViewportToMediaEditor"
+    );
+}
+
+#[test]
+fn bookmarks_history_and_settings_drawers_render_migration_controls() {
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    shell.migration_feedback_mut().bookmarks_status =
+        Some("Exported 2 bookmarks as Netscape HTML.".to_owned());
+    shell.migration_feedback_mut().history_status =
+        Some("Exported 3 history entries as CSV.".to_owned());
+    shell.migration_feedback_mut().bundle_status =
+        Some("Encrypted profile bundle ready.".to_owned());
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let bookmark_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::Bookmarks,
+        &mut drawer_state,
+        900.0,
+    );
+    assert!(bookmark_texts.iter().any(|t| t.contains("Export HTML")));
+    assert!(bookmark_texts.iter().any(|t| t.contains("Import HTML")));
+    assert!(bookmark_texts.iter().any(|t| t.contains("Export CSV")));
+    assert!(bookmark_texts.iter().any(|t| t.contains("Import CSV")));
+    assert!(
+        bookmark_texts
+            .iter()
+            .any(|t| t.contains("Exported 2 bookmarks as Netscape HTML."))
+    );
+
+    let history_texts = render_drawer_texts(
+        &mut shell,
+        BrowserDrawerKind::History,
+        &mut drawer_state,
+        900.0,
+    );
+    assert!(history_texts.iter().any(|t| t.contains("Export CSV")));
+    assert!(history_texts.iter().any(|t| t.contains("Import CSV")));
+    assert!(
+        history_texts
+            .iter()
+            .any(|t| t.contains("Exported 3 history entries as CSV."))
+    );
+
+    let ctx = egui::Context::default();
+    let mut render_result = ChromeRenderResult::default();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 1800.0),
+            )),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_settings_drawer(ui, &mut shell, &mut drawer_state, &mut render_result);
+            });
+        },
+    );
+    output.textures_delta.clear();
+    let mut settings_texts = Vec::new();
+    collect_texts(&output.shapes, &mut settings_texts);
+    assert!(
+        settings_texts
+            .iter()
+            .any(|t| t.contains("Encrypted Profile Backup & Restore"))
+    );
+    assert!(
+        settings_texts
+            .iter()
+            .any(|t| t.contains("Export Encrypted Bundle"))
+    );
+    assert!(
+        settings_texts
+            .iter()
+            .any(|t| t.contains("Import Encrypted Bundle"))
+    );
+}
+
+#[test]
+fn migration_actions_and_drawer_state_redact_sensitive_fields_in_debug() {
+    let sentinel = "never-appear-in-debug-99182";
+    let action = ChromeRenderAction::ExportEncryptedBundle {
+        passphrase: sentinel.to_owned(),
+        include_bookmarks: true,
+        include_history: true,
+        include_settings: false,
+    };
+    let action_repr = format!("{action:?}");
+    assert!(action_repr.contains("[REDACTED]"));
+    assert!(!action_repr.contains(sentinel));
+
+    let import_action = ChromeRenderAction::ImportEncryptedBundle {
+        payload: sentinel.to_owned(),
+        passphrase: sentinel.to_owned(),
+        include_bookmarks: true,
+        include_history: false,
+        include_settings: false,
+    };
+    let import_repr = format!("{import_action:?}");
+    assert!(import_repr.contains("[REDACTED]"));
+    assert!(!import_repr.contains(sentinel));
+
+    let drawer_state = ChromeDrawerInputState {
+        migration_passphrase_draft: sentinel.to_owned(),
+        migration_bundle_draft: sentinel.to_owned(),
+        bookmark_import_draft: sentinel.to_owned(),
+        ..ChromeDrawerInputState::default()
+    };
+    let state_repr = format!("{drawer_state:?}");
+    assert!(state_repr.contains("[REDACTED]"));
+    assert!(!state_repr.contains(sentinel));
+}

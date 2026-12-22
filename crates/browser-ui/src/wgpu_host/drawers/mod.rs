@@ -62,8 +62,12 @@ pub(super) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool)
 }
 
 /// Persistent transient UI state for interactive inputs inside chrome drawers (e.g. rollback
-/// rationale and step count) that is not stored inside [`HeadlessUiShell`].
-#[derive(Debug, Clone)]
+/// rationale, step count, and migration import drafts) that is not stored inside
+/// [`HeadlessUiShell`].
+///
+/// Implements a redacted [`std::fmt::Debug`] representation so passphrases and migration import
+/// payloads are never printed in diagnostic logs.
+#[derive(Clone)]
 pub struct ChromeDrawerInputState {
     /// Whether the Settings right-hand drawer is currently open.
     pub settings_open: bool,
@@ -77,6 +81,20 @@ pub struct ChromeDrawerInputState {
     pub rollback_steps: usize,
     /// Optional JSON/NDJSON import payload draft for the Action Log viewer.
     pub action_log_import_draft: String,
+    /// Transient HTML or CSV import payload draft for the Bookmarks drawer.
+    pub bookmark_import_draft: String,
+    /// Transient CSV import payload draft for the History drawer.
+    pub history_import_draft: String,
+    /// Transient encrypted profile bundle JSON envelope draft for the Settings drawer.
+    pub migration_bundle_draft: String,
+    /// Transient passphrase input for encrypted profile bundle export/import (cleared on submit).
+    pub migration_passphrase_draft: String,
+    /// Whether to include bookmarks in encrypted profile bundle export/import.
+    pub migration_include_bookmarks: bool,
+    /// Whether to include browsing history in encrypted profile bundle export/import.
+    pub migration_include_history: bool,
+    /// Whether to include browser settings in encrypted profile bundle export/import.
+    pub migration_include_settings: bool,
     /// Selected browsing data categories for the Settings Clear Browsing Data controls.
     pub clear_data_scope: ClearBrowsingDataScope,
     /// Focus target captured before opening a host-owned right-hand drawer (Settings, Media
@@ -90,6 +108,31 @@ pub struct ChromeDrawerInputState {
     pub focusable_ids: Vec<egui::Id>,
 }
 
+impl std::fmt::Debug for ChromeDrawerInputState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromeDrawerInputState")
+            .field("settings_open", &self.settings_open)
+            .field("media_editor_open", &self.media_editor_open)
+            .field("metadata_inspector_open", &self.metadata_inspector_open)
+            .field("rollback_steps", &self.rollback_steps)
+            .field("migration_passphrase_draft", &"[REDACTED]")
+            .field("migration_bundle_draft", &"[REDACTED]")
+            .field("bookmark_import_draft", &"[REDACTED]")
+            .field("history_import_draft", &"[REDACTED]")
+            .field(
+                "migration_include_bookmarks",
+                &self.migration_include_bookmarks,
+            )
+            .field("migration_include_history", &self.migration_include_history)
+            .field(
+                "migration_include_settings",
+                &self.migration_include_settings,
+            )
+            .field("clear_data_scope", &self.clear_data_scope)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for ChromeDrawerInputState {
     fn default() -> Self {
         Self {
@@ -99,6 +142,13 @@ impl Default for ChromeDrawerInputState {
             rollback_reason_draft: String::new(),
             rollback_steps: 2,
             action_log_import_draft: String::new(),
+            bookmark_import_draft: String::new(),
+            history_import_draft: String::new(),
+            migration_bundle_draft: String::new(),
+            migration_passphrase_draft: String::new(),
+            migration_include_bookmarks: true,
+            migration_include_history: true,
+            migration_include_settings: true,
             clear_data_scope: ClearBrowsingDataScope::session_only(),
             previous_focus: None,
             first_focusable_id: None,

@@ -279,6 +279,12 @@ pub(crate) fn sync_shell_from_app_with_stats(
         }
     }
 
+    // 5c. Migration drawer export previews and status feedback
+    let app_migration = app.ui().migration_feedback();
+    if shell.migration_feedback() != app_migration {
+        *shell.migration_feedback_mut() = app_migration.clone();
+    }
+
     // 6. Dual Tab Context panel (preserve user input drafts)
     let app_tab_ctx = app.ui().tab_context_panel();
     if shell.tab_context_panel().active_tab_id != app_tab_ctx.active_tab_id {

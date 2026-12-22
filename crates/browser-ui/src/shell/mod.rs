@@ -145,6 +145,48 @@ pub trait UiShell: Send + Sync {
     }
 }
 
+/// Bounded migration export previews and plain-language status feedback for desktop drawers.
+///
+/// Implements a redacted [`fmt::Debug`] representation so exported bookmarks, history, or
+/// encrypted bundle payloads are never leaked into debug logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MigrationDrawerFeedback {
+    /// Most recent exported bookmarks payload (Netscape HTML or RFC 4180 CSV).
+    pub bookmarks_export: Option<String>,
+    /// Plain-language status or error message for bookmark migration actions.
+    pub bookmarks_status: Option<String>,
+    /// Most recent exported browsing history CSV payload.
+    pub history_export: Option<String>,
+    /// Plain-language status or error message for history migration actions.
+    pub history_status: Option<String>,
+    /// Most recent exported encrypted profile bundle JSON envelope.
+    pub bundle_export: Option<String>,
+    /// Plain-language status or error message for encrypted bundle export/import actions.
+    pub bundle_status: Option<String>,
+}
+
+impl fmt::Debug for MigrationDrawerFeedback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MigrationDrawerFeedback")
+            .field(
+                "bookmarks_export_bytes",
+                &self.bookmarks_export.as_ref().map(String::len),
+            )
+            .field("bookmarks_status", &self.bookmarks_status)
+            .field(
+                "history_export_bytes",
+                &self.history_export.as_ref().map(String::len),
+            )
+            .field("history_status", &self.history_status)
+            .field(
+                "bundle_export_bytes",
+                &self.bundle_export.as_ref().map(String::len),
+            )
+            .field("bundle_status", &self.bundle_status)
+            .finish()
+    }
+}
+
 /// Pure-Rust state-only UI shell suitable for Headless mode and Phase 1 testing.
 ///
 /// # Example
@@ -195,6 +237,7 @@ pub struct HeadlessUiShell {
     translation_override: TranslationOverrideModel,
     media_editor: PostCaptureMediaEditorModel,
     metadata_inspector: FileMetadataInspectorModel,
+    migration_feedback: MigrationDrawerFeedback,
     pending_shell_commands: Vec<ShellActionCommand>,
     handoff_switch: HandoffSwitchState,
     handoff_workspace: HandoffWorkspaceSummaryModel,
@@ -239,6 +282,7 @@ impl fmt::Debug for HeadlessUiShell {
             .field("translation_override", &self.translation_override)
             .field("media_editor", &self.media_editor)
             .field("metadata_inspector", &self.metadata_inspector)
+            .field("migration_feedback", &self.migration_feedback)
             .field("pending_shell_commands", &self.pending_shell_commands)
             .field("handoff_switch", &self.handoff_switch)
             .field("handoff_workspace", &self.handoff_workspace)
@@ -288,6 +332,7 @@ impl Clone for HeadlessUiShell {
             translation_override: self.translation_override.clone(),
             media_editor: self.media_editor.clone(),
             metadata_inspector: self.metadata_inspector.clone(),
+            migration_feedback: self.migration_feedback.clone(),
             pending_shell_commands: self.pending_shell_commands.clone(),
             handoff_switch: self.handoff_switch.clone(),
             handoff_workspace: self.handoff_workspace.clone(),
@@ -312,6 +357,19 @@ impl Clone for HeadlessUiShell {
             accessibility_bridge: Box::new(NoopAccessibilityBridge),
             bridge_publish_count: 0,
         }
+    }
+}
+
+impl HeadlessUiShell {
+    /// Returns the bounded migration export previews and status feedback for desktop drawers.
+    #[must_use]
+    pub const fn migration_feedback(&self) -> &MigrationDrawerFeedback {
+        &self.migration_feedback
+    }
+
+    /// Returns a mutable reference to the migration export previews and status feedback.
+    pub fn migration_feedback_mut(&mut self) -> &mut MigrationDrawerFeedback {
+        &mut self.migration_feedback
     }
 }
 

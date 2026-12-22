@@ -119,6 +119,34 @@ impl DesktopErrorFormatter {
             "desktop.media_editor" => {
                 "Could not apply the media editor change. Check your settings and try again."
             }
+            "desktop.capture_viewport_to_media_editor" => {
+                "Could not capture the current viewport into the Media Editor. Try again."
+            }
+            "desktop.migration.bookmarks_export" => {
+                "Could not export bookmarks. Check that all bookmark URLs are valid and try again."
+            }
+            "desktop.migration.bookmarks_import" => {
+                "Could not import bookmarks. Check the file format and ensure all URLs use allowed schemes."
+            }
+            "desktop.migration.history_export" => {
+                "Could not export browsing history. Check that all history URLs are valid and try again."
+            }
+            "desktop.migration.history_import" => {
+                "Could not import browsing history. Check the CSV format and ensure all URLs use allowed schemes."
+            }
+            "desktop.migration.bundle_export" => {
+                "Could not create the encrypted profile bundle. Enter a non-empty passphrase and try again."
+            }
+            "desktop.migration.bundle_import"
+                if raw_error.contains("decryption error")
+                    || raw_error.contains("authentication")
+                    || raw_error.contains("passphrase") =>
+            {
+                "Could not decrypt the profile bundle. Check your passphrase and try again."
+            }
+            "desktop.migration.bundle_import" => {
+                "Could not import the encrypted profile bundle. Verify the bundle format and try again."
+            }
             "desktop.metadata_inspector" | "desktop.select_recent_inspected_file" => {
                 "Could not inspect that file. Choose an existing file and try again."
             }

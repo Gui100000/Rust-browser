@@ -24,7 +24,12 @@ use crate::desktop_background_nav::{
     BackgroundNavigationKind, dispatch_select_tab, try_dispatch_background_navigation,
 };
 use crate::desktop_host_commands::{
-    apply_desktop_clear_browsing_data, apply_desktop_clear_history, drain_live_shell_commands,
+    apply_desktop_clear_browsing_data, apply_desktop_clear_history,
+    apply_desktop_export_bookmarks_csv, apply_desktop_export_bookmarks_html,
+    apply_desktop_export_encrypted_bundle, apply_desktop_export_history_csv,
+    apply_desktop_import_bookmarks_csv, apply_desktop_import_bookmarks_html,
+    apply_desktop_import_encrypted_bundle, apply_desktop_import_history_csv,
+    apply_desktop_viewport_capture_to_media_editor, drain_live_shell_commands,
 };
 use crate::desktop_host_sync::{
     apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
@@ -585,6 +590,49 @@ fn apply_chrome_action_internal(
             }
             false
         }
+        ChromeRenderAction::CaptureViewportToMediaEditor => {
+            apply_desktop_viewport_capture_to_media_editor(app, errors)
+        }
+        ChromeRenderAction::ExportBookmarksHtml => apply_desktop_export_bookmarks_html(app, errors),
+        ChromeRenderAction::ImportBookmarksHtml(html) => {
+            apply_desktop_import_bookmarks_html(app, html, errors)
+        }
+        ChromeRenderAction::ExportBookmarksCsv => apply_desktop_export_bookmarks_csv(app, errors),
+        ChromeRenderAction::ImportBookmarksCsv(csv_data) => {
+            apply_desktop_import_bookmarks_csv(app, csv_data, errors)
+        }
+        ChromeRenderAction::ExportHistoryCsv => apply_desktop_export_history_csv(app, errors),
+        ChromeRenderAction::ImportHistoryCsv(csv_data) => {
+            apply_desktop_import_history_csv(app, csv_data, errors)
+        }
+        ChromeRenderAction::ExportEncryptedBundle {
+            passphrase,
+            include_bookmarks,
+            include_history,
+            include_settings,
+        } => apply_desktop_export_encrypted_bundle(
+            app,
+            passphrase,
+            *include_bookmarks,
+            *include_history,
+            *include_settings,
+            errors,
+        ),
+        ChromeRenderAction::ImportEncryptedBundle {
+            payload,
+            passphrase,
+            include_bookmarks,
+            include_history,
+            include_settings,
+        } => apply_desktop_import_encrypted_bundle(
+            app,
+            payload,
+            passphrase,
+            *include_bookmarks,
+            *include_history,
+            *include_settings,
+            errors,
+        ),
         ChromeRenderAction::ScrollViewport { delta_x, delta_y } => {
             apply_coalesced_scroll(app, *delta_x, *delta_y)
         }

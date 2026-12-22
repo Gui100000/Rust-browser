@@ -966,3 +966,175 @@ fn cli_automatic_and_manual_rollback_restore_binary_and_migrated_profile_snapsho
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(feature = "updater", feature = "persistence"))]
+#[test]
+fn cli_bookmark_commands_skip_boot_check_record_migrated_backups_and_preserve_upgrade() {
+    let dir = temp_profile_dir("updater-bookmark-cli");
+    let _ = fs::remove_dir_all(&dir);
+    let profile_dir = dir.join("profile");
+    fs::create_dir_all(&profile_dir).expect("create temp dirs");
+
+    let exe_name = if cfg!(windows) {
+        "browser-app.exe"
+    } else {
+        "browser-app"
+    };
+    let copied_exe = dir.join(exe_name);
+    let backup_exe = dir.join(format!("{exe_name}.old"));
+    let marker_path = dir.join(".browser-app.upgrade-pending.json");
+    let manifest_path = dir.join(".browser-app.rollback-manifest.json");
+    let backup_sentinel = b"previous-good-binary-v0.1.0";
+
+    let config_path = profile_dir.join("config.toml");
+    let config_bak = profile_dir.join("config.toml.v0.bak");
+    let legacy_toml = "execution_mode = \"headless\"\ndefault_homepage = \"https://example.org\"\n";
+    let export_path = dir.join("exported-bookmarks.html");
+    let import_path = dir.join("import-bookmarks.html");
+    let missing_import_path = dir.join("does-not-exist-bookmarks.html");
+
+    fs::copy(browser_app_bin(), &copied_exe).expect("copy browser-app binary");
+    fs::write(&backup_exe, backup_sentinel).expect("write .old backup");
+    fs::write(
+        &marker_path,
+        r#"{"new_version":"0.2.0","previous_version":"0.1.0","boot_attempts":0}"#,
+    )
+    .expect("write pending marker");
+    fs::write(&config_path, legacy_toml).expect("write legacy config.toml");
+    fs::write(
+        &import_path,
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><DT><A HREF=\"https://www.rust-lang.org\">Rust</A></DL>",
+    )
+    .expect("write bookmark import fixture");
+
+    let assert_marker_boot_attempts_zero_with_config_bak = |stage: &str| {
+        let raw = fs::read_to_string(&marker_path)
+            .unwrap_or_else(|err| panic!("pending marker must remain after {stage}: {err}"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|err| {
+            panic!("pending marker must stay valid JSON after {stage}: {err}")
+        });
+        assert_eq!(
+            parsed["boot_attempts"].as_u64(),
+            Some(0),
+            "boot_attempts must stay 0 after {stage}, got: {raw}"
+        );
+        let recorded = parsed["migrated_backups"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["backup_path"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("config.toml.v0.bak"))
+                })
+            });
+        assert!(
+            recorded,
+            "migrated config.toml.v0.bak must be recorded in pending marker after {stage}, got: {raw}"
+        );
+    };
+
+    // 1. `--export-bookmarks` migrates legacy config.toml, records `.bak`, and leaves `boot_attempts == 0`.
+    let export_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--export-bookmarks",
+            export_path.to_str().expect("utf8 path"),
+        ]),
+        "bookmark export should execute",
+    );
+    assert!(
+        export_run.status.success(),
+        "bookmark export failed: {}",
+        String::from_utf8_lossy(&export_run.stderr)
+    );
+    assert!(export_path.exists(), "bookmark export file must be written");
+    assert!(config_bak.exists(), "legacy config backup must be created");
+    assert!(
+        fs::read_to_string(&config_path)
+            .expect("read migrated config")
+            .contains("schema_version = 1"),
+        "config.toml must migrate to schema_version = 1"
+    );
+    assert_marker_boot_attempts_zero_with_config_bak("--export-bookmarks");
+
+    // 2. `--import-bookmarks` succeeds without touching `boot_attempts`.
+    let import_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--import-bookmarks",
+            import_path.to_str().expect("utf8 path"),
+        ]),
+        "bookmark import should execute",
+    );
+    assert!(
+        import_run.status.success(),
+        "bookmark import failed: {}",
+        String::from_utf8_lossy(&import_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&import_run.stdout).contains("Imported 1 bookmarks"),
+        "expected bookmark import summary, got: {}",
+        String::from_utf8_lossy(&import_run.stdout)
+    );
+    assert_marker_boot_attempts_zero_with_config_bak("--import-bookmarks");
+
+    // 3. A failing `--import-bookmarks` (missing file) must still leave `boot_attempts == 0` and never roll back.
+    let failing_import_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--import-bookmarks",
+            missing_import_path.to_str().expect("utf8 path"),
+        ]),
+        "failing bookmark import should execute",
+    );
+    assert!(
+        !failing_import_run.status.success(),
+        "missing bookmark import file must fail"
+    );
+    assert_marker_boot_attempts_zero_with_config_bak("failing --import-bookmarks");
+    assert!(backup_exe.exists(), "<exe>.old must remain intact");
+    assert_ne!(
+        fs::read(&copied_exe).expect("read upgraded binary"),
+        backup_sentinel,
+        "failing bookmark import must not roll back upgraded binary"
+    );
+
+    // 4. Subsequent normal `--headless` launch confirms healthy startup without rolling back.
+    let healthy_run = run_cmd_retrying_txtbsy(
+        Command::new(&copied_exe).args([
+            "--profile-dir",
+            profile_dir.to_str().expect("utf8 path"),
+            "--headless",
+        ]),
+        "subsequent headless launch should execute",
+    );
+    assert!(
+        healthy_run.status.success(),
+        "subsequent headless launch should succeed without rollback, stderr: {}",
+        String::from_utf8_lossy(&healthy_run.stderr)
+    );
+    assert!(
+        !marker_path.exists(),
+        "pending marker must be cleared after healthy headless boot"
+    );
+    assert!(
+        backup_exe.exists(),
+        "<exe>.old must be preserved for manual rollback"
+    );
+    assert_ne!(
+        fs::read(&copied_exe).expect("read upgraded binary after healthy boot"),
+        backup_sentinel,
+        "upgraded binary must remain active after healthy boot"
+    );
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .expect("rollback manifest must be preserved alongside <exe>.old");
+    assert!(
+        manifest_raw.contains("config.toml.v0.bak"),
+        "rollback manifest must preserve migrated config.toml.v0.bak, got: {manifest_raw}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

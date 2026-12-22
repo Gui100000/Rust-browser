@@ -140,6 +140,7 @@ jobs:
               browser-core persistence
               browser-core desktop-keyring
               browser-core updater
+              browser-core webauthn
               web-engine js
               web-engine layout
               web-engine wasmi
@@ -177,6 +178,7 @@ jobs:
               browser-app candle
               browser-app updater
               browser-app updater,net
+              browser-app webauthn
           - group: browser-app-ffi
             pairs: |
               browser-app-ffi desktop-profiles
@@ -268,7 +270,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver) '
+          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|passkey) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then
@@ -276,6 +278,10 @@ jobs:
               exit 1
             fi
           done
+          if cargo tree -p browser-core --no-default-features --prefix none | grep -E '^(chacha20poly1305|getrandom|zeroize) '; then
+            echo "ERROR: webauthn crypto crate leaked into minimal build of browser-core" >&2
+            exit 1
+          fi
           if cargo tree -p web-engine --no-default-features --prefix none | grep -E '^url '; then
             echo "ERROR: url crate leaked into minimal build of web-engine" >&2
             exit 1

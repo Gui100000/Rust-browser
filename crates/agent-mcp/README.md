@@ -16,6 +16,7 @@ Shared-state orchestration layer coordinating **MCP 2026-07-28** (stdio and Stre
 
 | Feature | Default | Description |
 | --- | --- | --- |
+| `cdp-tungstenite` | No | Opt-in 100% Pure-Rust `tungstenite` RFC 6455 WebSocket handshake and frame session backend for `cdp_server`. |
 | `rmcp-transport` | No | Opt-in 100% Pure-Rust `rmcp` + `tokio` async stdio (`transport-io`) and Streamable-HTTP (`transport-streamable-http-server`) transport shell (`rmcp_transport`). |
 | `wasmi` | No | Enables `web-engine/wasmi` and `WasmiWasiSandbox` in `wasi_runtime` for Pure-Rust WebAssembly/WASI execution. |
 

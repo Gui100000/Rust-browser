@@ -18,6 +18,7 @@ categories = ["artificial-intelligence", "web-programming", "asynchronous"]
 default = []
 wasmi = ["web-engine/wasmi"]
 rmcp-transport = ["dep:rmcp", "dep:tokio"]
+cdp-tungstenite = ["dep:tungstenite"]
 
 [dependencies]
 base64.workspace = true
@@ -30,7 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-tungstenite.workspace = true
+tungstenite = { workspace = true, optional = true }
 web-engine.workspace = true
 
 [lints]

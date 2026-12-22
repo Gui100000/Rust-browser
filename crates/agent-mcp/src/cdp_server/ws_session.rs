@@ -3,13 +3,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "cdp-tungstenite")]
 use std::io::{self, ErrorKind, Read};
+#[cfg(feature = "cdp-tungstenite")]
 use std::net::{Shutdown, TcpStream};
 
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::Error as WsError;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::handshake::derive_accept_key;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::WebSocketConfig;
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
+#[cfg(feature = "cdp-tungstenite")]
 use tungstenite::protocol::frame::{CloseFrame, Frame, FrameSocket, Utf8Bytes};
 
 /// Default maximum number of fragments permitted in a single reassembled WebSocket message.
@@ -48,12 +55,14 @@ impl WsOpcode {
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for a client `Sec-WebSocket-Key`.
+#[cfg(feature = "cdp-tungstenite")]
 #[must_use]
 pub fn compute_websocket_accept(sec_websocket_key: &str) -> String {
     derive_accept_key(sec_websocket_key.trim().as_bytes())
 }
 
 /// Inbound client WebSocket event decoded by [`CdpWsSession`].
+#[cfg(feature = "cdp-tungstenite")]
 pub(crate) enum WsClientEvent {
     Text(String),
     Ping(Vec<u8>),
@@ -65,6 +74,7 @@ pub(crate) enum WsClientEvent {
     Disconnected,
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 struct InFlightText {
     payload: Vec<u8>,
     fragments: usize,
@@ -72,12 +82,14 @@ struct InFlightText {
 
 /// Server-side RFC 6455 WebSocket session backed by `tungstenite::protocol::frame::FrameSocket`
 /// with explicit [`WebSocketConfig`] size/masking limits and fragment flood protection.
+#[cfg(feature = "cdp-tungstenite")]
 pub(crate) struct CdpWsSession {
     socket: FrameSocket<TcpStream>,
     config: WebSocketConfig,
     in_flight: Option<InFlightText>,
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 impl CdpWsSession {
     pub(crate) fn new(stream: TcpStream, max_frame_bytes: usize) -> Self {
         let config = WebSocketConfig::default()
@@ -217,10 +229,12 @@ impl CdpWsSession {
     }
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 const fn is_valid_rfc6455_close_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn validate_client_close_payload(payload: &[u8]) -> u16 {
     match payload.len() {
         0 => 1000,
@@ -238,7 +252,7 @@ fn validate_client_close_payload(payload: &[u8]) -> u16 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cdp-tungstenite"))]
 mod tests {
     use super::*;
 

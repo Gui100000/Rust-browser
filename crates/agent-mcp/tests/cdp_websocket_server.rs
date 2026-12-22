@@ -5,14 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+#[cfg(feature = "cdp-tungstenite")]
 use agent_mcp::cdp_server::{WsOpcode, compute_websocket_accept};
 use agent_mcp::{
-    AsyncCdpBridge, AsyncSharedStateOrchestrator, CDP_PROTOCOL_VERSION, CdpBridge, CdpCommand,
-    CdpServer, CdpServerConfig, CdpServerError, MCP_ERR_HUMAN_APPROVAL_REQUIRED,
-    MCP_ERR_ZERO_TOKEN_SLEEP, SharedStateOrchestrator,
+    AsyncCdpBridge, AsyncSharedStateOrchestrator, CdpBridge, CdpCommand, CdpServer,
+    CdpServerConfig, CdpServerError, SharedStateOrchestrator,
 };
+#[cfg(feature = "cdp-tungstenite")]
+use agent_mcp::{CDP_PROTOCOL_VERSION, MCP_ERR_HUMAN_APPROVAL_REQUIRED, MCP_ERR_ZERO_TOKEN_SLEEP};
 use browser_core::{ControlMode, StoragePartitionId, TabId, TrustLevel};
-use serde_json::{Value, json};
+#[cfg(feature = "cdp-tungstenite")]
+use serde_json::Value;
+use serde_json::json;
 use web_engine::{AsyncMockWebEngineFactory, MockWebEngine};
 
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
@@ -54,6 +58,7 @@ fn http_get(addr: SocketAddr, path: &str, extra_headers: &[(&str, &str)]) -> (u1
     (status, body.to_owned())
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     let mut stream = TcpStream::connect(addr).expect("connect to CDP WS server");
     stream
@@ -86,6 +91,7 @@ fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     stream
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_send_masked(stream: &mut TcpStream, opcode: WsOpcode, payload: &[u8]) {
     let mask = [0x12, 0x34, 0x56, 0x78];
     let mut frame = Vec::new();
@@ -104,6 +110,7 @@ fn ws_send_masked(stream: &mut TcpStream, opcode: WsOpcode, payload: &[u8]) {
     stream.flush().expect("flush WS client frame");
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).expect("read server WS header");
@@ -132,6 +139,7 @@ fn ws_read_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     (opcode, payload)
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_cdp_call(stream: &mut TcpStream, cmd: &Value) -> Value {
     let text = cmd.to_string();
     ws_send_masked(stream, WsOpcode::Text, text.as_bytes());
@@ -165,6 +173,7 @@ fn cdp_server_rejects_non_loopback_bind_and_disallowed_origin() {
     assert_eq!(status, 403);
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_http_discovery_and_websocket_all_seven_commands_and_safety_gates() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(

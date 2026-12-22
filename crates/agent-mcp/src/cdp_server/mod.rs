@@ -18,12 +18,16 @@ pub mod events;
 pub mod targets;
 pub(crate) mod ws_session;
 
-use std::io::{self, ErrorKind, Read, Write};
+#[cfg(feature = "cdp-tungstenite")]
+use std::io::Write;
+use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "cdp-tungstenite")]
+use std::time::Instant;
 
 use browser_core::{TabId, TrustLevel, redact_sensitive_text};
 use serde_json::{Value, json};
@@ -37,15 +41,19 @@ use crate::http_transport::{
     validate_loopback_host_header_for_port, validate_loopback_origin_for_port, write_http_response,
 };
 use crate::orchestrator::SharedStateOrchestrator;
+use crate::protocol::DEFAULT_MAX_JSONRPC_FRAME_BYTES;
+#[cfg(feature = "cdp-tungstenite")]
 use crate::protocol::{
-    CdpCommand, DEFAULT_MAX_JSONRPC_FRAME_BYTES, JSONRPC_INVALID_PARAMS, JSONRPC_PARSE_ERROR,
-    JsonRpcError, redact_json_value,
+    CdpCommand, JSONRPC_INVALID_PARAMS, JSONRPC_PARSE_ERROR, JsonRpcError, redact_json_value,
 };
 use crate::wasi_runtime::decode_base64_bounded;
 
 pub use events::CdpDomainSubscriptions;
+#[cfg(feature = "cdp-tungstenite")]
+pub use ws_session::compute_websocket_accept;
+#[cfg(feature = "cdp-tungstenite")]
 use ws_session::{CdpWsSession, WsClientEvent};
-pub use ws_session::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode, compute_websocket_accept};
+pub use ws_session::{DEFAULT_MAX_WS_FRAGMENTS, WsOpcode};
 
 /// Hard upper bound for inbound CDP WebSocket frame size (4 MiB).
 pub const HARD_MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -708,82 +716,105 @@ fn handle_ws_upgrade(
         return;
     }
 
-    let accept = compute_websocket_accept(ws_key);
-    let handshake = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
-        return;
+    #[cfg(not(feature = "cdp-tungstenite"))]
+    {
+        let _ = (ws_key, target_tab, host, shutdown, config);
+        let _ = write_http_response(
+            &mut stream,
+            501,
+            "Not Implemented",
+            &[],
+            "application/json",
+            br#"{"error":"CDP WebSocket transport requires the `cdp-tungstenite` Cargo feature"}"#,
+        );
+        close_http_gracefully(&mut stream);
     }
 
-    let max_frame_bytes = config.effective_max_frame_bytes();
-    let max_trust = config.effective_max_trust_level();
-    let idle_timeout = config.effective_ws_idle_timeout();
-    let mut last_activity = Instant::now();
-    let mut ws = CdpWsSession::new(stream, max_frame_bytes);
-    let mut event_pusher = events::CdpEventPusher::new(target_tab, host);
-
-    while !shutdown.load(Ordering::SeqCst) {
-        let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
-        if remaining.is_zero() {
-            ws.close_gracefully(1001);
-            break;
+    #[cfg(feature = "cdp-tungstenite")]
+    {
+        let accept = compute_websocket_accept(ws_key);
+        let handshake = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
         }
-        let max_slice = if event_pusher.any_enabled() {
-            Duration::from_millis(25)
-        } else {
-            Duration::from_millis(200)
-        };
-        let poll_slice = remaining.min(max_slice).max(Duration::from_millis(1));
-        let _ = ws.stream_mut().set_read_timeout(Some(poll_slice));
 
-        match ws.read_event() {
-            WsClientEvent::Ping(payload) => {
-                last_activity = Instant::now();
-                if ws.send_pong(payload).is_err() {
-                    break;
-                }
-            }
-            WsClientEvent::Pong => {
-                last_activity = Instant::now();
-            }
-            WsClientEvent::Close(response_code) => {
-                ws.close_gracefully(response_code);
+        let max_frame_bytes = config.effective_max_frame_bytes();
+        let max_trust = config.effective_max_trust_level();
+        let idle_timeout = config.effective_ws_idle_timeout();
+        let mut last_activity = Instant::now();
+        let mut ws = CdpWsSession::new(stream, max_frame_bytes);
+        let mut event_pusher = events::CdpEventPusher::new(target_tab, host);
+
+        while !shutdown.load(Ordering::SeqCst) {
+            let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
+            if remaining.is_zero() {
+                ws.close_gracefully(1001);
                 break;
             }
-            WsClientEvent::Binary => {
-                ws.close_gracefully(1003);
-                break;
-            }
-            WsClientEvent::Text(text) => {
-                last_activity = Instant::now();
-                let reply =
-                    dispatch_cdp_text_frame(&text, target_tab, max_trust, host, &mut event_pusher);
-                if ws.send_text(&reply).is_err() {
+            let max_slice = if event_pusher.any_enabled() {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(200)
+            };
+            let poll_slice = remaining.min(max_slice).max(Duration::from_millis(1));
+            let _ = ws.stream_mut().set_read_timeout(Some(poll_slice));
+
+            match ws.read_event() {
+                WsClientEvent::Ping(payload) => {
+                    last_activity = Instant::now();
+                    if ws.send_pong(payload).is_err() {
+                        break;
+                    }
+                }
+                WsClientEvent::Pong => {
+                    last_activity = Instant::now();
+                }
+                WsClientEvent::Close(response_code) => {
+                    ws.close_gracefully(response_code);
                     break;
                 }
-                if event_pusher.flush_events(&mut ws, host, true).is_err() {
+                WsClientEvent::Binary => {
+                    ws.close_gracefully(1003);
                     break;
                 }
-            }
-            WsClientEvent::IdleTick => {
-                if last_activity.elapsed() >= idle_timeout {
-                    ws.close_gracefully(1001);
+                WsClientEvent::Text(text) => {
+                    last_activity = Instant::now();
+                    let reply = dispatch_cdp_text_frame(
+                        &text,
+                        target_tab,
+                        max_trust,
+                        host,
+                        &mut event_pusher,
+                    );
+                    if ws.send_text(&reply).is_err() {
+                        break;
+                    }
+                    if event_pusher.flush_events(&mut ws, host, true).is_err() {
+                        break;
+                    }
+                }
+                WsClientEvent::IdleTick => {
+                    if last_activity.elapsed() >= idle_timeout {
+                        ws.close_gracefully(1001);
+                        break;
+                    }
+                    if event_pusher.flush_events(&mut ws, host, false).is_err() {
+                        break;
+                    }
+                }
+                WsClientEvent::ProtocolViolation(code) => {
+                    ws.close_gracefully(code);
                     break;
                 }
-                if event_pusher.flush_events(&mut ws, host, false).is_err() {
-                    break;
-                }
+                WsClientEvent::Disconnected => break,
             }
-            WsClientEvent::ProtocolViolation(code) => {
-                ws.close_gracefully(code);
-                break;
-            }
-            WsClientEvent::Disconnected => break,
         }
     }
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn dispatch_cdp_text_frame(
     text: &str,
     target_tab: Option<TabId>,
@@ -869,6 +900,7 @@ fn dispatch_cdp_text_frame(
     }
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn encode_cdp_error(id: u64, code: i32, message: &str, data: Option<Value>) -> String {
     let mut err_obj = json!({
         "code": code,

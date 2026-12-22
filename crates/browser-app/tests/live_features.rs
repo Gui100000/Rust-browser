@@ -46,6 +46,7 @@ fn send_raw_http(addr: SocketAddr, request: &str) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn encode_masked_client_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 10);
     out.push(0x81); // FIN + Text
@@ -66,6 +67,7 @@ fn encode_masked_client_text_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn read_unmasked_server_text_frame(stream: &mut TcpStream) -> String {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).expect("read ws header");
@@ -219,44 +221,60 @@ fn live_loopback_cdp_discovery_and_websocket_roundtrip() {
     assert!(list_resp.contains(&format!("/devtools/page/{}", tab_id.0)));
 
     // 3. RFC 6455 WebSocket upgrade on /devtools/page/{tab_id} + command dispatch
-    let mut ws = TcpStream::connect(addr).expect("connect to CDP WS");
-    ws.set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("set read timeout");
-    let upgrade_req = format!(
-        "GET /devtools/page/{} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        tab_id.0
-    );
-    ws.write_all(upgrade_req.as_bytes())
-        .expect("write upgrade request");
-    ws.flush().expect("flush upgrade request");
+    #[cfg(feature = "cdp-tungstenite")]
+    {
+        let mut ws = TcpStream::connect(addr).expect("connect to CDP WS");
+        ws.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let upgrade_req = format!(
+            "GET /devtools/page/{} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            tab_id.0
+        );
+        ws.write_all(upgrade_req.as_bytes())
+            .expect("write upgrade request");
+        ws.flush().expect("flush upgrade request");
 
-    let mut resp_bytes = Vec::new();
-    let mut byte = [0u8; 1];
-    while !resp_bytes.ends_with(b"\r\n\r\n") {
-        ws.read_exact(&mut byte).expect("read upgrade header");
-        resp_bytes.push(byte[0]);
+        let mut resp_bytes = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_bytes.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).expect("read upgrade header");
+            resp_bytes.push(byte[0]);
+        }
+        let upgrade_resp = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            upgrade_resp.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "expected 101 Switching Protocols, got: {upgrade_resp}"
+        );
+
+        // Send a masked CDP text frame for Page.navigate without trust -> fail-closed gated.
+        let cmd =
+            r#"{"id":7,"method":"Page.navigate","params":{"url":"https://www.rust-lang.org"}}"#;
+        let frame = encode_masked_client_text_frame(cmd.as_bytes(), [0x12, 0x34, 0x56, 0x78]);
+        ws.write_all(&frame).expect("write masked WS text frame");
+        ws.flush().expect("flush WS frame");
+
+        let reply = read_unmasked_server_text_frame(&mut ws);
+        assert!(
+            reply.contains("\"id\":7"),
+            "expected reply matching id 7: {reply}"
+        );
+        assert!(
+            reply.contains("\"error\""),
+            "untrusted Page.navigate must fail closed under TaintFirewall/HITL: {reply}"
+        );
     }
-    let upgrade_resp = String::from_utf8_lossy(&resp_bytes);
-    assert!(
-        upgrade_resp.starts_with("HTTP/1.1 101 Switching Protocols"),
-        "expected 101 Switching Protocols, got: {upgrade_resp}"
-    );
-
-    // Send a masked CDP text frame for Page.navigate without trust -> fail-closed gated.
-    let cmd = r#"{"id":7,"method":"Page.navigate","params":{"url":"https://www.rust-lang.org"}}"#;
-    let frame = encode_masked_client_text_frame(cmd.as_bytes(), [0x12, 0x34, 0x56, 0x78]);
-    ws.write_all(&frame).expect("write masked WS text frame");
-    ws.flush().expect("flush WS frame");
-
-    let reply = read_unmasked_server_text_frame(&mut ws);
-    assert!(
-        reply.contains("\"id\":7"),
-        "expected reply matching id 7: {reply}"
-    );
-    assert!(
-        reply.contains("\"error\""),
-        "untrusted Page.navigate must fail closed under TaintFirewall/HITL: {reply}"
-    );
+    #[cfg(not(feature = "cdp-tungstenite"))]
+    {
+        let upgrade_req = format!(
+            "GET /devtools/page/{} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            tab_id.0
+        );
+        let upgrade_resp = send_raw_http(addr, &upgrade_req);
+        assert!(
+            upgrade_resp.starts_with("HTTP/1.1 501 Not Implemented"),
+            "expected 501 Not Implemented without cdp-tungstenite, got: {upgrade_resp}"
+        );
+    }
 
     handle.shutdown();
 }

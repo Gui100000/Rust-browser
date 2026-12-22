@@ -7,12 +7,15 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::io::{ErrorKind, Read, Write};
+#[cfg(feature = "cdp-tungstenite")]
+use std::io::ErrorKind;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+#[cfg(feature = "cdp-tungstenite")]
 use agent_mcp::cdp_server::{WsOpcode, compute_websocket_accept};
 use agent_mcp::{
     AgentError, AsyncCdpBridge, AsyncSharedStateOrchestrator, CdpBridge, CdpCommand, CdpServer,
@@ -24,6 +27,7 @@ use web_engine::{
     AriaRole, AsyncMockWebEngineFactory, MockWebEngine, NodeId, SemanticGraph, SemanticNode,
 };
 
+#[cfg(feature = "cdp-tungstenite")]
 const VALID_WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
 fn block_on_ready<F: Future>(fut: F) -> F::Output {
@@ -87,6 +91,7 @@ fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     let mut stream = TcpStream::connect(addr).expect("connect to CDP WS server");
     stream
@@ -112,6 +117,7 @@ fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
     stream
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_send_masked_frame(stream: &mut TcpStream, fin: bool, opcode: WsOpcode, payload: &[u8]) {
     let mask = [0x12, 0x34, 0x56, 0x78];
     let mut frame = Vec::new();
@@ -130,6 +136,7 @@ fn ws_send_masked_frame(stream: &mut TcpStream, fin: bool, opcode: WsOpcode, pay
     stream.flush().expect("flush WS client frame");
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_try_read_server_frame(stream: &mut TcpStream, timeout: Duration) -> Option<(u8, Vec<u8>)> {
     stream
         .set_read_timeout(Some(timeout))
@@ -167,6 +174,7 @@ fn ws_try_read_server_frame(stream: &mut TcpStream, timeout: Duration) -> Option
     Some((opcode, payload))
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 fn ws_read_json(stream: &mut TcpStream) -> Value {
     let (opcode, payload) =
         ws_try_read_server_frame(stream, Duration::from_secs(3)).expect("expected WS frame");
@@ -605,6 +613,7 @@ fn sync_and_async_orchestrators_support_all_new_cdp_domains_and_pre_auth_gates()
     .expect("async closeTarget");
 }
 
+#[cfg(feature = "cdp-tungstenite")]
 #[test]
 fn cdp_server_pushes_domain_events_interleaves_with_ws_reader_and_pauses_on_zero_token_sleep() {
     let orch = Arc::new(Mutex::new(SharedStateOrchestrator::new(

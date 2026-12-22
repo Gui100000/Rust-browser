@@ -20,7 +20,9 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(feature = "cdp-tungstenite")]
+use std::net::Shutdown;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -377,6 +379,7 @@ fn build_post_mcp(host: &str, extra_headers: &str, body: &str) -> Vec<u8> {
 
 /// Performs a valid RFC 6455 WebSocket upgrade against `addr` at `path` with `bearer_token` and
 /// returns the upgraded TCP stream.
+#[cfg(feature = "cdp-tungstenite")]
 fn connect_cdp_websocket(addr: SocketAddr, path: &str, bearer_token: &str) -> TcpStream {
     let mut stream =
         TcpStream::connect_timeout(&addr, IO_TIMEOUT).expect("TCP connect to CDP server");
@@ -422,6 +425,7 @@ fn connect_cdp_websocket(addr: SocketAddr, path: &str, bearer_token: &str) -> Tc
 }
 
 /// Encodes a client-to-server RFC 6455 WebSocket frame (with optional masking).
+#[cfg(feature = "cdp-tungstenite")]
 fn encode_ws_client_frame(
     first_byte: u8,
     masked: bool,
@@ -452,6 +456,7 @@ fn encode_ws_client_frame(
 }
 
 /// Reads a single unmasked server-to-client RFC 6455 WebSocket frame.
+#[cfg(feature = "cdp-tungstenite")]
 fn read_ws_server_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 2];
     stream
@@ -1051,8 +1056,20 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
         400
     );
 
+    #[cfg(not(feature = "cdp-tungstenite"))]
+    {
+        let valid_ws_req = format!(
+            "GET /devtools/browser HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        assert_eq!(
+            http_status_code(&send_raw_http(addr, valid_ws_req.as_bytes())),
+            501
+        );
+    }
+
     // 3c. Malformed WebSocket frames over real upgraded connections.
     // (i) Unmasked client text frame -> server closes with 1002 (Protocol Error).
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let unmasked = encode_ws_client_frame(0x81, false, b"{}", [0; 4]);
@@ -1065,6 +1082,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // (ii) Oversized 64-bit payload length (100 MiB declared) -> Close 1009 (Message Too Big).
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let mut oversized_hdr = Vec::with_capacity(14);
@@ -1082,6 +1100,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // (iii) Invalid opcode (0x7) -> Close 1002.
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let bad_op = encode_ws_client_frame(0x87, true, b"", [1, 2, 3, 4]);
@@ -1094,6 +1113,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // (iv) Non-zero RSV1 bit (0xC1 = FIN | RSV1 | Text) -> Close 1002.
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let bad_rsv = encode_ws_client_frame(0xC1, true, b"{}", [5, 6, 7, 8]);
@@ -1106,6 +1126,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // (v) Truncated frame (declare 64 bytes, send only 4 bytes + shutdown write) -> clean close.
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let truncated = [0x81u8, 0x80 | 64, 1, 2, 3, 4, b'a', b'b', b'c', b'd'];
@@ -1116,6 +1137,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // (vi) Ping flood + Close -> Pong replies and clean Close 1000.
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         for i in 0u8..16 {
@@ -1144,6 +1166,7 @@ fn red_team_cdp_websocket_dns_rebinding_malformed_frames_and_malicious_commands(
     }
 
     // 3d. Malicious CDP commands over upgraded WebSocket: SSRF, file read, script exec, secret leak.
+    #[cfg(feature = "cdp-tungstenite")]
     {
         let mut ws = connect_cdp_websocket(addr, "/devtools/browser", &bearer_token);
         let malicious_cmds = [

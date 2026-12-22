@@ -2,12 +2,12 @@
 # Validated on PRs and synced idempotently on main by .github/workflows/labels-and-milestones.yml.
 
 - title: "v0.1.0-pre.2"
-  state: "open"
-  description: "Active Windows x86_64 and Android ARM64 prerelease cycle covering Pure-Rust web compatibility, cross-device FFI polish, and automated milestone parity."
+  state: "closed"
+  description: "Superseded Windows x86_64 and Android ARM64 prerelease cycle covering Pure-Rust web compatibility, cross-device FFI polish, and automated milestone parity."
 
 - title: "v0.1.0-pre.3"
-  state: "closed"
-  description: "Superseded prerelease cycle renumbered to v0.1.0-pre.1 during prerelease cleanup and renumbering."
+  state: "open"
+  description: "Active Windows x86_64 and Android ARM64 prerelease cycle covering Waves 34–35 UX/accessibility polish, Android in-app update UI, passkey store hardening, and joint manifest publishing."
 
 - title: "v0.1.0"
   state: "open"

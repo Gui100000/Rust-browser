@@ -129,7 +129,7 @@ pub use host::{
 pub use input::{
     AccessibilityActionKind, ArrowDirection, FocusExitDirection, InputEvent, InputOutcome,
     PointerButton, ShellActionCommand, ShortcutAction, ShortcutBinding, ShortcutMap,
-    SwipeDirection, UiCommand,
+    SwipeDirection, UiCommand, VIEWPORT_ZOOM_STEP_FACTOR,
 };
 pub use layout::{
     ChromePlacement, LayoutMode, LayoutScaleMetrics, Rect, ResponsiveLayout, SafeAreaInsets,

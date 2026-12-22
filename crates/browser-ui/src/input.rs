@@ -17,6 +17,10 @@ use crate::safety_prompt::{
 use crate::tab_context_ui::TabContextCommand;
 use crate::translation_ui::TranslationOverrideCommand;
 
+/// Standard multiplicative step factor for keyboard viewport zoom shortcuts (`Ctrl/Cmd+=`,
+/// `Ctrl/Cmd++`, `Ctrl/Cmd+-`), stepping from 100% to 125% (`1.25`) or 80% (`1.0 / 1.25`).
+pub const VIEWPORT_ZOOM_STEP_FACTOR: f32 = 1.25;
+
 /// Mouse or stylus button identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +198,12 @@ pub enum ShortcutAction {
     ToggleTabContextPanel,
     /// Opens or focuses the in-page Find-in-Page search bar (`Ctrl+F` / `Cmd+F`).
     FindInPage,
+    /// Increases the active web viewport zoom level (`Ctrl+=` / `Ctrl++` / `Cmd+=` / `Cmd++`).
+    ZoomIn,
+    /// Decreases the active web viewport zoom level (`Ctrl+-` / `Cmd+-`).
+    ZoomOut,
+    /// Resets the active web viewport zoom level to 100% (`Ctrl+0` / `Cmd+0`).
+    ResetZoom,
 }
 
 impl ShortcutAction {
@@ -218,6 +228,9 @@ impl ShortcutAction {
             Self::ToggleActionLog => "toggle_action_log",
             Self::ToggleTabContextPanel => "toggle_tab_context_panel",
             Self::FindInPage => "find_in_page",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ResetZoom => "reset_zoom",
         }
     }
 
@@ -242,6 +255,9 @@ impl ShortcutAction {
             "toggle_action_log" => Some(Self::ToggleActionLog),
             "toggle_tab_context_panel" => Some(Self::ToggleTabContextPanel),
             "find_in_page" => Some(Self::FindInPage),
+            "zoom_in" => Some(Self::ZoomIn),
+            "zoom_out" => Some(Self::ZoomOut),
+            "reset_zoom" => Some(Self::ResetZoom),
             _ => None,
         }
     }
@@ -305,7 +321,20 @@ impl ShortcutBinding {
         let mut meta = false;
         let mut key_part: Option<&str> = None;
 
-        for token in combo.split('+').map(str::trim).filter(|t| !t.is_empty()) {
+        let trimmed = combo.trim();
+        let (modifier_segment, explicit_plus_key) = if trimmed == "+" {
+            ("", true)
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            (prefix, true)
+        } else {
+            (trimmed, false)
+        };
+
+        for token in modifier_segment
+            .split('+')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             match token.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => ctrl = true,
                 "alt" | "option" => alt = true,
@@ -313,6 +342,9 @@ impl ShortcutBinding {
                 "meta" | "cmd" | "command" | "super" => meta = true,
                 _ => key_part = Some(token),
             }
+        }
+        if explicit_plus_key {
+            key_part = Some("+");
         }
 
         let Some(key) = key_part else {
@@ -405,6 +437,18 @@ impl Default for ShortcutMap {
             ShortcutAction::FindInPage,
             ShortcutBinding::new("F", true, false, false, false),
         );
+        bindings.insert(
+            ShortcutAction::ZoomIn,
+            ShortcutBinding::new("=", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ZoomOut,
+            ShortcutBinding::new("-", true, false, false, false),
+        );
+        bindings.insert(
+            ShortcutAction::ResetZoom,
+            ShortcutBinding::new("0", true, false, false, false),
+        );
         Self { bindings }
     }
 }
@@ -457,9 +501,38 @@ impl ShortcutMap {
             {
                 return Some(action);
             }
+            if Self::matches_zoom_in_alias(action, binding, combo) {
+                return Some(action);
+            }
         }
 
         None
+    }
+
+    fn matches_zoom_in_alias(
+        action: ShortcutAction,
+        primary: &ShortcutBinding,
+        combo: &str,
+    ) -> bool {
+        if action != ShortcutAction::ZoomIn
+            || !primary.enabled
+            || !primary.ctrl
+            || primary.alt
+            || primary.shift
+            || primary.meta
+            || primary.key != "="
+        {
+            return false;
+        }
+        let aliases = [
+            ShortcutBinding::new("+", true, false, false, false),
+            ShortcutBinding::new("+", false, false, false, true),
+            ShortcutBinding::new("+", true, false, true, false),
+            ShortcutBinding::new("+", false, false, true, true),
+            ShortcutBinding::new("=", true, false, true, false),
+            ShortcutBinding::new("=", false, false, true, true),
+        ];
+        aliases.iter().any(|alias| alias.matches_combo(combo))
     }
 
     fn macos_secondary_binding(
@@ -537,6 +610,12 @@ pub enum UiCommand {
         /// Assistive-technology action to execute.
         action: AccessibilityActionKind,
     },
+    /// Increases the active web viewport zoom level by one standard step.
+    ZoomIn,
+    /// Decreases the active web viewport zoom level by one standard step.
+    ZoomOut,
+    /// Resets the active web viewport zoom level to 100% (`1.0`).
+    ResetZoom,
 }
 
 /// Unified additive shell command stream emitted by [`crate::HeadlessUiShell`] for

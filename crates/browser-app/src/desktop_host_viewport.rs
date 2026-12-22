@@ -142,3 +142,17 @@ pub(crate) fn handle_desktop_viewport_text_input(
 ) -> bool {
     apply_focused_viewport_text_input(app, text, backspace_count).consumed
 }
+
+/// Handles a desktop `ChromeRenderAction::ZoomViewport { delta }` action.
+///
+/// Returns `true` when the clamped viewport zoom changed and the viewport should repaint.
+pub(crate) fn handle_desktop_viewport_zoom(app: &mut BrowserApp, delta: f32) -> bool {
+    app.zoom_viewport_by(delta)
+}
+
+/// Handles a desktop `ChromeRenderAction::ResetViewportZoom` action.
+///
+/// Returns `true` when the viewport zoom changed back to 100% and the viewport should repaint.
+pub(crate) fn handle_desktop_viewport_zoom_reset(app: &mut BrowserApp) -> bool {
+    app.reset_viewport_zoom()
+}

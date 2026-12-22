@@ -351,10 +351,63 @@ impl BrowserApp {
                     let _ = self.execute_viewport_accessibility_action(*node_id, action.clone());
                 }
                 UiCommand::FocusUrlBar => {}
+                UiCommand::ZoomIn => {
+                    let _ = self.zoom_viewport_by(browser_ui::VIEWPORT_ZOOM_STEP_FACTOR);
+                }
+                UiCommand::ZoomOut => {
+                    let _ = self.zoom_viewport_by(1.0 / browser_ui::VIEWPORT_ZOOM_STEP_FACTOR);
+                }
+                UiCommand::ResetZoom => {
+                    let _ = self.reset_viewport_zoom();
+                }
             }
         }
         self.drain_and_apply_shell_commands();
         outcome
+    }
+
+    /// Multiplies the active web viewport zoom factor by `delta` (clamped to `[0.5, 4.0]`),
+    /// synchronizes [`HeadlessUiShell::viewport_zoom`], and updates viewport accessibility bounds
+    /// via [`Self::sync_viewport_accessibility`] when zoom changed.
+    ///
+    /// Non-finite or non-positive deltas are ignored and return `false`.
+    pub fn zoom_viewport_by(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() || delta <= 0.0 {
+            return false;
+        }
+        let before = self.web_engine().viewport_zoom();
+        let raw_next = before * delta;
+        let target = if (raw_next - 1.0).abs() < 1e-4 {
+            1.0
+        } else {
+            raw_next
+        };
+        let after = self
+            .orchestrator_mut()
+            .engine_mut()
+            .set_viewport_zoom(target);
+        self.ui.set_viewport_zoom(after);
+        if (after - before).abs() > f32::EPSILON {
+            self.sync_viewport_accessibility();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets the active web viewport zoom factor to `1.0` (100%), synchronizes
+    /// [`HeadlessUiShell::viewport_zoom`], and updates viewport accessibility bounds via
+    /// [`Self::sync_viewport_accessibility`] when zoom changed.
+    pub fn reset_viewport_zoom(&mut self) -> bool {
+        let before = self.web_engine().viewport_zoom();
+        let after = self.orchestrator_mut().engine_mut().set_viewport_zoom(1.0);
+        self.ui.set_viewport_zoom(after);
+        if (after - before).abs() > f32::EPSILON {
+            self.sync_viewport_accessibility();
+            true
+        } else {
+            false
+        }
     }
 
     /// Drains and applies queued [`ShellActionCommand::BrowserControl`],

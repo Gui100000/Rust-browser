@@ -29,7 +29,8 @@ use crate::desktop_host_commands::{
     apply_desktop_export_encrypted_bundle, apply_desktop_export_history_csv,
     apply_desktop_import_bookmarks_csv, apply_desktop_import_bookmarks_html,
     apply_desktop_import_encrypted_bundle, apply_desktop_import_history_csv,
-    apply_desktop_viewport_capture_to_media_editor, drain_live_shell_commands,
+    apply_desktop_revoke_pre_authorization, apply_desktop_viewport_capture_to_media_editor,
+    drain_live_shell_commands,
 };
 use crate::desktop_host_sync::{
     apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
@@ -42,6 +43,7 @@ pub(crate) use crate::desktop_host_sync::{
 };
 use crate::desktop_host_viewport::{
     handle_desktop_viewport_click, handle_desktop_viewport_text_input,
+    handle_desktop_viewport_zoom, handle_desktop_viewport_zoom_reset,
 };
 use crate::desktop_hotswap::{ActiveLoopbackBridge, detach_to_background, handle_host_event};
 use crate::live_session::AsyncHandoffResolutionRequest;
@@ -555,24 +557,7 @@ fn apply_chrome_action_internal(
             false
         }
         ChromeRenderAction::RevokePreAuthorization(grant_id) => {
-            match app.revoke_pre_authorization(grant_id) {
-                Ok(true) => {}
-                Ok(false) => {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.revoke_pre_authorization",
-                        "pre-authorization grant was not found or already revoked",
-                    ));
-                }
-                Err(err) => {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.revoke_pre_authorization",
-                        &err.to_string(),
-                    ));
-                }
-            }
-            false
+            apply_desktop_revoke_pre_authorization(app, grant_id, errors)
         }
         ChromeRenderAction::ClearBrowsingData(scope) => {
             apply_desktop_clear_browsing_data(app, *scope, errors)
@@ -636,6 +621,8 @@ fn apply_chrome_action_internal(
         ChromeRenderAction::ScrollViewport { delta_x, delta_y } => {
             apply_coalesced_scroll(app, *delta_x, *delta_y)
         }
+        ChromeRenderAction::ZoomViewport { delta } => handle_desktop_viewport_zoom(app, *delta),
+        ChromeRenderAction::ResetViewportZoom => handle_desktop_viewport_zoom_reset(app),
         ChromeRenderAction::ClickViewport { local_x, local_y } => handle_desktop_viewport_click(
             app,
             *local_x,

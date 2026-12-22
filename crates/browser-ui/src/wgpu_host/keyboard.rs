@@ -5,6 +5,7 @@ use crate::accessibility::{ChromeFocusTarget, ViewportBounds, ViewportNodeRole};
 use crate::browsing::BrowserDrawerKind;
 use crate::input::{
     ArrowDirection, InputEvent, InputOutcome, ShellActionCommand, ShortcutAction, UiCommand,
+    VIEWPORT_ZOOM_STEP_FACTOR,
 };
 use crate::safety_prompt::PreAuthDecisionCommand;
 use crate::shell::{HeadlessUiShell, UiShell};
@@ -547,6 +548,19 @@ fn route_input_outcome(
                     .actions
                     .push(ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth });
             }
+            UiCommand::ZoomIn => {
+                result.actions.push(ChromeRenderAction::ZoomViewport {
+                    delta: VIEWPORT_ZOOM_STEP_FACTOR,
+                });
+            }
+            UiCommand::ZoomOut => {
+                result.actions.push(ChromeRenderAction::ZoomViewport {
+                    delta: 1.0 / VIEWPORT_ZOOM_STEP_FACTOR,
+                });
+            }
+            UiCommand::ResetZoom => {
+                result.actions.push(ChromeRenderAction::ResetViewportZoom);
+            }
             other => {
                 shell.push_shell_command(ShellActionCommand::Core(other));
             }
@@ -657,6 +671,9 @@ const fn egui_key_to_shortcut_name(key: egui::Key) -> Option<&'static str> {
         egui::Key::F12 => Some("F12"),
         egui::Key::OpenBracket => Some("["),
         egui::Key::CloseBracket => Some("]"),
+        egui::Key::Plus => Some("+"),
+        egui::Key::Equals => Some("="),
+        egui::Key::Minus => Some("-"),
         _ => None,
     }
 }

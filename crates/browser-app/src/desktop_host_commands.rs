@@ -371,7 +371,37 @@ fn dispatch_core_ui_command(
             }
         }
         UiCommand::FocusUrlBar => false,
+        UiCommand::ZoomIn => app.zoom_viewport_by(browser_ui::VIEWPORT_ZOOM_STEP_FACTOR),
+        UiCommand::ZoomOut => app.zoom_viewport_by(1.0 / browser_ui::VIEWPORT_ZOOM_STEP_FACTOR),
+        UiCommand::ResetZoom => app.reset_viewport_zoom(),
     }
+}
+
+/// Revokes an active pre-authorization grant from the desktop Settings drawer, recording a
+/// redacted error when the grant is missing or revocation fails.
+pub(crate) fn apply_desktop_revoke_pre_authorization(
+    app: &mut BrowserApp,
+    grant_id: &str,
+    errors: &mut Vec<String>,
+) -> bool {
+    match app.revoke_pre_authorization(grant_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            errors.push(record_redacted_desktop_error(
+                app,
+                "desktop.revoke_pre_authorization",
+                "pre-authorization grant was not found or already revoked",
+            ));
+        }
+        Err(err) => {
+            errors.push(record_redacted_desktop_error(
+                app,
+                "desktop.revoke_pre_authorization",
+                &err.to_string(),
+            ));
+        }
+    }
+    false
 }
 
 /// Routes desktop `ClearHistory` through [`BrowserApp::try_clear_browsing_data`] for history-only

@@ -34,6 +34,7 @@ persistence = ["browser-core/persistence"]
 desktop-keyring = ["browser-core/desktop-keyring"]
 media = ["file-normalizer/media"]
 rmcp-transport = ["agent-mcp/rmcp-transport"]
+cdp-tungstenite = ["agent-mcp/cdp-tungstenite"]
 updater = ["browser-core/updater", "dep:serde_json"]
 webauthn = ["browser-core/webauthn"]
 

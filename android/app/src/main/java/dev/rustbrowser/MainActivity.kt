@@ -718,6 +718,14 @@ class MainActivity : Activity() {
             }
         }
 
+        findButton = makeNavButton("Find", "Find text in current page", touchMinPx) {
+            if (::findInPageController.isInitialized && findInPageController.isVisible) {
+                closeFindInPage()
+            } else {
+                openFindInPage()
+            }
+        }
+
         topBar.addView(
             modeBadge,
             LinearLayout.LayoutParams(
@@ -735,6 +743,15 @@ class MainActivity : Activity() {
         )
         topBar.addView(
             goReloadButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dpToPx(6)
+            }
+        )
+        topBar.addView(
+            findButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1055,13 +1072,6 @@ class MainActivity : Activity() {
         newTabButton = makeNavButton("+Tab", "Open a new browser tab", touchMinPx) {
             openNewTab(DEFAULT_HOME_URL)
         }
-        findButton = makeNavButton("Find", "Find text in current page", touchMinPx) {
-            if (::findInPageController.isInitialized && findInPageController.isVisible) {
-                closeFindInPage()
-            } else {
-                openFindInPage()
-            }
-        }
         emergencyStopButton = makeNavButton(
             "Stop AI",
             "Emergency Stop: halt autonomous AI agent and take human control",
@@ -1079,7 +1089,6 @@ class MainActivity : Activity() {
             forwardButton,
             tabSwitcherButton,
             newTabButton,
-            findButton,
             emergencyStopButton
         ).forEach { btn ->
             bottomBar.addView(

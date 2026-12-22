@@ -244,13 +244,16 @@ mod tests {
             },
             FfiStatus::Ok as i32
         );
+        assert!(!handle.is_null(), "browser_app_create must populate handle");
         let url = CString::new("https://example.org/ffi-find").expect("url");
         let mut tab_id = 0u64;
         assert_eq!(
             unsafe { browser_app_open_tab(handle, url.as_ptr(), &mut tab_id) },
             FfiStatus::Ok as i32
         );
-        unsafe { &mut *handle }
+        // SAFETY: `handle` was created by `browser_app_create` and verified non-null above.
+        let handle_ref = unsafe { handle.as_mut().expect("non-null BrowserAppHandle") };
+        handle_ref
             .app
             .orchestrator_mut()
             .engine_mut()
@@ -264,6 +267,10 @@ mod tests {
         assert_eq!(
             unsafe { browser_app_find_in_page_json(handle, query.as_ptr(), 0, &mut json_ptr) },
             FfiStatus::Ok as i32
+        );
+        assert!(
+            !json_ptr.is_null(),
+            "browser_app_find_in_page_json must populate out_json"
         );
         let parsed: serde_json::Value = serde_json::from_str(
             unsafe { CStr::from_ptr(json_ptr) }
@@ -285,6 +292,10 @@ mod tests {
             unsafe { browser_app_find_in_page_step_json(handle, 1, &mut step_ptr) },
             FfiStatus::Ok as i32
         );
+        assert!(
+            !step_ptr.is_null(),
+            "browser_app_find_in_page_step_json must populate out_json"
+        );
         let stepped: serde_json::Value = serde_json::from_str(
             unsafe { CStr::from_ptr(step_ptr) }
                 .to_str()
@@ -303,7 +314,9 @@ mod tests {
             unsafe { browser_app_find_in_page_close(handle) },
             FfiStatus::Ok as i32
         );
-        assert!(!unsafe { &*handle }.app.find_in_page_model().is_open);
+        // SAFETY: `handle` is still alive and verified non-null above.
+        let handle_ref = unsafe { handle.as_ref().expect("non-null BrowserAppHandle") };
+        assert!(!handle_ref.app.find_in_page_model().is_open);
 
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }

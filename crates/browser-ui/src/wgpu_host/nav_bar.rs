@@ -3,13 +3,18 @@
 //!
 //! Extracted from [`super`] to keep every desktop UI production module strictly under 1,000 lines.
 
-use crate::accessibility::AccessKitBridge;
+use browser_core::TabId;
+
+use crate::accessibility::{AccessKitBridge, ChromeFocusTarget};
 use crate::layout::{ChromePlacement, ResponsiveLayout};
 use crate::shell::{HeadlessUiShell, UiShell};
 use crate::wgpu_host::keyboard::record_chrome_bounds;
 use crate::wgpu_host::theme::ChromePalette;
 
-use super::{ChromeRenderResult, MIN_TARGET_PX, render_tab_tree_contents};
+use super::{
+    ChromeRenderAction, ChromeRenderResult, MIN_TARGET_PX, muted_selectable_text,
+    paint_focus_ring_if_focused,
+};
 
 /// Derives the logical `egui` minimum interactive target size (in unzoomed points) from
 /// [`ResponsiveLayout::min_touch_target_px`] divided by the active accessibility `font_scale`,
@@ -215,4 +220,177 @@ pub(super) fn render_tab_drawer_overlay(
     if close_requested || clicked_outside {
         shell.set_tab_drawer_open(false);
     }
+}
+
+/// Renders the hierarchical Tab Tree header, scrollable parent/child tab rows (with expand/collapse
+/// chevrons for parent tabs and matching indent alignment for leaf tabs), and `+ New Tab` button.
+///
+/// When `show_close_button` is `true` (compact overlay drawer), renders a drawer close (`×`) button
+/// and returns `true` if clicked. When `false` (docked desktop sidebar), renders a collapse (`«`)
+/// button that calls [`HeadlessUiShell::toggle_tab_sidebar_collapsed`].
+pub(super) fn render_tab_tree_contents(
+    ui: &mut egui::Ui,
+    shell: &mut HeadlessUiShell,
+    palette: &ChromePalette,
+    result: &mut ChromeRenderResult,
+    show_close_button: bool,
+) -> bool {
+    let target_px = responsive_min_target_px(shell);
+    let total_tabs = shell.tab_tree().nodes.len();
+    let mut close_drawer_clicked = false;
+    let mut collapse_sidebar_clicked = false;
+    let header_resp = ui.horizontal(|ui| {
+        ui.strong("Tab Tree");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if show_close_button {
+                if ui
+                    .add_sized([target_px, target_px], egui::Button::new("×"))
+                    .on_hover_text("Close Tab Drawer")
+                    .clicked()
+                {
+                    close_drawer_clicked = true;
+                }
+            } else if ui
+                .add_sized([target_px, target_px], egui::Button::new("«"))
+                .on_hover_text("Collapse Tab Tree sidebar")
+                .clicked()
+            {
+                collapse_sidebar_clicked = true;
+            }
+            let suffix = if total_tabs == 1 { "Tab" } else { "Tabs" };
+            ui.weak(format!("{total_tabs} Open {suffix}"));
+        });
+    });
+    if collapse_sidebar_clicked {
+        shell.toggle_tab_sidebar_collapsed();
+    }
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::TabTree,
+        header_resp.response.rect,
+    );
+    ui.separator();
+
+    let visible_tabs: Vec<(TabId, String, usize, bool, bool, bool)> = shell
+        .tab_tree()
+        .visible_nodes()
+        .into_iter()
+        .map(|n| {
+            (
+                n.tab_id,
+                n.title.clone(),
+                n.depth,
+                n.active,
+                n.has_children,
+                n.expanded,
+            )
+        })
+        .collect();
+
+    let mut close_tab_id: Option<TabId> = None;
+    let scroll_height = (ui.available_height() - (target_px + 16.0)).max(40.0);
+    egui::ScrollArea::vertical()
+        .max_height(scroll_height)
+        .show(ui, |ui| {
+            for (tab_id, title, depth, active, has_children, expanded) in visible_tabs {
+                let indent_px = f32::from(u16::try_from(depth).unwrap_or(8).min(8)) * 14.0;
+                ui.push_id(tab_id.0, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent_px);
+                        if has_children {
+                            let chevron = if expanded { "v" } else { ">" };
+                            let hover = if expanded {
+                                "Collapse child tabs"
+                            } else {
+                                "Expand child tabs"
+                            };
+                            if ui
+                                .add_sized([target_px, target_px], egui::Button::new(chevron))
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                result.actions.push(ChromeRenderAction::ToggleTabExpanded {
+                                    tab_id,
+                                    expanded: !expanded,
+                                });
+                            }
+                        } else {
+                            let _ = ui.allocate_exact_size(
+                                egui::vec2(target_px, target_px),
+                                egui::Sense::hover(),
+                            );
+                        }
+                        let display_title = if title.trim().is_empty() {
+                            "New Tab".to_owned()
+                        } else {
+                            title
+                        };
+                        let tab_width = (ui.available_width() - target_px - 8.0).max(40.0);
+                        let label = muted_selectable_text(&display_title, active, palette);
+                        let tab_resp = ui
+                            .add_sized(
+                                [tab_width, target_px],
+                                egui::Button::selectable(active, label).truncate(),
+                            )
+                            .on_hover_text(&display_title);
+                        record_chrome_bounds(
+                            ui,
+                            shell,
+                            result,
+                            AccessKitBridge::tab_node_id(tab_id),
+                            tab_resp.rect,
+                        );
+                        paint_focus_ring_if_focused(
+                            ui,
+                            shell,
+                            palette,
+                            ChromeFocusTarget::TabItem(tab_id),
+                            tab_resp.rect,
+                        );
+                        if tab_resp.clicked() {
+                            result.actions.push(ChromeRenderAction::SelectTab(tab_id));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized([target_px, target_px], egui::Button::new("×"))
+                                .on_hover_text("Close tab")
+                                .clicked()
+                            {
+                                close_tab_id = Some(tab_id);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+
+    if let Some(tab_id) = close_tab_id {
+        let _ = shell.close_tab(tab_id);
+    }
+
+    ui.separator();
+    let new_tab_resp = ui.add_sized(
+        [ui.available_width(), target_px.max(32.0)],
+        egui::Button::new("+ New Tab"),
+    );
+    record_chrome_bounds(
+        ui,
+        shell,
+        result,
+        AccessKitBridge::NEW_TAB_BUTTON_NODE_ID,
+        new_tab_resp.rect,
+    );
+    paint_focus_ring_if_focused(
+        ui,
+        shell,
+        palette,
+        ChromeFocusTarget::NewTabButton,
+        new_tab_resp.rect,
+    );
+    if new_tab_resp.clicked() {
+        let _ = shell.new_tab();
+    }
+    close_drawer_clicked
 }

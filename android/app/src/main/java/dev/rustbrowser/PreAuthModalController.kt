@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -187,6 +188,7 @@ internal class PreAuthModalController(
         }
         val countEdit = EditText(activity).apply {
             setText("3")
+            inputType = InputType.TYPE_CLASS_NUMBER
             minHeight = dp(48)
             minWidth = dp(64)
             gravity = Gravity.CENTER

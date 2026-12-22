@@ -2,15 +2,24 @@ package dev.rustbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
@@ -27,6 +36,8 @@ internal class ActionLogSheetController(
     private val onStatusFeedback: (String) -> Unit
 ) {
     internal var activeDialog: AlertDialog? = null
+        private set
+    internal var activeImportDialog: AlertDialog? = null
         private set
 
     internal lateinit var searchInput: EditText
@@ -47,6 +58,31 @@ internal class ActionLogSheetController(
         private set
     internal lateinit var clearAllButton: Button
         private set
+    internal lateinit var copyPayloadButton: Button
+        private set
+    internal lateinit var sharePayloadButton: Button
+        private set
+    internal lateinit var exportPreviewContainer: LinearLayout
+        private set
+    internal lateinit var exportPreviewScroll: ScrollView
+        private set
+    internal lateinit var exportPreviewView: TextView
+        private set
+    internal var importPayloadInput: EditText? = null
+        private set
+    internal var importPasteButton: Button? = null
+        private set
+    internal var importFormatJsonRadio: RadioButton? = null
+        private set
+    internal var importFormatNdjsonRadio: RadioButton? = null
+        private set
+    internal var importModeAppendRadio: RadioButton? = null
+        private set
+    internal var importModeReplaceRadio: RadioButton? = null
+        private set
+    internal var shareIntentLauncher: (Intent) -> Unit = { intent ->
+        activity.startActivity(intent)
+    }
     internal val segmentButtons = linkedMapOf<Int, Button>()
 
     internal var lastExportedPayload: String? = null
@@ -140,6 +176,7 @@ internal class ActionLogSheetController(
             if (exported != null) {
                 lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_JSON
                 lastExportedPayload = exported
+                updateExportPreview(exported)
                 showStatus("Exported JSON (${exported.length} chars).")
             } else {
                 showStatus("Could not export JSON action log.")
@@ -154,6 +191,7 @@ internal class ActionLogSheetController(
             if (exported != null) {
                 lastExportedFormat = BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON
                 lastExportedPayload = exported
+                updateExportPreview(exported)
                 showStatus("Exported NDJSON (${exported.length} chars).")
             } else {
                 showStatus("Could not export NDJSON action log.")
@@ -163,23 +201,8 @@ internal class ActionLogSheetController(
                 marginEnd = dp(4)
             }
         }
-        importJsonButton = makeButton("Import", "#DBEAFE", "#1D4ED8", "Import last exported action log") {
-            val payload = lastExportedPayload
-            if (payload.isNullOrBlank()) {
-                showStatus("Export a log first or provide JSON to import.")
-                return@makeButton
-            }
-            val rep = bridge.actionLogImport(
-                lastExportedFormat,
-                BrowserFfiBridge.ACTION_LOG_IMPORT_APPEND,
-                payload
-            )
-            if (rep != null) {
-                showStatus("Imported action log entries.")
-                refresh()
-            } else {
-                showStatus("Could not import action log payload.")
-            }
+        importJsonButton = makeButton("Import", "#DBEAFE", "#1D4ED8", "Import action log from JSON or NDJSON") {
+            showImportDialog()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
@@ -201,6 +224,57 @@ internal class ActionLogSheetController(
         ioRow.addView(importJsonButton)
         ioRow.addView(clearAllButton)
         root.addView(ioRow)
+
+        // Export preview + Copy / Share controls
+        val exportActionsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = matchWrap(topMarginDp = 6)
+        }
+        copyPayloadButton = makeButton("Copy", "#E2E8F0", "#0F172A", "Copy exported action log to clipboard") {
+            copyLastExportedPayload()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        sharePayloadButton = makeButton("Share", "#E2E8F0", "#0F172A", "Share exported action log via another app") {
+            shareLastExportedPayload()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        exportActionsRow.addView(copyPayloadButton)
+        exportActionsRow.addView(sharePayloadButton)
+        root.addView(exportActionsRow)
+
+        exportPreviewContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = matchWrap(topMarginDp = 6)
+        }
+        exportPreviewView = TextView(activity).apply {
+            text = ""
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#0F172A"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            contentDescription = "Exported action log payload preview"
+        }
+        exportPreviewScroll = ScrollView(activity).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(120)
+            )
+            addView(exportPreviewView)
+        }
+        exportPreviewContainer.addView(exportPreviewScroll)
+        root.addView(exportPreviewContainer)
+        lastExportedPayload?.takeIf { it.isNotBlank() }?.let { updateExportPreview(it) }
 
         statusView = TextView(activity).apply {
             text = ""
@@ -340,6 +414,200 @@ internal class ActionLogSheetController(
         }
     }
 
+    private fun updateExportPreview(payload: String) {
+        if (!::exportPreviewView.isInitialized || !::exportPreviewContainer.isInitialized) return
+        exportPreviewView.text = if (payload.length > MAX_PREVIEW_CHARS) {
+            payload.take(MAX_PREVIEW_CHARS) +
+                "\n… (preview truncated; ${payload.length} chars total — Copy or Share uses the full payload)"
+        } else {
+            payload
+        }
+        exportPreviewContainer.visibility = View.VISIBLE
+    }
+
+    private fun copyLastExportedPayload() {
+        val payload = lastExportedPayload
+        if (payload.isNullOrBlank()) {
+            showStatus("Export a log first before copying.")
+            return
+        }
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            showStatus("Clipboard service is unavailable on this device.")
+            return
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("Rust Browser Action Log", payload))
+        showStatus("Copied action log (${payload.length} chars) to clipboard.")
+    }
+
+    private fun shareLastExportedPayload() {
+        val payload = lastExportedPayload
+        if (payload.isNullOrBlank()) {
+            showStatus("Export a log first before sharing.")
+            return
+        }
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Rust Browser Action Log")
+            putExtra(Intent.EXTRA_TEXT, payload)
+        }
+        val chooser = Intent.createChooser(sendIntent, "Share Action Log")
+        try {
+            shareIntentLauncher(chooser)
+            showStatus("Opened share sheet for action log.")
+        } catch (_: ActivityNotFoundException) {
+            showStatus("No app is available to share plain text on this device.")
+        }
+    }
+
+    private fun showImportDialog() {
+        activeImportDialog?.dismiss()
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val payloadEdit = EditText(activity).apply {
+            hint = "Paste JSON array or NDJSON lines..."
+            setText(lastExportedPayload.orEmpty())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            isSingleLine = false
+            minLines = 4
+            maxLines = 8
+            minHeight = dp(96)
+            gravity = Gravity.TOP or Gravity.START
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            contentDescription = "Action log payload to import"
+            layoutParams = matchWrap()
+        }
+        importPayloadInput = payloadEdit
+        container.addView(payloadEdit)
+
+        val pasteBtn = makeButton("Paste from Clipboard", "#E2E8F0", "#0F172A", "Paste action log payload from clipboard") {
+            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = clipboard?.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(activity)
+                ?.toString()
+            if (!clipText.isNullOrBlank()) {
+                payloadEdit.setText(clipText)
+                showStatus("Pasted ${clipText.length} chars from clipboard.")
+            } else {
+                showStatus("Clipboard is empty.")
+            }
+        }.apply {
+            layoutParams = matchWrap(topMarginDp = 8)
+        }
+        importPasteButton = pasteBtn
+        container.addView(pasteBtn)
+
+        val formatLabel = TextView(activity).apply {
+            text = "Format"
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = matchWrap(topMarginDp = 10)
+        }
+        container.addView(formatLabel)
+
+        val formatGroup = RadioGroup(activity).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = matchWrap(topMarginDp = 4)
+        }
+        val jsonRadio = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = "JSON"
+            minHeight = dp(48)
+            contentDescription = "Import as JSON format"
+        }
+        val ndjsonRadio = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = "NDJSON"
+            minHeight = dp(48)
+            contentDescription = "Import as NDJSON format"
+        }
+        formatGroup.addView(jsonRadio)
+        formatGroup.addView(ndjsonRadio)
+        if (lastExportedFormat == BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON) {
+            ndjsonRadio.isChecked = true
+        } else {
+            jsonRadio.isChecked = true
+        }
+        importFormatJsonRadio = jsonRadio
+        importFormatNdjsonRadio = ndjsonRadio
+        container.addView(formatGroup)
+
+        val modeLabel = TextView(activity).apply {
+            text = "Import Mode"
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = matchWrap(topMarginDp = 8)
+        }
+        container.addView(modeLabel)
+
+        val modeGroup = RadioGroup(activity).apply {
+            orientation = RadioGroup.HORIZONTAL
+            layoutParams = matchWrap(topMarginDp = 4)
+        }
+        val appendRadio = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = "Append"
+            minHeight = dp(48)
+            isChecked = true
+            contentDescription = "Append imported entries to existing action log"
+        }
+        val replaceRadio = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = "Replace"
+            minHeight = dp(48)
+            contentDescription = "Replace existing action log with imported entries"
+        }
+        modeGroup.addView(appendRadio)
+        modeGroup.addView(replaceRadio)
+        importModeAppendRadio = appendRadio
+        importModeReplaceRadio = replaceRadio
+        container.addView(modeGroup)
+
+        val scroll = ScrollView(activity).apply {
+            addView(container)
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Import Action Log")
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Import") { _, _ ->
+                val payload = payloadEdit.text?.toString().orEmpty()
+                if (payload.isBlank()) {
+                    showStatus("Provide JSON or NDJSON payload to import.")
+                    return@setPositiveButton
+                }
+                val format = if (ndjsonRadio.isChecked) {
+                    BrowserFfiBridge.ACTION_LOG_FORMAT_NDJSON
+                } else {
+                    BrowserFfiBridge.ACTION_LOG_FORMAT_JSON
+                }
+                val mode = if (replaceRadio.isChecked) {
+                    BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE
+                } else {
+                    BrowserFfiBridge.ACTION_LOG_IMPORT_APPEND
+                }
+                val rep = bridge.actionLogImport(format, mode, payload)
+                if (rep != null) {
+                    val modeText = if (mode == BrowserFfiBridge.ACTION_LOG_IMPORT_REPLACE) "Replaced" else "Imported"
+                    showStatus("$modeText action log entries.")
+                    refresh()
+                } else {
+                    showStatus("Could not import action log payload.")
+                }
+            }
+            .create()
+        activeImportDialog = dialog
+        dialog.show()
+    }
+
     private fun showStatus(msg: String) {
         statusView.text = msg
         statusView.visibility = View.VISIBLE
@@ -380,4 +648,8 @@ internal class ActionLogSheetController(
             value.toFloat(),
             activity.resources.displayMetrics
         ).toInt()
+
+    companion object {
+        internal const val MAX_PREVIEW_CHARS = 4_000
+    }
 }

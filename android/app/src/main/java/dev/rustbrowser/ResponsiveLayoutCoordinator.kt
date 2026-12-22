@@ -39,6 +39,9 @@ internal class ResponsiveLayoutCoordinator(
         private set
     internal var activeSidePaneTab: SidePaneTab = SidePaneTab.AI_INSPECTOR
         private set
+    internal var isTabletRailCollapsed: Boolean = false
+        private set
+    private var lastWidthDp: Int = DEFAULT_TABLET_MIN_WIDTH_DP
 
     internal lateinit var phoneToolsBar: LinearLayout
         private set
@@ -48,6 +51,8 @@ internal class ResponsiveLayoutCoordinator(
         private set
     internal lateinit var phoneLibraryButton: Button
         private set
+    internal lateinit var phoneExpandRailButton: Button
+        private set
 
     internal lateinit var tabletSideRail: LinearLayout
         private set
@@ -56,6 +61,8 @@ internal class ResponsiveLayoutCoordinator(
     internal lateinit var railLogTabButton: Button
         private set
     internal lateinit var railLibraryTabButton: Button
+        private set
+    internal lateinit var railCollapseButton: Button
         private set
     internal lateinit var railContentScroll: ScrollView
         private set
@@ -90,9 +97,18 @@ internal class ResponsiveLayoutCoordinator(
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        phoneExpandRailButton = makeCompactButton("Expand Rail", "Expand tablet side rail") {
+            setTabletRailCollapsed(false)
+        }.apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            }
+        }
         bar.addView(phoneAiInspectorButton)
         bar.addView(phoneActionLogButton)
         bar.addView(phoneLibraryButton)
+        bar.addView(phoneExpandRailButton)
         phoneToolsBar = bar
         return bar
     }
@@ -121,6 +137,7 @@ internal class ResponsiveLayoutCoordinator(
         railAiTabButton = makeCompactButton("AI", "Show Live AI Inspector in split pane") {
             selectSidePaneTab(SidePaneTab.AI_INSPECTOR)
         }.apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
@@ -128,6 +145,7 @@ internal class ResponsiveLayoutCoordinator(
         railLogTabButton = makeCompactButton("Log", "Show Segmented Action Log in split pane") {
             selectSidePaneTab(SidePaneTab.ACTION_LOG)
         }.apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
@@ -135,11 +153,21 @@ internal class ResponsiveLayoutCoordinator(
         railLibraryTabButton = makeCompactButton("Library", "Show Bookmarks, History, Downloads, and Privacy in split pane") {
             selectSidePaneTab(SidePaneTab.LIBRARY)
         }.apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                marginEnd = dp(4)
+            }
+        }
+        railCollapseButton = makeCompactButton("Hide", "Collapse tablet side rail to expand webpage width") {
+            setTabletRailCollapsed(true)
+        }.apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         tabRow.addView(railAiTabButton)
         tabRow.addView(railLogTabButton)
         tabRow.addView(railLibraryTabButton)
+        tabRow.addView(railCollapseButton)
         rail.addView(tabRow)
 
         railContentHost = LinearLayout(activity).apply {
@@ -170,6 +198,7 @@ internal class ResponsiveLayoutCoordinator(
      */
     fun applyGeometryJson(geometryJson: String?, widthDp: Int, heightDp: Int = 800) {
         val wasSplitView = currentLayoutMode != LayoutMode.MOBILE_SINGLE_COLUMN
+        lastWidthDp = widthDp
         val parsedMode = parseLayoutMode(geometryJson, widthDp)
         val resolvedMode = if (heightDp < MIN_SPLIT_VIEW_HEIGHT_DP) {
             LayoutMode.MOBILE_SINGLE_COLUMN
@@ -177,14 +206,27 @@ internal class ResponsiveLayoutCoordinator(
             parsedMode
         }
         currentLayoutMode = resolvedMode
+        applyCurrentSplitVisibility(wasSplitView = wasSplitView, widthDp = widthDp)
+    }
 
-        val useSplitView = resolvedMode != LayoutMode.MOBILE_SINGLE_COLUMN
+    fun setTabletRailCollapsed(collapsed: Boolean) {
+        isTabletRailCollapsed = collapsed
+        val inSplitMode = currentLayoutMode != LayoutMode.MOBILE_SINGLE_COLUMN
+        applyCurrentSplitVisibility(wasSplitView = inSplitMode, widthDp = lastWidthDp)
+    }
+
+    private fun applyCurrentSplitVisibility(wasSplitView: Boolean, widthDp: Int) {
+        val useSplitView = currentLayoutMode != LayoutMode.MOBILE_SINGLE_COLUMN
+        val showDockedRail = useSplitView && !isTabletRailCollapsed
         if (::phoneToolsBar.isInitialized) {
-            phoneToolsBar.visibility = if (useSplitView) View.GONE else View.VISIBLE
+            phoneToolsBar.visibility = if (showDockedRail) View.GONE else View.VISIBLE
+        }
+        if (::phoneExpandRailButton.isInitialized) {
+            phoneExpandRailButton.visibility = if (useSplitView && isTabletRailCollapsed) View.VISIBLE else View.GONE
         }
         if (::tabletSideRail.isInitialized) {
-            tabletSideRail.visibility = if (useSplitView) View.VISIBLE else View.GONE
-            if (useSplitView) {
+            tabletSideRail.visibility = if (showDockedRail) View.VISIBLE else View.GONE
+            if (showDockedRail) {
                 if (!wasSplitView) {
                     aiInspectorController.activeDialog?.dismiss()
                     actionLogController.activeDialog?.dismiss()

@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -187,6 +188,7 @@ internal class AiInspectorSheetController(
         }
         rollbackStepsInput = EditText(activity).apply {
             setText("2")
+            inputType = InputType.TYPE_CLASS_NUMBER
             minHeight = dp(48)
             minWidth = dp(56)
             contentDescription = "Number of agent steps to roll back"

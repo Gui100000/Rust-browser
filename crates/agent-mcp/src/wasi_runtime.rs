@@ -6,6 +6,8 @@
 //! [`UnavailableWasiSandbox`] when `wasmi` is disabled, and exposes a zero-dependency bounded
 //! standard base64 decoder ([`decode_base64_bounded`]) for MCP `run_wasi_tool` payloads.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use browser_core::{
     CoreError, WasiExecutionRequest, WasiExecutionResult, WasiResourceLimits, WasiSandbox,
 };
@@ -66,129 +68,18 @@ pub fn decode_base64_bounded(
         )));
     }
 
-    let mut out = Vec::with_capacity(decoded_len);
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let num_chunks = chunks.len();
-
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let is_last = chunk_idx + 1 == num_chunks;
-        let b0 = decode_base64_sextet(chunk[0]).ok_or_else(|| {
-            CoreError::ConfigError(format!(
-                "invalid base64 character at byte offset {}",
-                chunk_idx * 4
-            ))
-        })?;
-        let b1 = decode_base64_sextet(chunk[1]).ok_or_else(|| {
-            CoreError::ConfigError(format!(
-                "invalid base64 character at byte offset {}",
-                chunk_idx * 4 + 1
-            ))
-        })?;
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(CoreError::ConfigError(format!(
-                    "invalid base64 padding at byte offset {}",
-                    chunk_idx * 4 + 2
-                )));
-            }
-            if (b1 & 0x0f) != 0 {
-                return Err(CoreError::ConfigError(
-                    "invalid base64 payload: non-zero trailing pad bits".to_owned(),
-                ));
-            }
-            out.push((b0 << 2) | (b1 >> 4));
-            continue;
-        }
-
-        let b2 = decode_base64_sextet(chunk[2]).ok_or_else(|| {
-            CoreError::ConfigError(format!(
-                "invalid base64 character at byte offset {}",
-                chunk_idx * 4 + 2
-            ))
-        })?;
-
-        if chunk[3] == b'=' {
-            if !is_last {
-                return Err(CoreError::ConfigError(format!(
-                    "invalid base64 padding at byte offset {}",
-                    chunk_idx * 4 + 3
-                )));
-            }
-            if (b2 & 0x03) != 0 {
-                return Err(CoreError::ConfigError(
-                    "invalid base64 payload: non-zero trailing pad bits".to_owned(),
-                ));
-            }
-            out.push((b0 << 2) | (b1 >> 4));
-            out.push((b1 << 4) | (b2 >> 2));
-            continue;
-        }
-
-        let b3 = decode_base64_sextet(chunk[3]).ok_or_else(|| {
-            CoreError::ConfigError(format!(
-                "invalid base64 character at byte offset {}",
-                chunk_idx * 4 + 3
-            ))
-        })?;
-
-        out.push((b0 << 2) | (b1 >> 4));
-        out.push((b1 << 4) | (b2 >> 2));
-        out.push((b2 << 6) | b3);
-    }
-
+    let mut out = vec![0u8; decoded_len];
+    let written = STANDARD
+        .decode_slice(bytes, &mut out)
+        .map_err(|err| CoreError::ConfigError(format!("invalid base64 payload: {err}")))?;
+    out.truncate(written);
     Ok(out)
 }
 
-const fn decode_base64_sextet(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Encodes raw bytes into standard RFC 4648 base64 with `=` padding using zero external
-/// dependencies.
+/// Encodes raw bytes into standard RFC 4648 base64 with `=` padding.
 #[must_use]
 pub fn encode_base64(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let out_len = input.len().div_ceil(3).saturating_mul(4);
-    let mut out = String::with_capacity(out_len);
-    let (chunks, remainder) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
-        out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
-        out.push(char::from(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize]));
-        out.push(char::from(BASE64_ALPHABET[(n & 0x3f) as usize]));
-    }
-    match remainder {
-        [b0] => {
-            let n = u32::from(*b0) << 16;
-            out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
-            out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
-            out.push('=');
-            out.push('=');
-        }
-        [b0, b1] => {
-            let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
-            out.push(char::from(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize]));
-            out.push(char::from(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize]));
-            out.push(char::from(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize]));
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
+    STANDARD.encode(input)
 }
 
 /// Fail-closed [`WasiSandbox`] implementation used when the `wasmi` feature is disabled.

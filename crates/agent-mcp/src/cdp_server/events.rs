@@ -4,14 +4,13 @@
 //! `OrchestratorHost::subscription_event_notifier`) to push `Page.frameNavigated`,
 //! `Page.loadEventFired`, `DOM.documentUpdated`, `Runtime.executionContextCreated`,
 //! `Target.targetCreated`, and `Target.targetDestroyed` JSON-RPC notifications without blocking
-//! [`super::WsMessageReader`] and while strictly honoring Zero-Token Sleep and secret redaction.
+//! inbound WebSocket frame reads and while strictly honoring Zero-Token Sleep and secret redaction.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +21,7 @@ use crate::governance_core::{SubscriptionEventNotifier, TabTargetSnapshot, extra
 use crate::http_transport::OrchestratorHost;
 use crate::protocol::{SubscriptionEvent, SubscriptionFilter, redact_json_value};
 
-use super::ws_frame::write_server_text;
+use super::ws_session::CdpWsSession;
 
 /// Per-connection CDP domain subscription flags toggled by `*.enable` / `*.disable` and
 /// `Target.setDiscoverTargets`.
@@ -145,13 +144,13 @@ impl CdpEventPusher {
         }
     }
 
-    /// Polls `SubscriptionEventLog` and target snapshots without blocking `WsMessageReader`,
-    /// writing any matching redacted CDP event frames to `stream`.
+    /// Polls `SubscriptionEventLog` and target snapshots without blocking inbound WebSocket reads,
+    /// writing any matching redacted CDP event frames to `ws`.
     ///
     /// During Zero-Token Sleep (`paused == true`), zero frames are emitted.
     pub(crate) fn flush_events(
         &mut self,
-        stream: &mut TcpStream,
+        ws: &mut CdpWsSession,
         host: &dyn OrchestratorHost,
         force_poll: bool,
     ) -> io::Result<()> {
@@ -276,7 +275,7 @@ impl CdpEventPusher {
         }
 
         for frame in outbound {
-            write_server_text(stream, &frame)?;
+            ws.send_text(&frame)?;
         }
         Ok(())
     }

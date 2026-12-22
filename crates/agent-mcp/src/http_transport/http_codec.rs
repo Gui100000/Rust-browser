@@ -257,80 +257,67 @@ fn read_http_request_inner<R: Read>(
         header_buf.extend_from_slice(&chunk[..n]);
     }
 
-    let (header_bytes, leftover) = header_buf.split_at(header_end);
-    let body_prefix = if leftover.starts_with(b"\r\n\r\n") {
-        &leftover[4..]
-    } else if leftover.starts_with(b"\n\n") {
-        &leftover[2..]
+    let header_delim_len = if header_buf[header_end..].starts_with(b"\r\n\r\n") {
+        4
+    } else if header_buf[header_end..].starts_with(b"\n\n") {
+        2
     } else {
-        leftover
+        0
     };
+    let header_section_end = header_end + header_delim_len;
+    let header_section = &header_buf[..header_section_end];
+    let body_prefix = &header_buf[header_section_end..];
 
-    let header_text = std::str::from_utf8(header_bytes)
-        .map_err(|_| HttpReadError::MalformedRequest("HTTP headers must be valid UTF-8".into()))?;
-    let mut lines = header_text.split('\n');
-    let request_line = lines
-        .next()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.is_empty())
-        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP request line".to_owned()))?;
-    if request_line.contains('\r') || request_line.contains('\0') {
-        return Err(HttpReadError::MalformedRequest(
-            "invalid control character in HTTP request line".to_owned(),
-        ));
+    let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
+    let mut parsed = httparse::Request::new(&mut raw_headers);
+    match parsed.parse(header_section) {
+        Ok(httparse::Status::Complete(consumed)) if consumed == header_section_end => {}
+        Ok(httparse::Status::Complete(_) | httparse::Status::Partial) => {
+            return Err(HttpReadError::MalformedRequest(
+                "incomplete or trailing data in HTTP header section".to_owned(),
+            ));
+        }
+        Err(httparse::Error::TooManyHeaders) => return Err(HttpReadError::HeadersTooLarge),
+        Err(err) => {
+            return Err(HttpReadError::MalformedRequest(format!(
+                "malformed HTTP request: {err}"
+            )));
+        }
     }
 
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
+    let method = parsed
+        .method
         .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP method".to_owned()))?
         .to_owned();
-    let raw_target = parts
-        .next()
+    let raw_target = parsed
+        .path
         .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP target".to_owned()))?;
-    let version = parts
-        .next()
-        .ok_or_else(|| HttpReadError::MalformedRequest("missing HTTP version".to_owned()))?
-        .to_owned();
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
-        return Err(HttpReadError::MalformedRequest(
-            "invalid HTTP/1.x request line".to_owned(),
-        ));
-    }
+    let version = match parsed.version {
+        Some(0) => "HTTP/1.0".to_owned(),
+        Some(1) => "HTTP/1.1".to_owned(),
+        _ => {
+            return Err(HttpReadError::MalformedRequest(
+                "invalid HTTP/1.x request line".to_owned(),
+            ));
+        }
+    };
 
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
         None => (raw_target.to_owned(), None),
     };
 
-    let mut headers = Vec::new();
+    let mut headers = Vec::with_capacity(parsed.headers.len());
     let mut host_count = 0usize;
     let mut content_length_count = 0usize;
-    for raw_line in lines {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if line.contains('\r') || line.contains('\0') {
+    for hdr in parsed.headers {
+        let name = hdr.name;
+        let val = std::str::from_utf8(hdr.value).map_err(|_| {
+            HttpReadError::MalformedRequest("HTTP headers must be valid UTF-8".into())
+        })?;
+        if val.contains('\r') || val.contains('\n') || val.contains('\0') {
             return Err(HttpReadError::MalformedRequest(
                 "invalid control character in HTTP header line".to_owned(),
-            ));
-        }
-        if headers.len() >= MAX_HTTP_HEADERS {
-            return Err(HttpReadError::HeadersTooLarge);
-        }
-        let Some((name, val)) = line.split_once(':') else {
-            return Err(HttpReadError::MalformedRequest(
-                "malformed HTTP header line".to_owned(),
-            ));
-        };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b':' | b'(' | b')'))
-        {
-            return Err(HttpReadError::MalformedRequest(
-                "invalid HTTP header name".to_owned(),
             ));
         }
         if name.eq_ignore_ascii_case("host") {

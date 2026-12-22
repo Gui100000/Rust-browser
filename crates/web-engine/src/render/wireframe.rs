@@ -7,9 +7,10 @@ use crate::semantic::{BoundingBox, SemanticGraph, SemanticNode};
 
 use super::role_palette;
 
-/// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer using
-/// the zero-dependency wireframe canvas, projecting node bounds with `(scroll_x, scroll_y, viewport_zoom)`.
-pub(super) fn rasterize_rgba_wireframe(
+/// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into `out_rgba` using the
+/// zero-dependency wireframe canvas, reusing `out_rgba`'s allocation whenever its capacity suffices.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_rgba_wireframe_into(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
@@ -17,7 +18,8 @@ pub(super) fn rasterize_rgba_wireframe(
     scroll_x: f32,
     scroll_y: f32,
     viewport_zoom: f32,
-) -> (u32, u32, Vec<u8>, usize) {
+    out_rgba: &mut Vec<u8>,
+) -> (u32, u32, usize) {
     let sanitized = viewport.sanitized();
     let width = sanitized.width.clamp(1, max_dimension);
     let height = sanitized.height.clamp(1, max_dimension);
@@ -29,7 +31,7 @@ pub(super) fn rasterize_rgba_wireframe(
         1.0
     };
 
-    let mut canvas = RgbaCanvas::new(width, height, [248, 250, 252, 255]);
+    let mut canvas = RgbaCanvas::new_in(width, height, [248, 250, 252, 255], out_rgba);
 
     // Draw semantic nodes in deterministic NodeId order.
     for node in graph.nodes.values() {
@@ -46,7 +48,7 @@ pub(super) fn rasterize_rgba_wireframe(
         }
     }
 
-    (width, height, canvas.pixels, som_marker_count)
+    (width, height, som_marker_count)
 }
 
 /// Canvas-clipped pixel bounds paired with edge-clipping flags so borders on off-screen edges
@@ -63,19 +65,21 @@ struct ClippedBounds {
     clipped_bottom: bool,
 }
 
-/// Bounded RGBA8 pixel framebuffer for Pure-Rust 2D rasterization.
-struct RgbaCanvas {
+/// Bounded RGBA8 pixel framebuffer for Pure-Rust 2D rasterization borrowing a reusable buffer.
+struct RgbaCanvas<'a> {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: &'a mut Vec<u8>,
 }
 
-impl RgbaCanvas {
-    fn new(width: u32, height: u32, clear: [u8; 4]) -> Self {
+impl<'a> RgbaCanvas<'a> {
+    fn new_in(width: u32, height: u32, clear: [u8; 4], pixels: &'a mut Vec<u8>) -> Self {
         let pixel_count = (width as usize).saturating_mul(height as usize);
-        let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
-        for _ in 0..pixel_count {
-            pixels.extend_from_slice(&clear);
+        let byte_len = pixel_count.saturating_mul(4);
+        pixels.clear();
+        pixels.resize(byte_len, 0);
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = clear;
         }
         Self {
             width,
@@ -283,7 +287,7 @@ const DIGIT_FONT_3X5: [[u8; 5]; 10] = [
 ];
 
 fn draw_semantic_node(
-    canvas: &mut RgbaCanvas,
+    canvas: &mut RgbaCanvas<'_>,
     node: &SemanticNode,
     scroll_x: f32,
     scroll_y: f32,
@@ -310,7 +314,7 @@ fn draw_semantic_node(
     canvas.stroke_rect_edges(clipped, border_thickness, border);
 }
 
-fn draw_som_item(canvas: &mut RgbaCanvas, item: &SetOfMarkItem) -> bool {
+fn draw_som_item(canvas: &mut RgbaCanvas<'_>, item: &SetOfMarkItem) -> bool {
     let Some(clipped) = canvas.clip_bounds(item.bounds) else {
         return false;
     };

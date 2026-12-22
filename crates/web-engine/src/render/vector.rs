@@ -286,10 +286,10 @@ impl VectorRenderScratch {
     }
 }
 
-/// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer using
-/// Pure-Rust `vello_cpu` anti-aliased vector shapes and `parley` shaped text, translating node
-/// bounds by `(scroll_x, scroll_y, viewport_zoom)` directly without cloning `graph`.
-pub(super) fn rasterize_rgba_vector(
+/// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into `out_rgba`, reusing its
+/// existing heap allocation whenever its capacity covers `width * height * 4` bytes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_rgba_vector_into(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
@@ -297,10 +297,11 @@ pub(super) fn rasterize_rgba_vector(
     scroll_x: f32,
     scroll_y: f32,
     viewport_zoom: f32,
-) -> (u32, u32, Vec<u8>, usize) {
+    out_rgba: &mut Vec<u8>,
+) -> (u32, u32, usize) {
     VECTOR_RENDER_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            rasterize_rgba_vector_with_scratch(
+            rasterize_rgba_vector_with_scratch_into(
                 max_dimension,
                 graph,
                 som,
@@ -309,10 +310,11 @@ pub(super) fn rasterize_rgba_vector(
                 scroll_y,
                 viewport_zoom,
                 &mut scratch,
+                out_rgba,
             )
         } else {
             let mut fallback = VectorRenderScratch::new();
-            rasterize_rgba_vector_with_scratch(
+            rasterize_rgba_vector_with_scratch_into(
                 max_dimension,
                 graph,
                 som,
@@ -321,13 +323,14 @@ pub(super) fn rasterize_rgba_vector(
                 scroll_y,
                 viewport_zoom,
                 &mut fallback,
+                out_rgba,
             )
         }
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_rgba_vector_with_scratch(
+fn rasterize_rgba_vector_with_scratch_into(
     max_dimension: u32,
     graph: &SemanticGraph,
     som: Option<&SetOfMarkOverlay>,
@@ -336,7 +339,8 @@ fn rasterize_rgba_vector_with_scratch(
     scroll_y: f32,
     viewport_zoom: f32,
     scratch: &mut VectorRenderScratch,
-) -> (u32, u32, Vec<u8>, usize) {
+    out_rgba: &mut Vec<u8>,
+) -> (u32, u32, usize) {
     let sanitized = viewport.sanitized();
     let width = sanitized.width.clamp(1, max_dimension);
     let height = sanitized.height.clamp(1, max_dimension);
@@ -422,9 +426,11 @@ fn rasterize_rgba_vector_with_scratch(
     ctx.flush();
     let mut pixmap = scratch.take_or_create_pixmap(width_u16, height_u16);
     ctx.render(&mut pixmap, &mut scratch.resources);
-    let mut rgba = pixmap.data_as_u8_slice().to_vec();
+    let src_bytes = pixmap.data_as_u8_slice();
+    out_rgba.clear();
+    out_rgba.extend_from_slice(src_bytes);
     if pixmap.may_have_transparency() {
-        unpremultiply_rgba8_in_place(&mut rgba);
+        unpremultiply_rgba8_in_place(out_rgba);
     }
     scratch.restore_pixmap(pixmap);
     scratch.restore_render_ctx(ctx);
@@ -432,7 +438,6 @@ fn rasterize_rgba_vector_with_scratch(
     (
         u32::from(width_u16),
         u32::from(height_u16),
-        rgba,
         som_marker_count,
     )
 }

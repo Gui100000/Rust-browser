@@ -203,6 +203,21 @@ impl CpuSoftwareRenderer {
         self.rasterize_rgba_with_scroll(graph, som, viewport, 0.0, 0.0, 1.0)
     }
 
+    /// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into the caller-supplied
+    /// `out_rgba` buffer, reusing its heap allocation whenever capacity covers `width * height * 4`
+    /// bytes.
+    ///
+    /// Returns `(width, height, som_marker_count)`.
+    pub fn rasterize_rgba_into(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        out_rgba: &mut Vec<u8>,
+    ) -> (u32, u32, usize) {
+        self.rasterize_rgba_into_with_scroll(graph, som, viewport, 0.0, 0.0, 1.0, out_rgba)
+    }
+
     /// Rasterizes `graph` and optional Set-of-Mark `som` overlay into a bounded RGBA8 buffer,
     /// translating node coordinates by `(scroll_x, scroll_y)` and scaling by `viewport_zoom`
     /// during projection without cloning `graph`.
@@ -216,9 +231,38 @@ impl CpuSoftwareRenderer {
         scroll_y: f32,
         viewport_zoom: f32,
     ) -> (u32, u32, Vec<u8>, usize) {
+        let mut rgba = Vec::new();
+        let (width, height, som_marker_count) = self.rasterize_rgba_into_with_scroll(
+            graph,
+            som,
+            viewport,
+            scroll_x,
+            scroll_y,
+            viewport_zoom,
+            &mut rgba,
+        );
+        (width, height, rgba, som_marker_count)
+    }
+
+    /// Rasterizes `graph` and optional Set-of-Mark `som` overlay directly into `out_rgba`,
+    /// translating node coordinates by `(scroll_x, scroll_y)` and scaling by `viewport_zoom`
+    /// during projection without cloning `graph` or reallocating `out_rgba` at steady dimensions.
+    ///
+    /// Returns `(width, height, som_marker_count)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_rgba_into_with_scroll(
+        &self,
+        graph: &SemanticGraph,
+        som: Option<&SetOfMarkOverlay>,
+        viewport: LayoutViewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport_zoom: f32,
+        out_rgba: &mut Vec<u8>,
+    ) -> (u32, u32, usize) {
         #[cfg(feature = "vector-render")]
         {
-            vector::rasterize_rgba_vector(
+            vector::rasterize_rgba_vector_into(
                 self.max_dimension,
                 graph,
                 som,
@@ -226,11 +270,12 @@ impl CpuSoftwareRenderer {
                 scroll_x,
                 scroll_y,
                 viewport_zoom,
+                out_rgba,
             )
         }
         #[cfg(not(feature = "vector-render"))]
         {
-            wireframe::rasterize_rgba_wireframe(
+            wireframe::rasterize_rgba_wireframe_into(
                 self.max_dimension,
                 graph,
                 som,
@@ -238,6 +283,7 @@ impl CpuSoftwareRenderer {
                 scroll_x,
                 scroll_y,
                 viewport_zoom,
+                out_rgba,
             )
         }
     }

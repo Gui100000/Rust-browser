@@ -80,6 +80,9 @@ pub struct ActionLogViewerModel {
     /// Serialization format of [`Self::last_export_payload`], if an export has completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_export_format: Option<ActionLogFileFormat>,
+    /// Concise status or redacted error message from the most recent export or disk save action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export_status: Option<String>,
     /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -106,6 +109,7 @@ impl Default for ActionLogViewerModel {
             analysis_report: None,
             last_export_payload: None,
             last_export_format: None,
+            last_export_status: None,
             lang: default_ui_language(),
             synced_revision: 0,
             export_revision: 0,
@@ -186,6 +190,40 @@ impl ActionLogViewerModel {
     /// Updates the case-insensitive search query.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+    }
+
+    /// Toggles `severity` inside [`Self::severity_filter`] and returns whether it is now selected.
+    pub fn toggle_severity(&mut self, severity: ActionSeverity) -> bool {
+        if let Some(pos) = self.severity_filter.iter().position(|&s| s == severity) {
+            self.severity_filter.remove(pos);
+            false
+        } else {
+            self.severity_filter.push(severity);
+            true
+        }
+    }
+
+    /// Returns whether `severity` is currently selected in [`Self::severity_filter`].
+    #[must_use]
+    pub fn is_severity_selected(&self, severity: ActionSeverity) -> bool {
+        self.severity_filter.contains(&severity)
+    }
+
+    /// Toggles `outcome` inside [`Self::outcome_filter`] and returns whether it is now selected.
+    pub fn toggle_outcome(&mut self, outcome: ActionOutcome) -> bool {
+        if let Some(pos) = self.outcome_filter.iter().position(|&o| o == outcome) {
+            self.outcome_filter.remove(pos);
+            false
+        } else {
+            self.outcome_filter.push(outcome);
+            true
+        }
+    }
+
+    /// Returns whether `outcome` is currently selected in [`Self::outcome_filter`].
+    #[must_use]
+    pub fn is_outcome_selected(&self, outcome: ActionOutcome) -> bool {
+        self.outcome_filter.contains(&outcome)
     }
 
     /// Builds an [`ActionLogFilter`] representing the viewer's current segment, severity,
@@ -317,24 +355,44 @@ impl ActionLogViewerModel {
         }
     }
 
-    /// Records the latest redacted export payload and format in the viewer model.
-    pub fn record_export(&mut self, format: ActionLogFileFormat, payload: impl Into<String>) {
-        self.last_export_format = Some(format);
-        self.last_export_payload = Some(payload.into());
-        self.export_revision = self.export_revision.saturating_add(1);
+    /// Returns the latest export or disk-save status message, if any.
+    #[must_use]
+    pub fn last_export_status(&self) -> Option<&str> {
+        self.last_export_status.as_deref()
     }
 
-    /// Clears any retained export payload preview from the viewer model.
-    pub fn clear_last_export(&mut self) {
-        if self.last_export_format.is_some() || self.last_export_payload.is_some() {
-            self.last_export_format = None;
-            self.last_export_payload = None;
+    /// Updates [`Self::last_export_status`] and bumps [`Self::export_revision`] when changed.
+    pub fn set_last_export_status(&mut self, status: Option<String>) {
+        if self.last_export_status != status {
+            self.last_export_status = status;
             self.export_revision = self.export_revision.saturating_add(1);
         }
     }
 
-    /// Synchronizes [`Self::last_export_payload`] and [`Self::last_export_format`] from `source`
-    /// when its export revision differs from this model's.
+    /// Records the latest redacted export payload and format in the viewer model.
+    pub fn record_export(&mut self, format: ActionLogFileFormat, payload: impl Into<String>) {
+        self.last_export_format = Some(format);
+        self.last_export_payload = Some(payload.into());
+        self.last_export_status = None;
+        self.export_revision = self.export_revision.saturating_add(1);
+    }
+
+    /// Clears any retained export payload preview and status from the viewer model.
+    pub fn clear_last_export(&mut self) {
+        if self.last_export_format.is_some()
+            || self.last_export_payload.is_some()
+            || self.last_export_status.is_some()
+        {
+            self.last_export_format = None;
+            self.last_export_payload = None;
+            self.last_export_status = None;
+            self.export_revision = self.export_revision.saturating_add(1);
+        }
+    }
+
+    /// Synchronizes [`Self::last_export_payload`], [`Self::last_export_format`], and
+    /// [`Self::last_export_status`] from `source` when its export revision differs from this
+    /// model's.
     pub fn sync_export_from(&mut self, source: &Self) {
         if self.export_revision == source.export_revision {
             return;
@@ -342,6 +400,8 @@ impl ActionLogViewerModel {
         self.last_export_payload
             .clone_from(&source.last_export_payload);
         self.last_export_format = source.last_export_format;
+        self.last_export_status
+            .clone_from(&source.last_export_status);
         self.export_revision = source.export_revision;
     }
 
@@ -571,5 +631,89 @@ mod tests {
             BTreeSet::from([1_u64, 3_u64, 9_u64]),
             "sequence-encoded selected_entry_ids must deserialize into deduplicated ascending BTreeSet"
         );
+        assert_eq!(deserialized.last_export_status(), None);
+    }
+
+    #[test]
+    fn severity_and_outcome_toggles_and_export_status_sync_work() {
+        let store = BrowserActionLogStore::new();
+        let e1 = store.record(BrowserActionLogEntry::new(
+            ActionActorSegment::Human,
+            "navigate",
+            "Loaded home page",
+            ActionSeverity::Info,
+            ActionOutcome::Succeeded,
+        ));
+        let e2 = store.record(
+            BrowserActionLogEntry::new(
+                ActionActorSegment::AiAgent,
+                "form.submit",
+                "Denied by policy",
+                ActionSeverity::Blocked,
+                ActionOutcome::DeniedByPolicy,
+            )
+            .with_error_code("TAINT_DENIED"),
+        );
+        let e3 = store.record(BrowserActionLogEntry::new(
+            ActionActorSegment::AiAgent,
+            "click",
+            "Element missing",
+            ActionSeverity::Error,
+            ActionOutcome::Failed,
+        ));
+
+        let mut viewer = ActionLogViewerModel::default();
+        viewer.sync_entries(store.snapshot());
+        assert_eq!(viewer.visible_entries().len(), 3);
+
+        // Toggle severity filters on and off.
+        assert!(!viewer.is_severity_selected(ActionSeverity::Blocked));
+        assert!(viewer.toggle_severity(ActionSeverity::Blocked));
+        assert!(viewer.is_severity_selected(ActionSeverity::Blocked));
+        assert_eq!(viewer.visible_entries().len(), 1);
+        assert_eq!(viewer.visible_entries()[0].entry_id, e2.entry_id);
+
+        assert!(viewer.toggle_severity(ActionSeverity::Error));
+        assert_eq!(viewer.visible_entries().len(), 2);
+        assert!(!viewer.toggle_severity(ActionSeverity::Blocked));
+        assert!(!viewer.is_severity_selected(ActionSeverity::Blocked));
+        assert_eq!(viewer.visible_entries().len(), 1);
+        assert_eq!(viewer.visible_entries()[0].entry_id, e3.entry_id);
+        assert!(!viewer.toggle_severity(ActionSeverity::Error));
+        assert_eq!(viewer.visible_entries().len(), 3);
+
+        // Toggle outcome filters on and off.
+        assert!(!viewer.is_outcome_selected(ActionOutcome::Succeeded));
+        assert!(viewer.toggle_outcome(ActionOutcome::Succeeded));
+        assert!(viewer.is_outcome_selected(ActionOutcome::Succeeded));
+        assert_eq!(viewer.visible_entries().len(), 1);
+        assert_eq!(viewer.visible_entries()[0].entry_id, e1.entry_id);
+        assert!(!viewer.toggle_outcome(ActionOutcome::Succeeded));
+        assert_eq!(viewer.visible_entries().len(), 3);
+
+        // last_export_status getter/setter, sync_export_from, and clear_last_export reset.
+        let mut dst = ActionLogViewerModel::default();
+        viewer.record_export(ActionLogFileFormat::Json, "{\"entries\":[]}");
+        let rev_after_record = viewer.export_revision();
+        viewer.set_last_export_status(Some("Saved export to /tmp/log.json".to_owned()));
+        assert_eq!(
+            viewer.last_export_status(),
+            Some("Saved export to /tmp/log.json")
+        );
+        assert_eq!(viewer.export_revision(), rev_after_record + 1);
+
+        dst.sync_export_from(&viewer);
+        assert_eq!(
+            dst.last_export_status(),
+            Some("Saved export to /tmp/log.json")
+        );
+
+        viewer.clear_last_export();
+        assert_eq!(viewer.last_export_status(), None);
+        assert!(viewer.last_export_payload.is_none());
+        assert!(viewer.last_export_format.is_none());
+        dst.sync_export_from(&viewer);
+        assert_eq!(dst.last_export_status(), None);
+        assert!(dst.last_export_payload.is_none());
     }
 }

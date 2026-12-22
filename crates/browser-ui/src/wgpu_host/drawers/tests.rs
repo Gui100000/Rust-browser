@@ -678,3 +678,345 @@ fn migration_actions_and_drawer_state_redact_sensitive_fields_in_debug() {
     assert!(state_repr.contains("[REDACTED]"));
     assert!(!state_repr.contains(sentinel));
 }
+
+fn find_exact_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+    fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == needle => {
+                Some(text.visual_bounding_rect())
+            }
+            egui::epaint::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+}
+
+fn click_in_action_log_drawer(
+    ctx: &egui::Context,
+    screen_rect: egui::Rect,
+    pos: egui::Pos2,
+    shell: &mut HeadlessUiShell,
+    drawer_state: &mut ChromeDrawerInputState,
+) -> (ChromeRenderResult, Vec<egui::OutputCommand>) {
+    let mut render_result = ChromeRenderResult::default();
+    let mut commands = Vec::new();
+    for pressed in [true, false] {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                drawer_state.begin_drawer_focus_frame();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_utility_drawer(
+                        ui,
+                        shell,
+                        BrowserDrawerKind::ActionLog,
+                        drawer_state,
+                        &mut render_result,
+                    );
+                });
+            },
+        );
+        out.textures_delta.clear();
+        commands.extend(out.platform_output.commands);
+    }
+    (render_result, commands)
+}
+
+#[test]
+fn action_log_drawer_renders_findings_metadata_and_emits_copy_save_clear_and_import_commands() {
+    use crate::action_log_ui::ActionLogCommand;
+    use crate::input::ShellActionCommand;
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 960, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut e1 = BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        "navigate",
+        "Opened docs page",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    );
+    e1.entry_id = 1;
+    e1.timestamp_ms = 1_700_000_001;
+
+    let mut e2 = BrowserActionLogEntry::new(
+        ActionActorSegment::AiAgent,
+        "form.submit",
+        "Blocked form submission",
+        ActionSeverity::Blocked,
+        ActionOutcome::DeniedByPolicy,
+    )
+    .with_error_code("TAINT_DENIED");
+    e2.entry_id = 2;
+    e2.timestamp_ms = 1_700_000_002;
+
+    shell.action_log_viewer_mut().sync_entries(vec![e1, e2]);
+    let export_payload = "{\"schema_version\":1,\"entries\":[{\"entry_id\":1}]}\n".to_owned();
+    shell
+        .action_log_viewer_mut()
+        .record_export(ActionLogFileFormat::Json, export_payload.clone());
+    shell.action_log_viewer_mut().set_last_export_status(Some(
+        "Saved redacted JSON export to /tmp/test.json".to_owned(),
+    ));
+
+    let mut drawer_state = ChromeDrawerInputState {
+        action_log_import_draft: "{\n  \"schema_version\": 1,\n  \"entries\": []\n}".to_owned(),
+        action_log_import_format: ActionLogFileFormat::Json,
+        action_log_import_mode: ImportMode::Replace,
+        ..ChromeDrawerInputState::default()
+    };
+
+    let ctx = egui::Context::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 1600.0));
+    let mut first_result = ChromeRenderResult::default();
+    let mut first_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            drawer_state.begin_drawer_focus_frame();
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_utility_drawer(
+                    ui,
+                    &mut shell,
+                    BrowserDrawerKind::ActionLog,
+                    &mut drawer_state,
+                    &mut first_result,
+                );
+            });
+        },
+    );
+    first_out.textures_delta.clear();
+
+    let mut texts = Vec::new();
+    collect_texts(&first_out.shapes, &mut texts);
+
+    // Findings are rendered below error_analysis_badge().
+    let finding = shell
+        .action_log_viewer()
+        .findings()
+        .first()
+        .expect("policy denial entry must produce a finding")
+        .clone();
+    assert!(texts.iter().any(|t| t.contains(&finding.title)));
+    assert!(texts.iter().any(|t| t.contains(&finding.detail)));
+    assert!(texts.iter().any(|t| t.contains(&finding.recommendation)));
+
+    // Entry metadata (severity, outcome, error_code, timestamp_ms) is rendered.
+    assert!(
+        texts.iter().any(|t| t.contains("Blocked")
+            && t.contains("Denied by Policy")
+            && t.contains("TAINT_DENIED")
+            && t.contains("1700000002")),
+        "rendered row must include severity, outcome, error_code, and timestamp_ms"
+    );
+    // Export status is displayed.
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Saved redacted JSON export to /tmp/test.json"))
+    );
+
+    // Clicking Copy queues full payload onto egui clipboard output commands.
+    let copy_rect = find_exact_text_rect(&first_out.shapes, "Copy").expect("Copy button");
+    let (_, copy_cmds) = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        copy_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    assert!(
+        copy_cmds.iter().any(
+            |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == &export_payload)
+        ),
+        "Copy button must copy full export payload"
+    );
+
+    // Clicking Save to Disk emits ChromeRenderAction::SaveActionLogExport.
+    let save_rect =
+        find_exact_text_rect(&first_out.shapes, "Save to Disk").expect("Save to Disk button");
+    let (save_res, _) = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        save_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    assert_eq!(
+        save_res.actions,
+        vec![ChromeRenderAction::SaveActionLogExport]
+    );
+
+    // Clicking Clear emits ChromeRenderAction::ClearActionLogExport.
+    let clear_rect = find_exact_text_rect(&first_out.shapes, "Clear").expect("Clear button");
+    let (clear_res, _) = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        clear_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    assert_eq!(
+        clear_res.actions,
+        vec![ChromeRenderAction::ClearActionLogExport]
+    );
+
+    // Clicking Import emits multi-line JSON Replace import command.
+    let import_rect = find_exact_text_rect(&first_out.shapes, "Import").expect("Import button");
+    let _ = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        import_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    let drained = shell.drain_shell_commands();
+    assert!(
+        drained.iter().any(|cmd| matches!(
+            cmd,
+            ShellActionCommand::ActionLog(inner)
+                if matches!(
+                    inner.as_ref(),
+                    ActionLogCommand::Import {
+                        format: ActionLogFileFormat::Json,
+                        payload,
+                        mode: ImportMode::Replace,
+                    } if payload.contains('\n') && payload.contains("\"schema_version\": 1")
+                )
+        )),
+        "Import button must emit multi-line JSON Replace command, got {drained:?}"
+    );
+}
+
+#[test]
+fn action_log_drawer_severity_outcome_toggles_and_delete_filtered_guardrails() {
+    use crate::action_log_ui::ActionLogCommand;
+    use crate::input::ShellActionCommand;
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 960, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+    let mut e1 = BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        "navigate",
+        "Opened page",
+        ActionSeverity::Info,
+        ActionOutcome::Succeeded,
+    );
+    e1.entry_id = 1;
+    let mut e2 = BrowserActionLogEntry::new(
+        ActionActorSegment::AiAgent,
+        "click",
+        "Click failed",
+        ActionSeverity::Error,
+        ActionOutcome::Failed,
+    );
+    e2.entry_id = 2;
+    shell.action_log_viewer_mut().sync_entries(vec![e1, e2]);
+
+    let mut drawer_state = ChromeDrawerInputState::default();
+    let ctx = egui::Context::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 1200.0));
+    let mut first_result = ChromeRenderResult::default();
+    let mut first_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..egui::RawInput::default()
+        },
+        |ui| {
+            drawer_state.begin_drawer_focus_frame();
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_utility_drawer(
+                    ui,
+                    &mut shell,
+                    BrowserDrawerKind::ActionLog,
+                    &mut drawer_state,
+                    &mut first_result,
+                );
+            });
+        },
+    );
+    first_out.textures_delta.clear();
+
+    // Toggle Error severity filter button.
+    let err_rect = find_exact_text_rect(&first_out.shapes, "Error").expect("Error filter button");
+    let _ = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        err_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    assert!(
+        shell
+            .action_log_viewer()
+            .is_severity_selected(ActionSeverity::Error)
+    );
+    assert_eq!(shell.action_log_viewer().visible_entries().len(), 1);
+
+    // Click Delete Filtered while 1 entry is visible -> emits DeleteByFilter.
+    let del_filtered_rect =
+        find_exact_text_rect(&first_out.shapes, "Delete Filtered").expect("Delete Filtered button");
+    let _ = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        del_filtered_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    let cmds = shell.drain_shell_commands();
+    assert!(
+        cmds.iter().any(|cmd| matches!(
+            cmd,
+            ShellActionCommand::ActionLog(inner)
+                if matches!(inner.as_ref(), ActionLogCommand::DeleteByFilter { .. })
+        )),
+        "Delete Filtered must emit DeleteByFilter when entries are visible"
+    );
+
+    // Toggle all actor segments off -> Delete Filtered must be disabled and emit nothing.
+    shell
+        .action_log_viewer_mut()
+        .set_segment_enabled(ActionActorSegment::Human, false);
+    shell
+        .action_log_viewer_mut()
+        .set_segment_enabled(ActionActorSegment::AiAgent, false);
+    shell
+        .action_log_viewer_mut()
+        .set_segment_enabled(ActionActorSegment::NonAgenticLlm, false);
+    assert!(shell.action_log_viewer().visible_entries().is_empty());
+
+    let _ = click_in_action_log_drawer(
+        &ctx,
+        screen_rect,
+        del_filtered_rect.center(),
+        &mut shell,
+        &mut drawer_state,
+    );
+    assert!(
+        shell.drain_shell_commands().is_empty(),
+        "Delete Filtered must be disabled when all actor segments are off"
+    );
+}

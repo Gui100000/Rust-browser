@@ -2,14 +2,16 @@
 //! collections directly from [`HeadlessUiShell`], bound read-only export previews, and defer
 //! mutations until after immutable borrow scopes exit.
 
-use browser_core::{ActionActorSegment, ActionLogFileFormat, ImportMode};
+use browser_core::{
+    ActionActorSegment, ActionLogFileFormat, ActionOutcome, ActionSeverity, ImportMode,
+};
 
 use crate::shell::HeadlessUiShell;
-use crate::wgpu_host::chrome::ChromeRenderResult;
+use crate::wgpu_host::chrome::{ChromeRenderAction, ChromeRenderResult, selectable_button_text};
 use crate::wgpu_host::theme::ChromePalette;
 
 use super::{
-    ChromeDrawerInputState, MAX_EXPORT_PREVIEW_BYTES, MIN_DRAWER_TARGET_PX,
+    ChromeDrawerInputState, MAX_EXPORT_PREVIEW_BYTES, MIN_DRAWER_TARGET_PX, drawer_target_px,
     render_translation_override_section, truncate_utf8_prefix, two_line_drawer_row_height,
 };
 
@@ -414,180 +416,344 @@ fn render_multi_agent_chat_controls_section(
     }
 }
 
+fn three_line_drawer_row_height(ui: &egui::Ui) -> f32 {
+    let body_height = ui.text_style_height(&egui::TextStyle::Body);
+    let spacing_y = ui.spacing().item_spacing.y;
+    two_line_drawer_row_height(ui) + body_height + spacing_y
+}
+
 pub(super) fn render_action_log_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
     drawer_state: &mut ChromeDrawerInputState,
+    result: &mut ChromeRenderResult,
 ) {
     let palette = ChromePalette::for_shell(shell);
+    let target_px = drawer_target_px(shell);
     let badge = shell.action_log_viewer().error_analysis_badge();
     ui.strong(badge);
 
-    ui.horizontal_wrapped(|ui| {
-        let mut show_human = shell
-            .action_log_viewer()
-            .is_segment_enabled(ActionActorSegment::Human);
-        let mut show_ai = shell
-            .action_log_viewer()
-            .is_segment_enabled(ActionActorSegment::AiAgent);
-        let mut show_llm = shell
-            .action_log_viewer()
-            .is_segment_enabled(ActionActorSegment::NonAgenticLlm);
-
-        let human_resp = ui.checkbox(&mut show_human, "Human");
-        drawer_state.record_focusable_response(ui, shell, &palette, &human_resp);
-        if human_resp.changed() {
-            shell
-                .action_log_viewer_mut()
-                .set_segment_enabled(ActionActorSegment::Human, show_human);
-        }
-        let ai_resp = ui.checkbox(&mut show_ai, "AI Agent");
-        drawer_state.record_focusable_response(ui, shell, &palette, &ai_resp);
-        if ai_resp.changed() {
-            shell
-                .action_log_viewer_mut()
-                .set_segment_enabled(ActionActorSegment::AiAgent, show_ai);
-        }
-        let llm_resp = ui.checkbox(&mut show_llm, "Non-Agentic LLM");
-        drawer_state.record_focusable_response(ui, shell, &palette, &llm_resp);
-        if llm_resp.changed() {
-            shell
-                .action_log_viewer_mut()
-                .set_segment_enabled(ActionActorSegment::NonAgenticLlm, show_llm);
-        }
-    });
-
-    let mut query = shell.action_log_viewer().search_query.clone();
-    let query_resp =
-        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search action log..."));
-    drawer_state.record_focusable_response(ui, shell, &palette, &query_resp);
-    if query_resp.changed() {
-        shell.action_log_viewer_mut().set_search_query(query);
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        let json_resp = ui.add(
-            egui::Button::new("Export JSON")
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-        );
-        drawer_state.record_focusable_response(ui, shell, &palette, &json_resp);
-        if json_resp.clicked() {
-            let cmd = shell
-                .action_log_viewer()
-                .export_command(ActionLogFileFormat::Json);
-            shell.push_action_log_command(cmd);
-        }
-        let ndjson_resp = ui.add(
-            egui::Button::new("Export NDJSON")
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-        );
-        drawer_state.record_focusable_response(ui, shell, &palette, &ndjson_resp);
-        if ndjson_resp.clicked() {
-            let cmd = shell
-                .action_log_viewer()
-                .export_command(ActionLogFileFormat::Ndjson);
-            shell.push_action_log_command(cmd);
-        }
-        if !shell.action_log_viewer().selected_entry_ids.is_empty() {
-            let del_resp = ui.add(
-                egui::Button::new("Delete Selected")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            );
-            drawer_state.record_focusable_response(ui, shell, &palette, &del_resp);
-            if del_resp.clicked()
-                && let Some(del_cmd) = shell.action_log_viewer().delete_selected_command()
-            {
-                shell.push_action_log_command(del_cmd);
+    {
+        let findings = shell.action_log_viewer().findings();
+        if !findings.is_empty() {
+            ui.add_space(4.0);
+            for finding in findings {
+                let severity_color = match finding.severity {
+                    ActionSeverity::Error | ActionSeverity::Blocked => palette.error_text,
+                    ActionSeverity::Warning => palette.notice_border,
+                    ActionSeverity::Info => palette.on_surface_variant,
+                };
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            severity_color,
+                            egui::RichText::new(format!("[{}]", finding.severity.label())).strong(),
+                        );
+                        ui.strong(&finding.title);
+                    });
+                    ui.label(&finding.detail);
+                    ui.weak(format!("Recommendation: {}", finding.recommendation));
+                });
             }
         }
-        let clear_resp = ui.add(
-            egui::Button::new("Clear All")
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-        );
-        drawer_state.record_focusable_response(ui, shell, &palette, &clear_resp);
-        if clear_resp.clicked() {
-            let cmd = shell.action_log_viewer().clear_all_command();
-            shell.push_action_log_command(cmd);
-        }
-    });
+    }
 
-    ui.horizontal(|ui| {
-        let import_edit_resp = ui.add(
-            egui::TextEdit::singleline(&mut drawer_state.action_log_import_draft)
-                .hint_text("Paste NDJSON to import..."),
-        );
-        drawer_state.record_focusable_response(ui, shell, &palette, &import_edit_resp);
-        let import_btn_resp = ui.add(
-            egui::Button::new("Import")
-                .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-        );
-        drawer_state.record_focusable_response(ui, shell, &palette, &import_btn_resp);
-        if import_btn_resp.clicked() && !drawer_state.action_log_import_draft.trim().is_empty() {
-            let payload = std::mem::take(&mut drawer_state.action_log_import_draft);
-            let cmd = shell.action_log_viewer().import_command(
-                ActionLogFileFormat::Ndjson,
-                payload,
-                ImportMode::Append,
-            );
-            shell.push_action_log_command(cmd);
-        }
-    });
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
 
-    let mut clear_export = false;
-    if let (Some(format), Some(payload)) = (
-        shell.action_log_viewer().last_export_format,
-        shell.action_log_viewer().last_export_payload.as_deref(),
-    ) {
-        let format_label = match format {
-            ActionLogFileFormat::Json => "JSON",
-            ActionLogFileFormat::Ndjson => "NDJSON",
-        };
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.strong(format!(
-                "Last Export ({format_label}, {} bytes)",
-                payload.len()
-            ));
-            let clear_export_resp = ui.add(
-                egui::Button::new("Clear")
-                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
-            );
-            drawer_state.record_focusable_response(ui, shell, &palette, &clear_export_resp);
-            if clear_export_resp.clicked() {
-                clear_export = true;
+        ui.horizontal_wrapped(|ui| {
+            let mut show_human = shell
+                .action_log_viewer()
+                .is_segment_enabled(ActionActorSegment::Human);
+            let mut show_ai = shell
+                .action_log_viewer()
+                .is_segment_enabled(ActionActorSegment::AiAgent);
+            let mut show_llm = shell
+                .action_log_viewer()
+                .is_segment_enabled(ActionActorSegment::NonAgenticLlm);
+
+            let human_resp = ui.checkbox(&mut show_human, "Human");
+            drawer_state.record_focusable_response(ui, shell, &palette, &human_resp);
+            if human_resp.changed() {
+                shell
+                    .action_log_viewer_mut()
+                    .set_segment_enabled(ActionActorSegment::Human, show_human);
+            }
+            let ai_resp = ui.checkbox(&mut show_ai, "AI Agent");
+            drawer_state.record_focusable_response(ui, shell, &palette, &ai_resp);
+            if ai_resp.changed() {
+                shell
+                    .action_log_viewer_mut()
+                    .set_segment_enabled(ActionActorSegment::AiAgent, show_ai);
+            }
+            let llm_resp = ui.checkbox(&mut show_llm, "Non-Agentic LLM");
+            drawer_state.record_focusable_response(ui, shell, &palette, &llm_resp);
+            if llm_resp.changed() {
+                shell
+                    .action_log_viewer_mut()
+                    .set_segment_enabled(ActionActorSegment::NonAgenticLlm, show_llm);
             }
         });
-        let (mut preview_slice, truncated) =
-            truncate_utf8_prefix(payload, MAX_EXPORT_PREVIEW_BYTES);
-        egui::ScrollArea::vertical()
-            .id_salt("action_log_export_preview_scroll")
-            .max_height(96.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut preview_slice)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .interactive(false),
+
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Severity:");
+            for severity in [
+                ActionSeverity::Info,
+                ActionSeverity::Warning,
+                ActionSeverity::Error,
+                ActionSeverity::Blocked,
+            ] {
+                let selected = shell.action_log_viewer().is_severity_selected(severity);
+                let resp = ui.add(
+                    egui::Button::new(selectable_button_text(
+                        severity.label(),
+                        selected,
+                        &palette,
+                    ))
+                    .selected(selected)
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
                 );
-            });
-        if truncated {
-            ui.weak(format!(
-                "Preview truncated to {} of {} bytes (full export preserved).",
-                preview_slice.len(),
-                payload.len()
-            ));
+                drawer_state.record_focusable_response(ui, shell, &palette, &resp);
+                if resp.clicked() {
+                    shell.action_log_viewer_mut().toggle_severity(severity);
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Outcome:");
+            for outcome in [
+                ActionOutcome::Succeeded,
+                ActionOutcome::Failed,
+                ActionOutcome::DeniedByPolicy,
+                ActionOutcome::RolledBack,
+                ActionOutcome::WaitingForHuman,
+            ] {
+                let selected = shell.action_log_viewer().is_outcome_selected(outcome);
+                let resp = ui.add(
+                    egui::Button::new(selectable_button_text(outcome.label(), selected, &palette))
+                        .selected(selected)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &resp);
+                if resp.clicked() {
+                    shell.action_log_viewer_mut().toggle_outcome(outcome);
+                }
+            }
+        });
+
+        let mut query = shell.action_log_viewer().search_query.clone();
+        let query_resp =
+            ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search action log..."));
+        drawer_state.record_focusable_response(ui, shell, &palette, &query_resp);
+        if query_resp.changed() {
+            shell.action_log_viewer_mut().set_search_query(query);
         }
-    }
-    if clear_export {
-        shell.action_log_viewer_mut().clear_last_export();
-    }
+
+        let any_segment_enabled = shell.action_log_viewer().show_human
+            || shell.action_log_viewer().show_ai_agent
+            || shell.action_log_viewer().show_non_agentic_llm;
+        let can_delete_filtered =
+            any_segment_enabled && !shell.action_log_viewer().visible_entries().is_empty();
+
+        ui.horizontal_wrapped(|ui| {
+            let json_resp = ui.add(
+                egui::Button::new("Export JSON")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &json_resp);
+            if json_resp.clicked() {
+                let cmd = shell
+                    .action_log_viewer()
+                    .export_command(ActionLogFileFormat::Json);
+                shell.push_action_log_command(cmd);
+            }
+            let ndjson_resp = ui.add(
+                egui::Button::new("Export NDJSON")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &ndjson_resp);
+            if ndjson_resp.clicked() {
+                let cmd = shell
+                    .action_log_viewer()
+                    .export_command(ActionLogFileFormat::Ndjson);
+                shell.push_action_log_command(cmd);
+            }
+            if !shell.action_log_viewer().selected_entry_ids.is_empty() {
+                let del_resp = ui.add(
+                    egui::Button::new("Delete Selected")
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &del_resp);
+                if del_resp.clicked()
+                    && let Some(del_cmd) = shell.action_log_viewer().delete_selected_command()
+                {
+                    shell.push_action_log_command(del_cmd);
+                }
+            }
+            let del_filtered_resp = ui
+                .add_enabled(
+                    can_delete_filtered,
+                    egui::Button::new("Delete Filtered")
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                )
+                .on_disabled_hover_text(
+                    "Enable at least one actor segment with matching entries to delete filtered rows.",
+                );
+            drawer_state.record_focusable_response(ui, shell, &palette, &del_filtered_resp);
+            if del_filtered_resp.clicked() && can_delete_filtered {
+                let cmd = shell.action_log_viewer().delete_filtered_command();
+                shell.push_action_log_command(cmd);
+            }
+            let clear_resp = ui.add(
+                egui::Button::new("Clear All")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &clear_resp);
+            if clear_resp.clicked() {
+                let cmd = shell.action_log_viewer().clear_all_command();
+                shell.push_action_log_command(cmd);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Import:");
+            for (format, label) in [
+                (ActionLogFileFormat::Json, "JSON"),
+                (ActionLogFileFormat::Ndjson, "NDJSON"),
+            ] {
+                let selected = drawer_state.action_log_import_format == format;
+                let resp = ui.add(
+                    egui::Button::new(selectable_button_text(label, selected, &palette))
+                        .selected(selected)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &resp);
+                if resp.clicked() {
+                    drawer_state.action_log_import_format = format;
+                }
+            }
+            for (mode, label) in [
+                (ImportMode::Append, "Append"),
+                (ImportMode::Replace, "Replace"),
+            ] {
+                let selected = drawer_state.action_log_import_mode == mode;
+                let resp = ui.add(
+                    egui::Button::new(selectable_button_text(label, selected, &palette))
+                        .selected(selected)
+                        .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+                );
+                drawer_state.record_focusable_response(ui, shell, &palette, &resp);
+                if resp.clicked() {
+                    drawer_state.action_log_import_mode = mode;
+                }
+            }
+            let has_import_draft = !drawer_state.action_log_import_draft.trim().is_empty();
+            let import_btn_resp = ui.add_enabled(
+                has_import_draft,
+                egui::Button::new("Import")
+                    .min_size(egui::vec2(MIN_DRAWER_TARGET_PX, MIN_DRAWER_TARGET_PX)),
+            );
+            drawer_state.record_focusable_response(ui, shell, &palette, &import_btn_resp);
+            if import_btn_resp.clicked() && has_import_draft {
+                let payload = std::mem::take(&mut drawer_state.action_log_import_draft);
+                let cmd = shell.action_log_viewer().import_command(
+                    drawer_state.action_log_import_format,
+                    payload,
+                    drawer_state.action_log_import_mode,
+                );
+                shell.push_action_log_command(cmd);
+            }
+        });
+
+        let import_hint = match drawer_state.action_log_import_format {
+            ActionLogFileFormat::Json => "Paste multi-line JSON action log bundle to import...",
+            ActionLogFileFormat::Ndjson => "Paste multi-line NDJSON action log entries to import...",
+        };
+        let import_rows = if drawer_state.action_log_import_draft.is_empty() {
+            1
+        } else {
+            3
+        };
+        let import_edit_resp = ui.add(
+            egui::TextEdit::multiline(&mut drawer_state.action_log_import_draft)
+                .desired_rows(import_rows)
+                .desired_width(f32::INFINITY)
+                .hint_text(import_hint),
+        );
+        drawer_state.record_focusable_response(ui, shell, &palette, &import_edit_resp);
+
+        if let (Some(format), Some(payload)) = (
+            shell.action_log_viewer().last_export_format,
+            shell.action_log_viewer().last_export_payload.as_deref(),
+        ) {
+            let format_label = match format {
+                ActionLogFileFormat::Json => "JSON",
+                ActionLogFileFormat::Ndjson => "NDJSON",
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!(
+                    "Last Export ({format_label}, {} bytes)",
+                    payload.len()
+                ));
+                let copy_resp = ui
+                    .add(egui::Button::new("Copy").min_size(egui::vec2(target_px, target_px)))
+                    .on_hover_text("Copy full redacted export payload to clipboard");
+                drawer_state.record_focusable_response(ui, shell, &palette, &copy_resp);
+                if copy_resp.clicked() {
+                    ui.ctx().copy_text(payload.to_owned());
+                }
+                let save_resp = ui
+                    .add(
+                        egui::Button::new("Save to Disk")
+                            .min_size(egui::vec2(target_px, target_px)),
+                    )
+                    .on_hover_text("Write full redacted export payload to a local file");
+                drawer_state.record_focusable_response(ui, shell, &palette, &save_resp);
+                if save_resp.clicked() {
+                    result.actions.push(ChromeRenderAction::SaveActionLogExport);
+                }
+                let clear_export_resp =
+                    ui.add(egui::Button::new("Clear").min_size(egui::vec2(target_px, target_px)));
+                drawer_state.record_focusable_response(ui, shell, &palette, &clear_export_resp);
+                if clear_export_resp.clicked() {
+                    result
+                        .actions
+                        .push(ChromeRenderAction::ClearActionLogExport);
+                }
+            });
+            let (mut preview_slice, truncated) =
+                truncate_utf8_prefix(payload, MAX_EXPORT_PREVIEW_BYTES);
+            egui::ScrollArea::vertical()
+                .id_salt("action_log_export_preview_scroll")
+                .max_height(48.0)
+                .show(ui, |ui| {
+                    let preview_resp = ui.add(
+                        egui::TextEdit::multiline(&mut preview_slice)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    drawer_state.record_focusable_response(ui, shell, &palette, &preview_resp);
+                });
+            if truncated {
+                ui.weak(format!(
+                    "Preview truncated to {} of {} bytes (full export preserved).",
+                    preview_slice.len(),
+                    payload.len()
+                ));
+            }
+        }
+        if let Some(status) = shell.action_log_viewer().last_export_status() {
+            ui.small(status);
+        }
+    });
 
     ui.separator();
     let mut toggle_select: Option<u64> = None;
     {
         let viewer = shell.action_log_viewer();
         let entries = viewer.visible_entries();
-        let row_height = two_line_drawer_row_height(ui);
+        let row_height = three_line_drawer_row_height(ui);
         egui::ScrollArea::vertical()
             .id_salt("action_log_drawer_scroll")
             .show_rows(ui, row_height, entries.len(), |ui, row_range| {
@@ -613,6 +779,23 @@ pub(super) fn render_action_log_drawer(
                                     toggle_select = Some(entry.entry_id);
                                 }
                             });
+                            let meta = match entry.error_code.as_deref() {
+                                Some(code) => format!(
+                                    "{} | {} | {} | ts: {}",
+                                    entry.severity.label(),
+                                    entry.outcome.label(),
+                                    code,
+                                    entry.timestamp_ms
+                                ),
+                                None => format!(
+                                    "{} | {} | ts: {}",
+                                    entry.severity.label(),
+                                    entry.outcome.label(),
+                                    entry.timestamp_ms
+                                ),
+                            };
+                            ui.add(egui::Label::new(egui::RichText::new(&meta).weak()).truncate())
+                                .on_hover_text(&meta);
                             ui.add(egui::Label::new(&entry.summary).truncate())
                                 .on_hover_text(&entry.summary);
                             ui.separator();

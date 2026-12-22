@@ -164,6 +164,10 @@ pub enum ChromeRenderAction {
         /// Number of Unicode scalar values to delete before inserting `text`.
         backspace_count: u32,
     },
+    /// Operator cleared the retained Action Log export preview and status in the Action Log drawer.
+    ClearActionLogExport,
+    /// Operator requested saving the retained redacted Action Log export payload to disk.
+    SaveActionLogExport,
 }
 
 impl std::fmt::Debug for ChromeRenderAction {
@@ -268,6 +272,8 @@ impl std::fmt::Debug for ChromeRenderAction {
                 .field("text", &"[REDACTED]")
                 .field("backspace_count", backspace_count)
                 .finish(),
+            Self::ClearActionLogExport => f.write_str("ClearActionLogExport"),
+            Self::SaveActionLogExport => f.write_str("SaveActionLogExport"),
         }
     }
 }

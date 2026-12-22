@@ -116,6 +116,9 @@ impl DesktopErrorFormatter {
                 "Could not apply the chat moderation action. Try again."
             }
             "desktop.action_log" => "Could not update or export the action log. Try again.",
+            "desktop.action_log_save" => {
+                "Could not save the exported action log to disk. Check directory permissions and try again."
+            }
             "desktop.media_editor" => {
                 "Could not apply the media editor change. Check your settings and try again."
             }

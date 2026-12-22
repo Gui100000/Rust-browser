@@ -6,7 +6,9 @@ mod inspector;
 #[cfg(test)]
 mod tests;
 
-use browser_core::{AgentAutonomyLevel, ClearBrowsingDataScope, ThemePreference};
+use browser_core::{
+    ActionLogFileFormat, AgentAutonomyLevel, ClearBrowsingDataScope, ImportMode, ThemePreference,
+};
 
 use crate::accessibility::{AccessKitBridge, ChromeFocusTarget, FocusVisibleMode};
 use crate::browsing::BrowserDrawerKind;
@@ -81,6 +83,10 @@ pub struct ChromeDrawerInputState {
     pub rollback_steps: usize,
     /// Optional JSON/NDJSON import payload draft for the Action Log viewer.
     pub action_log_import_draft: String,
+    /// Selected serialization format (`Json` or `Ndjson`) for Action Log import.
+    pub action_log_import_format: ActionLogFileFormat,
+    /// Selected merge mode (`Append` or `Replace`) for Action Log import.
+    pub action_log_import_mode: ImportMode,
     /// Transient HTML or CSV import payload draft for the Bookmarks drawer.
     pub bookmark_import_draft: String,
     /// Transient CSV import payload draft for the History drawer.
@@ -115,6 +121,9 @@ impl std::fmt::Debug for ChromeDrawerInputState {
             .field("media_editor_open", &self.media_editor_open)
             .field("metadata_inspector_open", &self.metadata_inspector_open)
             .field("rollback_steps", &self.rollback_steps)
+            .field("action_log_import_draft", &"[REDACTED]")
+            .field("action_log_import_format", &self.action_log_import_format)
+            .field("action_log_import_mode", &self.action_log_import_mode)
             .field("migration_passphrase_draft", &"[REDACTED]")
             .field("migration_bundle_draft", &"[REDACTED]")
             .field("bookmark_import_draft", &"[REDACTED]")
@@ -142,6 +151,8 @@ impl Default for ChromeDrawerInputState {
             rollback_reason_draft: String::new(),
             rollback_steps: 2,
             action_log_import_draft: String::new(),
+            action_log_import_format: ActionLogFileFormat::Ndjson,
+            action_log_import_mode: ImportMode::Append,
             bookmark_import_draft: String::new(),
             history_import_draft: String::new(),
             migration_bundle_draft: String::new(),
@@ -555,7 +566,7 @@ pub(crate) fn render_utility_drawer(
             inspector::render_ai_inspector_drawer(ui, shell, drawer_state, result);
         }
         BrowserDrawerKind::ActionLog => {
-            inspector::render_action_log_drawer(ui, shell, drawer_state);
+            inspector::render_action_log_drawer(ui, shell, drawer_state, result);
         }
     }
 }

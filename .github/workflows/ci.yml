@@ -145,6 +145,7 @@ jobs:
               web-engine layout
               web-engine wasmi
               web-engine vector-render
+              web-engine gpu-vello
               web-engine net
               web-engine adblock
           - group: normalizer-and-support
@@ -172,6 +173,7 @@ jobs:
               browser-app accesskit
               browser-app gui-wgpu
               browser-app vector-render
+              browser-app gpu-vello
               browser-app net
               browser-app persistence
               browser-app desktop-keyring
@@ -273,7 +275,7 @@ jobs:
       - name: Verify minimal dependency graphs (--no-default-features)
         run: |
           set -euo pipefail
-          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|tungstenite|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-pq-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|passkey) '
+          banned='^(boa_engine|taffy|wasmi|rmcp|tokio|tungstenite|anyrender|anyrender_vello|anyrender_vello_cpu|vello|vello_cpu|parley|tantivy|yolowdoc|yolowpdf|ocrs|rten|candle-core|symphonia|adblock|rustls|rustls-pq-rustcrypto|tokio-rustls|webpki-roots|brotli-decompressor|ruzstd|encoding_rs|bytes|cookie_store|h2|http|http-body-util|hyper|psl|accesskit|accesskit_winit|egui|egui-wgpu|egui-winit|wgpu|winit|redb|keyring|oo7|futures-lite|ed25519-dalek|semver|passkey) '
           for pkg in browser-core web-engine file-normalizer agent-mcp media-describer browser-ui browser-app browser-app-ffi; do
             tree="$(cargo tree -p "$pkg" --no-default-features --prefix none)"
             if printf '%s\n' "$tree" | grep -E "$banned"; then

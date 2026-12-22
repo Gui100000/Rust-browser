@@ -119,7 +119,7 @@ pub use config::{
 pub use config_store::{
     ConfigLoadReport, MAX_CONFIG_FILE_BYTES, MAX_RETAINED_SCHEMA_BACKUPS, backup_path_for,
     create_atomic_backup, create_versioned_atomic_backup, is_valid_backup_path_for,
-    versioned_backup_path_for,
+    remove_migration_backups, versioned_backup_path_for,
 };
 pub use device::{DeviceCapabilities, DeviceFormFactor, DeviceProfile, ViewportSize};
 pub use error::CoreError;

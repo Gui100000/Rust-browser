@@ -29,6 +29,16 @@ impl BrowserTabManager {
             Self::Redb(_) => true,
         }
     }
+
+    /// Returns the filesystem path of the backing `tabs.redb` store when persistent.
+    #[cfg(feature = "persistence")]
+    #[must_use]
+    pub fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::InMemory(_) => None,
+            Self::Redb(mgr) => Some(mgr.path()),
+        }
+    }
 }
 
 impl TabManager for BrowserTabManager {

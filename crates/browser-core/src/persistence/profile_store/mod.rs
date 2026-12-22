@@ -125,6 +125,7 @@ pub struct GovernanceProfileSnapshot {
 /// vault envelopes in separate schema-versioned `redb` tables with fail-closed future-version
 /// checks and atomic schema migrations.
 pub struct RedbProfileStore {
+    pub(super) path: PathBuf,
     pub(super) db: Mutex<Database>,
     pub(super) navigation_policy: NavigationPolicy,
 }
@@ -514,9 +515,16 @@ impl RedbProfileStore {
         })?;
 
         Ok(Self {
+            path: path.to_path_buf(),
             db: Mutex::new(db),
             navigation_policy: NavigationPolicy::default(),
         })
+    }
+
+    /// Returns the filesystem path of the underlying `profile.redb` database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Opens or creates a durable `profile.redb` store at `path` and returns any pre-upgrade

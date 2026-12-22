@@ -23,10 +23,10 @@ pub(crate) fn render_settings_privacy_and_background_sections(
 ) {
     let palette = ChromePalette::for_shell(shell);
     render_pre_auth_grants_section(ui, shell, &palette, drawer_state, result);
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     ui.separator();
     render_clear_browsing_data_section(ui, shell, &palette, drawer_state, result);
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     ui.separator();
     render_detached_background_mode_section(ui, shell, &palette, drawer_state, result);
 }
@@ -84,16 +84,40 @@ fn render_clear_browsing_data_section(
 ) {
     ui.strong("Clear Browsing Data");
     let mut scope: ClearBrowsingDataScope = drawer_state.clear_data_scope;
-    for (flag, label) in [
-        (&mut scope.history, "Browsing history"),
-        (&mut scope.cookies, "Cookies & OAuth vault"),
-        (&mut scope.storage, "Site storage & partitions"),
-        (&mut scope.cache, "HTTP & rendering cache"),
-        (&mut scope.open_tabs, "Close all open tabs"),
-    ] {
-        let cb_resp = ui.checkbox(flag, label);
-        drawer_state.record_focusable_response(ui, shell, palette, &cb_resp);
-    }
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(MIN_SETTINGS_TARGET_PX);
+        ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+        for (flag, label, hover_text) in [
+            (
+                &mut scope.history,
+                "Browsing history (keeps open tabs)",
+                "Erase saved browsing history and migration backups without closing open tabs",
+            ),
+            (
+                &mut scope.cookies,
+                "Cookies & OAuth vault",
+                "Clear site cookies and saved OAuth tokens",
+            ),
+            (
+                &mut scope.storage,
+                "Site storage & partitions",
+                "Clear saved site storage and reset tab storage partitions",
+            ),
+            (
+                &mut scope.cache,
+                "HTTP & rendering cache",
+                "Clear cached page data and rendering caches",
+            ),
+            (
+                &mut scope.open_tabs,
+                "Close all open tabs (optional)",
+                "Close every currently open tab; unchecked by default so open tabs stay open",
+            ),
+        ] {
+            let cb_resp = ui.checkbox(flag, label).on_hover_text(hover_text);
+            drawer_state.record_focusable_response(ui, shell, palette, &cb_resp);
+        }
+    });
     drawer_state.clear_data_scope = scope;
 
     let selected_scope = scope;
@@ -104,7 +128,7 @@ fn render_clear_browsing_data_section(
             egui::Button::new("Clear Selected Data")
                 .min_size(egui::vec2(MIN_SETTINGS_TARGET_PX, MIN_SETTINGS_TARGET_PX)),
         )
-        .on_hover_text("Erase the selected browsing data categories");
+        .on_hover_text("Erase the selected browsing data categories and their migration backups");
     drawer_state.record_focusable_response(ui, shell, palette, &clear_resp);
     if clear_resp.clicked() {
         result

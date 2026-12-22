@@ -1,8 +1,8 @@
 //! Privacy data erasure, session rotation, 4-channel document normalization, lifecycle hooks,
 //! `SKILL.md` registry loading, and portable/encrypted migration bundles for [`BrowserApp`].
 
-#[cfg(feature = "desktop-profiles")]
-use std::path::Path;
+#[cfg(any(feature = "persistence", feature = "desktop-profiles"))]
+use std::path::{Path, PathBuf};
 
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ClearBrowsingDataScope, CoreError,
@@ -93,6 +93,32 @@ impl BrowserApp {
             return Err(err);
         }
 
+        #[cfg(any(feature = "persistence", feature = "desktop-profiles"))]
+        let backup_snapshots_removed = match self.purge_migration_backups_for_scope(scope) {
+            Ok(removed) => removed,
+            Err(err) => {
+                let mut audit = AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::DataErased,
+                    AuditOutcome::Error {
+                        message: browser_core::redact_sensitive_text(&err.to_string()),
+                    },
+                    format!(
+                        "failed to remove migration backup snapshots during browsing data erasure (history={}, cookies={}, storage={}, cache={}, open_tabs={})",
+                        scope.history, scope.cookies, scope.storage, scope.cache, scope.open_tabs,
+                    ),
+                );
+                if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
+                    audit = audit.with_tab_id(active_id);
+                }
+                self.orchestrator.audit_sink().record(audit);
+                return Err(err);
+            }
+        };
+        #[cfg(not(any(feature = "persistence", feature = "desktop-profiles")))]
+        let backup_snapshots_removed: usize = 0;
+
         if receipt.session_rotated {
             self.orchestrator
                 .set_session_id(Some(self.tabs.session_id().0.clone()));
@@ -147,7 +173,7 @@ impl BrowserApp {
             AuditEventKind::DataErased,
             AuditOutcome::Allowed,
             format!(
-                "cleared browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={}): history_entries_cleared={}, tabs_closed={}, partitions_reset={}, session_rotated={}",
+                "cleared browsing data (history={}, cookies={}, storage={}, cache={}, open_tabs={}): history_entries_cleared={}, tabs_closed={}, partitions_reset={}, session_rotated={}, backup_snapshots_removed={}",
                 scope.history,
                 scope.cookies,
                 scope.storage,
@@ -157,6 +183,7 @@ impl BrowserApp {
                 receipt.tabs_closed,
                 receipt.partitions_reset,
                 receipt.session_rotated,
+                backup_snapshots_removed,
             ),
         );
         if let Some(active_id) = self.tabs.active_tab().map(|tab| tab.id) {
@@ -165,6 +192,59 @@ impl BrowserApp {
         self.orchestrator.audit_sink().record(audit);
 
         Ok(receipt)
+    }
+
+    #[cfg(any(feature = "persistence", feature = "desktop-profiles"))]
+    fn purge_migration_backups_for_scope(
+        &self,
+        scope: ClearBrowsingDataScope,
+    ) -> Result<usize, CoreError> {
+        if !(scope.history || scope.open_tabs || scope == ClearBrowsingDataScope::all()) {
+            return Ok(0);
+        }
+
+        let profile_dir = self
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|dir| !dir.as_os_str().is_empty());
+
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let push_unique = |targets: &mut Vec<PathBuf>, candidate: PathBuf| {
+            if !targets.contains(&candidate) {
+                targets.push(candidate);
+            }
+        };
+
+        if scope.history || scope.open_tabs {
+            #[cfg(feature = "persistence")]
+            if let Some(tabs_path) = self.tabs.path() {
+                push_unique(&mut targets, tabs_path.to_path_buf());
+            }
+            if let Some(dir) = profile_dir {
+                push_unique(&mut targets, dir.join("tabs.redb"));
+            }
+        }
+
+        if scope == ClearBrowsingDataScope::all() {
+            #[cfg(feature = "persistence")]
+            if let Some(ref store) = self.profile_store {
+                push_unique(&mut targets, store.path().to_path_buf());
+            }
+            if let Some(dir) = profile_dir {
+                push_unique(&mut targets, dir.join("audit.redb"));
+                push_unique(&mut targets, dir.join("profile.redb"));
+            }
+            if let Some(ref cfg_path) = self.config_path {
+                push_unique(&mut targets, cfg_path.clone());
+            }
+        }
+
+        let mut total_removed = 0usize;
+        for target in targets {
+            total_removed += browser_core::remove_migration_backups(&target)?;
+        }
+        Ok(total_removed)
     }
 
     /// Clears user-selected browsing data categories, rotates the shared [`SessionId`] when

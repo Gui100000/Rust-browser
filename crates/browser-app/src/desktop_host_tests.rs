@@ -4221,3 +4221,203 @@ fn desktop_host_rollback_and_restore_checkpoint_trigger_viewport_frame_refresh()
         "failed RollbackAgentSteps must not trigger viewport refresh"
     );
 }
+
+#[cfg(feature = "persistence")]
+#[test]
+fn desktop_clear_history_and_clear_browsing_data_persist_erasure_purge_bak_and_surface_errors() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use browser_core::{ClearBrowsingDataScope, backup_path_for, versioned_backup_path_for};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let profile_dir = std::env::temp_dir().join(format!(
+        "rust-browser-desktop-erasure-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&profile_dir);
+    fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let options = crate::ProfileBootstrapOptions {
+        strict_lock: true,
+        require_persistence: true,
+        execution_mode_override: Some(ExecutionMode::Gui),
+        offline: true,
+        ..crate::ProfileBootstrapOptions::default()
+    };
+    let (mut app, report) = BrowserApp::open_with_profile(
+        AppHostTarget::Desktop,
+        &profile_dir,
+        ViewportSize::new(1280, 800, 1.0),
+        &options,
+    )
+    .expect("open persistent desktop profile");
+    assert!(report.persistence_attached);
+
+    let mut live_shell = prepare_desktop_live_shell(&mut app);
+
+    // Navigate to a URL so history is recorded in both tabs.redb and profile.redb.
+    let secret_url = "https://private.example.org/account?token=super-secret-token-42";
+    let _ = app
+        .open_tab("https://private.example.org/account")
+        .expect("open tab");
+    let _ = app
+        .navigate_active_tab(secret_url)
+        .expect("navigate active tab");
+    sync_shell_from_app(&app, &mut live_shell);
+    assert!(!live_shell.history().entries.is_empty());
+
+    // Create sibling .bak and .v{N}.bak migration snapshots plus an unrelated updater .bak.
+    let tabs_path = profile_dir.join("tabs.redb");
+    let audit_path = profile_dir.join("audit.redb");
+    let profile_path = profile_dir.join("profile.redb");
+    let config_path = profile_dir.join("config.toml");
+    let updater_bak = profile_dir.join("rust-browser.bak");
+
+    let tabs_bak = backup_path_for(&tabs_path);
+    let tabs_v0_bak = versioned_backup_path_for(&tabs_path, 0);
+    let audit_bak = backup_path_for(&audit_path);
+    let audit_v0_bak = versioned_backup_path_for(&audit_path, 0);
+    let profile_bak = backup_path_for(&profile_path);
+    let profile_v1_bak = versioned_backup_path_for(&profile_path, 1);
+    let config_bak = backup_path_for(&config_path);
+    let config_v0_bak = versioned_backup_path_for(&config_path, 0);
+
+    for snap in [
+        &tabs_bak,
+        &tabs_v0_bak,
+        &audit_bak,
+        &audit_v0_bak,
+        &profile_bak,
+        &profile_v1_bak,
+        &config_bak,
+        &config_v0_bak,
+        &updater_bak,
+    ] {
+        fs::write(snap, b"pre-migration-snapshot").expect("write snapshot fixture");
+    }
+
+    // 1. ChromeRenderAction::ClearHistory routes through try_clear_browsing_data(history=true):
+    //    clears persisted history, purges tabs.redb*.bak, keeps open tabs and other .bak files.
+    let tab_count_before = app.tabs().list_tabs().len();
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ClearHistory],
+        None,
+    );
+    assert!(live_shell.history().entries.is_empty());
+    assert_eq!(
+        app.tabs().list_tabs().len(),
+        tab_count_before,
+        "ClearHistory must preserve open tabs"
+    );
+    assert!(!tabs_bak.exists(), "tabs.redb.bak must be purged");
+    assert!(!tabs_v0_bak.exists(), "tabs.redb.v0.bak must be purged");
+    assert!(
+        audit_path.exists(),
+        "active audit.redb must remain untouched"
+    );
+    assert!(
+        audit_bak.exists() && profile_bak.exists() && config_bak.exists(),
+        "non-all ClearHistory must leave audit/profile/config backups until ClearBrowsingDataScope::all()"
+    );
+    assert!(
+        updater_bak.exists(),
+        "updater binary .bak must remain untouched"
+    );
+
+    // 2. ChromeRenderAction::ClearBrowsingData(all()) purges audit/profile/config .bak snapshots too,
+    //    while preserving active audit.redb and unrelated updater .bak.
+    fs::write(&tabs_bak, b"recreated-tabs-bak").expect("write tabs bak");
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ClearBrowsingData(
+            ClearBrowsingDataScope::all(),
+        )],
+        None,
+    );
+    assert!(app.tabs().list_tabs().is_empty());
+    for purged in [
+        &tabs_bak,
+        &audit_bak,
+        &audit_v0_bak,
+        &profile_bak,
+        &profile_v1_bak,
+        &config_bak,
+        &config_v0_bak,
+    ] {
+        assert!(
+            !purged.exists(),
+            "expected {} to be purged on ClearBrowsingDataScope::all()",
+            purged.display()
+        );
+    }
+    assert!(
+        audit_path.exists(),
+        "active audit.redb must never be removed by user erasure"
+    );
+    assert!(
+        updater_bak.exists(),
+        "updater binary .bak must never be removed by user erasure"
+    );
+
+    // 3. Planting a directory at tabs.redb.bak forces a real fail-closed erasure error and
+    //    verifies plain-language redacted error surfacing without raw Debug formatting or URLs.
+    fs::create_dir(&tabs_bak).expect("plant directory at tabs.redb.bak");
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ClearHistory],
+        None,
+    );
+    let hist_err = app
+        .action_log_store()
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|e| e.action_kind == "desktop.clear_history")
+        .expect("expected desktop.clear_history error log entry");
+    assert!(
+        hist_err
+            .summary
+            .contains("Could not erase saved browsing history on disk"),
+        "expected plain-language commit-error copy, got: {}",
+        hist_err.summary
+    );
+    assert!(!hist_err.summary.contains("ConfigError("));
+    assert!(!hist_err.summary.contains("super-secret-token-42"));
+    assert!(!hist_err.summary.contains("Secret Account Title"));
+
+    process_desktop_frame(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ClearBrowsingData(
+            ClearBrowsingDataScope::session_only(),
+        )],
+        None,
+    );
+    let scoped_err = app
+        .action_log_store()
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|e| e.action_kind == "desktop.clear_browsing_data")
+        .expect("expected desktop.clear_browsing_data error log entry");
+    assert!(
+        scoped_err
+            .summary
+            .contains("Could not erase selected browsing data on disk"),
+        "expected plain-language commit-error copy, got: {}",
+        scoped_err.summary
+    );
+    assert!(!scoped_err.summary.contains("ConfigError("));
+    assert!(!scoped_err.summary.contains("super-secret-token-42"));
+    assert!(!scoped_err.summary.contains("Secret Account Title"));
+
+    drop(app);
+    let _ = fs::remove_dir_all(&profile_dir);
+}

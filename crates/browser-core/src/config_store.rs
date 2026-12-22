@@ -204,6 +204,127 @@ pub fn create_versioned_atomic_backup(
     Ok(backup)
 }
 
+/// Validates `path` against empty inputs, NUL bytes, `..` traversal, symbolic links, and
+/// directories, then removes any sibling `<path>.bak` and `<path>.v{N}.bak` migration snapshots
+/// present in the same directory.
+///
+/// Fails closed without removing files if `path` or any matched backup candidate is a symbolic
+/// link, directory, or non-regular file. Leaves `path` itself and unrelated `.bak` files
+/// untouched.
+///
+/// # Errors
+/// Returns [`CoreError::ConfigError`] if path validation fails, a matched backup candidate is a
+/// symbolic link or directory, or removing a backup snapshot fails.
+pub fn remove_migration_backups(path: &Path) -> Result<usize, CoreError> {
+    validate_output_file_path(path, "migration backup target")
+        .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+
+    let Some(target_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(CoreError::ConfigError(
+            "migration backup target path must have a valid UTF-8 file name".to_owned(),
+        ));
+    };
+
+    let parent = normalized_parent(path);
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if parent.file_name().is_some() && meta.file_type().is_symlink() {
+                return Err(CoreError::ConfigError(
+                    "migration backup parent directory must not be a symbolic link".to_owned(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::ConfigError(format!(
+                    "migration backup parent path '{}' exists and is not a directory",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(CoreError::ConfigError(format!(
+                "failed to inspect migration backup directory '{}': {err}",
+                parent.display()
+            )));
+        }
+    }
+
+    let legacy_backup_name = format!("{target_name}.bak");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(CoreError::ConfigError(format!(
+                "failed to read migration backup directory '{}': {err}",
+                parent.display()
+            )));
+        }
+    };
+
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            CoreError::ConfigError(format!(
+                "failed to inspect migration backup entry in '{}': {err}",
+                parent.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == legacy_backup_name
+            || parse_versioned_backup_suffix(target_name, name_str).is_some()
+        {
+            candidates.push(entry.path());
+        }
+    }
+
+    let mut validated = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        validate_output_file_path(&candidate, "migration backup")
+            .map_err(|err| CoreError::ConfigError(err.to_string()))?;
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::ConfigError(
+                        "migration backup path must not be a symbolic link".to_owned(),
+                    ));
+                }
+                if meta.is_dir() || !meta.is_file() {
+                    return Err(CoreError::ConfigError(
+                        "migration backup path must be a regular file".to_owned(),
+                    ));
+                }
+                validated.push(candidate);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to inspect migration backup '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for candidate in validated {
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CoreError::ConfigError(format!(
+                    "failed to remove migration backup '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 impl BrowserConfig {
     /// Loads and validates a [`BrowserConfig`] from `path`, returning [`BrowserConfig::default`]
     /// if the file does not exist yet.
@@ -631,5 +752,139 @@ adblock_enabled = true
             Path::new("config.toml.v0.bak"),
             Path::new("./config.toml.v1.bak")
         ));
+    }
+
+    #[test]
+    fn remove_migration_backups_purges_legacy_and_versioned_snapshots_only() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-rm-bak-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+
+        let target = root.join("tabs.redb");
+        let legacy_bak = backup_path_for(&target);
+        let v0_bak = versioned_backup_path_for(&target, 0);
+        let v2_bak = versioned_backup_path_for(&target, 2);
+        let unrelated_updater_bak = root.join("rust-browser.bak");
+        let unrelated_audit = root.join("audit.redb");
+        let unrelated_audit_bak = backup_path_for(&unrelated_audit);
+
+        for file in [
+            &target,
+            &legacy_bak,
+            &v0_bak,
+            &v2_bak,
+            &unrelated_updater_bak,
+            &unrelated_audit,
+            &unrelated_audit_bak,
+        ] {
+            fs::write(file, b"snapshot-bytes").expect("write fixture file");
+        }
+
+        let removed = remove_migration_backups(&target).expect("remove migration backups");
+        assert_eq!(removed, 3, "expected .bak, .v0.bak, and .v2.bak removed");
+        assert!(!legacy_bak.exists());
+        assert!(!v0_bak.exists());
+        assert!(!v2_bak.exists());
+        assert!(target.exists(), "active target file must remain untouched");
+        assert!(
+            unrelated_updater_bak.exists(),
+            "updater binary .bak must remain untouched"
+        );
+        assert!(
+            unrelated_audit.exists() && unrelated_audit_bak.exists(),
+            "unrelated store and its backup must remain untouched"
+        );
+
+        // Idempotent when no backups remain.
+        assert_eq!(
+            remove_migration_backups(&target).expect("second call should succeed"),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_migration_backups_rejects_traversal_directories_and_symlinks() {
+        let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-browser-cfg-rm-bak-sec-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+
+        // 1. Rejects '..' traversal.
+        assert!(matches!(
+            remove_migration_backups(Path::new("/tmp/../etc/passwd")),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        // 2. Rejects directory as target.
+        assert!(matches!(
+            remove_migration_backups(&root),
+            Err(CoreError::ConfigError(_))
+        ));
+
+        // 3. Rejects directory disguised as <target>.bak without removing sibling backups.
+        let target = root.join("profile.redb");
+        fs::write(&target, b"active").expect("write target");
+        let dir_bak = backup_path_for(&target);
+        fs::create_dir(&dir_bak).expect("create dir at .bak");
+        let valid_v0 = versioned_backup_path_for(&target, 0);
+        fs::write(&valid_v0, b"v0").expect("write v0 bak");
+        assert!(matches!(
+            remove_migration_backups(&target),
+            Err(CoreError::ConfigError(_))
+        ));
+        assert!(dir_bak.is_dir());
+        assert!(
+            valid_v0.exists(),
+            "fail-closed validation must abort before deleting any candidates"
+        );
+        fs::remove_dir(&dir_bak).expect("remove dir_bak");
+
+        // 4. On Unix, rejects symlinked target, symlinked parent, and symlinked .v0.bak candidate.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = root.join("outside.txt");
+            fs::write(&outside, b"keep-me").expect("write outside");
+
+            let sym_target = root.join("sym.redb");
+            symlink(&outside, &sym_target).expect("symlink target");
+            assert!(matches!(
+                remove_migration_backups(&sym_target),
+                Err(CoreError::ConfigError(_))
+            ));
+
+            let sym_bak = versioned_backup_path_for(&target, 1);
+            symlink(&outside, &sym_bak).expect("symlink .v1.bak");
+            assert!(matches!(
+                remove_migration_backups(&target),
+                Err(CoreError::ConfigError(_))
+            ));
+            assert!(
+                outside.exists(),
+                "symlink target file must never be removed"
+            );
+            assert!(sym_bak.symlink_metadata().is_ok());
+
+            let real_dir = root.join("real_dir");
+            fs::create_dir(&real_dir).expect("create real_dir");
+            let sym_dir = root.join("sym_dir");
+            symlink(&real_dir, &sym_dir).expect("symlink parent dir");
+            assert!(matches!(
+                remove_migration_backups(&sym_dir.join("tabs.redb")),
+                Err(CoreError::ConfigError(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

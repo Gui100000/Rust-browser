@@ -30,6 +30,8 @@ internal class BrowsingDrawerController(
 
     internal var activeDialog: AlertDialog? = null
         private set
+    internal var activeConfirmationDialog: AlertDialog? = null
+        private set
 
     internal lateinit var searchInput: EditText
         private set
@@ -222,11 +224,7 @@ internal class BrowsingDrawerController(
 
     private fun renderHistory(obj: JSONObject) {
         val clearBtn = makeButton("Clear Browsing History", "#FEE2E2", "#B91C1C", "Clear all browsing history") {
-            val removed = bridge.clearHistory()
-            if (removed >= 0L) {
-                showStatus("Cleared $removed history entries.")
-                refresh()
-            }
+            confirmClearHistory()
         }.apply {
             layoutParams = matchWrap(topMarginDp = 2)
         }
@@ -363,26 +361,39 @@ internal class BrowsingDrawerController(
             contentContainer.addView(makeEmpty("No active AI permission grants."))
             return
         }
+
+        val activeGrantIds = mutableListOf<String>()
+        val grantRows = mutableListOf<View>()
         for (i in 0 until grantsArr.length()) {
-            val g = grantsArr.getJSONObject(i)
+            val g = grantsArr.optJSONObject(i) ?: continue
             val id = g.optString("grant_id", "").ifBlank { g.optString("id", "") }
             val scope = g.optJSONObject("scope")
             val origin = scope?.optString("origin", "")?.takeIf { it.isNotBlank() }
                 ?: g.optString("origin", "site")
             val action = scope?.optString("action_kind", "")?.takeIf { it.isNotBlank() }
                 ?: g.optString("action_kind", "action")
+            val isRevoked = g.optBoolean("revoked", false)
+            val metaLine = formatGrantMetadata(g, isRevoked)
+            if (id.isNotBlank() && !isRevoked) {
+                activeGrantIds.add(id)
+            }
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = matchWrap(topMarginDp = 6)
             }
+            val labelText = if (metaLine.isNotEmpty()) {
+                "$origin — $action\n$metaLine"
+            } else {
+                "$origin — $action"
+            }
             val label = TextView(activity).apply {
-                text = "$origin — $action"
+                text = labelText
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#1E293B"))
+                setTextColor(Color.parseColor(if (isRevoked) "#64748B" else "#1E293B"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             row.addView(label)
-            if (id.isNotBlank()) {
+            if (id.isNotBlank() && !isRevoked) {
                 val revokeBtn = makeButton("Revoke", "#FEE2E2", "#B91C1C", "Revoke permission grant for $origin") {
                     if (bridge.revokePreAuthGrant(id) >= 0) {
                         showStatus("Revoked permission for $origin.")
@@ -391,7 +402,116 @@ internal class BrowsingDrawerController(
                 }
                 row.addView(revokeBtn)
             }
+            grantRows.add(row)
+        }
+        if (activeGrantIds.isNotEmpty()) {
+            val revokeAllBtn = makeButton("Revoke All", "#FEE2E2", "#B91C1C", "Revoke all active AI permission grants") {
+                confirmRevokeAllGrants(activeGrantIds.toList())
+            }.apply {
+                layoutParams = matchWrap(topMarginDp = 6)
+            }
+            contentContainer.addView(revokeAllBtn)
+        }
+        for (row in grantRows) {
             contentContainer.addView(row)
+        }
+    }
+
+    private fun confirmClearHistory() {
+        activeConfirmationDialog?.dismiss()
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Clear Browsing History?")
+            .setMessage("This will permanently remove all saved browsing history entries.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear History") { _, _ ->
+                val removed = bridge.clearHistory()
+                if (removed >= 0L) {
+                    showStatus("Cleared $removed history entries.")
+                    refresh()
+                } else {
+                    showStatus("Could not clear browsing history.")
+                }
+            }
+            .create()
+        activeConfirmationDialog = dialog
+        dialog.show()
+    }
+
+    private fun confirmRevokeAllGrants(grantIds: List<String>) {
+        activeConfirmationDialog?.dismiss()
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Revoke All AI Permissions?")
+            .setMessage("This will revoke ${grantIds.size} active AI pre-authorization grant(s).")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Revoke All") { _, _ ->
+                var revokedCount = 0
+                for (id in grantIds) {
+                    if (bridge.revokePreAuthGrant(id) > 0) {
+                        revokedCount++
+                    }
+                }
+                showStatus("Revoked $revokedCount AI permission grant(s).")
+                refresh()
+            }
+            .create()
+        activeConfirmationDialog = dialog
+        dialog.show()
+    }
+
+    private fun formatGrantMetadata(grant: JSONObject, isRevoked: Boolean): String {
+        val parts = mutableListOf<String>()
+        val durationText = formatGrantDuration(grant)
+        if (durationText.isNotEmpty()) {
+            parts.add(durationText)
+        }
+        if (grant.has("max_risk_level") && !grant.isNull("max_risk_level")) {
+            val risk = grant.optString("max_risk_level", "").trim()
+            if (risk.isNotEmpty()) {
+                val formattedRisk = risk.lowercase().replaceFirstChar { it.uppercase() }
+                parts.add("Max risk: $formattedRisk")
+            }
+        }
+        if (grant.has("consumed_uses") && !grant.isNull("consumed_uses")) {
+            val consumed = grant.optLong("consumed_uses", -1L)
+            if (consumed >= 0L) {
+                parts.add("Used: $consumed")
+            }
+        }
+        if (isRevoked) {
+            parts.add("Revoked")
+        }
+        return parts.joinToString(" • ")
+    }
+
+    private fun formatGrantDuration(grant: JSONObject): String {
+        if (!grant.has("duration") || grant.isNull("duration")) return ""
+        val obj = grant.optJSONObject("duration")
+        if (obj != null) {
+            return when (obj.optString("kind", "").trim().lowercase()) {
+                "allow_once" -> "Allow Once"
+                "allow_times" -> {
+                    if (obj.has("remaining") && !obj.isNull("remaining")) {
+                        "Allow ${obj.optInt("remaining", 0)} left"
+                    } else {
+                        "Allow N Times"
+                    }
+                }
+                "allow_for_session" -> "Session"
+                "allow_permanently" -> "Permanent"
+                else -> obj.optString("kind", "").trim()
+            }
+        }
+        val raw = grant.optString("duration", "").trim()
+        if (raw.isEmpty()) return ""
+        return when {
+            raw.equals("AllowOnce", ignoreCase = true) || raw.equals("allow_once", ignoreCase = true) -> "Allow Once"
+            raw.equals("AllowForSession", ignoreCase = true) || raw.equals("allow_for_session", ignoreCase = true) -> "Session"
+            raw.equals("AllowPermanently", ignoreCase = true) || raw.equals("allow_permanently", ignoreCase = true) -> "Permanent"
+            raw.startsWith("AllowTimes(", ignoreCase = true) && raw.endsWith(")") -> {
+                val count = raw.substringAfter('(').substringBefore(')').trim()
+                if (count.isNotEmpty()) "Allow $count left" else "Allow N Times"
+            }
+            else -> raw
         }
     }
 

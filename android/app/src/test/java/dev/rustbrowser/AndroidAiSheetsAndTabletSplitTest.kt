@@ -1,7 +1,16 @@
 package dev.rustbrowser
 
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Looper
+import android.text.InputType
 import android.view.View
 import android.widget.Button
+import android.widget.TextView
 import dev.rustbrowser.AndroidBrowserE2EHarness.DeviceProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -194,9 +204,15 @@ class AndroidAiSheetsAndTabletSplitTest {
             logSheet.clearAllButton.performClick()
             assertTrue(bridge.actionLogEntries.isEmpty())
 
-            // Import NDJSON back via UI button (uses tracked lastExportedFormat = NDJSON)
+            // Import NDJSON back via UI import dialog (defaults to tracked lastExportedFormat = NDJSON)
             logSheet.segmentButtons[BrowserFfiBridge.ACTION_LOG_SEGMENT_ALL]!!.performClick()
             logSheet.importJsonButton.performClick()
+            val importDialog = logSheet.activeImportDialog
+            assertNotNull("Import button should open import AlertDialog", importDialog)
+            assertTrue(importDialog!!.isShowing)
+            assertTrue(logSheet.importFormatNdjsonRadio!!.isChecked)
+            importDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
             assertEquals(1, bridge.actionLogEntries.size)
         }
     }
@@ -225,11 +241,16 @@ class AndroidAiSheetsAndTabletSplitTest {
             toggleBtn!!.performClick()
             assertEquals(1, bridge.bookmarks.size)
 
-            // History tab -> Clear History
+            // History tab -> Clear History (gated behind confirmation dialog)
             drawer.selectTab(BrowsingDrawerController.DrawerTab.HISTORY)
             val clearHistBtn = findButtonByText(drawer.contentContainer, "Clear Browsing History")
             assertNotNull(clearHistBtn)
             clearHistBtn!!.performClick()
+            val clearDialog = drawer.activeConfirmationDialog
+            assertNotNull("Clear Browsing History must show confirmation dialog", clearDialog)
+            assertTrue(clearDialog!!.isShowing)
+            clearDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
             assertTrue(bridge.browsingHistory.isEmpty())
 
             // Downloads tab -> Cancel then Remove
@@ -375,6 +396,308 @@ class AndroidAiSheetsAndTabletSplitTest {
             assertEquals(View.VISIBLE, coord.tabletSideRail.visibility)
             assertEquals(View.GONE, coord.phoneToolsBar.visibility)
         }
+    }
+
+    @Test
+    fun actionLogExportPreviewCopyShareAndImportDialogAppendReplace() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val bridge = harness.bridge
+            val largeDetail = "x".repeat(ActionLogSheetController.MAX_PREVIEW_CHARS + 500)
+            bridge.actionLogEntries.addAll(
+                listOf(
+                    FakeBrowserBridge.FakeActionLogEntry(
+                        1L, BrowserFfiBridge.ACTION_LOG_SEGMENT_HUMAN, "Human", "navigate", largeDetail, "Success"
+                    ),
+                    FakeBrowserBridge.FakeActionLogEntry(
+                        2L, BrowserFfiBridge.ACTION_LOG_SEGMENT_AI_AGENT, "AI Agent", "click", "clicked submit", "Success"
+                    )
+                )
+            )
+
+            val logSheet = harness.activity.actionLogController
+            logSheet.showModalSheet()
+
+            // Verify >=48dp touch targets & TalkBack descriptions on Copy/Share
+            assertTrue(logSheet.copyPayloadButton.minHeight >= 48)
+            assertTrue(logSheet.sharePayloadButton.minHeight >= 48)
+            assertFalse(logSheet.copyPayloadButton.contentDescription.isNullOrBlank())
+            assertFalse(logSheet.sharePayloadButton.contentDescription.isNullOrBlank())
+
+            // Export JSON -> preview is visible, selectable, and bounded while full payload is preserved
+            logSheet.exportJsonButton.performClick()
+            val fullPayload = logSheet.lastExportedPayload!!
+            assertTrue(fullPayload.length > ActionLogSheetController.MAX_PREVIEW_CHARS)
+            assertEquals(View.VISIBLE, logSheet.exportPreviewContainer.visibility)
+            assertTrue(logSheet.exportPreviewView.isTextSelectable)
+            assertTrue(logSheet.exportPreviewView.text.toString().contains("preview truncated"))
+            assertTrue(logSheet.exportPreviewView.text.length < fullPayload.length)
+
+            // Copy writes full payload to ClipboardManager
+            logSheet.copyPayloadButton.performClick()
+            val clipboard = harness.activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            assertNotNull(clip)
+            assertEquals(fullPayload, clip!!.getItemAt(0).text.toString())
+
+            // Share dispatches Intent.ACTION_SEND wrapped in Intent.createChooser with full payload
+            logSheet.sharePayloadButton.performClick()
+            val startedIntent = shadowOf(harness.activity).nextStartedActivity
+            assertNotNull("Share should start chooser intent", startedIntent)
+            assertEquals(Intent.ACTION_CHOOSER, startedIntent.action)
+            @Suppress("DEPRECATION")
+            val targetIntent = startedIntent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+            assertNotNull(targetIntent)
+            assertEquals(Intent.ACTION_SEND, targetIntent!!.action)
+            assertEquals("text/plain", targetIntent.type)
+            assertEquals(fullPayload, targetIntent.getStringExtra(Intent.EXTRA_TEXT))
+
+            // Share catches ActivityNotFoundException gracefully with plain-language status
+            logSheet.shareIntentLauncher = { throw ActivityNotFoundException("No share handler") }
+            logSheet.sharePayloadButton.performClick()
+            assertTrue(logSheet.statusView.text.toString().contains("No app is available to share"))
+
+            // Import dialog: paste from clipboard + Append mode
+            val externalJson = """[{"entry_id":50,"segment":"human","action_kind":"paste_event","summary":"from clipboard"}]"""
+            clipboard.setPrimaryClip(ClipData.newPlainText("test", externalJson))
+            logSheet.importJsonButton.performClick()
+            val appendDialog = logSheet.activeImportDialog!!
+            assertTrue(appendDialog.isShowing)
+            assertTrue(logSheet.importPasteButton!!.minHeight >= 48)
+            logSheet.importPasteButton!!.performClick()
+            assertEquals(externalJson, logSheet.importPayloadInput!!.text.toString())
+            logSheet.importFormatJsonRadio!!.isChecked = true
+            logSheet.importModeAppendRadio!!.isChecked = true
+            appendDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(3, bridge.actionLogEntries.size)
+
+            // Import dialog: NDJSON + Replace mode replaces all existing entries
+            val replacementNdjson = """{"entry_id":99,"segment":"ai_agent","action_kind":"replaced_event","summary":"only entry"}"""
+            logSheet.importJsonButton.performClick()
+            val replaceDialog = logSheet.activeImportDialog!!
+            logSheet.importPayloadInput!!.setText(replacementNdjson)
+            logSheet.importFormatNdjsonRadio!!.isChecked = true
+            logSheet.importModeReplaceRadio!!.isChecked = true
+            replaceDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, bridge.actionLogEntries.size)
+            assertEquals(99L, bridge.actionLogEntries.first().id)
+        }
+    }
+
+    @Test
+    fun tabletSideRailCollapsesExpandsAndPreservesStateAcrossGeometryUpdates() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.TABLET_PORTRAIT).use { harness ->
+            val coord = harness.activity.responsiveLayoutCoordinator
+            assertEquals(ResponsiveLayoutCoordinator.LayoutMode.TABLET_SPLIT_VIEW, coord.currentLayoutMode)
+            assertFalse(coord.isTabletRailCollapsed)
+            assertEquals(View.VISIBLE, coord.tabletSideRail.visibility)
+            assertEquals(View.GONE, coord.phoneToolsBar.visibility)
+            assertEquals(View.GONE, coord.phoneExpandRailButton.visibility)
+            assertTrue("Collapse button must be >=48dp", coord.railCollapseButton.minHeight >= 48)
+            assertTrue("Expand Rail button must be >=48dp", coord.phoneExpandRailButton.minHeight >= 48)
+
+            // Collapse tablet side rail
+            coord.railCollapseButton.performClick()
+            assertTrue(coord.isTabletRailCollapsed)
+            assertEquals(View.GONE, coord.tabletSideRail.visibility)
+            assertEquals(View.VISIBLE, coord.phoneToolsBar.visibility)
+            assertEquals(View.VISIBLE, coord.phoneExpandRailButton.visibility)
+
+            // Audit layout in collapsed tablet mode
+            val collapsedAudit = harness.auditLayout(
+                captureBitmap = true,
+                screenshotOutFile = screenshotFile("tablet-portrait-rail-collapsed"),
+                checkTextTruncation = true
+            )
+            assertTrue("Collapsed tablet layout audit failed:\n${collapsedAudit.formatViolations()}", collapsedAudit.passed)
+
+            // Subsequent applyGeometryJson in tablet mode preserves collapsed state
+            val updatedGeoJson = harness.bridge.updateViewportGeometryJson(
+                width = 820,
+                height = 1280,
+                devicePixelRatio = 2.0f,
+                safeTop = 0,
+                safeRight = 0,
+                safeBottom = 0,
+                safeLeft = 0,
+                orientation = BrowserFfiBridge.ORIENTATION_PORTRAIT
+            )
+            coord.applyGeometryJson(updatedGeoJson, widthDp = 820, heightDp = 1280)
+            assertTrue("Collapsed state must persist across geometry updates", coord.isTabletRailCollapsed)
+            assertEquals(View.GONE, coord.tabletSideRail.visibility)
+            assertEquals(View.VISIBLE, coord.phoneToolsBar.visibility)
+            assertEquals(View.VISIBLE, coord.phoneExpandRailButton.visibility)
+
+            // Expand tablet side rail again
+            coord.phoneExpandRailButton.performClick()
+            assertFalse(coord.isTabletRailCollapsed)
+            assertEquals(View.VISIBLE, coord.tabletSideRail.visibility)
+            assertEquals(View.GONE, coord.phoneToolsBar.visibility)
+            assertEquals(View.GONE, coord.phoneExpandRailButton.visibility)
+        }
+    }
+
+    @Test
+    fun numericInputsUseTypeClassNumber() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val preAuth = harness.activity.preAuthModalController
+            harness.bridge.pendingPreAuth = FakeBrowserBridge.FakePreAuthPending(
+                origin = "https://shop.example.com",
+                actionKind = "Click",
+                riskLevel = "Medium",
+                agentMessage = "Need to click next"
+            )
+            assertTrue(preAuth.pollAndShowIfPending())
+            assertEquals(InputType.TYPE_CLASS_NUMBER, preAuth.allowTimesInput?.inputType)
+            preAuth.dismiss()
+
+            val inspector = harness.activity.aiInspectorController
+            inspector.showModalSheet()
+            assertEquals(InputType.TYPE_CLASS_NUMBER, inspector.rollbackStepsInput.inputType)
+        }
+    }
+
+    @Test
+    fun browsingDrawerHistoryClearConfirmationCancelAndConfirm() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val bridge = harness.bridge
+            bridge.browsingHistory.addAll(
+                listOf(
+                    FakeBrowserBridge.FakeHistoryEntry(1L, "Rust Lang", "https://www.rust-lang.org"),
+                    FakeBrowserBridge.FakeHistoryEntry(2L, "Docs.rs", "https://docs.rs")
+                )
+            )
+            val drawer = harness.activity.browsingDrawerController
+            drawer.showModalSheet(BrowsingDrawerController.DrawerTab.HISTORY)
+
+            // Clicking Clear Browsing History opens confirmation dialog; Cancel preserves history
+            val clearBtn = findButtonByText(drawer.contentContainer, "Clear Browsing History")!!
+            clearBtn.performClick()
+            val cancelDialog = drawer.activeConfirmationDialog!!
+            assertTrue(cancelDialog.isShowing)
+            cancelDialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Cancel must preserve browsing history", 2, bridge.browsingHistory.size)
+
+            // Confirming Clear History clears all entries
+            clearBtn.performClick()
+            val confirmDialog = drawer.activeConfirmationDialog!!
+            assertTrue(confirmDialog.isShowing)
+            confirmDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("Confirming dialog must clear browsing history", bridge.browsingHistory.isEmpty())
+        }
+    }
+
+    @Test
+    fun browsingDrawerGrantMetadataRenderingAndConfirmedRevokeAll() {
+        AndroidBrowserE2EHarness.launch(DeviceProfile.PHONE_PORTRAIT).use { harness ->
+            val baseBridge = harness.bridge
+            val revokedIds = mutableListOf<String>()
+            var activeGrantIds = mutableSetOf("grant-rust-1", "grant-legacy-2")
+            val richBridge = object : BrowserBridge by baseBridge {
+                override fun listPreAuthGrantsJson(): String {
+                    val grants = mutableListOf<String>()
+                    if ("grant-rust-1" in activeGrantIds) {
+                        grants.add(
+                            """{
+                                "grant_id": "grant-rust-1",
+                                "scope": {"origin": "https://pay.example.com", "action_kind": "SubmitPayment"},
+                                "duration": {"kind": "allow_times", "remaining": 2},
+                                "max_risk_level": "high",
+                                "consumed_uses": 1,
+                                "revoked": false
+                            }"""
+                        )
+                    }
+                    if ("grant-legacy-2" in activeGrantIds) {
+                        grants.add(
+                            """{
+                                "grant_id": "grant-legacy-2",
+                                "scope": {"origin": "https://docs.example.com", "action_kind": "Navigate"},
+                                "duration": "AllowForSession"
+                            }"""
+                        )
+                    }
+                    // Already-revoked grant + missing optional fields should render cleanly and not be revoked again
+                    grants.add(
+                        """{
+                            "grant_id": "grant-revoked-3",
+                            "scope": {"origin": "https://old.example.com", "action_kind": "Click"},
+                            "duration": {"kind": "allow_permanently"},
+                            "revoked": true
+                        }"""
+                    )
+                    return """{"count": ${grants.size}, "grants": [${grants.joinToString(",")}]}"""
+                }
+
+                override fun revokePreAuthGrant(grantId: String): Int {
+                    revokedIds.add(grantId)
+                    return if (activeGrantIds.remove(grantId)) 1 else 0
+                }
+            }
+
+            val drawer = BrowsingDrawerController(
+                activity = harness.activity,
+                bridge = richBridge,
+                onNavigateUrl = {},
+                onStatusFeedback = {}
+            )
+            drawer.showModalSheet(BrowsingDrawerController.DrawerTab.SETTINGS)
+
+            // Verify metadata rendering for Rust tagged duration, risk ceiling, consumed_uses, legacy duration, and revoked flag
+            val renderedTexts = collectAllTextViews(drawer.contentContainer).map { it.text.toString() }
+            val rustGrantText = renderedTexts.firstOrNull { it.contains("https://pay.example.com") }
+            assertNotNull("Expected Rust grant row", rustGrantText)
+            assertTrue("Expected remaining uses in $rustGrantText", rustGrantText!!.contains("Allow 2 left"))
+            assertTrue("Expected max risk in $rustGrantText", rustGrantText.contains("Max risk: High"))
+            assertTrue("Expected consumed_uses in $rustGrantText", rustGrantText.contains("Used: 1"))
+
+            val legacyGrantText = renderedTexts.firstOrNull { it.contains("https://docs.example.com") }
+            assertNotNull("Expected legacy grant row", legacyGrantText)
+            assertTrue("Expected Session duration in $legacyGrantText", legacyGrantText!!.contains("Session"))
+
+            val revokedGrantText = renderedTexts.firstOrNull { it.contains("https://old.example.com") }
+            assertNotNull("Expected revoked grant row", revokedGrantText)
+            assertTrue("Expected Permanent in $revokedGrantText", revokedGrantText!!.contains("Permanent"))
+            assertTrue("Expected Revoked badge in $revokedGrantText", revokedGrantText.contains("Revoked"))
+
+            // Revoke All button >=48dp, Cancel preserves active grants
+            val revokeAllBtn = findButtonByText(drawer.contentContainer, "Revoke All")
+            assertNotNull("Expected Revoke All button", revokeAllBtn)
+            assertTrue("Revoke All button must be >=48dp", revokeAllBtn!!.minHeight >= 48)
+            revokeAllBtn.performClick()
+            val cancelDialog = drawer.activeConfirmationDialog!!
+            assertTrue(cancelDialog.isShowing)
+            cancelDialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("Cancel must not revoke any grants", revokedIds.isEmpty())
+
+            // Confirm Revoke All revokes only active grants and reports count
+            revokeAllBtn.performClick()
+            val confirmDialog = drawer.activeConfirmationDialog!!
+            assertTrue(confirmDialog.isShowing)
+            confirmDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("grant-rust-1", "grant-legacy-2"), revokedIds)
+            assertTrue(
+                "Expected revoked count in status, got: ${drawer.statusView.text}",
+                drawer.statusView.text.toString().contains("Revoked 2")
+            )
+            assertNull("Revoke All button should hide when no active grants remain", findButtonByText(drawer.contentContainer, "Revoke All"))
+        }
+    }
+
+    private fun collectAllTextViews(root: View): List<TextView> {
+        val out = mutableListOf<TextView>()
+        if (root is TextView) out.add(root)
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                out.addAll(collectAllTextViews(root.getChildAt(i)))
+            }
+        }
+        return out
     }
 
     private fun findButtonByText(root: View, text: String): Button? {

@@ -66,29 +66,83 @@ impl HeadlessUiShell {
     }
 
     /// Updates the omnibox draft text before submission without modifying the committed
-    /// `url_bar.is_secure` indicator.
+    /// `url_bar.is_secure` indicator, marking [`crate::accessibility::UrlBarModel::has_unsaved_draft`]
+    /// so same-tab background state syncs never clobber in-progress typing.
     pub fn set_url_bar_draft(&mut self, value: impl Into<String>) {
         self.url_bar.value = value.into();
+        self.url_bar.has_unsaved_draft = true;
         self.publish_accessibility_snapshot();
     }
 
-    /// Submits the current omnibox draft URL if non-empty, queuing a [`BrowserControlCommand::NavigateToUrl`].
+    /// Reverts any unsaved omnibox draft (for example on `Escape`), clearing
+    /// [`crate::accessibility::UrlBarModel::has_unsaved_draft`], restoring `url_bar.value` to
+    /// the active tab's committed URL, and moving keyboard focus off `UrlBar` to `WebViewport`
+    /// if the omnibox was focused.
+    ///
+    /// Returns `true` if an unsaved draft was cleared or `url_bar.value` changed.
+    pub fn revert_url_bar_draft(&mut self) -> bool {
+        let committed_url = self
+            .tab_tree
+            .active_tab_id
+            .and_then(|id| self.tab_tree.node(id))
+            .map(|node| node.url.clone())
+            .unwrap_or_default();
+        let had_draft = self.url_bar.has_unsaved_draft;
+        let value_changed = self.url_bar.value != committed_url;
+        let was_focused = self.focus_state.active_target == ChromeFocusTarget::UrlBar;
+        self.url_bar.has_unsaved_draft = false;
+        self.url_bar.value = committed_url;
+        self.url_bar.is_secure = self.url_bar.value.starts_with("https://");
+        if was_focused {
+            self.focus_state.move_to(
+                ChromeFocusTarget::WebViewport,
+                self.focus_state.focus_visible,
+            );
+            self.sync_focus_derived_state();
+        }
+        if had_draft || value_changed || was_focused {
+            self.publish_accessibility_snapshot();
+        }
+        had_draft || value_changed
+    }
+
+    /// Submits the current omnibox draft URL if non-empty, clearing
+    /// [`crate::accessibility::UrlBarModel::has_unsaved_draft`] and queuing a
+    /// [`BrowserControlCommand::NavigateToUrl`].
     pub fn submit_url_bar(&mut self) -> Option<BrowserControlCommand> {
         let url = self.url_bar.value.trim().to_owned();
         if url.is_empty() {
             return None;
         }
+        self.url_bar.has_unsaved_draft = false;
+        if self.focus_state.active_target == ChromeFocusTarget::UrlBar {
+            self.focus_state.move_to(
+                ChromeFocusTarget::WebViewport,
+                self.focus_state.focus_visible,
+            );
+            self.sync_focus_derived_state();
+        }
         let cmd = BrowserControlCommand::NavigateToUrl { url };
         self.pending_shell_commands
             .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        self.publish_accessibility_snapshot();
         Some(cmd)
     }
 
-    /// Sets the omnibox text to `url` and queues [`BrowserControlCommand::NavigateToUrl`]
-    /// without prematurely flipping the committed `url_bar.is_secure` indicator.
+    /// Sets the omnibox text to `url`, clears [`crate::accessibility::UrlBarModel::has_unsaved_draft`],
+    /// and queues [`BrowserControlCommand::NavigateToUrl`] without prematurely flipping the
+    /// committed `url_bar.is_secure` indicator.
     pub fn navigate_to_url(&mut self, url: impl Into<String>) -> BrowserControlCommand {
         let url = url.into();
         self.url_bar.value.clone_from(&url);
+        self.url_bar.has_unsaved_draft = false;
+        if self.focus_state.active_target == ChromeFocusTarget::UrlBar {
+            self.focus_state.move_to(
+                ChromeFocusTarget::WebViewport,
+                self.focus_state.focus_visible,
+            );
+            self.sync_focus_derived_state();
+        }
         let cmd = BrowserControlCommand::NavigateToUrl { url };
         self.pending_shell_commands
             .push(ShellActionCommand::BrowserControl(cmd.clone()));
@@ -96,25 +150,45 @@ impl HeadlessUiShell {
         cmd
     }
 
-    /// Queues [`BrowserControlCommand::NavigateBack`] when `navigation_state.can_go_back` is `true`.
+    /// Queues [`BrowserControlCommand::NavigateBack`] when `navigation_state.can_go_back` is `true`,
+    /// clearing any unsaved omnibox draft so the navigated history URL can synchronize cleanly.
     pub fn navigate_back(&mut self) -> Option<BrowserControlCommand> {
         if !self.navigation_state.can_go_back {
             return None;
         }
+        self.url_bar.has_unsaved_draft = false;
+        if self.focus_state.active_target == ChromeFocusTarget::UrlBar {
+            self.focus_state.move_to(
+                ChromeFocusTarget::WebViewport,
+                self.focus_state.focus_visible,
+            );
+            self.sync_focus_derived_state();
+        }
         let cmd = BrowserControlCommand::NavigateBack;
         self.pending_shell_commands
             .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        self.publish_accessibility_snapshot();
         Some(cmd)
     }
 
-    /// Queues [`BrowserControlCommand::NavigateForward`] when `navigation_state.can_go_forward` is `true`.
+    /// Queues [`BrowserControlCommand::NavigateForward`] when `navigation_state.can_go_forward` is `true`,
+    /// clearing any unsaved omnibox draft so the navigated history URL can synchronize cleanly.
     pub fn navigate_forward(&mut self) -> Option<BrowserControlCommand> {
         if !self.navigation_state.can_go_forward {
             return None;
         }
+        self.url_bar.has_unsaved_draft = false;
+        if self.focus_state.active_target == ChromeFocusTarget::UrlBar {
+            self.focus_state.move_to(
+                ChromeFocusTarget::WebViewport,
+                self.focus_state.focus_visible,
+            );
+            self.sync_focus_derived_state();
+        }
         let cmd = BrowserControlCommand::NavigateForward;
         self.pending_shell_commands
             .push(ShellActionCommand::BrowserControl(cmd.clone()));
+        self.publish_accessibility_snapshot();
         Some(cmd)
     }
 

@@ -667,6 +667,45 @@ pub(super) fn render_tab_tree_contents(
     close_drawer_clicked
 }
 
+/// Computes the aspect-ratio-preserving fitted display size `(width, height)` in logical points
+/// for a texture of pixel dimensions `(tex_width, tex_height)` inside a container of
+/// `available_size` logical points.
+///
+/// The returned dimensions never exceed `available_size` on either axis and preserve
+/// `tex_width / tex_height` without stretching or distortion. Non-finite or non-positive
+/// `available_size` clamps safely to `(0.0, 0.0)`, and a zero texture dimension falls back
+/// to the clamped `available_size`.
+#[must_use]
+pub fn fit_viewport_texture_size(
+    available_size: egui::Vec2,
+    texture_dimensions: (u32, u32),
+) -> egui::Vec2 {
+    let avail_w = if available_size.x.is_finite() {
+        available_size.x.max(0.0)
+    } else {
+        0.0
+    };
+    let avail_h = if available_size.y.is_finite() {
+        available_size.y.max(0.0)
+    } else {
+        0.0
+    };
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return egui::vec2(0.0, 0.0);
+    }
+    let (tex_w, tex_h) = texture_dimensions;
+    if tex_w == 0 || tex_h == 0 {
+        return egui::vec2(avail_w, avail_h);
+    }
+    let tex_w_f = tex_w as f32;
+    let tex_h_f = tex_h as f32;
+    let scale = (avail_w / tex_w_f).min(avail_h / tex_h_f);
+    egui::vec2(
+        (tex_w_f * scale).min(avail_w),
+        (tex_h_f * scale).min(avail_h),
+    )
+}
+
 fn render_central_viewport(
     ui: &mut egui::Ui,
     shell: &HeadlessUiShell,
@@ -687,11 +726,25 @@ fn render_central_viewport(
         }
     }
     if let Some(binding) = viewport_binding {
-        let size = ui.available_size();
-        ui.add(
-            egui::Image::new(egui::load::SizedTexture::new(binding.texture_id(), size))
-                .fit_to_exact_size(size),
-        );
+        let (tex_w, tex_h) = binding.dimensions();
+        let fitted = fit_viewport_texture_size(viewport_rect.size(), (tex_w, tex_h));
+        if fitted.x > 0.0 && fitted.y > 0.0 {
+            let intrinsic = if tex_w > 0 && tex_h > 0 {
+                egui::vec2(tex_w as f32, tex_h as f32)
+            } else {
+                fitted
+            };
+            let image_rect = egui::Rect::from_center_size(viewport_rect.center(), fitted);
+            ui.put(
+                image_rect,
+                egui::Image::new(egui::load::SizedTexture::new(
+                    binding.texture_id(),
+                    intrinsic,
+                ))
+                .max_size(fitted)
+                .fit_to_exact_size(fitted),
+            );
+        }
     } else {
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {

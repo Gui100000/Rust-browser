@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use super::ci_parity::strip_yaml_scalar;
 use super::codeql::{check_codeql_config, check_codeql_workflow};
 use super::workflow_policies::{
-    check_release_dual_ffi_sboms, check_release_publish_only_contents_write,
-    check_release_workflow_caches_disabled, check_reusable_workflow_permission_parity,
-    check_workflow_job_timeouts, check_workflow_top_level_read_only_permissions,
+    check_pr_automation_cargo_serialization_gate, check_release_dual_ffi_sboms,
+    check_release_publish_only_contents_write, check_release_workflow_caches_disabled,
+    check_reusable_workflow_permission_parity, check_workflow_job_timeouts,
+    check_workflow_top_level_read_only_permissions,
 };
 use super::{CODEQL_CONFIG_REL_PATH, CODEQL_WORKFLOW_REL_PATH};
 
@@ -421,6 +422,9 @@ pub fn audit_workflows(repo_root: &Path) -> WorkflowHygieneReport {
 
         if wf_name == "release.yml" {
             check_release_publish_only_contents_write(&rel_path, &text, &mut errors);
+        }
+        if wf_name == "pr-automation.yml" {
+            check_pr_automation_cargo_serialization_gate(&rel_path, &text, &mut errors);
         }
         if wf_name == "codeql.yml" {
             check_codeql_workflow(&rel_path, &text, &mut errors);

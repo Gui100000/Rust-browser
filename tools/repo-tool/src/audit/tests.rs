@@ -288,7 +288,7 @@ fn make_synthetic_workflow_repo(label: &str) -> (PathBuf, TempDirCleanup) {
     );
     let _ = fs::write(
         root.join(".github/workflows/release.yml"),
-        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - uses: ./.github/actions/smoke-test-desktop\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - uses: ./.github/actions/smoke-test-desktop\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
     );
     let _ = fs::write(
         root.join(".github/workflows/build-artifacts.yml"),
@@ -609,7 +609,7 @@ fn workflow_hygiene_allows_release_with_disabled_caches_and_ignores_run_blocks()
     let (root, _guard) = make_synthetic_workflow_repo("release_clean_caches");
     let _ = fs::write(
         root.join(".github/workflows/release.yml"),
-        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n          echo android-arm64-apk-offline android-arm64-apk-preview-net\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - name: Setup Rust\n        uses: ./.github/actions/setup-rust\n        with:\n          targets: x86_64-unknown-linux-gnu\n          cache: \"false\"\n      - name: Setup Gradle\n        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0\n        with:\n          validate-wrappers: true\n          cache-disabled: true\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - name: Script mentioning setup-rust\n        run: |\n          echo \"uses: ./.github/actions/setup-rust\"\n          echo \"uses: actions/cache@v4\"\n          echo android-arm64-apk-offline android-arm64-apk-preview-net\n      - uses: ./.github/actions/smoke-test-desktop\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
     );
     let report = audit_workflows(&root);
     assert!(
@@ -1521,3 +1521,90 @@ fn watermark_verification_handles_shallow_clone_non_ancestor_and_latest_pr_hint(
         "expected shallow clone diagnostic with require_git_history=true, got: {shallow_req_errs:?}"
     );
 }
+
+#[test]
+fn workflow_hygiene_rejects_missing_rustls_pq_rustcrypto_in_offline_sbom() {
+    let (root, _guard) = make_synthetic_workflow_repo("release_missing_pq_ban");
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\npermissions:\n  contents: read\nenv:\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  MOBILE_FFI_PREVIEW_NET_FEATURES: net,vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\n  DESKTOP_FFI_PREVIEW_NET_FEATURES: net,vector-render\njobs:\n  build:\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v7\n      - uses: ./.github/actions/setup-rust\n        with:\n          cache: \"false\"\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          expected-crates: vello_cpu\n          forbidden-crates: rustls-rustcrypto\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-preview-net.cdx.json\n          expected-crates: rustls,vello_cpu\n          forbidden-crates: aws-lc-sys,ring,openssl-sys,native-tls\n      - uses: ./.github/actions/smoke-test-desktop\n      - run: echo android-arm64-apk-offline android-arm64-apk-preview-net\n  release:\n    timeout-minutes: 15\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v7\n",
+    );
+    let report = audit_workflows(&root);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains(".github/workflows/release.yml")
+                && e.contains("rustls-pq-rustcrypto")),
+        "expected missing rustls-pq-rustcrypto offline SBOM error, got: {:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn workflow_hygiene_validates_pr_automation_cargo_serialization_gate() {
+    let (root, _guard) = make_synthetic_workflow_repo("pr_automation_cargo_gate");
+    let _ = fs::write(
+        root.join(".github/workflows/pr-automation.yml"),
+        "name: PR Automation\npermissions:\n  contents: read\njobs:\n  auto-merge:\n    timeout-minutes: 10\n    steps:\n      - run: echo missing cargo gate\n",
+    );
+    let bad = audit_workflows(&root);
+    assert!(
+        bad.errors
+            .iter()
+            .any(|e| e.contains("pr-automation.yml") && e.contains("cargo-lock-queue")),
+        "expected missing cargo-lock-queue gate error, got: {:?}",
+        bad.errors
+    );
+
+    let _ = fs::write(
+        root.join(".github/workflows/pr-automation.yml"),
+        "name: PR Automation\npermissions:\n  contents: read\nconcurrency:\n  group: pr-automation-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n  auto-merge:\n    timeout-minutes: 10\n    steps:\n      - run: |\n          const CARGO_QUEUE_LABEL = \"cargo-lock-queue\";\n          const CARGO_SURFACE_LABEL = \"hot-surface:cargo-manifests\";\n          const CARGO_MANIFEST_RE = /(^|\\/)Cargo\\.toml$|^Cargo\\.lock$|^deny\\.toml$/;\n          // checks autoMergeRequest across open Cargo PRs\n  auto-merge-sweep:\n    timeout-minutes: 10\n    steps:\n      - run: echo sweep\n",
+    );
+    let good = audit_workflows(&root);
+    assert!(
+        good.errors.is_empty(),
+        "expected valid pr-automation.yml cargo gate to pass, got: {:?}",
+        good.errors
+    );
+}
+
+#[test]
+fn adr_0005_tls_release_policy_enforces_stable_release_and_offline_sbom() {
+    let (root, _guard) = make_synthetic_workflow_repo("adr0005_tls_policy");
+    let _ = fs::create_dir_all(root.join("crates/browser-app/src"));
+    let _ = fs::create_dir_all(root.join("docs/adr"));
+    let _ = fs::write(
+        root.join("crates/browser-app/src/tls_policy.rs"),
+        "impl TlsCryptoProvider {\n    pub const fn is_production_release_allowed(self) -> bool {\n        match self {\n            Self::PureRustRustCryptoExperimental => false,\n        }\n    }\n}\n",
+    );
+    let _ = fs::write(
+        root.join(ADR_0005_REL_PATH),
+        "# ADR 0005\nEnforces `is_production_release_allowed()`, `rustls-rustcrypto`, `rustls-pq-rustcrypto`, and `cargo-lock-queue`.\n",
+    );
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\nenv:\n  RUST_BROWSER_BUILD_CHANNEL: \"production\"\n  DESKTOP_FEATURES: updater,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          forbidden-crates: rustls-rustcrypto,rustls-pq-rustcrypto\n",
+    );
+
+    let clean = adr_sync::check_adr_0005_tls_release_policy(&root);
+    assert!(clean.is_empty(), "expected clean ADR 0005 audit, got: {clean:?}");
+
+    // Inject `net` into DESKTOP_FEATURES and drop `rustls-pq-rustcrypto` from offline SBOM.
+    let _ = fs::write(
+        root.join(".github/workflows/release.yml"),
+        "name: Release\nenv:\n  RUST_BROWSER_BUILD_CHANNEL: \"production\"\n  DESKTOP_FEATURES: updater,net,vector-render\n  MOBILE_FFI_FEATURES: vector-render,layout\n  DESKTOP_FFI_FEATURES: vector-render\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/generate-compliance-bundle\n        with:\n          sbom-path: dist/rust-browser-v1-ffi-offline.cdx.json\n          forbidden-crates: rustls-rustcrypto\n",
+    );
+    let errs = adr_sync::check_adr_0005_tls_release_policy(&root);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("DESKTOP_FEATURES") && e.contains("ADR 0005")),
+        "expected DESKTOP_FEATURES net violation, got: {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("rustls-pq-rustcrypto") && e.contains("ADR 0005")),
+        "expected rustls-pq-rustcrypto offline SBOM violation, got: {errs:?}"
+    );
+}
+

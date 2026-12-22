@@ -3,11 +3,15 @@
 //! `DeviceFormFactor`-derived interaction capabilities into `PureRustWebEngine` and recompute
 //! CSS `@media` rules and `env(safe-area-inset-*)` layout spacing end to end.
 
+#![forbid(unsafe_code)]
+
 use browser_app::{AppHostTarget, BrowserApp};
 use browser_core::{BrowserConfig, ViewportSize};
 use browser_ui::SafeAreaInsets;
 use web_engine::dom::{AvailablePointers, CssSafeAreaInsets, HoverCapability, PointerCapability};
-use web_engine::{CssDisplay, PureRustWebEngine, SemanticGraph, SemanticNode, WebEngineBackend};
+use web_engine::{
+    ComputedStyle, CssDisplay, PureRustWebEngine, SemanticGraph, SemanticNode, WebEngineBackend,
+};
 
 const RESPONSIVE_SAFE_AREA_HTML: &str = r#"<!doctype html>
 <html>
@@ -60,6 +64,22 @@ fn find_semantic_node_by_id<'a>(graph: &'a SemanticGraph, id: &str) -> Option<&'
         .find(|node| node.attributes.get("id").is_some_and(|val| val == id))
 }
 
+fn find_computed_style_by_id(engine: &PureRustWebEngine, id: &str) -> ComputedStyle {
+    engine
+        .dom()
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                &n.data,
+                web_engine::DomNodeData::Element(el) if el.attr("id") == Some(id)
+            )
+        })
+        .unwrap_or_else(|| panic!("#{id} node"))
+        .computed_style
+        .clone()
+}
+
 #[test]
 fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spacing() {
     let mut app = BrowserApp::new(
@@ -79,6 +99,12 @@ fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spac
     assert_eq!(desktop_ctx.scale_factor, 1.0);
     assert_eq!(desktop_ctx.safe_area_insets, CssSafeAreaInsets::default());
 
+    let desktop_shell_style = find_computed_style_by_id(app.web_engine(), "app-shell");
+    assert_eq!(desktop_shell_style.padding_top_px, Some(0.0));
+    assert_eq!(desktop_shell_style.padding_right_px, Some(0.0));
+    assert_eq!(desktop_shell_style.padding_bottom_px, Some(0.0));
+    assert_eq!(desktop_shell_style.padding_left_px, Some(0.0));
+
     let desktop_graph = app.web_engine().extract_semantic_graph();
     assert!(find_semantic_node_by_id(&desktop_graph, "desktop-hover-menu").is_some());
     assert!(find_semantic_node_by_id(&desktop_graph, "touch-drawer-hint").is_none());
@@ -87,6 +113,7 @@ fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spac
         find_semantic_node_by_id(&desktop_graph, "action-btn").expect("#action-btn visible");
     let desktop_btn_bounds = desktop_btn.bounds.expect("#action-btn bounds");
     assert_eq!(desktop_btn_bounds.height, 32.0);
+    #[cfg(feature = "layout")]
     let desktop_btn_y = desktop_btn_bounds.y;
 
     // 2. Resize to notched HiDPI portrait phone (390x844 @ 3x, top=44, bottom=34).
@@ -109,6 +136,12 @@ fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spac
         CssSafeAreaInsets::new(44.0, 0.0, 34.0, 0.0)
     );
 
+    let phone_shell_style = find_computed_style_by_id(app.web_engine(), "app-shell");
+    assert_eq!(phone_shell_style.padding_top_px, Some(44.0));
+    assert_eq!(phone_shell_style.padding_right_px, Some(0.0));
+    assert_eq!(phone_shell_style.padding_bottom_px, Some(34.0));
+    assert_eq!(phone_shell_style.padding_left_px, Some(0.0));
+
     let phone_graph = app.web_engine().extract_semantic_graph();
     assert!(find_semantic_node_by_id(&phone_graph, "desktop-hover-menu").is_none());
     assert!(find_semantic_node_by_id(&phone_graph, "touch-drawer-hint").is_some());
@@ -120,6 +153,7 @@ fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spac
         phone_btn_bounds.height, 48.0,
         "coarse/no-hover media query must enlarge touch target height"
     );
+    #[cfg(feature = "layout")]
     assert!(
         phone_btn_bounds.y >= desktop_btn_y + 44.0,
         "safe-area-inset-top padding must push child y down by at least 44px (got {} vs baseline {})",
@@ -141,15 +175,23 @@ fn handle_viewport_resize_updates_engine_media_context_and_safe_area_layout_spac
         landscape_ctx.safe_area_insets,
         CssSafeAreaInsets::new(0.0, 44.0, 21.0, 44.0)
     );
-    let landscape_graph = app.web_engine().extract_semantic_graph();
-    let landscape_btn_bounds = find_semantic_node_by_id(&landscape_graph, "action-btn")
-        .expect("#action-btn visible")
-        .bounds
-        .expect("#action-btn bounds");
-    assert!(
-        landscape_btn_bounds.x >= desktop_btn_bounds.x + 44.0,
-        "safe-area-inset-left padding must shift child x right by at least 44px"
-    );
+    let landscape_shell_style = find_computed_style_by_id(app.web_engine(), "app-shell");
+    assert_eq!(landscape_shell_style.padding_top_px, Some(0.0));
+    assert_eq!(landscape_shell_style.padding_right_px, Some(44.0));
+    assert_eq!(landscape_shell_style.padding_bottom_px, Some(21.0));
+    assert_eq!(landscape_shell_style.padding_left_px, Some(44.0));
+    #[cfg(feature = "layout")]
+    {
+        let landscape_graph = app.web_engine().extract_semantic_graph();
+        let landscape_btn_bounds = find_semantic_node_by_id(&landscape_graph, "action-btn")
+            .expect("#action-btn visible")
+            .bounds
+            .expect("#action-btn bounds");
+        assert!(
+            landscape_btn_bounds.x >= desktop_btn_bounds.x + 44.0,
+            "safe-area-inset-left padding must shift child x right by at least 44px"
+        );
+    }
 
     // 4. Resize to hybrid tablet (768x1024 @ 2x) -> coarse primary pointer + fine any-pointer.
     app.handle_viewport_resize(ViewportSize::new(768, 1024, 2.0), SafeAreaInsets::default());
@@ -193,18 +235,6 @@ fn sync_web_engine_metrics_forwards_scale_safe_area_and_interaction_to_external_
         CssSafeAreaInsets::new(32.0, 12.0, 24.0, 12.0)
     );
 
-    let hidpi_style = external
-        .dom()
-        .nodes
-        .iter()
-        .find(|n| {
-            matches!(
-                &n.data,
-                web_engine::DomNodeData::Element(el) if el.attr("id") == Some("hidpi-banner")
-            )
-        })
-        .expect("#hidpi-banner node")
-        .computed_style
-        .clone();
+    let hidpi_style = find_computed_style_by_id(&external, "hidpi-banner");
     assert_eq!(hidpi_style.display, CssDisplay::Block);
 }

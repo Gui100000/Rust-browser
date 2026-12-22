@@ -454,7 +454,7 @@ impl TdmRep {
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let value = parse_json(stripped)?;
-        let JsonValue::Array(items) = value else {
+        let serde_json::Value::Array(items) = value else {
             return Err(CoreError::ConfigError(
                 "tdmrep.json root must be a JSON array".to_owned(),
             ));
@@ -462,14 +462,14 @@ impl TdmRep {
 
         let mut rules = Vec::with_capacity(items.len());
         for (idx, item) in items.into_iter().enumerate() {
-            let JsonValue::Object(map) = item else {
+            let serde_json::Value::Object(map) = item else {
                 return Err(CoreError::ConfigError(format!(
                     "tdmrep.json entry {idx} must be a JSON object"
                 )));
             };
 
             let location = match map.get("location") {
-                Some(JsonValue::String(s)) if !s.trim().is_empty() => s.clone(),
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
                 _ => {
                     return Err(CoreError::ConfigError(format!(
                         "tdmrep.json entry {idx} is missing a non-empty string 'location'"
@@ -478,21 +478,23 @@ impl TdmRep {
             };
 
             let tdm_reservation = match map.get("tdm-reservation") {
-                Some(JsonValue::Number(n)) => match n.as_str() {
-                    "1" => true,
-                    "0" => false,
+                Some(serde_json::Value::Number(n)) => match n.as_u64() {
+                    Some(1) => true,
+                    Some(0) => false,
                     _ => {
                         return Err(CoreError::ConfigError(format!(
                             "tdmrep.json entry {idx} has invalid numeric 'tdm-reservation': {n}"
                         )));
                     }
                 },
-                Some(JsonValue::String(s)) => parse_tdm_reservation_str(s).ok_or_else(|| {
-                    CoreError::ConfigError(format!(
-                        "tdmrep.json entry {idx} has invalid string 'tdm-reservation': {s}"
-                    ))
-                })?,
-                Some(JsonValue::Bool(b)) => *b,
+                Some(serde_json::Value::String(s)) => {
+                    parse_tdm_reservation_str(s).ok_or_else(|| {
+                        CoreError::ConfigError(format!(
+                            "tdmrep.json entry {idx} has invalid string 'tdm-reservation': {s}"
+                        ))
+                    })?
+                }
+                Some(serde_json::Value::Bool(b)) => *b,
                 _ => {
                     return Err(CoreError::ConfigError(format!(
                         "tdmrep.json entry {idx} is missing 'tdm-reservation'"
@@ -501,8 +503,8 @@ impl TdmRep {
             };
 
             let tdm_policy = match map.get("tdm-policy") {
-                None | Some(JsonValue::Null) => None,
-                Some(JsonValue::String(s)) => {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => {
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
                         None
@@ -630,326 +632,53 @@ pub fn wildcard_path_matches(pattern: &str, path: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Pure-Rust RFC 8259 JSON parser (zero external dependencies)
+// Bounded-depth RFC 8259 JSON parsing backed by `serde_json`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(String),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, CoreError> {
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(CoreError::ConfigError(format!(
-            "unexpected trailing characters in JSON at byte {}",
-            parser.pos
-        )));
-    }
+fn parse_json(input: &str) -> Result<serde_json::Value, CoreError> {
+    let val: serde_json::Value = serde_json::from_str(input).map_err(|err| {
+        let message = err.to_string();
+        if message.contains("recursion limit exceeded") {
+            CoreError::ConfigError("JSON nesting depth limit exceeded".to_owned())
+        } else {
+            CoreError::ConfigError(format!("invalid tdmrep.json: {message}"))
+        }
+    })?;
+    validate_json_depth(&val, 0)?;
     Ok(val)
 }
 
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
+fn validate_json_depth(value: &serde_json::Value, depth: usize) -> Result<(), CoreError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(CoreError::ConfigError(
+            "JSON nesting depth limit exceeded".to_owned(),
+        ));
     }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+    match value {
+        serde_json::Value::Array(items) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(CoreError::ConfigError(
+                    "JSON nesting depth limit exceeded".to_owned(),
+                ));
+            }
+            for item in items {
+                validate_json_depth(item, depth + 1)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(CoreError::ConfigError(
+                    "JSON nesting depth limit exceeded".to_owned(),
+                ));
+            }
+            for val in map.values() {
+                validate_json_depth(val, depth + 1)?;
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, CoreError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(CoreError::ConfigError(
-                "JSON nesting depth limit exceeded".to_owned(),
-            ));
-        }
-        self.skip_ws();
-        let Some(b) = self.peek() else {
-            return Err(CoreError::ConfigError(
-                "unexpected end of JSON input".to_owned(),
-            ));
-        };
-        match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-            b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
-            other => Err(CoreError::ConfigError(format!(
-                "unexpected JSON byte '{}' at offset {}",
-                other as char, self.pos
-            ))),
-        }
-    }
-
-    fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> Result<JsonValue, CoreError> {
-        if self.bytes[self.pos..].starts_with(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err(CoreError::ConfigError(format!(
-                "invalid JSON literal at offset {}",
-                self.pos
-            )))
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, CoreError> {
-        self.pos += 1; // skip '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(CoreError::ConfigError(format!(
-                        "expected ',' or ']' in JSON array at offset {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-        Ok(JsonValue::Array(items))
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, CoreError> {
-        self.pos += 1; // skip '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(CoreError::ConfigError(format!(
-                    "expected string key in JSON object at offset {}",
-                    self.pos
-                )));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(CoreError::ConfigError(format!(
-                    "expected ':' after JSON object key at offset {}",
-                    self.pos
-                )));
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err(CoreError::ConfigError(format!(
-                        "expected ',' or '}}' in JSON object at offset {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-        Ok(JsonValue::Object(map))
-    }
-
-    fn parse_string(&mut self) -> Result<String, CoreError> {
-        self.pos += 1; // skip opening '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let Some(esc) = self.peek() else {
-                        return Err(CoreError::ConfigError(
-                            "unterminated escape sequence in JSON string".to_owned(),
-                        ));
-                    };
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&code) {
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err(CoreError::ConfigError(
-                                        "unpaired high surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(CoreError::ConfigError(
-                                        "invalid low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                let combined = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                char::from_u32(combined).ok_or_else(|| {
-                                    CoreError::ConfigError(
-                                        "invalid Unicode scalar in JSON string".to_owned(),
-                                    )
-                                })?
-                            } else {
-                                char::from_u32(u32::from(code)).ok_or_else(|| {
-                                    CoreError::ConfigError(
-                                        "invalid Unicode escape in JSON string".to_owned(),
-                                    )
-                                })?
-                            };
-                            out.push(ch);
-                        }
-                        _ => {
-                            return Err(CoreError::ConfigError(format!(
-                                "invalid escape '\\{}' in JSON string",
-                                esc as char
-                            )));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(CoreError::ConfigError(
-                        "unescaped control character in JSON string".to_owned(),
-                    ));
-                }
-                _ => {
-                    let start = self.pos;
-                    while self.pos < self.bytes.len()
-                        && self.bytes[self.pos] != b'"'
-                        && self.bytes[self.pos] != b'\\'
-                        && self.bytes[self.pos] >= 0x20
-                    {
-                        self.pos += 1;
-                    }
-                    let slice =
-                        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
-                            CoreError::ConfigError("invalid UTF-8 in JSON string".to_owned())
-                        })?;
-                    out.push_str(slice);
-                }
-            }
-        }
-        Err(CoreError::ConfigError(
-            "unterminated JSON string".to_owned(),
-        ))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, CoreError> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(CoreError::ConfigError(
-                "truncated \\uXXXX escape in JSON string".to_owned(),
-            ));
-        }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| CoreError::ConfigError("invalid \\uXXXX escape".to_owned()))?;
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| CoreError::ConfigError(format!("invalid hex escape '\\u{hex}'")))?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<String, CoreError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => {
-                return Err(CoreError::ConfigError(format!(
-                    "invalid JSON number at offset {start}"
-                )));
-            }
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(CoreError::ConfigError(format!(
-                    "invalid fractional JSON number at offset {start}"
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(CoreError::ConfigError(format!(
-                    "invalid exponent in JSON number at offset {start}"
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let num = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| CoreError::ConfigError("invalid UTF-8 in JSON number".to_owned()))?;
-        Ok(num.to_owned())
-    }
+    Ok(())
 }

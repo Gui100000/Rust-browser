@@ -276,3 +276,32 @@ fn evaluator_caches_origins_with_bounded_capacity_and_fails_closed_on_fetch_erro
         RightsDecision::Allow
     );
 }
+
+#[test]
+fn tdmrep_json_rejects_invalid_rfc8259_numbers_control_chars_and_excessive_depth() {
+    for invalid_num in ["01", ".5", "1.", "1e999"] {
+        let payload = format!(r#"[{{"location":"/a","tdm-reservation":{invalid_num}}}]"#);
+        assert!(
+            matches!(TdmRep::parse(&payload), Err(CoreError::ConfigError(_))),
+            "expected invalid RFC 8259 number `{invalid_num}` in tdmrep.json to fail"
+        );
+    }
+
+    // Unescaped control character in JSON string.
+    let control_payload = "[{\"location\":\"/a\x07b\",\"tdm-reservation\":1}]";
+    assert!(matches!(
+        TdmRep::parse(control_payload),
+        Err(CoreError::ConfigError(_))
+    ));
+
+    // Nesting deeper than MAX_JSON_DEPTH (64) must be rejected with ConfigError.
+    let deep_open = "[".repeat(66);
+    let deep_close = "]".repeat(66);
+    let deep_payload =
+        format!(r#"[{{"location":"/a","tdm-reservation":1,"extra":{deep_open}1{deep_close}}}]"#);
+    let err = TdmRep::parse(&deep_payload).expect_err("nesting > 64 must fail");
+    assert!(
+        matches!(err, CoreError::ConfigError(ref msg) if msg.contains("nesting depth")),
+        "unexpected error for over-deep tdmrep.json: {err}"
+    );
+}

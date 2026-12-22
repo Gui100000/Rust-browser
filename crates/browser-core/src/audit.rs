@@ -8,6 +8,7 @@
 //! debug formatting, or JSONL export so raw tokens, passwords, cookies, and URL credentials
 //! are never leaked.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
@@ -425,54 +426,43 @@ impl AuditRecord {
     /// Serializes this record into a single-line RFC 8259 JSON object with sensitive values redacted.
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        let safe_correlation_id = self
-            .correlation_id
-            .as_deref()
-            .map(redact_sensitive_text_cow);
-        let safe_summary = redact_sensitive_text_cow(&self.summary);
-        let safe_outcome = self.outcome.redacted();
-
-        let mut out = String::with_capacity(256);
-        out.push('{');
-
-        out.push_str("\"schema_version\":");
-        out.push_str(&self.schema_version.to_string());
-
-        out.push_str(",\"sequence\":");
-        out.push_str(&self.sequence.to_string());
-
-        out.push_str(",\"timestamp_utc_ms\":");
-        out.push_str(&self.timestamp_utc_ms.to_string());
-
-        out.push_str(",\"actor\":");
-        push_actor_json(&mut out, &self.actor);
-
-        out.push_str(",\"trust\":");
-        push_json_string(&mut out, trust_level_str(self.trust));
-
-        out.push_str(",\"correlation_id\":");
-        match safe_correlation_id.as_deref() {
-            Some(id) => push_json_string(&mut out, id),
-            None => out.push_str("null"),
-        }
-
-        out.push_str(",\"tab_id\":");
-        match self.tab_id {
-            Some(tab_id) => out.push_str(&tab_id.0.to_string()),
-            None => out.push_str("null"),
-        }
-
-        out.push_str(",\"event\":");
-        push_json_string(&mut out, self.event.as_str());
-
-        out.push_str(",\"outcome\":");
-        push_outcome_json(&mut out, &safe_outcome);
-
-        out.push_str(",\"summary\":");
-        push_json_string(&mut out, &safe_summary);
-
-        out.push('}');
-        out
+        let actor = match &self.actor {
+            ActorIdentity::Human => ActorJsonLine::Human,
+            ActorIdentity::AnonymousUntrusted => ActorJsonLine::AnonymousUntrusted,
+            ActorIdentity::AutonomousAgent { agent_id } => ActorJsonLine::AutonomousAgent {
+                agent_id: redact_sensitive_text_cow(agent_id),
+            },
+            ActorIdentity::HeadlessGrounding { client_id } => ActorJsonLine::HeadlessGrounding {
+                client_id: redact_sensitive_text_cow(client_id),
+            },
+        };
+        let outcome = match &self.outcome {
+            AuditOutcome::Allowed => OutcomeJsonLine::Allowed,
+            AuditOutcome::Denied { reason } => OutcomeJsonLine::Denied {
+                reason: redact_sensitive_text_cow(reason),
+            },
+            AuditOutcome::HumanApprovalRequired => OutcomeJsonLine::HumanApprovalRequired,
+            AuditOutcome::Approved => OutcomeJsonLine::Approved,
+            AuditOutcome::Error { message } => OutcomeJsonLine::Error {
+                message: redact_sensitive_text_cow(message),
+            },
+        };
+        let wire = AuditRecordJsonLine {
+            schema_version: self.schema_version,
+            sequence: self.sequence,
+            timestamp_utc_ms: self.timestamp_utc_ms,
+            actor,
+            trust: trust_level_str(self.trust),
+            correlation_id: self
+                .correlation_id
+                .as_deref()
+                .map(redact_sensitive_text_cow),
+            tab_id: self.tab_id.map(|id| id.0),
+            event: self.event.as_str(),
+            outcome,
+            summary: redact_sensitive_text_cow(&self.summary),
+        };
+        serde_json::to_string(&wire).unwrap_or_default()
     }
 }
 
@@ -511,70 +501,37 @@ const fn trust_level_str(trust: TrustLevel) -> &'static str {
     }
 }
 
-fn push_actor_json(out: &mut String, actor: &ActorIdentity) {
-    out.push_str("{\"kind\":");
-    push_json_string(out, actor.kind_str());
-    match actor {
-        ActorIdentity::Human | ActorIdentity::AnonymousUntrusted => {}
-        ActorIdentity::AutonomousAgent { agent_id } => {
-            let safe_id = redact_sensitive_text_cow(agent_id);
-            out.push_str(",\"agent_id\":");
-            push_json_string(out, &safe_id);
-        }
-        ActorIdentity::HeadlessGrounding { client_id } => {
-            let safe_id = redact_sensitive_text_cow(client_id);
-            out.push_str(",\"client_id\":");
-            push_json_string(out, &safe_id);
-        }
-    }
-    out.push('}');
+#[derive(Serialize)]
+struct AuditRecordJsonLine<'a> {
+    schema_version: u32,
+    sequence: u64,
+    timestamp_utc_ms: u64,
+    actor: ActorJsonLine<'a>,
+    trust: &'static str,
+    correlation_id: Option<Cow<'a, str>>,
+    tab_id: Option<u64>,
+    event: &'static str,
+    outcome: OutcomeJsonLine<'a>,
+    summary: Cow<'a, str>,
 }
 
-fn push_outcome_json(out: &mut String, outcome: &AuditOutcome) {
-    out.push_str("{\"status\":");
-    match outcome {
-        AuditOutcome::Allowed => {
-            push_json_string(out, "allowed");
-        }
-        AuditOutcome::Denied { reason } => {
-            push_json_string(out, "denied");
-            out.push_str(",\"reason\":");
-            push_json_string(out, reason);
-        }
-        AuditOutcome::HumanApprovalRequired => {
-            push_json_string(out, "human_approval_required");
-        }
-        AuditOutcome::Approved => {
-            push_json_string(out, "approved");
-        }
-        AuditOutcome::Error { message } => {
-            push_json_string(out, "error");
-            out.push_str(",\"message\":");
-            push_json_string(out, message);
-        }
-    }
-    out.push('}');
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ActorJsonLine<'a> {
+    Human,
+    AnonymousUntrusted,
+    AutonomousAgent { agent_id: Cow<'a, str> },
+    HeadlessGrounding { client_id: Cow<'a, str> },
 }
 
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum OutcomeJsonLine<'a> {
+    Allowed,
+    Denied { reason: Cow<'a, str> },
+    HumanApprovalRequired,
+    Approved,
+    Error { message: Cow<'a, str> },
 }
 
 /// Synchronous compliance audit sink interface decoupled from pausable agent hooks.

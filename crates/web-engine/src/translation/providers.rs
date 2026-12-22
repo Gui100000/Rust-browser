@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{EngineError, WebEngineError};
 use crate::net::{HttpFetcher, HttpRequest, HttpScheme, ParsedHttpUrl, redact_url_for_error};
 
-use super::json_codec::{JsonValue, parse_json, push_json_string};
+use super::json_codec::{JsonValue, parse_json};
 use super::language::{detect_language_heuristic, resolve_source_language};
 use super::{
     DictionaryPageTranslator, PageTranslator, TranslatedSegment, TranslationSegment,
@@ -309,7 +309,7 @@ impl ByokLlmPageTranslator {
             self.config.allow_http_for_local_endpoint,
         )?;
 
-        let payload_json = build_llm_request_json(&self.config, chunk, source_lang, target_lang);
+        let payload_json = build_llm_request_json(&self.config, chunk, source_lang, target_lang)?;
         let mut extra_headers = BTreeMap::new();
         if self.config.protocol == LlmApiProtocol::AnthropicCompatible {
             extra_headers.insert("anthropic-version".to_owned(), "2023-06-01".to_owned());
@@ -490,7 +490,7 @@ impl HttpTranslationApiProvider {
         )?;
 
         let payload_json =
-            build_rest_api_request_json(&self.config, chunk, source_lang, target_lang);
+            build_rest_api_request_json(&self.config, chunk, source_lang, target_lang)?;
         let response = execute_authenticated_json_post(
             self.fetcher.as_ref(),
             &self.config.endpoint_url,
@@ -757,52 +757,43 @@ fn build_llm_request_json(
     chunk: &[&TranslationSegment],
     source_lang: &str,
     target_lang: &str,
-) -> String {
+) -> Result<String, WebEngineError> {
     let system_prompt = format!(
         "Translate each item's 'text' field from '{source_lang}' into BCP-47 language '{target_lang}'. \
          Return ONLY a valid JSON array of objects with the exact schema [{{\"id\": <integer>, \"text\": \"<translated>\"}}]. \
          Do not add commentary or markdown."
     );
 
-    let mut user_payload = String::from("[");
-    for (idx, seg) in chunk.iter().enumerate() {
-        if idx > 0 {
-            user_payload.push(',');
-        }
-        user_payload.push_str("{\"id\":");
-        user_payload.push_str(&seg.node_id.to_string());
-        user_payload.push_str(",\"text\":");
-        push_json_string(&mut user_payload, &seg.original_text);
-        user_payload.push('}');
-    }
-    user_payload.push(']');
+    let segment_items: Vec<serde_json::Value> = chunk
+        .iter()
+        .map(|seg| serde_json::json!({ "id": seg.node_id, "text": seg.original_text }))
+        .collect();
+    let user_payload = serde_json::to_string(&segment_items).map_err(|err| {
+        EngineError::TranslationError(format!("failed to encode LLM translation segments: {err}"))
+    })?;
 
-    let mut out = String::with_capacity(user_payload.len() + 256);
-    match config.protocol {
-        LlmApiProtocol::OpenAiCompatible => {
-            out.push_str("{\"model\":");
-            push_json_string(&mut out, &config.model);
-            out.push_str(",\"temperature\":0,\"max_tokens\":");
-            out.push_str(&config.max_tokens.to_string());
-            out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":");
-            push_json_string(&mut out, &system_prompt);
-            out.push_str("},{\"role\":\"user\",\"content\":");
-            push_json_string(&mut out, &user_payload);
-            out.push_str("}]}");
-        }
-        LlmApiProtocol::AnthropicCompatible => {
-            out.push_str("{\"model\":");
-            push_json_string(&mut out, &config.model);
-            out.push_str(",\"max_tokens\":");
-            out.push_str(&config.max_tokens.to_string());
-            out.push_str(",\"system\":");
-            push_json_string(&mut out, &system_prompt);
-            out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":");
-            push_json_string(&mut out, &user_payload);
-            out.push_str("}]}");
-        }
-    }
-    out
+    let payload = match config.protocol {
+        LlmApiProtocol::OpenAiCompatible => serde_json::json!({
+            "model": config.model,
+            "temperature": 0,
+            "max_tokens": config.max_tokens,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_payload },
+            ],
+        }),
+        LlmApiProtocol::AnthropicCompatible => serde_json::json!({
+            "model": config.model,
+            "max_tokens": config.max_tokens,
+            "system": system_prompt,
+            "messages": [
+                { "role": "user", "content": user_payload },
+            ],
+        }),
+    };
+    serde_json::to_string(&payload).map_err(|err| {
+        EngineError::TranslationError(format!("failed to encode LLM translation request: {err}"))
+    })
 }
 
 fn build_rest_api_request_json(
@@ -810,46 +801,34 @@ fn build_rest_api_request_json(
     chunk: &[&TranslationSegment],
     source_lang: &str,
     target_lang: &str,
-) -> String {
-    let mut out = String::with_capacity(256);
-    match config.format {
-        TranslationApiFormat::LibreTranslate => {
-            out.push_str("{\"q\":[");
-            for (idx, seg) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                push_json_string(&mut out, &seg.original_text);
-            }
-            out.push_str("],\"source\":");
-            let source_val = if source_lang == "und" {
-                "auto"
-            } else {
-                source_lang
-            };
-            push_json_string(&mut out, source_val);
-            out.push_str(",\"target\":");
-            push_json_string(&mut out, target_lang);
-            out.push_str(",\"format\":\"text\"}");
-        }
+) -> Result<String, WebEngineError> {
+    let texts: Vec<&str> = chunk.iter().map(|seg| seg.original_text.as_str()).collect();
+    let payload = match config.format {
+        TranslationApiFormat::LibreTranslate => serde_json::json!({
+            "q": texts,
+            "source": if source_lang == "und" { "auto" } else { source_lang },
+            "target": target_lang,
+            "format": "text",
+        }),
         TranslationApiFormat::DeepL => {
-            out.push_str("{\"text\":[");
-            for (idx, seg) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                push_json_string(&mut out, &seg.original_text);
-            }
-            out.push_str("],\"target_lang\":");
-            push_json_string(&mut out, &target_lang.to_ascii_uppercase());
+            let mut obj = serde_json::Map::new();
+            obj.insert("text".to_owned(), serde_json::json!(texts));
+            obj.insert(
+                "target_lang".to_owned(),
+                serde_json::Value::String(target_lang.to_ascii_uppercase()),
+            );
             if source_lang != "und" {
-                out.push_str(",\"source_lang\":");
-                push_json_string(&mut out, &source_lang.to_ascii_uppercase());
+                obj.insert(
+                    "source_lang".to_owned(),
+                    serde_json::Value::String(source_lang.to_ascii_uppercase()),
+                );
             }
-            out.push('}');
+            serde_json::Value::Object(obj)
         }
-    }
-    out
+    };
+    serde_json::to_string(&payload).map_err(|err| {
+        EngineError::TranslationError(format!("failed to encode REST translation request: {err}"))
+    })
 }
 
 fn strip_markdown_json_fence(raw: &str) -> &str {

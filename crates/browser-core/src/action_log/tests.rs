@@ -1015,3 +1015,49 @@ fn ascii_case_insensitive_text_filter_handles_mixed_case_empty_and_utf8() {
         );
     }
 }
+
+#[test]
+fn json_import_rejects_invalid_rfc8259_numbers_and_control_chars() {
+    let store = BrowserActionLogStore::new();
+
+    for invalid_num in ["01", ".5", "1.", "1e999"] {
+        // Invalid number in known integer field (schema_version / entry_id).
+        let bundle_version = format!(r#"{{"schema_version":{invalid_num},"entries":[]}}"#);
+        assert!(
+            matches!(
+                store.import_json(&bundle_version, ImportMode::Replace),
+                Err(ActionLogError::InvalidJson(_))
+            ),
+            "bundle schema_version `{invalid_num}` must be rejected"
+        );
+
+        let ndjson_entry_id = format!(
+            r#"{{"entry_id":{invalid_num},"timestamp_ms":1,"segment":"human","action_kind":"nav","summary":"ok","severity":"info","outcome":"succeeded"}}"#
+        );
+        assert!(
+            matches!(
+                store.import_ndjson(&ndjson_entry_id, ImportMode::Replace),
+                Err(ActionLogError::InvalidJson(_))
+            ),
+            "ndjson entry_id `{invalid_num}` must be rejected"
+        );
+
+        // Invalid number inside an unknown/skipped field must also be rejected.
+        let bundle_unknown =
+            format!(r#"{{"schema_version":1,"unknown_num":{invalid_num},"entries":[]}}"#);
+        assert!(
+            matches!(
+                store.import_json(&bundle_unknown, ImportMode::Replace),
+                Err(ActionLogError::InvalidJson(_))
+            ),
+            "bundle unknown field `{invalid_num}` must be rejected"
+        );
+    }
+
+    // Unescaped control character in string.
+    let control_char_line = "{\"entry_id\":1,\"timestamp_ms\":1,\"segment\":\"human\",\"action_kind\":\"nav\",\"summary\":\"bad\x07char\",\"severity\":\"info\",\"outcome\":\"succeeded\"}";
+    assert!(matches!(
+        store.import_ndjson(control_char_line, ImportMode::Replace),
+        Err(ActionLogError::InvalidJson(_))
+    ));
+}

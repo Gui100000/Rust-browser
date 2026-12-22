@@ -6,7 +6,9 @@ use browser_core::{
 };
 #[cfg(doc)]
 use browser_core::{AuditSink, NavigationPolicy};
-use web_engine::{SemanticGraph, WebEngineBackend};
+use web_engine::{
+    EngineError, PreparedDocument, PureRustWebEngine, SemanticGraph, WebEngineBackend,
+};
 
 use crate::governance_core::{
     GateOutcome, HandoffTriggerRequest, audit_outcome_for_error, extract_origin,
@@ -189,6 +191,37 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         self.services.subscription_notifier()
     }
 
+    fn record_human_navigation_outcome(
+        &self,
+        tab_id: Option<TabId>,
+        url: &str,
+        summary: String,
+        error: Option<&AgentError>,
+    ) {
+        self.services.record_browser_action(
+            "human",
+            &ActorIdentity::Human,
+            ControlMode::HumanGui,
+            TrustLevel::UserDirect,
+            tab_id,
+            "navigate_human",
+            Some(url),
+            summary.clone(),
+            None,
+            error,
+        );
+        let outcome = error.map_or(AuditOutcome::Allowed, audit_outcome_for_error);
+        self.services.record_audit(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            None,
+            tab_id,
+            AuditEventKind::Navigation,
+            outcome,
+            summary,
+        );
+    }
+
     /// Navigates interactively on behalf of a human operator in [`ControlMode::HumanGui`]
     /// (or during human intervention).
     ///
@@ -203,27 +236,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Ok(tab) => tab,
             Err(err) => {
                 let summary = format!("human navigation to {url} failed tab resolution");
-                self.services.record_browser_action(
-                    "human",
-                    &ActorIdentity::Human,
-                    ControlMode::HumanGui,
-                    TrustLevel::UserDirect,
-                    tab_id,
-                    "navigate_human",
-                    Some(url),
-                    summary.clone(),
-                    None,
-                    Some(&err),
-                );
-                self.services.record_audit(
-                    ActorIdentity::Human,
-                    TrustLevel::UserDirect,
-                    None,
-                    tab_id,
-                    AuditEventKind::Navigation,
-                    audit_outcome_for_error(&err),
-                    summary,
-                );
+                self.record_human_navigation_outcome(tab_id, url, summary, Some(&err));
                 return Err(err);
             }
         };
@@ -231,27 +244,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             Ok(v) => v,
             Err(err) => {
                 let summary = format!("human navigation blocked for {url}");
-                self.services.record_browser_action(
-                    "human",
-                    &ActorIdentity::Human,
-                    ControlMode::HumanGui,
-                    TrustLevel::UserDirect,
-                    Some(target_tab),
-                    "navigate_human",
-                    Some(url),
-                    summary.clone(),
-                    None,
-                    Some(&err),
-                );
-                self.services.record_audit(
-                    ActorIdentity::Human,
-                    TrustLevel::UserDirect,
-                    None,
-                    Some(target_tab),
-                    AuditEventKind::Navigation,
-                    audit_outcome_for_error(&err),
-                    summary,
-                );
+                self.record_human_navigation_outcome(Some(target_tab), url, summary, Some(&err));
                 return Err(err);
             }
         };
@@ -262,26 +255,11 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         if let Err(err) = self.engine.navigate(validated.as_str()) {
             let agent_err = AgentError::Engine(err);
             let summary = format!("human navigation error for {}", validated.as_str());
-            self.services.record_browser_action(
-                "human",
-                &ActorIdentity::Human,
-                ControlMode::HumanGui,
-                TrustLevel::UserDirect,
+            self.record_human_navigation_outcome(
                 Some(target_tab),
-                "navigate_human",
-                Some(validated.as_str()),
-                summary.clone(),
-                None,
-                Some(&agent_err),
-            );
-            self.services.record_audit(
-                ActorIdentity::Human,
-                TrustLevel::UserDirect,
-                None,
-                Some(target_tab),
-                AuditEventKind::Navigation,
-                audit_outcome_for_error(&agent_err),
+                validated.as_str(),
                 summary,
+                Some(&agent_err),
             );
             return Err(agent_err);
         }
@@ -296,28 +274,27 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
             .gov
             .commit_navigation(current_url.clone(), new_origin, current, None);
         let summary = format!("human navigated to {current_url}");
-        self.services.record_browser_action(
-            "human",
-            &ActorIdentity::Human,
-            ControlMode::HumanGui,
-            TrustLevel::UserDirect,
-            Some(target_tab),
-            "navigate_human",
-            Some(&current_url),
-            summary.clone(),
-            None,
-            None,
-        );
-        self.services.record_audit(
-            ActorIdentity::Human,
-            TrustLevel::UserDirect,
-            None,
-            Some(target_tab),
-            AuditEventKind::Navigation,
-            AuditOutcome::Allowed,
-            summary,
-        );
+        self.record_human_navigation_outcome(Some(target_tab), &current_url, summary, None);
         Ok(current_url)
+    }
+
+    /// Records a failed interactive human navigation (for example, an off-thread background fetch
+    /// error) in both the human Action Log and [`AuditEventKind::Navigation`] compliance log.
+    pub fn record_human_navigation_failure(
+        &mut self,
+        tab_id: Option<TabId>,
+        requested_url: &str,
+        engine_err: &EngineError,
+    ) {
+        let resolved_tab = self.resolve_tab_id(tab_id).ok().or(tab_id);
+        let agent_err = AgentError::Engine(engine_err.clone());
+        let summary = format!("human navigation error for {requested_url}");
+        self.record_human_navigation_outcome(
+            resolved_tab,
+            requested_url,
+            summary,
+            Some(&agent_err),
+        );
     }
 
     /// Transitions the active [`ControlMode`] and synchronizes MCP resource subscription pause flags.
@@ -740,5 +717,280 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         override_mode: Option<ControlMode>,
     ) -> Result<ControlMode, AgentError> {
         self.resolve_handoff(HandoffResolution::Approved, override_mode)
+    }
+}
+
+impl SharedStateOrchestrator<PureRustWebEngine> {
+    /// Commits a pre-fetched [`PreparedDocument`] on behalf of an interactive human operator in
+    /// [`ControlMode::HumanGui`], updating per-tab governance snapshots, human Action Log entries,
+    /// and [`AuditEventKind::Navigation`] compliance records on both success and failure.
+    pub fn commit_human_fetched_page(
+        &mut self,
+        tab_id: Option<TabId>,
+        requested_url: &str,
+        prepared: PreparedDocument,
+    ) -> Result<String, AgentError> {
+        let target_tab = match self.resolve_tab_id(tab_id) {
+            Ok(tab) => tab,
+            Err(err) => {
+                let summary = format!("human navigation to {requested_url} failed tab resolution");
+                self.record_human_navigation_outcome(tab_id, requested_url, summary, Some(&err));
+                return Err(err);
+            }
+        };
+        let validated = match self.core.validate_navigation_url(requested_url) {
+            Ok(v) => v,
+            Err(err) => {
+                let summary = format!("human navigation blocked for {requested_url}");
+                self.record_human_navigation_outcome(
+                    Some(target_tab),
+                    requested_url,
+                    summary,
+                    Some(&err),
+                );
+                return Err(err);
+            }
+        };
+        // Interactive human browsing in ControlMode::HumanGui is never blocked by crawler/TDM opt-outs.
+        let _ = self
+            .core
+            .evaluate_rights_for_url(validated.as_str(), ControlMode::HumanGui, None);
+        if let Err(err) = self
+            .engine
+            .commit_prepared_document(validated.as_str(), prepared)
+        {
+            let agent_err = AgentError::Engine(err);
+            let summary = format!("human navigation error for {}", validated.as_str());
+            self.record_human_navigation_outcome(
+                Some(target_tab),
+                validated.as_str(),
+                summary,
+                Some(&agent_err),
+            );
+            return Err(agent_err);
+        }
+        let current_url = {
+            let engine_url = self.engine.current_url();
+            if engine_url.is_empty() {
+                validated.as_str().to_owned()
+            } else {
+                engine_url.to_owned()
+            }
+        };
+        let new_origin = extract_origin(&current_url);
+        let current = self.engine.extract_semantic_graph();
+        let tab = self
+            .tabs
+            .get_mut(&target_tab)
+            .ok_or(AgentError::Core(CoreError::TabNotFound(target_tab)))?;
+        let _ = tab
+            .gov
+            .commit_navigation(current_url.clone(), new_origin, current, None);
+        let summary = format!("human navigated to {current_url}");
+        self.record_human_navigation_outcome(Some(target_tab), &current_url, summary, None);
+        Ok(current_url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use browser_core::{
+        ActionActorSegment, ActionLogFilter, ActionOutcome, AuditEventKind, AuditOutcome,
+        ControlMode, CoreError, InMemoryAuditSink, TabId,
+    };
+    use web_engine::{
+        DomDocument, EngineError, FetchedPageMetadata, FetchedSubresourceBundle,
+        HttpResponseMetadata, PreparedDocument, PureRustWebEngine, WebEngineBackend,
+    };
+
+    use crate::SharedStateOrchestrator;
+    use crate::protocol::AgentError;
+
+    fn sample_prepared_document(final_url: &str, html: &str) -> PreparedDocument {
+        PreparedDocument {
+            dom: DomDocument::parse_html_uncomputed(html),
+            page_metadata: FetchedPageMetadata {
+                response: HttpResponseMetadata {
+                    final_url: final_url.to_owned(),
+                    status_code: 200,
+                    content_type: Some("text/html; charset=utf-8".to_owned()),
+                    content_language: None,
+                    x_robots_tag: None,
+                    tdm_reservation: None,
+                    tdm_policy: None,
+                    headers: BTreeMap::new(),
+                    raw_headers: Vec::new(),
+                },
+                robots_txt: None,
+            },
+            subresources: FetchedSubresourceBundle::default(),
+        }
+    }
+
+    #[test]
+    fn commit_human_fetched_page_updates_governance_action_log_and_audit_on_success() {
+        let mut orch =
+            SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::HumanGui)
+                .with_audit_sink(InMemoryAuditSink::new());
+        let tab_id = TabId(1);
+        let prepared = sample_prepared_document(
+            "https://example.org/final",
+            "<html><head><title>Final</title></head><body><h1>Committed Heading</h1></body></html>",
+        );
+
+        let final_url = orch
+            .commit_human_fetched_page(Some(tab_id), "https://example.org/start", prepared)
+            .expect("commit_human_fetched_page should succeed");
+        assert_eq!(final_url, "https://example.org/final");
+        assert_eq!(orch.engine().current_url(), "https://example.org/final");
+
+        // Governance snapshot updated for tab 1.
+        let tab_snap = orch
+            .tab_targets_snapshot()
+            .into_iter()
+            .find(|t| t.tab_id == tab_id)
+            .expect("tab 1 present in orchestrator");
+        assert_eq!(tab_snap.url, "https://example.org/final");
+        let tab_state = orch.tabs.get(&tab_id).expect("tab 1 state");
+        assert_eq!(tab_state.gov.origin_str(), "https://example.org");
+        assert!(!tab_state.gov.graph_or_default().nodes.is_empty());
+
+        // Human Action Log recorded.
+        let actions = orch.action_log_store().query(&ActionLogFilter::default());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].segment, ActionActorSegment::Human);
+        assert_eq!(actions[0].action_kind, "navigate_human");
+        assert_eq!(actions[0].tab_id, Some(tab_id.0));
+        assert_eq!(
+            actions[0].target.as_deref(),
+            Some("https://example.org/final")
+        );
+        assert_eq!(actions[0].outcome, ActionOutcome::Succeeded);
+
+        // AuditEventKind::Navigation recorded with AuditOutcome::Allowed.
+        let audit_events = orch.audit_sink().snapshot();
+        assert_eq!(audit_events.len(), 1);
+        assert_eq!(audit_events[0].event, AuditEventKind::Navigation);
+        assert_eq!(audit_events[0].tab_id, Some(tab_id));
+        assert_eq!(audit_events[0].outcome, AuditOutcome::Allowed);
+    }
+
+    #[test]
+    fn commit_human_fetched_page_logs_failures_for_missing_tab_policy_block_and_engine_error() {
+        let mut orch =
+            SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::HumanGui)
+                .with_audit_sink(InMemoryAuditSink::new());
+
+        // 1. Missing tab ID.
+        let missing_err = orch
+            .commit_human_fetched_page(
+                Some(TabId(99)),
+                "https://example.org/missing",
+                sample_prepared_document(
+                    "https://example.org/missing",
+                    "<html><body>Missing</body></html>",
+                ),
+            )
+            .expect_err("unregistered tab must fail");
+        assert!(matches!(
+            missing_err,
+            AgentError::Core(CoreError::TabNotFound(TabId(99)))
+        ));
+
+        // 2. Policy-blocked requested URL.
+        let blocked_err = orch
+            .commit_human_fetched_page(
+                Some(TabId(1)),
+                "javascript:alert(1)",
+                sample_prepared_document(
+                    "javascript:alert(1)",
+                    "<html><body>Blocked</body></html>",
+                ),
+            )
+            .expect_err("disallowed scheme must be blocked");
+        assert!(matches!(blocked_err, AgentError::NavigationBlocked(_)));
+
+        // 3. Commit-time engine error (HTTPS -> HTTP downgrade redirect).
+        let downgrade_err = orch
+            .commit_human_fetched_page(
+                Some(TabId(1)),
+                "https://example.org/secure",
+                sample_prepared_document(
+                    "http://example.org/insecure",
+                    "<html><body>Downgrade</body></html>",
+                ),
+            )
+            .expect_err("HTTPS->HTTP downgrade redirect must fail at commit");
+        assert!(matches!(downgrade_err, AgentError::Engine(_)));
+
+        let actions = orch.action_log_store().query(&ActionLogFilter::default());
+        assert_eq!(actions.len(), 3);
+        assert!(
+            actions.iter().all(
+                |e| e.segment == ActionActorSegment::Human && e.action_kind == "navigate_human"
+            )
+        );
+        assert_eq!(actions[0].outcome, ActionOutcome::Failed);
+        assert_eq!(actions[1].outcome, ActionOutcome::DeniedByPolicy);
+        assert_eq!(actions[2].outcome, ActionOutcome::Failed);
+
+        let audit_events = orch.audit_sink().snapshot();
+        assert_eq!(audit_events.len(), 3);
+        assert!(
+            audit_events
+                .iter()
+                .all(|e| e.event == AuditEventKind::Navigation)
+        );
+        assert!(matches!(
+            audit_events[0].outcome,
+            AuditOutcome::Error { .. }
+        ));
+        assert!(matches!(
+            audit_events[1].outcome,
+            AuditOutcome::Denied { .. }
+        ));
+        assert!(matches!(
+            audit_events[2].outcome,
+            AuditOutcome::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn record_human_navigation_failure_logs_action_and_audit_entries() {
+        let mut orch =
+            SharedStateOrchestrator::new(PureRustWebEngine::new(), ControlMode::HumanGui)
+                .with_audit_sink(InMemoryAuditSink::new());
+        let engine_err = EngineError::NavigationFailed {
+            url: "https://offline.example/page".to_owned(),
+            reason: "DNS resolution failed: NXDOMAIN".to_owned(),
+        };
+
+        orch.record_human_navigation_failure(
+            Some(TabId(1)),
+            "https://offline.example/page",
+            &engine_err,
+        );
+
+        let actions = orch.action_log_store().query(&ActionLogFilter::default());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].segment, ActionActorSegment::Human);
+        assert_eq!(actions[0].action_kind, "navigate_human");
+        assert_eq!(actions[0].tab_id, Some(1));
+        assert_eq!(
+            actions[0].target.as_deref(),
+            Some("https://offline.example/page")
+        );
+        assert_eq!(actions[0].outcome, ActionOutcome::Failed);
+
+        let audit_events = orch.audit_sink().snapshot();
+        assert_eq!(audit_events.len(), 1);
+        assert_eq!(audit_events[0].event, AuditEventKind::Navigation);
+        assert_eq!(audit_events[0].tab_id, Some(TabId(1)));
+        assert!(matches!(
+            audit_events[0].outcome,
+            AuditOutcome::Error { ref message } if message.contains("DNS resolution failed")
+        ));
     }
 }

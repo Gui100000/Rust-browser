@@ -248,8 +248,10 @@ fn run_with_options(
         };
     }
 
+    let is_bookmark_cli = options.import_bookmarks.is_some() || options.export_bookmarks.is_some();
+
     #[cfg(feature = "updater")]
-    let pending_upgrade_exe: Option<PathBuf> = if options.dry_run {
+    let pending_upgrade_exe: Option<PathBuf> = if options.dry_run || is_bookmark_cli {
         None
     } else if let Some(ref exe_path) = current_exe {
         match updater::begin_upgrade_boot_check(exe_path) {
@@ -284,6 +286,11 @@ fn run_with_options(
     } else {
         None
     };
+
+    #[cfg(feature = "updater")]
+    let backup_marker_exe: Option<&Path> = pending_upgrade_exe
+        .as_deref()
+        .or_else(|| is_bookmark_cli.then_some(current_exe.as_deref()).flatten());
 
     let explicit_profile = options.profile_dir.is_some();
     let resolved_profile = if let Some(explicit) = options.profile_dir.as_deref() {
@@ -331,7 +338,7 @@ fn run_with_options(
             Ok(opened) => Ok((opened, true)),
             Err(bootstrap_err) if bootstrap_err.error.to_string().contains("OS keyring") => {
                 #[cfg(feature = "updater")]
-                if let Some(ref exe_path) = pending_upgrade_exe
+                if let Some(exe_path) = backup_marker_exe
                     && !bootstrap_err.migrated_backups.is_empty()
                 {
                     let records: Vec<updater::MigratedStateBackup> = bootstrap_err
@@ -376,7 +383,7 @@ fn run_with_options(
             Ok(opened) => opened,
             Err(bootstrap_err) => {
                 #[cfg(feature = "updater")]
-                if let Some(ref exe_path) = pending_upgrade_exe
+                if let Some(exe_path) = backup_marker_exe
                     && !bootstrap_err.migrated_backups.is_empty()
                 {
                     let records: Vec<updater::MigratedStateBackup> = bootstrap_err
@@ -421,7 +428,7 @@ fn run_with_options(
                 backup.display()
             );
             #[cfg(feature = "updater")]
-            if let Some(ref exe_path) = pending_upgrade_exe {
+            if let Some(exe_path) = backup_marker_exe {
                 let record = updater::MigratedStateBackup {
                     target_path: report.config_path.clone(),
                     backup_path: backup.clone(),
@@ -435,7 +442,7 @@ fn run_with_options(
         }
 
         #[cfg(feature = "updater")]
-        if let Some(ref exe_path) = pending_upgrade_exe
+        if let Some(exe_path) = backup_marker_exe
             && !report.store_backups.is_empty()
         {
             let records: Vec<updater::MigratedStateBackup> = report
@@ -493,7 +500,7 @@ fn run_with_options(
             return ExitCode::FAILURE;
         }
     };
-    if options.import_bookmarks.is_some() || options.export_bookmarks.is_some() {
+    if is_bookmark_cli {
         return match cli::run_cli_bookmark_migration(
             &mut app,
             options.import_bookmarks.as_deref(),

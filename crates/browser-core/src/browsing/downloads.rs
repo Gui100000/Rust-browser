@@ -180,6 +180,13 @@ pub enum DownloadState {
         /// Optional expected total byte length if known.
         total_bytes: Option<u64>,
     },
+    /// Download is paused and can be resumed or canceled.
+    Paused {
+        /// Number of bytes received prior to pausing.
+        bytes_received: u64,
+        /// Optional expected total byte length if known.
+        total_bytes: Option<u64>,
+    },
     /// Download completed successfully.
     Completed {
         /// Final byte size of the completed download.
@@ -476,6 +483,109 @@ impl DownloadRegistry {
         Ok(item.clone())
     }
 
+    /// Pauses an active (`Pending` or `InProgress`) download, transitioning it to
+    /// [`DownloadState::Paused`] while preserving received and total byte counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigError`] if `id` does not exist, or
+    /// [`CoreError::InvalidTransition`] if the download is already paused or in a terminal state.
+    pub fn pause(&self, id: DownloadId) -> Result<DownloadItem, CoreError> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let item = guard
+            .items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
+
+        let (bytes_received, total_bytes) = match item.state {
+            DownloadState::Pending => (0, None),
+            DownloadState::InProgress {
+                bytes_received,
+                total_bytes,
+            } => (bytes_received, total_bytes),
+            DownloadState::Paused { .. } => {
+                return Err(CoreError::InvalidTransition(
+                    "download is already paused".to_owned(),
+                ));
+            }
+            DownloadState::Completed { .. } | DownloadState::Failed { .. } | DownloadState::Canceled => {
+                return Err(CoreError::InvalidTransition(
+                    "cannot pause a finished or canceled download".to_owned(),
+                ));
+            }
+        };
+
+        item.state = DownloadState::Paused {
+            bytes_received,
+            total_bytes,
+        };
+        item.updated_at_ms = current_utc_timestamp_ms();
+        Ok(item.clone())
+    }
+
+    /// Resumes a [`DownloadState::Paused`] download, transitioning it back to
+    /// [`DownloadState::InProgress`] with its preserved byte counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigError`] if `id` does not exist, or
+    /// [`CoreError::InvalidTransition`] if the download is not currently paused.
+    pub fn resume(&self, id: DownloadId) -> Result<DownloadItem, CoreError> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let item = guard
+            .items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
+
+        let DownloadState::Paused {
+            bytes_received,
+            total_bytes,
+        } = item.state
+        else {
+            return Err(CoreError::InvalidTransition(
+                "only paused downloads can be resumed".to_owned(),
+            ));
+        };
+
+        item.state = DownloadState::InProgress {
+            bytes_received,
+            total_bytes,
+        };
+        item.updated_at_ms = current_utc_timestamp_ms();
+        Ok(item.clone())
+    }
+
+    /// Retries a [`DownloadState::Failed`] or [`DownloadState::Canceled`] download,
+    /// resetting it to [`DownloadState::Pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigError`] if `id` does not exist, or
+    /// [`CoreError::InvalidTransition`] if the download is not in a failed or canceled state.
+    pub fn retry(&self, id: DownloadId) -> Result<DownloadItem, CoreError> {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let item = guard
+            .items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| CoreError::ConfigError(format!("download {id} not found")))?;
+
+        if !matches!(
+            item.state,
+            DownloadState::Failed { .. } | DownloadState::Canceled
+        ) {
+            return Err(CoreError::InvalidTransition(
+                "only failed or canceled downloads can be retried".to_owned(),
+            ));
+        }
+
+        item.state = DownloadState::Pending;
+        item.updated_at_ms = current_utc_timestamp_ms();
+        Ok(item.clone())
+    }
+
     /// Retrieves a download item by its [`DownloadId`].
     #[must_use]
     pub fn get(&self, id: DownloadId) -> Option<DownloadItem> {
@@ -540,5 +650,131 @@ impl DownloadRegistry {
             guard.items.push_back(item);
         }
         guard.next_id = next_id.max(max_seen_id.saturating_add(1)).max(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_resume_and_retry_validate_transitions_and_preserve_progress() {
+        let registry = DownloadRegistry::new();
+        let item = registry
+            .register("https://example.org/archive.tar.gz", "archive.tar.gz", None)
+            .expect("register download");
+        let id = item.id;
+
+        // Cannot resume or retry while Pending.
+        assert!(matches!(
+            registry.resume(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            registry.retry(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+
+        // Update progress, then pause and verify progress is preserved.
+        let _ = registry
+            .update_progress(id, 512, Some(2048))
+            .expect("update progress");
+        let paused = registry.pause(id).expect("pause in-progress download");
+        assert_eq!(
+            paused.state,
+            DownloadState::Paused {
+                bytes_received: 512,
+                total_bytes: Some(2048),
+            }
+        );
+        assert!(!paused.state.is_terminal());
+
+        // Cannot pause an already paused download or retry it.
+        assert!(matches!(
+            registry.pause(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            registry.retry(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+
+        // Resume restores InProgress with preserved byte counts.
+        let resumed = registry.resume(id).expect("resume paused download");
+        assert_eq!(
+            resumed.state,
+            DownloadState::InProgress {
+                bytes_received: 512,
+                total_bytes: Some(2048),
+            }
+        );
+
+        // Fail, then retry resets to Pending.
+        let _ = registry.mark_failed(id, "network reset").expect("fail");
+        assert!(matches!(
+            registry.pause(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            registry.resume(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        let retried = registry.retry(id).expect("retry failed download");
+        assert_eq!(retried.state, DownloadState::Pending);
+
+        // Pause from Pending starts at 0 / None, cancel from Paused succeeds, then retry succeeds.
+        let paused_pending = registry.pause(id).expect("pause pending");
+        assert_eq!(
+            paused_pending.state,
+            DownloadState::Paused {
+                bytes_received: 0,
+                total_bytes: None,
+            }
+        );
+        let canceled = registry.cancel(id).expect("cancel paused");
+        assert_eq!(canceled.state, DownloadState::Canceled);
+        let retried_canceled = registry.retry(id).expect("retry canceled");
+        assert_eq!(retried_canceled.state, DownloadState::Pending);
+
+        // Completed downloads cannot be paused, resumed, or retried.
+        let _ = registry.mark_completed(id, 2048).expect("complete");
+        assert!(matches!(
+            registry.pause(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            registry.resume(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            registry.retry(id),
+            Err(CoreError::InvalidTransition(_))
+        ));
+
+        // Unknown download ID returns ConfigError.
+        assert!(matches!(
+            registry.pause(DownloadId(999)),
+            Err(CoreError::ConfigError(_))
+        ));
+        assert!(matches!(
+            registry.resume(DownloadId(999)),
+            Err(CoreError::ConfigError(_))
+        ));
+        assert!(matches!(
+            registry.retry(DownloadId(999)),
+            Err(CoreError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn download_state_paused_serde_round_trip() {
+        let state = DownloadState::Paused {
+            bytes_received: 1024,
+            total_bytes: Some(4096),
+        };
+        let json = serde_json::to_string(&state).expect("serialize paused");
+        assert!(json.contains("\"status\":\"paused\""));
+        let decoded: DownloadState = serde_json::from_str(&json).expect("deserialize paused");
+        assert_eq!(decoded, state);
     }
 }

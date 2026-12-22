@@ -30,6 +30,7 @@ const fn map_download_state_to_ui_status(state: &DownloadState) -> UiDownloadSta
             received_bytes: *bytes_received,
             total_bytes: *total_bytes,
         },
+        DownloadState::Paused { .. } => UiDownloadStatus::Paused,
         DownloadState::Completed { .. } => UiDownloadStatus::Completed,
         DownloadState::Canceled => UiDownloadStatus::Cancelled,
         DownloadState::Failed { .. } => UiDownloadStatus::Failed {

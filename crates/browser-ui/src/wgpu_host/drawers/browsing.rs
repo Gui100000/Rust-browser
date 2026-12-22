@@ -241,6 +241,29 @@ pub(super) fn render_history_drawer(
     }
 }
 
+/// Computes a clamped `0.0..=1.0` progress ratio for a download, returning `None` when
+/// `total_bytes` is unknown (indeterminate transfer).
+#[must_use]
+pub(super) fn download_progress_fraction(
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+) -> Option<f32> {
+    let total = total_bytes?;
+    if total == 0 {
+        return Some(0.0);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let ratio = (received_bytes as f64 / total as f64).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    Some(ratio as f32)
+}
+
+fn downloads_drawer_row_height(ui: &egui::Ui) -> f32 {
+    let spacing_y = ui.spacing().item_spacing.y;
+    let bar_height = ui.spacing().interact_size.y.max(16.0);
+    two_line_drawer_row_height(ui) + bar_height + spacing_y
+}
+
 pub(super) fn render_downloads_drawer(
     ui: &mut egui::Ui,
     shell: &mut HeadlessUiShell,
@@ -252,6 +275,10 @@ pub(super) fn render_downloads_drawer(
     ui.label(format!("Active downloads: {active}"));
     ui.add_space(6.0);
 
+    let mut pause_id: Option<u64> = None;
+    let mut resume_id: Option<u64> = None;
+    let mut retry_id: Option<u64> = None;
+    let mut open_id: Option<u64> = None;
     let mut cancel_id: Option<u64> = None;
     let mut remove_id: Option<u64> = None;
     {
@@ -261,15 +288,20 @@ pub(super) fn render_downloads_drawer(
             return;
         }
 
-        let row_height = two_line_drawer_row_height(ui);
+        let row_height = downloads_drawer_row_height(ui);
         egui::ScrollArea::vertical()
             .id_salt("downloads_drawer_scroll")
             .show_rows(ui, row_height, items.len(), |ui, row_range| {
                 for item in items.get(row_range).into_iter().flatten() {
-                    let can_cancel = matches!(
+                    let is_in_progress = matches!(item.status, DownloadStatus::InProgress { .. });
+                    let is_paused = matches!(item.status, DownloadStatus::Paused);
+                    let is_completed = matches!(item.status, DownloadStatus::Completed);
+                    let can_retry = matches!(
                         item.status,
-                        DownloadStatus::InProgress { .. } | DownloadStatus::Paused
+                        DownloadStatus::Failed { .. } | DownloadStatus::Cancelled
                     );
+                    let can_cancel = is_in_progress || is_paused;
+
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), row_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -310,6 +342,76 @@ pub(super) fn render_downloads_drawer(
                                                 cancel_id = Some(item.id);
                                             }
                                         }
+                                        if is_in_progress {
+                                            let pause_resp = ui
+                                                .add(egui::Button::new("Pause").min_size(
+                                                    egui::vec2(
+                                                        MIN_DRAWER_TARGET_PX,
+                                                        MIN_DRAWER_TARGET_PX,
+                                                    ),
+                                                ))
+                                                .on_hover_text("Pause download");
+                                            drawer_state.record_focusable_response(
+                                                ui,
+                                                shell,
+                                                &palette,
+                                                &pause_resp,
+                                            );
+                                            if pause_resp.clicked() {
+                                                pause_id = Some(item.id);
+                                            }
+                                        } else if is_paused {
+                                            let resume_resp = ui
+                                                .add(egui::Button::new("Resume").min_size(
+                                                    egui::vec2(
+                                                        MIN_DRAWER_TARGET_PX,
+                                                        MIN_DRAWER_TARGET_PX,
+                                                    ),
+                                                ))
+                                                .on_hover_text("Resume download");
+                                            drawer_state.record_focusable_response(
+                                                ui,
+                                                shell,
+                                                &palette,
+                                                &resume_resp,
+                                            );
+                                            if resume_resp.clicked() {
+                                                resume_id = Some(item.id);
+                                            }
+                                        } else if is_completed {
+                                            let open_resp = ui
+                                                .add(egui::Button::new("Open").min_size(
+                                                    egui::vec2(
+                                                        MIN_DRAWER_TARGET_PX,
+                                                        MIN_DRAWER_TARGET_PX,
+                                                    ),
+                                                ))
+                                                .on_hover_text("Open completed download");
+                                            drawer_state.record_focusable_response(
+                                                ui, shell, &palette, &open_resp,
+                                            );
+                                            if open_resp.clicked() {
+                                                open_id = Some(item.id);
+                                            }
+                                        } else if can_retry {
+                                            let retry_resp = ui
+                                                .add(egui::Button::new("Retry").min_size(
+                                                    egui::vec2(
+                                                        MIN_DRAWER_TARGET_PX,
+                                                        MIN_DRAWER_TARGET_PX,
+                                                    ),
+                                                ))
+                                                .on_hover_text("Retry download");
+                                            drawer_state.record_focusable_response(
+                                                ui,
+                                                shell,
+                                                &palette,
+                                                &retry_resp,
+                                            );
+                                            if retry_resp.clicked() {
+                                                retry_id = Some(item.id);
+                                            }
+                                        }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
@@ -326,6 +428,25 @@ pub(super) fn render_downloads_drawer(
                                     },
                                 );
                             });
+
+                            if let DownloadStatus::InProgress {
+                                received_bytes,
+                                total_bytes,
+                            } = &item.status
+                            {
+                                let bar = match download_progress_fraction(
+                                    *received_bytes,
+                                    *total_bytes,
+                                ) {
+                                    Some(fraction) => egui::ProgressBar::new(fraction)
+                                        .show_percentage(),
+                                    None => egui::ProgressBar::new(0.35)
+                                        .animate(true)
+                                        .text("Transferring..."),
+                                };
+                                ui.add(bar);
+                            }
+
                             let status_text = match &item.status {
                                 DownloadStatus::InProgress {
                                     received_bytes,
@@ -352,6 +473,18 @@ pub(super) fn render_downloads_drawer(
             });
     }
 
+    if let Some(id) = pause_id {
+        result.actions.push(ChromeRenderAction::PauseDownload(id));
+    }
+    if let Some(id) = resume_id {
+        result.actions.push(ChromeRenderAction::ResumeDownload(id));
+    }
+    if let Some(id) = retry_id {
+        result.actions.push(ChromeRenderAction::RetryDownload(id));
+    }
+    if let Some(id) = open_id {
+        result.actions.push(ChromeRenderAction::OpenDownload(id));
+    }
     if let Some(id) = cancel_id {
         result.actions.push(ChromeRenderAction::CancelDownload(id));
     }

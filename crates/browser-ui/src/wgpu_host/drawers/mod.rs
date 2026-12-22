@@ -3,6 +3,7 @@
 
 mod browsing;
 mod inspector;
+mod inspector_diagnostics;
 #[cfg(test)]
 mod tests;
 

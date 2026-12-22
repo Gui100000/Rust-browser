@@ -86,6 +86,7 @@ mod desktop_host_viewport;
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub mod desktop_hotswap;
+mod download_controls;
 mod find_in_page;
 mod handoff_ui;
 mod handoff_workspace;

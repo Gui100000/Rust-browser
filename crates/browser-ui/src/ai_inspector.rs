@@ -112,6 +112,8 @@ pub enum ChatModerationAction {
     UnbanParticipant,
     /// Silences the participant's outbound chat messages without terminating the agent session.
     SilenceParticipant,
+    /// Restores outbound chat messages for a previously silenced participant.
+    UnsilenceParticipant,
 }
 
 impl ChatModerationAction {
@@ -123,8 +125,41 @@ impl ChatModerationAction {
             Self::BanParticipant => "ban participant",
             Self::UnbanParticipant => "unban participant",
             Self::SilenceParticipant => "silence participant",
+            Self::UnsilenceParticipant => "unsilence participant",
         }
     }
+}
+
+/// Read-only anti-loop circuit-breaker telemetry surfaced in [`AiInspectorModel`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CircuitBreakerTelemetry {
+    /// Whether the active tab's anti-loop circuit breaker is currently tripped.
+    #[serde(default)]
+    pub tripped: bool,
+    /// Configured maximum consecutive non-mutating repeats before tripping.
+    #[serde(default)]
+    pub max_repeats: u32,
+    /// Active tab identifier for which this telemetry was sampled, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<u64>,
+}
+
+/// Structured summary of the most recently inspected multi-agent chat participant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectedParticipantSummary {
+    /// Inspected participant identifier.
+    pub participant_id: String,
+    /// Registered bridge role label (e.g., `"Human"`, `"AI Agent"`, `"Non-Agentic LLM"`), if registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Whether the participant is banned (automatically for spam or manually by human).
+    pub is_banned: bool,
+    /// Whether the participant has been terminated on the multi-agent bridge.
+    pub is_terminated: bool,
+    /// Whether the participant's outbound chat messages are currently silenced.
+    pub is_silenced: bool,
+    /// Number of recent messages authored by this participant in the live bridge stream.
+    pub recent_message_count: usize,
 }
 
 impl fmt::Display for ChatModerationAction {
@@ -347,6 +382,12 @@ pub struct AiInspectorModel {
     /// Most recent participant moderation validation error surfaced inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_moderation_error: Option<String>,
+    /// Read-only anti-loop circuit-breaker telemetry for the active tab.
+    #[serde(default)]
+    pub circuit_breaker: CircuitBreakerTelemetry,
+    /// Most recent participant inspection summary produced by `InspectParticipant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_inspected_participant: Option<InspectedParticipantSummary>,
     /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
     #[serde(default = "browser_core::default_ui_language")]
     pub lang: String,
@@ -374,6 +415,8 @@ impl Default for AiInspectorModel {
             moderation_participant_draft: String::new(),
             moderation_reason_draft: String::new(),
             last_moderation_error: None,
+            circuit_breaker: CircuitBreakerTelemetry::default(),
+            last_inspected_participant: None,
             lang: default_ui_language(),
         }
     }
@@ -777,6 +820,39 @@ impl AiInspectorModel {
         })
     }
 
+    /// Removes `participant_id` from the silenced list and emits a `UserDirect`-intended
+    /// [`ChatModerationCommand`] with [`ChatModerationAction::UnsilenceParticipant`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::ConfigError`] if `participant_id` fails validation.
+    pub fn unsilence_chat_participant(
+        &mut self,
+        participant_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<ChatModerationCommand, CoreError> {
+        let id = match validate_chat_participant_id(participant_id) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.last_moderation_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let reason_raw = reason.into();
+        let normalized_reason = if reason_raw.trim().is_empty() {
+            "Unsilenced by human operator from AI Inspector".to_owned()
+        } else {
+            reason_raw.trim().to_owned()
+        };
+        self.silenced_participants.retain(|existing| existing != &id);
+        self.last_moderation_error = None;
+        Ok(ChatModerationCommand {
+            participant_id: id,
+            action: ChatModerationAction::UnsilenceParticipant,
+            reason: Some(normalized_reason),
+            intended_trust: TrustLevel::UserDirect,
+        })
+    }
+
     /// Builds an [`MultiAgentChatAccessibilitySummary`] for [`crate::AccessibilitySnapshot`].
     #[must_use]
     pub fn chat_controls_accessibility_summary(&self) -> MultiAgentChatAccessibilitySummary {
@@ -964,6 +1040,40 @@ mod tests {
         assert_eq!(
             summary.silenced_participant_ids,
             vec!["chatty-llm".to_owned()]
+        );
+
+        let unsilence_cmd = inspector
+            .unsilence_chat_participant("chatty-llm", "Ready to resume")
+            .expect("unsilence");
+        assert_eq!(
+            unsilence_cmd.action,
+            ChatModerationAction::UnsilenceParticipant
+        );
+        assert_eq!(unsilence_cmd.intended_trust, TrustLevel::UserDirect);
+        assert!(!inspector.is_participant_silenced("chatty-llm"));
+        assert!(inspector.unsilence_chat_participant("  ", "empty").is_err());
+
+        inspector.circuit_breaker = CircuitBreakerTelemetry {
+            tripped: true,
+            max_repeats: 3,
+            tab_id: Some(7),
+        };
+        inspector.last_inspected_participant = Some(InspectedParticipantSummary {
+            participant_id: "worker-1".to_owned(),
+            role: Some("AI Agent".to_owned()),
+            is_banned: false,
+            is_terminated: false,
+            is_silenced: false,
+            recent_message_count: 4,
+        });
+        assert!(inspector.circuit_breaker.tripped);
+        assert_eq!(inspector.circuit_breaker.max_repeats, 3);
+        assert_eq!(
+            inspector
+                .last_inspected_participant
+                .as_ref()
+                .map(|p| p.recent_message_count),
+            Some(4)
         );
     }
 }

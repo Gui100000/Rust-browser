@@ -85,6 +85,14 @@ pub enum ChromeRenderAction {
     RemoveHistoryEntry(u64),
     /// Operator cleared browsing history in the History drawer.
     ClearHistory,
+    /// Operator paused an active download item by ID in the Downloads drawer.
+    PauseDownload(u64),
+    /// Operator resumed a paused download item by ID in the Downloads drawer.
+    ResumeDownload(u64),
+    /// Operator retried a failed or canceled download item by ID in the Downloads drawer.
+    RetryDownload(u64),
+    /// Operator requested opening a completed download item by ID in the Downloads drawer.
+    OpenDownload(u64),
     /// Operator cancelled an in-progress or paused download item by ID in the Downloads drawer.
     CancelDownload(u64),
     /// Operator removed a download item by ID in the Downloads drawer.
@@ -196,6 +204,10 @@ impl std::fmt::Debug for ChromeRenderAction {
             Self::RemoveBookmark(id) => f.debug_tuple("RemoveBookmark").field(id).finish(),
             Self::RemoveHistoryEntry(id) => f.debug_tuple("RemoveHistoryEntry").field(id).finish(),
             Self::ClearHistory => f.write_str("ClearHistory"),
+            Self::PauseDownload(id) => f.debug_tuple("PauseDownload").field(id).finish(),
+            Self::ResumeDownload(id) => f.debug_tuple("ResumeDownload").field(id).finish(),
+            Self::RetryDownload(id) => f.debug_tuple("RetryDownload").field(id).finish(),
+            Self::OpenDownload(id) => f.debug_tuple("OpenDownload").field(id).finish(),
             Self::CancelDownload(id) => f.debug_tuple("CancelDownload").field(id).finish(),
             Self::RemoveDownload(id) => f.debug_tuple("RemoveDownload").field(id).finish(),
             Self::RevokePreAuthorization(id) => {

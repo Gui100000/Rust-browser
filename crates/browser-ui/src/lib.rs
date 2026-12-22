@@ -108,9 +108,10 @@ pub use action_log_ui::{ActionLogCommand, ActionLogViewerModel};
 pub use ai_inspector::{
     AgentActivityEntry, AgentActivityKind, AgentCheckpointSummary, AiInspectorCommand,
     AiInspectorModel, BannedParticipantRecord, ChatModerationAction, ChatModerationCommand,
-    MAX_CHAT_PARTICIPANT_ID_LEN, MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS,
-    MULTI_AGENT_CHAT_MIN_INTERVAL_MS, MULTI_AGENT_CHAT_POLICY_SUMMARY,
-    MultiAgentChatAccessibilitySummary, MultiAgentChatPolicySummary,
+    CircuitBreakerTelemetry, InspectedParticipantSummary, MAX_CHAT_PARTICIPANT_ID_LEN,
+    MULTI_AGENT_CHAT_MAX_MESSAGE_CHARS, MULTI_AGENT_CHAT_MIN_INTERVAL_MS,
+    MULTI_AGENT_CHAT_POLICY_SUMMARY, MultiAgentChatAccessibilitySummary,
+    MultiAgentChatPolicySummary,
 };
 pub use browsing::{
     BookmarkEntry, BookmarksDrawerModel, BrowserControlCommand, BrowserDrawerKind, DownloadItem,

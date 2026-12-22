@@ -6,12 +6,12 @@ use browser_core::action_log::{
     ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
 };
 use browser_core::{
-    ControlMode, CoreError, GrantDuration, HandoffState, PreAuthorizationGrant, TabManager,
-    TrustLevel, redact_sensitive_text,
+    CircuitBreakerStatus, ControlMode, CoreError, GrantDuration, HandoffState,
+    PreAuthorizationGrant, TabManager, TrustLevel, redact_sensitive_text,
 };
 use browser_ui::{
-    BrowserDrawerKind, HeadlessUiShell, PreAuthDecisionCommand, PreAuthGrantSummary,
-    SafetyPromptActionKind, UiShell, WgpuEguiUiHost, WgpuHostError,
+    BrowserDrawerKind, CircuitBreakerTelemetry, HeadlessUiShell, PreAuthDecisionCommand,
+    PreAuthGrantSummary, SafetyPromptActionKind, UiShell, WgpuEguiUiHost, WgpuHostError,
 };
 
 use crate::live_session::AsyncHandoffResolutionRequest;
@@ -313,10 +313,28 @@ pub(crate) fn sync_shell_from_app_with_stats(
 
     // 7. Live AI Inspector & Multi-Agent Chat Moderation (preserve user input drafts)
     let app_ai = app.ui().ai_inspector();
+    let active_tab_id = app.tabs().active_tab().map(|tab| tab.id);
+    let cb_telemetry = match app.orchestrator().circuit_breaker_status(active_tab_id) {
+        Some(CircuitBreakerStatus::Tripped { .. }) => CircuitBreakerTelemetry {
+            tripped: true,
+            max_repeats: app.orchestrator().config().circuit_breaker_max_repeats,
+            tab_id: active_tab_id.map(|id| id.0),
+        },
+        Some(CircuitBreakerStatus::Closed { .. }) => CircuitBreakerTelemetry {
+            tripped: false,
+            max_repeats: app.orchestrator().config().circuit_breaker_max_repeats,
+            tab_id: active_tab_id.map(|id| id.0),
+        },
+        None => CircuitBreakerTelemetry::default(),
+    };
     let mut ai_changed = false;
     {
         let dst = shell.ai_inspector_mut();
         dst.is_paused = app_ai.is_paused;
+        if dst.circuit_breaker != cb_telemetry {
+            dst.circuit_breaker = cb_telemetry;
+            ai_changed = true;
+        }
         if dst.active_agent_id != app_ai.active_agent_id {
             dst.active_agent_id = app_ai.active_agent_id.clone();
             ai_changed = true;
@@ -339,6 +357,10 @@ pub(crate) fn sync_shell_from_app_with_stats(
         }
         if dst.last_moderation_error != app_ai.last_moderation_error {
             dst.last_moderation_error = app_ai.last_moderation_error.clone();
+            ai_changed = true;
+        }
+        if dst.last_inspected_participant != app_ai.last_inspected_participant {
+            dst.last_inspected_participant = app_ai.last_inspected_participant.clone();
             ai_changed = true;
         }
     }

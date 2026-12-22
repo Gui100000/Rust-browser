@@ -346,6 +346,7 @@ pub fn run_check_docs_sync(
         repo_root,
         expected_crate_count,
         &expected_crate_names,
+        &parsed_flags,
         &mut errors,
     );
 

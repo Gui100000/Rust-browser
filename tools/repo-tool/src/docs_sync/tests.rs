@@ -461,8 +461,17 @@ Strict 2-crate workspace on `main`.
         "devcontainer-ci.yml".to_string(),
         "docs.yml".to_string(),
     ];
+    let cli_flags = BTreeSet::new();
     let mut errors = Vec::new();
-    validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+    validate_llms_txt_sync(
+        llms,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut errors,
+    );
     assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
 }
 
@@ -486,8 +495,17 @@ Strict 8-crate workspace; concrete network transports and live GPU/GUI chrome re
         "devcontainer-ci.yml".to_string(),
         "docs.yml".to_string(),
     ];
+    let cli_flags = BTreeSet::new();
     let mut errors = Vec::new();
-    validate_llms_txt_sync(llms, crates.len(), &crates, &adrs, &workflows, &mut errors);
+    validate_llms_txt_sync(
+        llms,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut errors,
+    );
 
     assert!(
         errors.iter().any(|e| e.contains("8-crate")),
@@ -1145,6 +1163,7 @@ Strict 2-crate workspace with 18 workflows, 15 GitHub Actions workflows, and a 1
         "devcontainer-ci.yml".to_string(),
         "docs.yml".to_string(),
     ];
+    let cli_flags = BTreeSet::new();
     let mut errors = Vec::new();
     validate_llms_txt_sync(
         llms_bad,
@@ -1152,6 +1171,7 @@ Strict 2-crate workspace with 18 workflows, 15 GitHub Actions workflows, and a 1
         &crates,
         &adrs,
         &workflows,
+        &cli_flags,
         &mut errors,
     );
     assert!(
@@ -1204,6 +1224,7 @@ example 99 workflows inside fence ignored
         &crates,
         &adrs,
         &workflows,
+        &cli_flags,
         &mut ok_errors,
     );
     assert!(
@@ -1412,5 +1433,154 @@ fn readme_prerelease_tag_parity_reports_malformed_or_missing_manifest() {
             .iter()
             .any(|e| e.contains("Failed to read `.github/prerelease-manifest.json`")),
         "expected missing manifest file error, got: {missing_file_errors:?}"
+    );
+}
+
+#[test]
+fn llms_txt_sync_enforces_distinct_cli_flag_tokens_and_catches_missing_flags() {
+    let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+    let adrs = vec!["docs/adr/0001-pure-rust-workspace-boundaries.md".to_string()];
+    let workflows = vec!["ci.yml".to_string()];
+    let cli_flags: BTreeSet<String> = [
+        "--gui",
+        "--url",
+        "--transport-trust-ceiling",
+        "--experimental-pure-rust-tls",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // `--url-foo` and `--my-url` must not satisfy `--url`, and omitted flags must fail.
+    let llms_missing = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main`.
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`.
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+- Flags: `--gui`, `--url-foo`, `--my-url`.
+";
+    let mut errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_missing,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut errors,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("missing desktop CLI flag")
+            && e.contains("--url")
+            && e.contains("--transport-trust-ceiling")
+            && e.contains("--experimental-pure-rust-tls")),
+        "expected missing CLI flags error (with distinct-token matching), got: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("--gui")),
+        "documented `--gui` flag must not be reported missing, got: {errors:?}"
+    );
+
+    let llms_ok = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main`.
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`.
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+- Flags: `--gui`, `--url`, `--transport-trust-ceiling`, `--experimental-pure-rust-tls`.
+";
+    let mut ok_errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_ok,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut ok_errors,
+    );
+    assert!(
+        ok_errors.is_empty(),
+        "expected all distinct CLI flags to pass, got: {ok_errors:?}"
+    );
+}
+
+#[test]
+fn llms_txt_sync_blocks_stale_rmcp_planned_phrasing_outside_code_fences() {
+    let crates = vec!["browser-core".to_string(), "web-engine".to_string()];
+    let adrs = vec!["docs/adr/0001-pure-rust-workspace-boundaries.md".to_string()];
+    let workflows = vec!["ci.yml".to_string()];
+    let cli_flags = BTreeSet::new();
+
+    let llms_stale = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main`.
+**Planned:** Concrete `rmcp` transport (Phase 3).
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`.
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+    let mut stale_errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_stale,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut stale_errors,
+    );
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("concrete `rmcp` transport")),
+        "expected stale rmcp planned claim error, got: {stale_errors:?}"
+    );
+
+    let llms_fenced_and_merged = "\
+# Rust-browser
+
+Strict 2-crate workspace on `main` with opt-in `rmcp-transport` (`rmcp 3.16`).
+
+```text
+Historical example: Concrete `rmcp` transport (Phase 3) and rmcp planned
+```
+
+- [Web Compat](./docs/pure-rust-web-compatibility.md)
+- [GitHub Automation](./docs/github-automation.md): `ci.yml`.
+- [DevContainer](./.devcontainer/devcontainer.json)
+- [ADR 0001](./docs/adr/0001-pure-rust-workspace-boundaries.md)
+- [browser-core](./crates/browser-core/README.md)
+- [web-engine](./crates/web-engine/README.md)
+";
+    let mut ok_errors = Vec::new();
+    validate_llms_txt_sync(
+        llms_fenced_and_merged,
+        crates.len(),
+        &crates,
+        &adrs,
+        &workflows,
+        &cli_flags,
+        &mut ok_errors,
+    );
+    assert!(
+        ok_errors.is_empty(),
+        "expected merged rmcp-transport phrasing and fenced stale examples to pass, got: {ok_errors:?}"
     );
 }

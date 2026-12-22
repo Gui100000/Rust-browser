@@ -307,23 +307,29 @@ async fn handle_async_connection<T: RmcpDispatchTarget + 'static>(
     }
 
     // Fail-closed LaunchSecret bearer auth when configured.
-    if let Some(ref secret) = config.launch_secret
-        && !secret.verify_authorization_header(req.header("authorization"))
-    {
-        let _ = write_http_response_async(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &[
-                ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
-                ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
-            ],
-            "application/json",
-            br#"{"error":"missing or invalid Authorization bearer token"}"#,
-        )
-        .await;
-        let _ = stream.shutdown().await;
-        return;
+    // Rejects missing, malformed, duplicate, or mismatched Authorization headers.
+    if let Some(ref secret) = config.launch_secret {
+        let mut auth_headers = req.header_values("authorization");
+        let auth_ok = match (auth_headers.next(), auth_headers.next()) {
+            (Some(val), None) => secret.verify_authorization_header(Some(val)),
+            _ => false,
+        };
+        if !auth_ok {
+            let _ = write_http_response_async(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &[
+                    ("WWW-Authenticate", "Bearer realm=\"rust-browser-mcp\""),
+                    ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
+                ],
+                "application/json",
+                br#"{"error":"missing or invalid Authorization bearer token"}"#,
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
     }
 
     if req.path != "/mcp" {
@@ -526,7 +532,8 @@ async fn handle_post_mcp_async<T: RmcpDispatchTarget + ?Sized>(
         }
     }
 
-    if let Some((ref method, ref params)) = parsed_method
+    if response.as_ref().is_some_and(|r| r.error.is_none())
+        && let Some((ref method, ref params)) = parsed_method
         && method == "subscriptions/listen"
         && let Some(ref sid) = assigned_session_id
         && let Ok(filter) = parse_subscription_filter(params.as_ref())

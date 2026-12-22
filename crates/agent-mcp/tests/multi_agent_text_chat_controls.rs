@@ -153,16 +153,26 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
             .with_audit_sink(sync_sink);
 
     sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("sync-spammer"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("sync-spammer"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-spammer".to_owned(),
+            }),
+        )
         .expect("register sync-spammer");
     sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("sync-peer"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("sync-peer"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-peer".to_owned(),
+            }),
+        )
         .expect("register sync-peer");
 
     let ch = BridgeChannelId::new("sync-chat");
@@ -274,10 +284,15 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
     ));
 
     let mcp_reregister = sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("sync-spammer"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("sync-spammer"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-spammer".to_owned(),
+            }),
+        )
         .expect_err("banned agent must fail MCP re-registration");
     assert!(matches!(
         mcp_reregister,
@@ -312,6 +327,9 @@ fn orchestrators_record_spam_ban_in_shared_non_pausable_audit_sink_and_enforce_m
                 &agent("async-spammer"),
                 TrustLevel::ExternalToolOutput,
             )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "async-spammer".to_owned(),
+            })
             .with_tab_id(TabId(1)),
         ),
     )

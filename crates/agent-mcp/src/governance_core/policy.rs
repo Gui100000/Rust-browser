@@ -1,9 +1,11 @@
 use browser_core::{
-    ActionSensitivity, HandoffReason, TerminalCommandRequest, redact_sensitive_text,
+    ActionSensitivity, ActorIdentity, HandoffReason, TerminalCommandRequest, TrustLevel,
+    redact_sensitive_text,
 };
 use serde_json::json;
 use web_engine::{SemanticDiff, SemanticGraph};
 
+use crate::multi_agent_bridge::ParticipantRole;
 use crate::protocol::{AgentError, GroundingRequest, McpToolResponse};
 use crate::rollback::RollbackNotice;
 
@@ -145,14 +147,18 @@ pub(crate) fn classify_mcp_tool(tool_name: &str) -> ActionSensitivity {
         | "list_byok_providers"
         | "list_action_checkpoints"
         | "run_wasi_tool"
-        // Bridge registration/messaging and handoff workspace mutations enforce
-        // dedicated caller-trust clamping, UserDirect-only Human gates, anti-overwrite,
-        // trust-tier deletion/clear bounds (`delete_packet_with_trust`/`clear_with_trust`
-        // plus explicit `UntrustedWebContent` rejection in `execute_handoff_delete`),
-        // and ActorIdentity binding in `GovernanceCore` / `MultiAgentBridge` /
-        // `SessionHandoffWorkspace`, so legitimate `ExternalToolOutput`/`UserDirect`
-        // agent and human workflows are not blocked by `DefaultTaintFirewall`'s
-        // generic approval tier.
+        // Bridge registration/messaging and handoff workspace mutations are
+        // state-mutating operations that enforce dedicated fail-closed policy gates
+        // directly in `GovernanceCore` / `MultiAgentBridge` / `SessionHandoffWorkspace`:
+        // `bridge_register_participant` enforces `validate_bridge_register_actor_policy`
+        // (rejecting `UntrustedWebContent` / `AnonymousUntrusted` callers fail-closed and
+        // requiring server-bound `ActorIdentity` matching for non-privileged callers),
+        // UserDirect-only Human gates, anti-overwrite, and hard participant/channel caps,
+        // while `bridge_send_message` and `handoff_workspace_*` enforce sender binding and
+        // trust-tier deletion/clear bounds. Keeping them out of `DefaultTaintFirewall`'s
+        // generic `FormSubmission` approval tier allows authenticated `ExternalToolOutput`
+        // agents with a verified bound `ActorIdentity` to collaborate without triggering
+        // Zero-Token Sleep while still rejecting untrusted callers fail-closed.
         | "bridge_register_participant"
         | "bridge_send_message"
         | "bridge_inspect_stream"
@@ -247,6 +253,73 @@ pub(crate) fn classify_cdp_method(method: &str) -> ActionSensitivity {
 /// Classifies a [`GroundingRequest`] into its [`ActionSensitivity`] tier.
 pub(crate) const fn classify_grounding_request(_request: &GroundingRequest) -> ActionSensitivity {
     ActionSensitivity::Navigation
+}
+
+/// Enforces fail-closed trust and server-bound [`ActorIdentity`] verification for the
+/// state-mutating `bridge_register_participant` MCP tool.
+///
+/// Privileged local [`TrustLevel::UserDirect`] and [`TrustLevel::TrustedSystem`] callers
+/// retain orchestrator registration authority; [`TrustLevel::UntrustedWebContent`] and
+/// [`ActorIdentity::AnonymousUntrusted`] callers are rejected fail-closed; and
+/// [`TrustLevel::ExternalToolOutput`] callers must hold a server-bound [`ActorIdentity`]
+/// whose identifier and role match the requested participant.
+pub(crate) fn validate_bridge_register_actor_policy(
+    actor: &ActorIdentity,
+    caller_trust: TrustLevel,
+    participant_id: &str,
+    role: ParticipantRole,
+) -> Result<(), String> {
+    if matches!(
+        caller_trust,
+        TrustLevel::UserDirect | TrustLevel::TrustedSystem
+    ) {
+        return Ok(());
+    }
+    if caller_trust == TrustLevel::UntrustedWebContent {
+        return Err(
+            "Untrusted web content is not allowed to register bridge participants.".to_owned(),
+        );
+    }
+    match actor {
+        ActorIdentity::AnonymousUntrusted => Err(
+            "Anonymous or unauthenticated callers cannot register bridge participants.".to_owned(),
+        ),
+        ActorIdentity::Human => Err(
+            "Human callers require direct user trust to register bridge participants.".to_owned(),
+        ),
+        ActorIdentity::AutonomousAgent { agent_id } => {
+            if agent_id != participant_id {
+                Err(format!(
+                    "Agent `{}` cannot register a different participant ID `{}`.",
+                    redact_sensitive_text(agent_id),
+                    redact_sensitive_text(participant_id)
+                ))
+            } else if role != ParticipantRole::AiAgent {
+                Err(format!(
+                    "Agent `{}` can only register as an AI agent participant.",
+                    redact_sensitive_text(agent_id)
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        ActorIdentity::HeadlessGrounding { client_id } => {
+            if client_id != participant_id {
+                Err(format!(
+                    "Grounding client `{}` cannot register a different participant ID `{}`.",
+                    redact_sensitive_text(client_id),
+                    redact_sensitive_text(participant_id)
+                ))
+            } else if role != ParticipantRole::NonAgenticLlm {
+                Err(format!(
+                    "Grounding client `{}` can only register as a non-agentic LLM participant.",
+                    redact_sensitive_text(client_id)
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Extracts a canonical `(scheme, host, port)` origin key from a URL so cross-origin

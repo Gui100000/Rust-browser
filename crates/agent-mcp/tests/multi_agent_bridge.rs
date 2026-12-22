@@ -713,18 +713,28 @@ fn mcp_tool_handlers_work_on_sync_and_async_orchestrators_and_survive_zero_token
             .with_audit_sink(custom_sink);
 
     let reg_a = sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &agent("sync-agent"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &agent("sync-agent"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::AutonomousAgent {
+                agent_id: "sync-agent".to_owned(),
+            }),
+        )
         .expect("register agent via MCP");
     assert!(reg_a.success);
 
     let reg_llm = sync_orch
-        .handle_tool_call(McpToolCall::bridge_register_participant(
-            &llm("sync-llm"),
-            TrustLevel::ExternalToolOutput,
-        ))
+        .handle_tool_call(
+            McpToolCall::bridge_register_participant(
+                &llm("sync-llm"),
+                TrustLevel::ExternalToolOutput,
+            )
+            .with_actor(ActorIdentity::HeadlessGrounding {
+                client_id: "sync-llm".to_owned(),
+            }),
+        )
         .expect("register llm via MCP");
     assert!(reg_llm.success);
 

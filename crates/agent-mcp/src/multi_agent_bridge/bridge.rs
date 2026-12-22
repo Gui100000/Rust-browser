@@ -13,6 +13,12 @@ use super::{
     ParticipantDescriptor, ParticipantRole, is_privileged_browser_capability,
 };
 
+/// Hard upper bound on active participants registered on a single [`MultiAgentBridge`].
+pub const MAX_BRIDGE_PARTICIPANTS: usize = 64;
+
+/// Hard upper bound on active channels tracked by a single [`MultiAgentBridge`].
+pub const MAX_BRIDGE_CHANNELS: usize = 64;
+
 #[derive(Debug, Default)]
 pub(super) struct ChannelState {
     pub(super) paused: bool,
@@ -66,6 +72,12 @@ impl Default for MultiAgentBridge {
 }
 
 impl MultiAgentBridge {
+    /// Hard upper bound on active participants registered on a single [`MultiAgentBridge`].
+    pub const MAX_BRIDGE_PARTICIPANTS: usize = MAX_BRIDGE_PARTICIPANTS;
+
+    /// Hard upper bound on active channels tracked by a single [`MultiAgentBridge`].
+    pub const MAX_BRIDGE_CHANNELS: usize = MAX_BRIDGE_CHANNELS;
+
     /// Creates a new [`MultiAgentBridge`] with the given [`HumanInspectionPolicy`] and an
     /// in-memory [`InMemoryAuditSink`].
     #[must_use]
@@ -146,21 +158,72 @@ impl MultiAgentBridge {
             .map(|p| p.role)
     }
 
+    /// Returns the number of active channels currently tracked on the bridge.
+    #[must_use]
+    pub fn channel_count(&self) -> usize {
+        self.lock_state().channels.len()
+    }
+
+    /// Ensures `channel_id` is either already tracked or can be created without exceeding
+    /// [`Self::MAX_BRIDGE_CHANNELS`], failing closed with a plain-language error if full.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidChannelId`] if `channel_id` is invalid or if creating a new
+    /// channel would exceed [`Self::MAX_BRIDGE_CHANNELS`].
+    pub fn ensure_channel_capacity(
+        &self,
+        channel_id: &BridgeChannelId,
+        actor: &ActorIdentity,
+        caller_trust: TrustLevel,
+    ) -> Result<(), BridgeError> {
+        channel_id.validate()?;
+        let state = self.lock_state();
+        if !state.channels.contains_key(channel_id)
+            && state.channels.len() >= Self::MAX_BRIDGE_CHANNELS
+        {
+            let err = BridgeError::InvalidChannelId(format!(
+                "Bridge channel limit of {} has been reached; cannot open channel `{}`.",
+                Self::MAX_BRIDGE_CHANNELS,
+                redact_sensitive_text(channel_id.as_str())
+            ));
+            drop(state);
+            let summary = format!(
+                "bridge rejected new channel `{}`: channel limit ({}) reached",
+                redact_sensitive_text(channel_id.as_str()),
+                Self::MAX_BRIDGE_CHANNELS
+            );
+            self.record_denied(
+                actor.clone(),
+                caller_trust,
+                AuditEventKind::SensitiveAction,
+                &err,
+                summary,
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Registers a participant on the bridge as a local [`TrustLevel::UserDirect`] caller.
     ///
     /// # Errors
     /// Returns a [`BridgeError`] if validation, privilege isolation, trust ceiling, ban,
-    /// termination, or anti-overwrite checks fail.
+    /// termination, anti-overwrite, or capacity checks fail.
     pub fn register_participant(
         &self,
         descriptor: ParticipantDescriptor,
     ) -> Result<ParticipantDescriptor, BridgeError> {
-        self.register_participant_with_trust(descriptor, TrustLevel::UserDirect)
+        self.register_participant_with_actor(
+            descriptor,
+            TrustLevel::UserDirect,
+            ActorIdentity::Human,
+        )
     }
 
     /// Registers a participant under an explicit `caller_trust` ceiling, enforcing
     /// `UserDirect`-only [`ParticipantRole::Human`] registration, `max_trust_level <= caller_trust`,
-    /// and anti-overwrite protection for active, banned, or terminated IDs.
+    /// anti-overwrite protection for active, banned, or terminated IDs, and
+    /// [`Self::MAX_BRIDGE_PARTICIPANTS`] capacity bounds.
     ///
     /// # Errors
     /// Returns [`BridgeError::HumanAuthorizationRequired`], [`BridgeError::TaintEscalationDenied`],
@@ -168,8 +231,30 @@ impl MultiAgentBridge {
     /// [`BridgeError::ParticipantTerminated`], or [`BridgeError::InvalidParticipant`].
     pub fn register_participant_with_trust(
         &self,
+        descriptor: ParticipantDescriptor,
+        caller_trust: TrustLevel,
+    ) -> Result<ParticipantDescriptor, BridgeError> {
+        let verified_actor = if caller_trust == TrustLevel::UserDirect {
+            ActorIdentity::Human
+        } else {
+            ActorIdentity::AnonymousUntrusted
+        };
+        self.register_participant_with_actor(descriptor, caller_trust, verified_actor)
+    }
+
+    /// Registers a participant under an explicit `caller_trust` ceiling and server-verified
+    /// `actor`, attributing all bridge audit events to `actor` rather than the self-declared
+    /// `participant_id` and enforcing [`Self::MAX_BRIDGE_PARTICIPANTS`].
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::HumanAuthorizationRequired`], [`BridgeError::TaintEscalationDenied`],
+    /// [`BridgeError::NonAgenticPrivilegeDenied`], [`BridgeError::ParticipantPermanentlyBanned`],
+    /// [`BridgeError::ParticipantTerminated`], or [`BridgeError::InvalidParticipant`].
+    pub fn register_participant_with_actor(
+        &self,
         mut descriptor: ParticipantDescriptor,
         caller_trust: TrustLevel,
+        actor: ActorIdentity,
     ) -> Result<ParticipantDescriptor, BridgeError> {
         validate_participant_descriptor(&descriptor)?;
 
@@ -179,11 +264,11 @@ impl MultiAgentBridge {
                     .to_owned(),
             );
             let summary = format!(
-                "bridge denied non-UserDirect Human registration `{}` ({caller_trust:?})",
+                "bridge denied non-UserDirect Human registration `{}` ({caller_trust})",
                 redact_sensitive_text(&descriptor.participant_id)
             );
             self.record_denied(
-                ActorIdentity::AnonymousUntrusted,
+                actor,
                 caller_trust,
                 AuditEventKind::TaintDecision,
                 &err,
@@ -204,15 +289,13 @@ impl MultiAgentBridge {
                 ),
             };
             let summary = format!(
-                "bridge denied `{}` ({}) excessive max_trust_level {:?} ({caller_trust:?})",
+                "bridge denied `{}` ({}) excessive max_trust_level {} ({caller_trust})",
                 redact_sensitive_text(&descriptor.participant_id),
                 descriptor.role.as_str(),
                 descriptor.max_trust_level
             );
             self.record_denied(
-                descriptor
-                    .role
-                    .to_actor_identity(&descriptor.participant_id),
+                actor,
                 caller_trust,
                 AuditEventKind::TaintDecision,
                 &err,
@@ -231,7 +314,7 @@ impl MultiAgentBridge {
                         capability: capability.clone(),
                     };
                     self.record_audit(
-                        descriptor.role.to_actor_identity(&descriptor.participant_id),
+                        actor,
                         descriptor.max_trust_level,
                         AuditEventKind::TaintDecision,
                         AuditOutcome::Denied {
@@ -259,9 +342,7 @@ impl MultiAgentBridge {
                 descriptor.participant_id
             );
             self.record_denied(
-                descriptor
-                    .role
-                    .to_actor_identity(&descriptor.participant_id),
+                actor,
                 descriptor.max_trust_level,
                 AuditEventKind::SensitiveAction,
                 &err,
@@ -298,13 +379,32 @@ impl MultiAgentBridge {
             };
             drop(state);
             let summary = format!(
-                "bridge blocked overwrite of existing participant `{}` ({caller_trust:?})",
+                "bridge blocked overwrite of existing participant `{}` ({caller_trust})",
                 redact_sensitive_text(&descriptor.participant_id)
             );
             self.record_denied(
-                descriptor
-                    .role
-                    .to_actor_identity(&descriptor.participant_id),
+                actor,
+                caller_trust,
+                AuditEventKind::SensitiveAction,
+                &err,
+                summary,
+            );
+            return Err(err);
+        }
+        if state.participants.len() >= Self::MAX_BRIDGE_PARTICIPANTS {
+            let err = BridgeError::InvalidParticipant(format!(
+                "Bridge participant limit of {} has been reached; cannot register `{}`.",
+                Self::MAX_BRIDGE_PARTICIPANTS,
+                redact_sensitive_text(&descriptor.participant_id)
+            ));
+            drop(state);
+            let summary = format!(
+                "bridge rejected registration of `{}`: participant limit ({}) reached",
+                redact_sensitive_text(&descriptor.participant_id),
+                Self::MAX_BRIDGE_PARTICIPANTS
+            );
+            self.record_denied(
+                actor,
                 caller_trust,
                 AuditEventKind::SensitiveAction,
                 &err,
@@ -318,14 +418,12 @@ impl MultiAgentBridge {
         drop(state);
 
         self.record_audit(
-            descriptor
-                .role
-                .to_actor_identity(&descriptor.participant_id),
+            actor,
             descriptor.max_trust_level,
             AuditEventKind::McpToolCall,
             AuditOutcome::Allowed,
             format!(
-                "bridge registered participant `{}` role={} max_trust={:?} capabilities={}",
+                "bridge registered participant `{}` role={} max_trust={} capabilities={}",
                 descriptor.participant_id,
                 descriptor.role.as_str(),
                 descriptor.max_trust_level,

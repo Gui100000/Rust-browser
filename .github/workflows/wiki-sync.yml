@@ -37,6 +37,9 @@ on:
       - ".github/workflows/wiki-sync.yml"
       - ".github/actions/stage-wiki/**"
       - "tools/repo-tool/**"
+  schedule:
+    # Sweep every 2 hours at minute 19 UTC to catch GITHUB_TOKEN auto-merges
+    - cron: "19 */2 * * *"
   workflow_run:
     workflows:
       - "CI"
@@ -55,7 +58,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'workflow_call' || github.event_name == 'workflow_run') && 'refs/heads/main' || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'workflow_call' || github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -63,7 +66,8 @@ jobs:
     name: Preflight Watched-Path & SHA Gate
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'push' &&
+      ((github.event.workflow_run.event == 'push' ||
+        github.event.workflow_run.event == 'schedule') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -76,7 +80,7 @@ jobs:
       should_run: ${{ steps.gate.outputs.should_run }}
     steps:
       - name: Checkout main for preflight diff
-        if: github.event_name == 'workflow_call' || github.event_name == 'workflow_run'
+        if: github.event_name == 'workflow_call' || github.event_name == 'workflow_run' || github.event_name == 'schedule'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: refs/heads/main
@@ -161,7 +165,10 @@ jobs:
                 if (
                   !lastSyncedSha &&
                   run.head_branch === "main" &&
-                  (run.event === "push" || run.event === "workflow_dispatch") &&
+                  (run.event === "push" ||
+                    run.event === "workflow_dispatch" ||
+                    run.event === "schedule" ||
+                    run.event === "workflow_run") &&
                   isAncestor(run.head_sha, currentSha)
                 ) {
                   lastSyncedSha = run.head_sha;
@@ -254,7 +261,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'workflow_call') && 'refs/heads/main' || '' }}
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'workflow_call' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
 
       - name: Stage and validate Wiki pages via composite action
         uses: ./.github/actions/stage-wiki
@@ -277,10 +284,12 @@ jobs:
     if: >-
       needs.preflight.outputs.should_run == 'true' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       github.event_name == 'schedule' ||
        github.event_name == 'workflow_dispatch' ||
        github.event_name == 'workflow_call' ||
        (github.event_name == 'workflow_run' &&
-        github.event.workflow_run.event == 'push' &&
+        (github.event.workflow_run.event == 'push' ||
+         github.event.workflow_run.event == 'schedule') &&
         github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository))

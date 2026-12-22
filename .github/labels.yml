@@ -229,3 +229,16 @@
 - name: "hot-surface:web-engine"
   color: "b91c1c"
   description: "Hot surface: Pure-Rust web engine backend, capture, and viewport"
+
+# --- PR & Issue Automation Lifecycle Labels (.github/workflows/pr-automation.yml) ---
+- name: "cargo-lock-queue"
+  color: "f59e0b"
+  description: "PR deferred in the serialized Cargo.toml and Cargo.lock merge queue"
+
+- name: "do-not-close"
+  color: "5319e7"
+  description: "Protect this pull request from automated obsolete-PR cleanup"
+
+- name: "keep-open"
+  color: "047857"
+  description: "Protect this issue or pull request from automated closure sweeps"

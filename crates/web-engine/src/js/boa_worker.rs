@@ -216,6 +216,7 @@ fn init_context(limits: JsExecutionLimits) -> Result<Context, EngineError> {
     register_location_global(&mut context, "")?;
     register_document_global(&mut context, "", "")?;
     register_navigator_global(&mut context, true, false)?;
+    super::web_apis::register_web_api_globals(&mut context, limits)?;
     Ok(context)
 }
 

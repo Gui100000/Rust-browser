@@ -7127,6 +7127,7 @@ name = "web-engine"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "base64 0.23.1",
  "boa_engine",
  "brotli-decompressor",
  "bytes",

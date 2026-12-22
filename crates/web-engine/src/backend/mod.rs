@@ -16,6 +16,7 @@ mod pure_rust;
 mod pure_rust_capture;
 mod pure_rust_viewport;
 mod robots_cache;
+mod snapshot;
 mod subresources;
 
 #[cfg(test)]
@@ -44,6 +45,10 @@ pub use self::offload_pool::{BlockingOffloadPool, BlockingSpawner, default_block
 pub use self::page_load::PreparedDocument;
 pub use self::policy::EngineNavigationPolicy;
 pub use self::pure_rust::PureRustWebEngine;
+pub use self::snapshot::{
+    EngineStateSnapshot, MAX_ENGINE_SNAPSHOT_BYTES, MAX_ENGINE_SNAPSHOT_COOKIES,
+    MAX_ENGINE_SNAPSHOT_HTML_BYTES,
+};
 pub use self::subresources::{
     DEFAULT_MAX_SUBRESOURCE_BYTES, DEFAULT_MAX_SUBRESOURCES, DEFAULT_MAX_TOTAL_SUBRESOURCE_BYTES,
     FetchedImageAsset, FetchedSubresourceBundle, SubresourceBudget, SubresourceKind,
@@ -803,6 +808,18 @@ pub trait WebEngineBackend: Send + Sync {
         let result = self.navigate(url);
         self.set_cookie_partition(None);
         result
+    }
+
+    /// Captures a bounded, redacted [`EngineStateSnapshot`] for deterministic rollback (default `None`).
+    fn capture_engine_state(&self) -> Option<EngineStateSnapshot> {
+        None
+    }
+    /// Restores DOM and cookie-jar state from `snapshot`; returns `Ok(false)` by default so callers fall back to `navigate`.
+    fn restore_engine_state(
+        &mut self,
+        _snapshot: &EngineStateSnapshot,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
     }
 }
 

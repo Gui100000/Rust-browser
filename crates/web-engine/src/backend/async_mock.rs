@@ -12,8 +12,8 @@ use super::async_adapter::{AsyncWebEngineBackend, BoxFuture, WebEngineFactory};
 use super::capture_helpers::render_region_png_with_scroll;
 use super::offload_pool::lock_unpoisoned;
 use super::{
-    DomMutation, EngineError, EngineNavigationPolicy, MockWebEngine, SetOfMarkOverlay,
-    WebEngineBackend,
+    DomMutation, EngineError, EngineNavigationPolicy, EngineStateSnapshot, MockWebEngine,
+    SetOfMarkOverlay, WebEngineBackend,
 };
 
 /// Isolated, per-tab asynchronous mock engine backed by a per-instance `std::sync::Mutex<MockWebEngine>`.
@@ -244,6 +244,24 @@ impl AsyncWebEngineBackend for AsyncMockWebEngine {
         Box::pin(async move {
             let guard = lock_unpoisoned(&self.inner);
             guard.full_page_height_for_width(viewport_width, min_height)
+        })
+    }
+
+    fn capture_engine_state(&self) -> BoxFuture<'_, Option<EngineStateSnapshot>> {
+        Box::pin(async move {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.capture_engine_state()
+        })
+    }
+
+    fn restore_engine_state(
+        &self,
+        snapshot: &EngineStateSnapshot,
+    ) -> BoxFuture<'_, Result<bool, EngineError>> {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.restore_engine_state(&snapshot)
         })
     }
 }

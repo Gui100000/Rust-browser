@@ -32,6 +32,7 @@ pub use tab_context::TabContextInspection;
 
 pub(crate) use audit::{audit_outcome_for_error, record_mcp_action_log};
 pub(crate) use capture_page::{build_capture_page_response, map_capture_error};
+pub(crate) use core::SubscriptionClearPlan;
 pub(crate) use eviction::{
     evict_async_session_if_rights_blocked, evict_sync_engine_if_rights_blocked,
 };

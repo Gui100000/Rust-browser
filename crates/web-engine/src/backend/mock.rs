@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::diagnostics::CompatibilityDiagnostic;
+use crate::net::CookieJar;
 use crate::semantic::{AriaRole, BoundingBox, NodeId, SemanticDiff, SemanticGraph, SemanticNode};
 
 use super::policy::ValidatedTarget;
 use super::{
-    DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal, MutationJournal,
-    SetOfMarkOverlay, WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay,
-    push_diagnostic_dedup, unsupported_wasm_diagnostic, validate_wasm_magic,
+    DomMutation, EngineError, EngineNavigationPolicy, EngineStateSnapshot, InMemoryMutationJournal,
+    MAX_ENGINE_SNAPSHOT_COOKIES, MutationJournal, SetOfMarkOverlay, WasmExecutionResult,
+    WebEngineBackend, build_set_of_mark_overlay, push_diagnostic_dedup,
+    unsupported_wasm_diagnostic, validate_wasm_magic,
 };
 
 /// Lightweight in-memory Pure-Rust [`WebEngineBackend`] used for deterministic boundary tests.
@@ -22,6 +25,7 @@ pub struct MockWebEngine {
     adblock_enabled: bool,
     adblock_rules: Vec<String>,
     navigation_policy: EngineNavigationPolicy,
+    cookie_jar: Option<Arc<CookieJar>>,
 }
 
 impl Default for MockWebEngine {
@@ -44,6 +48,7 @@ impl MockWebEngine {
             adblock_enabled: true,
             adblock_rules: Vec::new(),
             navigation_policy: EngineNavigationPolicy::default(),
+            cookie_jar: None,
         }
     }
 
@@ -87,6 +92,19 @@ impl MockWebEngine {
     pub fn with_navigation_policy(mut self, policy: EngineNavigationPolicy) -> Self {
         self.navigation_policy = policy;
         self
+    }
+
+    /// Attaches an optional [`CookieJar`] for deterministic cookie snapshot and rollback testing.
+    #[must_use]
+    pub fn with_cookie_jar(mut self, cookie_jar: Arc<CookieJar>) -> Self {
+        self.cookie_jar = Some(cookie_jar);
+        self
+    }
+
+    /// Returns a reference to the attached [`CookieJar`], if configured.
+    #[must_use]
+    pub fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        self.cookie_jar.as_ref()
     }
 
     /// Replaces the current mock semantic graph (useful for deterministic testing).
@@ -216,5 +234,38 @@ impl WebEngineBackend for MockWebEngine {
             output: None,
             diagnostic: Some(diag),
         })
+    }
+
+    fn capture_engine_state(&self) -> Option<EngineStateSnapshot> {
+        let cookies = self
+            .cookie_jar
+            .as_deref()
+            .map(|jar| jar.snapshot_bounded(MAX_ENGINE_SNAPSHOT_COOKIES));
+        Some(EngineStateSnapshot::bounded(
+            self.url.clone(),
+            self.graph.clone(),
+            None,
+            (0.0, 0.0, 1.0),
+            cookies,
+        ))
+    }
+
+    fn restore_engine_state(
+        &mut self,
+        snapshot: &EngineStateSnapshot,
+    ) -> Result<bool, EngineError> {
+        self.url = if snapshot.url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            snapshot.url.clone()
+        };
+        self.graph = snapshot.semantic_graph.clone();
+        self.last_snapshot = None;
+        let _ = self.mutation_journal.drain();
+        if let (Some(jar), Some(cookies)) = (self.cookie_jar.as_deref(), snapshot.cookies.as_ref())
+        {
+            jar.restore_snapshot(cookies);
+        }
+        Ok(true)
     }
 }

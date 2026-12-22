@@ -523,3 +523,18 @@ pub(super) fn escape_html(input: &str) -> String {
     }
     escaped
 }
+
+/// Builds the HTML-escaped offline-mode notice rendered when `http_fetcher` is `None`.
+pub(super) fn build_offline_mode_notice_html(validated_url: &str) -> String {
+    let escaped = escape_html(validated_url);
+    format!(
+        "<html><head><title>Page: {escaped}</title></head>\
+         <body style=\"background-color: #f4f6fb; color: #111827; padding: 16px;\">\
+         <main style=\"background-color: #ffffff; border: 1px solid #cbd5e1; padding: 16px;\">\
+         <h1 style=\"color: #1e1b4b;\">Offline Mode — Live Networking Unavailable</h1>\
+         <p>This page could not be fetched because live HTTPS networking is currently offline or disabled in this offline build (ADR 0005).</p>\
+         <p>Requested address: {escaped}</p>\
+         <p>To browse live websites, use a preview-net or non-production build with Pure-Rust TLS enabled, or open a local document to continue offline.</p>\
+         </main></body></html>"
+    )
+}

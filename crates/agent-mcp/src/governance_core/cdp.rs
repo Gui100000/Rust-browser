@@ -3,7 +3,7 @@ use browser_core::{
     TabId, TrustLevel, ValidatedUrl,
 };
 use serde_json::{Value, json};
-use web_engine::SemanticGraph;
+use web_engine::{EngineStateSnapshot, SemanticGraph};
 
 use crate::protocol::{AgentError, CdpCommand, CdpResponse, SubscriptionEvent};
 use crate::rollback::{ActionActor, ActionRollbackJournal};
@@ -756,6 +756,7 @@ impl GovernanceCore {
         current_url: String,
         current_graph: SemanticGraph,
         stability_hash: u64,
+        pre_engine_state: Option<EngineStateSnapshot>,
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
@@ -810,14 +811,16 @@ impl GovernanceCore {
             };
         }
         let action_actor = ActionActor::from_actor_and_mode(actor, mode);
-        let pre_snapshot = tab_state.commit_navigation_with_hashes(
-            current_url.clone(),
-            new_origin,
-            current_graph,
-            root_hash,
-            stability_hash,
-            Some(diff.clone()),
-        );
+        let pre_snapshot = tab_state
+            .commit_navigation_with_hashes(
+                current_url.clone(),
+                new_origin,
+                current_graph,
+                root_hash,
+                stability_hash,
+                Some(diff.clone()),
+            )
+            .with_engine_state(pre_engine_state);
         let _ = rollback_journal.record_checkpoint(
             tab_id,
             action_actor,

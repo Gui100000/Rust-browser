@@ -42,8 +42,9 @@ use thiserror::Error;
 
 pub use self::client::PureRustHttpFetcher;
 pub use self::cookies::{
-    CookieJar, CookiePartitionKey, DEFAULT_COOKIE_PARTITION_ID, DEFAULT_MAX_COOKIE_BYTES,
-    DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_PARTITION, SameSite, StoredCookie,
+    CookieJar, CookieJarSnapshot, CookieJarSnapshotEntry, CookiePartitionKey,
+    DEFAULT_COOKIE_PARTITION_ID, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES,
+    DEFAULT_MAX_COOKIES_PER_PARTITION, SameSite, StoredCookie,
 };
 pub use self::privacy::SharedPrivacySignals;
 #[cfg(feature = "net")]
@@ -873,19 +874,26 @@ pub trait HttpFetcher: Send + Sync {
     ) -> Result<HttpResponse, HttpFetchError> {
         self.fetch_cancellable(&HttpRequest::get(url), cancellation)
     }
+
+    /// Returns a shared reference to the attached [`CookieJar`], if any.
+    fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        None
+    }
 }
 
 impl<T: HttpFetcher + ?Sized> HttpFetcher for Arc<T> {
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
         self.as_ref().fetch(request)
     }
-
     fn fetch_cancellable(
         &self,
         request: &HttpRequest,
         cancellation: &FetchCancellation,
     ) -> Result<HttpResponse, HttpFetchError> {
         self.as_ref().fetch_cancellable(request, cancellation)
+    }
+    fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        self.as_ref().cookie_jar()
     }
 }
 
@@ -893,13 +901,15 @@ impl<T: HttpFetcher + ?Sized> HttpFetcher for Box<T> {
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
         self.as_ref().fetch(request)
     }
-
     fn fetch_cancellable(
         &self,
         request: &HttpRequest,
         cancellation: &FetchCancellation,
     ) -> Result<HttpResponse, HttpFetchError> {
         self.as_ref().fetch_cancellable(request, cancellation)
+    }
+    fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        self.as_ref().cookie_jar()
     }
 }
 

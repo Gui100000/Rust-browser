@@ -4,11 +4,11 @@ use std::sync::Arc;
 use browser_core::{
     ActionSensitivity, ActorIdentity, AgentConfig, AgentDisclosure, AntiLoopCircuitBreaker,
     AuditEventKind, AuditOutcome, ByokProviderRef, CircuitBreakerStatus, ControlMode, CoreError,
-    DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffState, HookDecision,
-    HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry, LifecycleEvent,
-    LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision, RightsMetadata,
-    RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision, TaintFirewall,
-    TerminalBackend, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
+    DeviceFormFactor, DisabledTerminalBackend, HandoffReason, HandoffResolution, HandoffState,
+    HookDecision, HumanAuthorizationDecision, InMemoryHookBus, InMemorySkillRegistry,
+    LifecycleEvent, LlmProviderId, NavigationPolicy, PolicyCheckingWasiSandbox, RightsDecision,
+    RightsMetadata, RightsPolicyEvaluator, SandboxExecutionPolicy, TabId, TaintDecision,
+    TaintFirewall, TerminalBackend, TerminalCommandResult, TrustLevel, ValidatedUrl, VaultConfig,
     WasiResourceLimits, WasiSandbox,
 };
 use file_normalizer::{DocumentNormalizer, PlainTextNormalizer};
@@ -26,6 +26,41 @@ use super::{
     PendingTerminalHandoff, TabGovernanceState, bounded_semantic_diff_json, handoff_reason_slug,
     parse_capped_wait_secs, parse_max_diff_nodes,
 };
+
+/// Sans-I/O plan describing which queued subscription events should be cleared on handoff entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptionClearPlan {
+    /// Clear queued subscription events belonging strictly to one tab.
+    Tab(TabId),
+    /// Clear all queued subscription events across every tab.
+    All,
+}
+
+/// Sans-I/O transition plan computed by [`GovernanceCore::plan_handoff_entry`] for both sync and
+/// async orchestrators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandoffEntryPlan {
+    /// `true` only when transitioning from an active state into `WaitingForHuman`.
+    pub entering_waiting: bool,
+    /// `true` when the shared lifecycle hook bus should be paused.
+    pub pause_hooks: bool,
+    /// `true` when per-tab / session subscription delivery should be paused for human control.
+    pub pause_subscriptions: bool,
+    /// Subscription event queue clearing directive for Zero-Token Sleep.
+    pub subscription_clear: SubscriptionClearPlan,
+}
+
+/// Sans-I/O transition plan computed by [`GovernanceCore::plan_handoff_resolution`] for both sync
+/// and async orchestrators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandoffResolutionPlan {
+    /// Resulting [`ControlMode`] after resolving the handoff.
+    pub next_mode: ControlMode,
+    /// `true` when no waiting tabs remain and the shared hook bus should be unpaused.
+    pub unpause_hooks: bool,
+    /// `true` when subscriptions should remain paused (e.g., `ControlMode::HumanGui`).
+    pub pause_subscriptions: bool,
+}
 
 impl GovernanceCore {
     pub(crate) fn new<F: TaintFirewall + 'static>(
@@ -403,6 +438,74 @@ impl GovernanceCore {
             };
         }
         GateOutcome::Proceed(())
+    }
+
+    /// Computes the sans-I/O handoff entry plan (`entering_waiting`, hook pause flag, subscription
+    /// pause flag, and subscription event clearing directive) shared by both
+    /// [`crate::SharedStateOrchestrator`] and [`crate::AsyncSharedStateOrchestrator`].
+    #[must_use]
+    pub(crate) const fn plan_handoff_entry(
+        previous_state: HandoffState,
+        target_tab: Option<TabId>,
+        any_other_tab_can_emit: bool,
+    ) -> HandoffEntryPlan {
+        let entering_waiting = !matches!(previous_state, HandoffState::WaitingForHuman { .. });
+        let subscription_clear = match target_tab {
+            Some(tab_id) => SubscriptionClearPlan::Tab(tab_id),
+            None => SubscriptionClearPlan::All,
+        };
+        HandoffEntryPlan {
+            entering_waiting,
+            pause_hooks: !any_other_tab_can_emit,
+            pause_subscriptions: true,
+            subscription_clear,
+        }
+    }
+
+    /// Computes the sans-I/O handoff resolution plan (`next_mode`, hook unpause flag, and
+    /// subscription pause flag) shared by both sync and async orchestrators.
+    pub(crate) fn plan_handoff_resolution(
+        current_state: HandoffState,
+        resolution: &HandoffResolution,
+        override_mode: Option<ControlMode>,
+        any_other_tab_waiting: bool,
+    ) -> Result<HandoffResolutionPlan, CoreError> {
+        let next_mode = match current_state {
+            HandoffState::WaitingForHuman { previous_mode, .. } => {
+                match (resolution, override_mode) {
+                    (_, Some(explicit)) => explicit,
+                    (HandoffResolution::Approved, None) => previous_mode,
+                    (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
+                        ControlMode::HumanGui
+                    }
+                }
+            }
+            HandoffState::Active { .. } => {
+                return Err(CoreError::InvalidTransition(
+                    "cannot resolve_handoff when not in WaitingForHuman state".to_owned(),
+                ));
+            }
+        };
+        Ok(HandoffResolutionPlan {
+            next_mode,
+            unpause_hooks: !any_other_tab_waiting,
+            pause_subscriptions: matches!(next_mode, ControlMode::HumanGui),
+        })
+    }
+
+    /// Looks up the owning [`TabId`] for an active or recently completed `handoff_id`.
+    #[must_use]
+    pub(crate) fn handoff_tab_id(&self, handoff_id: &str) -> Option<TabId> {
+        if let Some(entry) = self
+            .active_handoff_tickets
+            .values()
+            .find(|entry| entry.ticket.handoff_id == handoff_id)
+        {
+            return Some(entry.ticket.tab_id);
+        }
+        self.completed_handoffs
+            .get(handoff_id)
+            .map(|record| record.ticket.tab_id)
     }
 
     pub(crate) fn issue_handoff_ticket(

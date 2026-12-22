@@ -140,6 +140,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         trust: TrustLevel,
         correlation_id: Option<&str>,
     ) -> Result<CdpResponse, AgentError> {
+        let pre_engine_state = self.engine.capture_engine_state();
         self.sync_outbound_disclosure_header();
         let nav_res = self.engine.navigate(expected_url);
         self.engine.set_outbound_disclosure_header(None);
@@ -181,6 +182,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 current_url,
                 current_graph,
                 stability_hash,
+                pre_engine_state,
                 actor,
                 trust,
                 correlation_id,

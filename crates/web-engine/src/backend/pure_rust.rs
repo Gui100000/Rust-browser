@@ -35,7 +35,7 @@ use crate::wasm::ValidatingWasmRuntime;
 use crate::wasm::WasmiRuntime;
 use crate::wasm::{WasmExecutionLimits, WasmRuntime, WasmRuntimeKind};
 
-use super::policy::{ValidatedTarget, escape_html};
+use super::policy::{ValidatedTarget, build_offline_mode_notice_html};
 use super::pure_rust_capture::GranularCaptureCacheKey;
 use super::robots_cache::{RobotsTxtCache, shared_robots_txt_cache};
 use super::subresources::{
@@ -65,7 +65,7 @@ pub struct PureRustWebEngine {
     pub(super) dom: DomDocument,
     pub(super) dom_revision: u64,
     pub(super) graph: SemanticGraph,
-    last_snapshot: Option<SemanticGraph>,
+    pub(super) last_snapshot: Option<SemanticGraph>,
     pub(super) node_id_registry: NodeIdRegistry,
     pub(super) mutation_journal: InMemoryMutationJournal,
     pub(super) diagnostics: Vec<CompatibilityDiagnostic>,
@@ -970,29 +970,21 @@ impl WebEngineBackend for PureRustWebEngine {
     fn last_loaded_document(&self) -> Option<LoadedDocumentSnapshot> {
         self.last_loaded_document.clone()
     }
-
     fn set_outbound_disclosure_header(&mut self, header: Option<String>) {
         self.outbound_disclosure_header = header;
     }
-
     fn set_cookie_partition(&mut self, partition: Option<CookiePartitionKey>) {
         self.cookie_partition = partition;
     }
-}
-
-/// Builds the HTML-escaped offline-mode notice rendered when `self.http_fetcher` is `None`.
-fn build_offline_mode_notice_html(validated_url: &str) -> String {
-    let escaped = escape_html(validated_url);
-    format!(
-        "<html><head><title>Page: {escaped}</title></head>\
-         <body style=\"background-color: #f4f6fb; color: #111827; padding: 16px;\">\
-         <main style=\"background-color: #ffffff; border: 1px solid #cbd5e1; padding: 16px;\">\
-         <h1 style=\"color: #1e1b4b;\">Offline Mode — Live Networking Unavailable</h1>\
-         <p>This page could not be fetched because live HTTPS networking is currently offline or disabled in this offline build (ADR 0005).</p>\
-         <p>Requested address: {escaped}</p>\
-         <p>To browse live websites, use a preview-net or non-production build with Pure-Rust TLS enabled, or open a local document to continue offline.</p>\
-         </main></body></html>"
-    )
+    fn capture_engine_state(&self) -> Option<super::EngineStateSnapshot> {
+        Some(self.capture_engine_state_inner())
+    }
+    fn restore_engine_state(
+        &mut self,
+        snapshot: &super::EngineStateSnapshot,
+    ) -> Result<bool, EngineError> {
+        self.restore_engine_state_inner(snapshot)
+    }
 }
 
 #[cfg(test)]

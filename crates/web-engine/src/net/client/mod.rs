@@ -318,4 +318,8 @@ impl HttpFetcher for PureRustHttpFetcher {
     ) -> Result<HttpResponse, HttpFetchError> {
         self.fetch_with_cancellation(request, Some(cancellation))
     }
+
+    fn cookie_jar(&self) -> Option<&Arc<CookieJar>> {
+        self.cookie_jar.as_ref()
+    }
 }

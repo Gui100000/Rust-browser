@@ -4100,3 +4100,124 @@ fn sync_shell_from_app_propagates_emergency_stop_drawers_sidebar_and_focus() {
         "sync_shell_from_app must propagate updated focus_state"
     );
 }
+
+#[test]
+fn desktop_host_rollback_and_restore_checkpoint_trigger_viewport_frame_refresh() {
+    use agent_mcp::{McpServerInterface, McpToolCall};
+
+    let (mut app, mut live_shell) = make_desktop_app_and_shell();
+    app.orchestrator_mut()
+        .switch_control_mode(ControlMode::Collaborative);
+    let tab_id = app.tabs().active_tab().expect("active tab").id;
+
+    for url in [
+        "https://desk.example/one",
+        "https://desk.example/two",
+        "https://desk.example/three",
+        "https://desk.example/four",
+    ] {
+        app.orchestrator_mut()
+            .handle_tool_call(
+                McpToolCall::navigate(url, TrustLevel::UserDirect).with_tab_id(tab_id),
+            )
+            .expect("agent navigate");
+    }
+    let _ = app
+        .tabs_mut()
+        .update_tab_url(tab_id, "https://desk.example/four".to_owned());
+    sync_shell_from_app(&app, &mut live_shell);
+
+    // 1. RollbackAgentSteps sets needs_viewport_frame_refresh = true and syncs tab URL.
+    live_shell.push_shell_command(ShellActionCommand::AiInspector(
+        AiInspectorCommand::RollbackAgentSteps {
+            steps: 1,
+            reason: "Undo step four".to_owned(),
+        },
+    ));
+    let mut pre_auth_resolved = false;
+    let mut media_edits_reset = false;
+    let mut needs_refresh = false;
+    let mut announcements = Vec::new();
+    let mut errors = Vec::new();
+    crate::desktop_host_commands::drain_live_shell_commands(
+        &mut app,
+        &mut live_shell,
+        None,
+        None,
+        &mut pre_auth_resolved,
+        &mut media_edits_reset,
+        &mut needs_refresh,
+        &mut announcements,
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(
+        needs_refresh,
+        "RollbackAgentSteps must set needs_viewport_frame_refresh = true"
+    );
+    assert_eq!(
+        app.tabs().get_tab(tab_id).map(|t| t.url.as_str()),
+        Some("https://desk.example/three")
+    );
+
+    // 2. RestoreCheckpoint sets needs_viewport_frame_refresh = true and syncs tab URL.
+    let cp_id = app
+        .list_action_checkpoints(tab_id)
+        .expect("checkpoints")
+        .first()
+        .expect("first checkpoint for step one")
+        .id
+        .0;
+    live_shell.push_shell_command(ShellActionCommand::AiInspector(
+        AiInspectorCommand::RestoreCheckpoint {
+            checkpoint_id: cp_id,
+            reason: "Restore step one".to_owned(),
+        },
+    ));
+    let mut needs_refresh_cp = false;
+    crate::desktop_host_commands::drain_live_shell_commands(
+        &mut app,
+        &mut live_shell,
+        None,
+        None,
+        &mut pre_auth_resolved,
+        &mut media_edits_reset,
+        &mut needs_refresh_cp,
+        &mut announcements,
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert!(
+        needs_refresh_cp,
+        "RestoreCheckpoint must set needs_viewport_frame_refresh = true"
+    );
+    assert_eq!(
+        app.tabs().get_tab(tab_id).map(|t| t.url.as_str()),
+        Some("https://desk.example/one")
+    );
+
+    // 3. Failed rollback (e.g. steps = 0) must NOT set needs_viewport_frame_refresh.
+    live_shell.push_shell_command(ShellActionCommand::AiInspector(
+        AiInspectorCommand::RollbackAgentSteps {
+            steps: 0,
+            reason: "Invalid".to_owned(),
+        },
+    ));
+    let mut needs_refresh_fail = false;
+    crate::desktop_host_commands::drain_live_shell_commands(
+        &mut app,
+        &mut live_shell,
+        None,
+        None,
+        &mut pre_auth_resolved,
+        &mut media_edits_reset,
+        &mut needs_refresh_fail,
+        &mut announcements,
+        &mut errors,
+    );
+    assert!(!errors.is_empty(), "expected rollback error for steps=0");
+    assert!(
+        !needs_refresh_fail,
+        "failed RollbackAgentSteps must not trigger viewport refresh"
+    );
+}

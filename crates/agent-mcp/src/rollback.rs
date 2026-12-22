@@ -15,7 +15,7 @@ use std::sync::Arc;
 use browser_core::{ActorIdentity, ControlMode, TabId, redact_sensitive_text};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use web_engine::SemanticGraph;
+use web_engine::{EngineStateSnapshot, SemanticGraph};
 
 mod arc_option_serde {
     use std::sync::Arc;
@@ -47,6 +47,12 @@ pub const DEFAULT_CHECKPOINT_CAPACITY_PER_TAB: usize = 128;
 
 /// Maximum byte length allowed for a validated [`RollbackReason`].
 pub const MAX_ROLLBACK_REASON_LEN: usize = 2048;
+
+/// Maximum total retained [`EngineStateSnapshot`] byte footprint per tab (`4 MiB`).
+///
+/// When exceeded, [`ActionRollbackJournal::record_checkpoint`] evicts `engine_state` payloads
+/// from the oldest checkpoints first while retaining checkpoint metadata and URL fallbacks.
+pub const MAX_RETAINED_ENGINE_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Monotonically assigned identifier for a recorded [`ActionCheckpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -230,6 +236,15 @@ pub struct ActionSnapshot {
     /// Optional key-value snapshot metadata (values redacted in [`fmt::Debug`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Optional bounded engine DOM and cookie-jar snapshot captured before the action executed.
+    ///
+    /// Redacted in [`fmt::Debug`] so URL credentials and cookie values never leak into logs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "arc_option_serde"
+    )]
+    pub engine_state: Option<Arc<EngineStateSnapshot>>,
 }
 
 impl ActionSnapshot {
@@ -249,6 +264,7 @@ impl ActionSnapshot {
             stability_root_hash,
             semantic_graph: Some(Arc::new(graph)),
             metadata: BTreeMap::new(),
+            engine_state: None,
         }
     }
 
@@ -270,6 +286,7 @@ impl ActionSnapshot {
             stability_root_hash,
             semantic_graph: graph,
             metadata: BTreeMap::new(),
+            engine_state: None,
         }
     }
 
@@ -288,6 +305,7 @@ impl ActionSnapshot {
             stability_root_hash,
             semantic_graph: None,
             metadata: BTreeMap::new(),
+            engine_state: None,
         }
     }
 
@@ -295,6 +313,13 @@ impl ActionSnapshot {
     #[must_use]
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Attaches a bounded [`EngineStateSnapshot`] (DOM and cookie-jar state) to this snapshot.
+    #[must_use]
+    pub fn with_engine_state(mut self, engine_state: Option<EngineStateSnapshot>) -> Self {
+        self.engine_state = engine_state.map(|state| Arc::new(state.into_bounded()));
         self
     }
 }
@@ -311,6 +336,7 @@ impl fmt::Debug for ActionSnapshot {
                 "metadata_keys",
                 &self.metadata.keys().collect::<Vec<&String>>(),
             )
+            .field("engine_state", &self.engine_state)
             .finish()
     }
 }
@@ -722,6 +748,25 @@ impl ActionRollbackJournal {
             history.checkpoints.pop_front();
         }
         history.checkpoints.push_back(checkpoint);
+
+        let mut retained_engine_bytes: usize = history
+            .checkpoints
+            .iter()
+            .filter_map(|cp| cp.pre_action_snapshot.engine_state.as_deref())
+            .map(EngineStateSnapshot::estimated_bytes)
+            .sum();
+        if retained_engine_bytes > MAX_RETAINED_ENGINE_SNAPSHOT_BYTES {
+            let last_idx = history.checkpoints.len().saturating_sub(1);
+            for (idx, cp) in history.checkpoints.iter_mut().enumerate() {
+                if retained_engine_bytes <= MAX_RETAINED_ENGINE_SNAPSHOT_BYTES || idx == last_idx {
+                    break;
+                }
+                if let Some(evicted) = cp.pre_action_snapshot.engine_state.take() {
+                    retained_engine_bytes =
+                        retained_engine_bytes.saturating_sub(evicted.estimated_bytes());
+                }
+            }
+        }
         id
     }
 

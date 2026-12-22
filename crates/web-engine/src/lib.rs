@@ -53,10 +53,11 @@ pub use backend::{
     AsyncPureRustWebEngineFactory, AsyncWebEngineBackend, BlockingOffloadPool, BlockingSpawner,
     BoxFuture, DEFAULT_MAX_SUBRESOURCE_BYTES, DEFAULT_MAX_SUBRESOURCES,
     DEFAULT_MAX_TOTAL_SUBRESOURCE_BYTES, DomMutation, EngineError, EngineNavigationPolicy,
-    FetchedImageAsset, FetchedSubresourceBundle, InMemoryMutationJournal, MockWebEngine,
-    MutationJournal, PreparedDocument, PureRustWebEngine, SetOfMarkItem, SetOfMarkOverlay,
-    SubresourceBudget, SubresourceKind, SyncToAsyncEngine, WasmExecutionResult, WebEngineBackend,
-    WebEngineError, WebEngineFactory, default_blocking_pool,
+    EngineStateSnapshot, FetchedImageAsset, FetchedSubresourceBundle, InMemoryMutationJournal,
+    MAX_ENGINE_SNAPSHOT_BYTES, MAX_ENGINE_SNAPSHOT_COOKIES, MAX_ENGINE_SNAPSHOT_HTML_BYTES,
+    MockWebEngine, MutationJournal, PreparedDocument, PureRustWebEngine, SetOfMarkItem,
+    SetOfMarkOverlay, SubresourceBudget, SubresourceKind, SyncToAsyncEngine, WasmExecutionResult,
+    WebEngineBackend, WebEngineError, WebEngineFactory, default_blocking_pool,
 };
 pub use capture::{
     AspectRatioPreset, CaptureCropSpec, CaptureDeviceProfile, CaptureError, CaptureQuality,
@@ -82,8 +83,9 @@ pub use js::{BoaJsRuntime, SubprocessJsRuntime, SubprocessJsWorkerConfig, run_js
 pub use js::{DisabledJsRuntime, JsExecutionLimits, JsPageContext, JsRuntime};
 pub use layout::{LayoutBoundsMap, LayoutViewport, compute_layout, compute_layout_with_scale};
 pub use net::{
-    CookieJar, DEFAULT_ACCEPT_LANGUAGE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_COOKIE_BYTES,
-    DEFAULT_MAX_COOKIES, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT, DEFAULT_MAX_REDIRECTS,
+    CookieJar, CookieJarSnapshot, CookieJarSnapshotEntry, DEFAULT_ACCEPT_LANGUAGE,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_COOKIE_BYTES, DEFAULT_MAX_COOKIES,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADER_COUNT, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES, DEFAULT_READ_TIMEOUT,
     DEFAULT_USER_AGENT, DEFAULT_WRITE_TIMEOUT, DisabledHttpFetcher, FetchedPageMetadata,
     HttpFetchError, HttpFetchLimits, HttpFetcher, HttpMethod, HttpRequest, HttpResponse,

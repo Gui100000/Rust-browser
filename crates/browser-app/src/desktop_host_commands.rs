@@ -181,17 +181,29 @@ pub(crate) fn drain_live_shell_commands(
                             .map(str::to_owned)
                     })
                     .map(BridgeChannelId::new);
-                if let Err(err) = app.handle_ai_inspector_command(
+                let triggers_viewport_refresh = matches!(
+                    inspector_cmd,
+                    AiInspectorCommand::RollbackAgentSteps { .. }
+                        | AiInspectorCommand::RestoreCheckpoint { .. }
+                );
+                match app.handle_ai_inspector_command(
                     inspector_cmd,
                     active_tab_id,
                     resolved_channel.as_ref(),
                     TrustLevel::UserDirect,
                 ) {
-                    errors.push(record_redacted_desktop_error(
-                        app,
-                        "desktop.ai_inspector",
-                        &err.to_string(),
-                    ));
+                    Ok(_) => {
+                        if triggers_viewport_refresh {
+                            *needs_viewport_frame_refresh = true;
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(record_redacted_desktop_error(
+                            app,
+                            "desktop.ai_inspector",
+                            &err.to_string(),
+                        ));
+                    }
                 }
             }
             ShellActionCommand::TranslationOverride(translation_cmd) => {

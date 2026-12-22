@@ -868,9 +868,27 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         )
     }
 
+    pub(super) async fn restore_engine_from_rollback_receipt(
+        &self,
+        tab_id: TabId,
+        receipt: &RollbackReceipt,
+    ) {
+        let Ok(session) = self.tab_session(tab_id) else {
+            return;
+        };
+        let engine = session.engine();
+        let restored = match receipt.restored_snapshot.engine_state.as_deref() {
+            Some(snapshot) => engine.restore_engine_state(snapshot).await.unwrap_or(false),
+            None => false,
+        };
+        if !restored && !receipt.target_url.is_empty() {
+            let _ = engine.navigate(&receipt.target_url).await;
+        }
+    }
+
     /// Asynchronously rolls back `steps` (`>= 1`) recorded mutating actions on `tab_id` on behalf
-    /// of a local human operator and navigates the tab's async engine to `receipt.target_url`
-    /// outside all locks.
+    /// of a local human operator and restores the tab's async engine state (or falls back to
+    /// navigating to `receipt.target_url`) outside all locks.
     ///
     /// # Errors
     /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
@@ -884,19 +902,15 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> BoxFuture<'a, Result<RollbackReceipt, AgentError>> {
         Box::pin(async move {
             let receipt = self.rollback_agent_steps(tab_id, steps, human_reason)?;
-            if !receipt.target_url.is_empty()
-                && let Ok(session) = self.tab_session(tab_id)
-            {
-                let engine = session.engine();
-                let _ = engine.navigate(&receipt.target_url).await;
-            }
+            self.restore_engine_from_rollback_receipt(tab_id, &receipt)
+                .await;
             Ok(receipt)
         })
     }
 
     /// Asynchronously restores `tab_id` to a specific retained [`ActionCheckpointId`] on behalf
-    /// of a local human operator and navigates the tab's async engine to `receipt.target_url`
-    /// outside all locks.
+    /// of a local human operator and restores the tab's async engine state (or falls back to
+    /// navigating to `receipt.target_url`) outside all locks.
     ///
     /// # Errors
     /// - Returns [`AgentError::Core`] with [`CoreError::TabNotFound`] if `tab_id` is not registered.
@@ -910,12 +924,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> BoxFuture<'a, Result<RollbackReceipt, AgentError>> {
         Box::pin(async move {
             let receipt = self.restore_agent_to_checkpoint(tab_id, checkpoint_id, human_reason)?;
-            if !receipt.target_url.is_empty()
-                && let Ok(session) = self.tab_session(tab_id)
-            {
-                let engine = session.engine();
-                let _ = engine.navigate(&receipt.target_url).await;
-            }
+            self.restore_engine_from_rollback_receipt(tab_id, &receipt)
+                .await;
             Ok(receipt)
         })
     }

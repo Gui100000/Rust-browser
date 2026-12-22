@@ -7,6 +7,7 @@
 mod matching;
 mod parser;
 mod partition;
+mod snapshot;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +25,7 @@ pub use self::partition::{
     CookiePartitionKey, DEFAULT_COOKIE_PARTITION_ID, SameSite, StoredCookie,
 };
 use self::partition::{NormalizedRequest, normalize_partition_id, schemeful_site_for_url};
+pub use self::snapshot::{CookieJarSnapshot, CookieJarSnapshotEntry};
 use super::HttpMethod;
 use super::url_util::{HttpScheme, ParsedHttpUrl};
 

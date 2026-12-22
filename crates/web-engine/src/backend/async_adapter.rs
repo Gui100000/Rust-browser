@@ -14,8 +14,8 @@ use super::offload_pool::{
     BlockingSpawner, OffloadFuture, default_blocking_pool, lock_unpoisoned, try_lock_unpoisoned,
 };
 use super::{
-    DomMutation, EngineError, LoadedDocumentSnapshot, PureRustWebEngine, SetOfMarkOverlay,
-    WebEngineBackend, build_set_of_mark_overlay,
+    DomMutation, EngineError, EngineStateSnapshot, LoadedDocumentSnapshot, PureRustWebEngine,
+    SetOfMarkOverlay, WebEngineBackend, build_set_of_mark_overlay,
 };
 
 /// Boxed `Send` future alias keeping [`AsyncWebEngineBackend`] object-safe with zero external
@@ -189,6 +189,24 @@ pub trait AsyncWebEngineBackend: Send + Sync {
     /// Configures the optional outbound `Agent-Disclosure` header for live network navigations.
     fn set_outbound_disclosure_header(&self, _header: Option<String>) -> BoxFuture<'_, ()> {
         Box::pin(async {})
+    }
+
+    /// Captures a bounded, redacted [`EngineStateSnapshot`] for deterministic rollback.
+    ///
+    /// Defaults to `None` so custom backends remain source-compatible.
+    fn capture_engine_state(&self) -> BoxFuture<'_, Option<EngineStateSnapshot>> {
+        Box::pin(async { None })
+    }
+
+    /// Restores engine DOM and cookie-jar state from a previously captured [`EngineStateSnapshot`].
+    ///
+    /// Returns `Ok(true)` when restored directly, or `Ok(false)` (the default no-op) so callers
+    /// can fall back to [`Self::navigate`].
+    fn restore_engine_state(
+        &self,
+        _snapshot: &EngineStateSnapshot,
+    ) -> BoxFuture<'_, Result<bool, EngineError>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
@@ -461,5 +479,17 @@ impl<E: WebEngineBackend + 'static> AsyncWebEngineBackend for SyncToAsyncEngine<
 
     fn set_outbound_disclosure_header(&self, header: Option<String>) -> BoxFuture<'_, ()> {
         self.run_or_offload(move |guard| guard.set_outbound_disclosure_header(header))
+    }
+
+    fn capture_engine_state(&self) -> BoxFuture<'_, Option<EngineStateSnapshot>> {
+        self.run_or_offload(|guard| guard.capture_engine_state())
+    }
+
+    fn restore_engine_state(
+        &self,
+        snapshot: &EngineStateSnapshot,
+    ) -> BoxFuture<'_, Result<bool, EngineError>> {
+        let snapshot = snapshot.clone();
+        self.run_or_offload(move |guard| guard.restore_engine_state(&snapshot))
     }
 }

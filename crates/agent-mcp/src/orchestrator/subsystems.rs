@@ -478,8 +478,17 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 .restore_to_checkpoint(tab_id, checkpoint_id, human_reason)?,
         };
 
-        if tab_id == self.active_tab_id && !receipt.target_url.is_empty() {
-            let _ = self.engine.navigate(&receipt.target_url);
+        if tab_id == self.active_tab_id {
+            let restored = receipt
+                .restored_snapshot
+                .engine_state
+                .as_deref()
+                .is_some_and(|snapshot| {
+                    self.engine.restore_engine_state(snapshot).unwrap_or(false)
+                });
+            if !restored && !receipt.target_url.is_empty() {
+                let _ = self.engine.navigate(&receipt.target_url);
+            }
         }
 
         let tab = self

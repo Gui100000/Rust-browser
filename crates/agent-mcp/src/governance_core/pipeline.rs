@@ -9,7 +9,7 @@ use file_normalizer::{
 };
 use serde_json::json;
 use web_engine::backend::LoadedDocumentSnapshot;
-use web_engine::{CompatibilityDiagnostic, SemanticGraph, SetOfMarkOverlay};
+use web_engine::{CompatibilityDiagnostic, EngineStateSnapshot, SemanticGraph, SetOfMarkOverlay};
 
 use crate::protocol::{
     AgentError, GroundingRequest, GroundingResponse, McpToolResponse, SubscriptionEvent,
@@ -267,6 +267,7 @@ impl GovernanceCore {
         stability_hash: u64,
         compatibility_diagnostics: Vec<CompatibilityDiagnostic>,
         loaded_document: Option<&LoadedDocumentSnapshot>,
+        pre_engine_state: Option<EngineStateSnapshot>,
         actor: &ActorIdentity,
         trust: TrustLevel,
         correlation_id: Option<&str>,
@@ -334,14 +335,16 @@ impl GovernanceCore {
             let root_hash = diff.current_root_hash;
             let changed = !diff.is_empty();
             let action_actor = ActionActor::from_actor_and_mode(actor, prepared.mode);
-            let pre_snapshot = tab_state.commit_navigation_with_hashes(
-                current_url.clone(),
-                new_origin,
-                current_graph,
-                root_hash,
-                stability_hash,
-                Some(diff.clone()),
-            );
+            let pre_snapshot = tab_state
+                .commit_navigation_with_hashes(
+                    current_url.clone(),
+                    new_origin,
+                    current_graph,
+                    root_hash,
+                    stability_hash,
+                    Some(diff.clone()),
+                )
+                .with_engine_state(pre_engine_state);
             let _ = rollback_journal.record_checkpoint(
                 tab_id,
                 action_actor,
@@ -419,14 +422,16 @@ impl GovernanceCore {
                 };
             }
             let action_actor = ActionActor::from_actor_and_mode(actor, prepared.mode);
-            let pre_snapshot = tab_state.commit_navigation_with_hashes(
-                current_url.clone(),
-                new_origin,
-                current_graph,
-                current_root_hash,
-                stability_hash,
-                None,
-            );
+            let pre_snapshot = tab_state
+                .commit_navigation_with_hashes(
+                    current_url.clone(),
+                    new_origin,
+                    current_graph,
+                    current_root_hash,
+                    stability_hash,
+                    None,
+                )
+                .with_engine_state(pre_engine_state);
             let _ = rollback_journal.record_checkpoint(
                 tab_id,
                 action_actor,
@@ -710,6 +715,7 @@ impl GovernanceCore {
         current_graph: SemanticGraph,
         stability_hash: u64,
         loaded_document: Option<&LoadedDocumentSnapshot>,
+        pre_engine_state: Option<EngineStateSnapshot>,
         projected_bundle: Option<ProjectedNormalizedBundle>,
         actor: &ActorIdentity,
         trust: TrustLevel,
@@ -832,14 +838,16 @@ impl GovernanceCore {
                 ActionActor::NonAgenticLlm
             }
         };
-        let pre_snapshot = tab_state.commit_navigation_with_hashes(
-            current_url.clone(),
-            new_origin,
-            current_graph,
-            diff.current_root_hash,
-            stability_hash,
-            None,
-        );
+        let pre_snapshot = tab_state
+            .commit_navigation_with_hashes(
+                current_url.clone(),
+                new_origin,
+                current_graph,
+                diff.current_root_hash,
+                stability_hash,
+                None,
+            )
+            .with_engine_state(pre_engine_state);
         let _ = rollback_journal.record_checkpoint(
             tab_id,
             grounding_actor,

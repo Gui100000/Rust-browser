@@ -106,16 +106,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         .arguments
                         .get("handoff_id")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|id| {
-                            let core = self.read_core();
-                            core.active_handoff_tickets
-                                .values()
-                                .find(|e| e.ticket.handoff_id == id)
-                                .map(|e| e.ticket.tab_id)
-                                .or_else(|| {
-                                    core.completed_handoffs.get(id).map(|r| r.ticket.tab_id)
-                                })
-                        });
+                        .and_then(|id| self.read_core().handoff_tab_id(id));
                     let session_opt = ticket_tab
                         .and_then(|tid| self.tab_session(tid).ok())
                         .or_else(|| self.resolve_session(call.tab_id).ok());
@@ -350,7 +341,15 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         actor: &ActorIdentity,
         correlation_id: Option<&str>,
     ) -> Result<(TabId, McpToolResponse), AgentError> {
-        let session = self.resolve_session(call.tab_id)?;
+        let resume_tab_override = if call.tool_name.as_str() == "resume_handoff" {
+            call.arguments
+                .get("handoff_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| self.read_core().handoff_tab_id(id))
+        } else {
+            None
+        };
+        let session = self.resolve_session(resume_tab_override.or(call.tab_id))?;
         let target_tab = session.tab_id;
 
         if call.tool_name.as_str() == "handoff_status" {
@@ -419,10 +418,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 actor.clone(),
                 correlation_id,
             )?;
-            if !receipt.target_url.is_empty() {
-                let engine = session.engine();
-                let _ = engine.navigate(&receipt.target_url).await;
-            }
+            self.restore_engine_from_rollback_receipt(target_tab, &receipt)
+                .await;
             let receipt_summary = RollbackReceiptSummary::from_receipt(&receipt);
             return Ok((
                 target_tab,
@@ -526,6 +523,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 )
                 .map(|d| d.disclosure_header_value());
                 let engine = session.engine();
+                let pre_engine_state = engine.capture_engine_state().await;
                 engine.set_outbound_disclosure_header(disclosure).await;
                 let nav_res = engine.navigate(prepared.validated_url.as_str()).await;
                 engine.set_outbound_disclosure_header(None).await;
@@ -560,6 +558,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         stability_hash,
                         compatibility_diagnostics,
                         loaded_document.as_ref(),
+                        pre_engine_state,
                         actor,
                         call.trust,
                         correlation_id,

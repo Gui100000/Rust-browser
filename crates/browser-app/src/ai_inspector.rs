@@ -738,6 +738,11 @@ impl BrowserApp {
         receipt: &RollbackReceipt,
         action_kind: &str,
     ) {
+        if !receipt.target_url.is_empty() {
+            let _ = self.tabs.update_tab_url(tab_id, &receipt.target_url);
+        }
+        self.ui.sync_tabs(&self.tabs.list_tabs());
+
         let entry_id = self.next_inspector_entry_id();
         let redacted_reason = receipt.human_reason.redacted();
         let redacted_url = redact_sensitive_text(&receipt.target_url);

@@ -490,6 +490,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             GovernanceCore::agent_disclosure_for_state(session.lock_state().handoff.state())
                 .map(|d| d.disclosure_header_value());
         let engine = session.engine();
+        let pre_engine_state = engine.capture_engine_state().await;
         engine.set_outbound_disclosure_header(disclosure).await;
         let nav_res = engine.navigate(target_url).await;
         engine.set_outbound_disclosure_header(None).await;
@@ -538,6 +539,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 current_url,
                 current,
                 stability_hash,
+                pre_engine_state,
                 actor,
                 trust,
                 correlation_id,
@@ -600,6 +602,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             GovernanceCore::agent_disclosure_for_state(session.lock_state().handoff.state())
                 .map(|d| d.disclosure_header_value());
         let engine = session.engine();
+        let pre_engine_state = engine.capture_engine_state().await;
         engine.set_outbound_disclosure_header(disclosure).await;
         let nav_res = engine.navigate(prepared.validated_url.as_str()).await;
         engine.set_outbound_disclosure_header(None).await;
@@ -640,6 +643,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 current,
                 stability_hash,
                 loaded_document.as_ref(),
+                pre_engine_state,
                 normalized_bundle,
                 actor,
                 request.trust,

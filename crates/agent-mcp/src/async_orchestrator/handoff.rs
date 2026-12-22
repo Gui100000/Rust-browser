@@ -10,7 +10,9 @@ use browser_core::{
 use browser_core::{AuditSink, HandoffController};
 use web_engine::{AsyncWebEngineBackend, SemanticGraph, WebEngineFactory};
 
-use crate::governance_core::{HandoffTriggerRequest, extract_origin};
+use crate::governance_core::{
+    GovernanceCore, HandoffTriggerRequest, SubscriptionClearPlan, extract_origin,
+};
 #[cfg(doc)]
 use crate::handoff_gate::HandoffWaitGate;
 use crate::handoff_gate::{BoxFuture, HandoffGateEvent};
@@ -244,13 +246,13 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             let tab_id = *tab_id;
             let entering_waiting = {
                 let mut core = self.write_core();
-                let (entering_waiting, fallback_origin, fallback_graph) = {
+                let (plan, fallback_origin, fallback_graph) = {
                     let mut state = session.lock_state();
-                    let entering_waiting =
-                        !matches!(state.handoff.state(), HandoffState::WaitingForHuman { .. });
+                    let plan =
+                        GovernanceCore::plan_handoff_entry(state.handoff.state(), None, false);
                     state.handoff.emergency_stop();
                     for sub in &mut state.subscriptions {
-                        sub.paused_for_human = true;
+                        sub.paused_for_human = plan.pause_subscriptions;
                     }
                     state.pending_elicitation = Some(McpElicitationRequest {
                         tab_id,
@@ -261,7 +263,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         agent_message: None,
                     });
                     (
-                        entering_waiting,
+                        plan,
                         state.gov.origin_str().to_owned(),
                         state.gov.graph_or_default(),
                     )
@@ -273,7 +275,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     fallback_origin,
                     fallback_graph,
                 );
-                entering_waiting
+                plan.entering_waiting
             };
             if entering_waiting {
                 entering_tabs.push(tab_id);
@@ -339,12 +341,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             return;
         };
 
-        let entering_waiting = {
+        let previous_state = {
             let mut core = self.write_core();
-            let (entering_waiting, fallback_origin, fallback_graph) = {
+            let (previous_state, fallback_origin, fallback_graph) = {
                 let mut state = session.lock_state();
-                let entering_waiting =
-                    !matches!(state.handoff.state(), HandoffState::WaitingForHuman { .. });
+                let previous_state = state.handoff.state();
                 state.handoff.emergency_stop();
                 for sub in &mut state.subscriptions {
                     sub.paused_for_human = true;
@@ -358,7 +359,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     agent_message: None,
                 });
                 (
-                    entering_waiting,
+                    previous_state,
                     state.gov.origin_str().to_owned(),
                     state.gov.graph_or_default(),
                 )
@@ -370,9 +371,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 fallback_origin,
                 fallback_graph,
             );
-            entering_waiting
+            previous_state
         };
-        if entering_waiting {
+        let plan = GovernanceCore::plan_handoff_entry(
+            previous_state,
+            Some(tab_id),
+            self.can_emit_any_agent_updates(),
+        );
+        if plan.entering_waiting {
             let _ = self.dispatch_hook_unlocked(
                 true,
                 LifecycleEvent::OnHandoff {
@@ -387,8 +393,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             );
         }
         session.handoff_gate.suspend();
-        self.services.clear_subscription_events_for_tab(tab_id);
-        if !self.can_emit_any_agent_updates() {
+        match plan.subscription_clear {
+            SubscriptionClearPlan::Tab(tid) => self.services.clear_subscription_events_for_tab(tid),
+            SubscriptionClearPlan::All => self.services.clear_subscription_events(),
+        }
+        if plan.pause_hooks {
             self.read_core().hook_bus.set_paused(true);
         }
         self.services.record_audit(
@@ -620,20 +629,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     (req.correlation_id.clone(), req.agent_message.clone())
                 });
 
-            let next_mode = match state.handoff.state() {
-                HandoffState::WaitingForHuman { previous_mode, .. } => {
-                    match (&resolution, override_mode) {
-                        (_, Some(explicit)) => explicit,
-                        (HandoffResolution::Approved, None) => previous_mode,
-                        (HandoffResolution::Denied { .. } | HandoffResolution::Cancelled, None) => {
-                            ControlMode::HumanGui
-                        }
-                    }
-                }
-                HandoffState::Active { .. } => {
-                    let err = CoreError::InvalidTransition(
-                        "cannot resolve_handoff when not in WaitingForHuman state".to_owned(),
-                    );
+            let resolution_plan = match GovernanceCore::plan_handoff_resolution(
+                state.handoff.state(),
+                &resolution,
+                override_mode,
+                false,
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
                     drop(state);
                     drop(core);
                     self.services.record_audit(
@@ -650,6 +653,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     return Err(AgentError::Core(err));
                 }
             };
+            let next_mode = resolution_plan.next_mode;
 
             let audit_outcome = match &resolution {
                 HandoffResolution::Approved => AuditOutcome::Approved,
@@ -878,13 +882,12 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> HandoffTicket {
         let tab_id = session.tab_id;
         let audit_actor = actor.clone().unwrap_or_default();
-        let (ticket, mode_for_log, entering_waiting) = {
+        let (ticket, mode_for_log, previous_state) = {
             let mut core = self.write_core();
-            let (fallback_origin, fallback_graph, mode_for_log, entering_waiting) = {
+            let (fallback_origin, fallback_graph, mode_for_log, previous_state) = {
                 let mut state = session.lock_state();
-                let entering_waiting =
-                    !matches!(state.handoff.state(), HandoffState::WaitingForHuman { .. });
-                let mode_for_log = match state.handoff.state() {
+                let previous_state = state.handoff.state();
+                let mode_for_log = match previous_state {
                     HandoffState::Active { mode } => mode,
                     HandoffState::WaitingForHuman { previous_mode, .. } => previous_mode,
                 };
@@ -904,7 +907,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     state.gov.origin_str().to_owned(),
                     state.gov.graph_or_default(),
                     mode_for_log,
-                    entering_waiting,
+                    previous_state,
                 )
             };
             let ticket = core.issue_handoff_ticket_with_message(
@@ -915,9 +918,14 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 fallback_graph,
                 agent_message.clone(),
             );
-            (ticket, mode_for_log, entering_waiting)
+            (ticket, mode_for_log, previous_state)
         };
-        if fire_on_handoff && entering_waiting {
+        let plan = GovernanceCore::plan_handoff_entry(
+            previous_state,
+            Some(tab_id),
+            self.can_emit_any_agent_updates(),
+        );
+        if fire_on_handoff && plan.entering_waiting {
             let _ = self.dispatch_hook_unlocked(
                 true,
                 LifecycleEvent::OnHandoff {
@@ -932,7 +940,11 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             );
         }
         session.handoff_gate.suspend();
-        if !self.can_emit_any_agent_updates() {
+        match plan.subscription_clear {
+            SubscriptionClearPlan::Tab(tid) => self.services.clear_subscription_events_for_tab(tid),
+            SubscriptionClearPlan::All => self.services.clear_subscription_events(),
+        }
+        if plan.pause_hooks {
             self.read_core().hook_bus.set_paused(true);
         }
         let audit_summary = match agent_message.as_deref() {

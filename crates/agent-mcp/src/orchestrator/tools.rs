@@ -474,6 +474,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 ))?;
 
                 let cookie_partition = self.resolve_agent_cookie_partition(target_tab);
+                let pre_engine_state = self.engine.capture_engine_state();
                 self.sync_outbound_disclosure_header();
                 let nav_res = self
                     .engine
@@ -503,6 +504,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                         stability_hash,
                         compatibility_diagnostics,
                         loaded_document.as_ref(),
+                        pre_engine_state,
                         actor,
                         call.trust,
                         correlation_id,
@@ -718,6 +720,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
         let prepared = self.unwrap_gate(prep_outcome)?;
 
         let cookie_partition = self.resolve_agent_cookie_partition(target_tab);
+        let pre_engine_state = self.engine.capture_engine_state();
         self.sync_outbound_disclosure_header();
         let nav_res = self
             .engine
@@ -752,6 +755,7 @@ impl<E: WebEngineBackend> SharedStateOrchestrator<E> {
                 current_graph,
                 stability_hash,
                 loaded_document.as_ref(),
+                pre_engine_state,
                 normalized_bundle,
                 actor,
                 request.trust,

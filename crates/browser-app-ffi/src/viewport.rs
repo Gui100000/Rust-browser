@@ -1112,7 +1112,8 @@ mod tests {
         // Load a page with an editable <input> and focus it via touch tap.
         {
             // SAFETY: `handle` is live and exclusively borrowed in this single-threaded test.
-            let handle_ref = unsafe { &mut *handle };
+            let handle_ref = unsafe { handle.as_mut() }
+                .expect("browser_app_create should initialize non-null handle");
             handle_ref.app.web_engine_mut().load_html(
                 "https://example.test/form",
                 "<html><body><input id=\"q\" type=\"text\" value=\"ab\" aria-label=\"Search\"></body></html>",
@@ -1141,7 +1142,8 @@ mod tests {
         let (tap_x, tap_y, input_node_id) = {
             use browser_app::WebEngineBackend;
             // SAFETY: `handle` is live and non-null.
-            let handle_ref = unsafe { &*handle };
+            let handle_ref = unsafe { handle.as_ref() }
+                .expect("browser_app_create should initialize non-null handle");
             let graph = handle_ref
                 .app
                 .web_engine()
@@ -1171,7 +1173,9 @@ mod tests {
         assert_eq!(tap_json["focused_node_editable"], true);
 
         // Commit UTF-8 text "cd" -> value becomes "abcd".
-        let rev_before = unsafe { &*handle }.accessibility_snapshot_revision;
+        let rev_before = unsafe { handle.as_ref() }
+            .expect("browser_app_create should initialize non-null handle")
+            .accessibility_snapshot_revision;
         let commit_text = std::ffi::CString::new("cd").expect("valid cstr");
         let mut commit_out: *mut c_char = ptr::null_mut();
         assert_eq!(
@@ -1189,7 +1193,12 @@ mod tests {
         assert_eq!(commit_json["consumed"], true);
         assert_eq!(commit_json["node_id"], input_node_id);
         assert_eq!(commit_json["value"], "abcd");
-        assert!(unsafe { &*handle }.accessibility_snapshot_revision > rev_before);
+        assert!(
+            unsafe { handle.as_ref() }
+                .expect("browser_app_create should initialize non-null handle")
+                .accessibility_snapshot_revision
+                > rev_before
+        );
 
         // Apply 1 backspace with NULL text_utf8 -> value becomes "abc".
         let mut del_out: *mut c_char = ptr::null_mut();
@@ -1222,9 +1231,11 @@ mod tests {
             },
             FfiStatus::Ok as i32
         );
+        assert!(!handle.is_null());
         {
             // SAFETY: `handle` is live and exclusively borrowed in this single-threaded test.
-            let handle_ref = unsafe { &mut *handle };
+            let handle_ref = unsafe { handle.as_mut() }
+                .expect("browser_app_create should initialize non-null handle");
             handle_ref.load_html_for_testing(
                 "https://example.test/pooled-ffi",
                 r#"<html><body><main style="height: 800px;"><button style="width: 100px; height: 32px;">Go</button></main></body></html>"#,
@@ -1355,6 +1366,7 @@ mod tests {
             FfiStatus::Ok as i32
         );
         assert_eq!((legacy_w, legacy_h, legacy_len), (out_w, out_h, out_len));
+        assert!(!legacy_ptr.is_null());
         let legacy_slice = unsafe { std::slice::from_raw_parts(legacy_ptr, legacy_len) };
         assert_eq!(caller_buf.as_slice(), legacy_slice);
         assert_eq!(

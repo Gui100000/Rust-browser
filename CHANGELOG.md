@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #579 (`d556751a`, covering PRs #284–#583, 273 PRs merged); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #577 (`8241b649`, covering PRs #284–#583, 274 PRs merged); `anyrender_vello`/`blitz-dom` GPU web viewport rendering, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added functional and visual site text description alongside async `MediaDescriber` and `MetadataFallbackDescriber` in `media-describer` (PR #91).
   - Wired feature-gated Pure-Rust `Symphonia 0.6` audio decoding (`file-normalizer/media`) and Pure-Rust crate codecs (`image`, `hound`, `ammonia`, `csv`) in `file-normalizer` (PR #219).
   - Added dual-field projected grounding and `UniversalNormalizer` projection across `file-normalizer`, `web-engine`, and `agent-mcp` (PR #498), wired locked `zip 9.9.0` and `image` BMP readers in `file-normalizer` (PR #538), and integrated Pure-Rust `fast_image_resize 6.2.0` SIMD and quality resampling filters across `file-normalizer` and `agent-mcp` (PR #541).
+  - Wired `UniversalNormalizer` image OCR, `BrowserApp::with_ocr_transcriber`, and fail-closed `CandleCaptioningSeam` across `file-normalizer`, `media-describer`, and `browser-app` (PR #577).
 - **MCP/CDP Orchestration, Sans-I/O Governance, Rollback & Multi-Agent Bridge (`agent-mcp`):**
   - Implemented triple-mode shared-state orchestration (`SharedStateOrchestrator`, runtime-agnostic per-tab `AsyncSharedStateOrchestrator` with `WebEngineFactory` isolation), MCP `2026-07-28` non-blocking handoff tickets, Zero-Token Sleep `HandoffWaitGate`, 3-action `MerkleCircuitBreaker`, `CdpBridge`, and headless LLM `GroundingEndpoint`.
   - Extracted sans-I/O `GovernanceCore` (`governance_core.rs`) bringing `AsyncSharedStateOrchestrator` to 100% governance parity with `SharedStateOrchestrator`, added consolidation accessors, seeded default built-in Modern Web Guidance skills, and eliminated all production `.expect()` panics (PR #109, #112).

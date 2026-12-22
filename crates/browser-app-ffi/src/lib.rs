@@ -86,6 +86,7 @@ mod string_ffi;
 mod tab_context;
 mod translation;
 mod types;
+mod updater;
 mod viewport;
 mod viewport_hit_test;
 
@@ -93,6 +94,8 @@ mod viewport_hit_test;
 mod oversight_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod updater_tests;
 
 pub use accessibility::{
     browser_app_accessibility_snapshot_json, browser_app_dispatch_accessibility_action,
@@ -168,8 +171,10 @@ pub use types::{
     BROWSER_APP_SWIPE_RIGHT, BROWSER_APP_SWIPE_UP, BROWSER_APP_TAB_CONTEXT_DUAL_ISOLATED,
     BROWSER_APP_TAB_CONTEXT_UNIFIED_SHARED, BROWSER_APP_TRANSLATION_OVERRIDE_DEFAULT_ENGLISH,
     BROWSER_APP_TRANSLATION_OVERRIDE_ORIGINAL_LANGUAGE,
-    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BrowserAppHandle, FfiStatus,
+    BROWSER_APP_TRANSLATION_OVERRIDE_USER_REQUESTED, BROWSER_APP_UPDATE_CHANNEL_PRERELEASE,
+    BROWSER_APP_UPDATE_CHANNEL_STABLE, BrowserAppHandle, FfiStatus,
 };
+pub use updater::{browser_app_check_update_json, browser_app_download_verified_update_apk};
 pub use viewport::{
     browser_app_bytes_free, browser_app_dismiss_overlay, browser_app_dispatch_pointer_click,
     browser_app_dispatch_touch_swipe, browser_app_dispatch_touch_tap,

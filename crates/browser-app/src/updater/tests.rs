@@ -36,6 +36,21 @@ fn version_banner_and_channel_parsing_work_in_all_feature_builds() {
         Ok(CliUpdateChannel::Prerelease)
     );
     assert!("nightly".parse::<CliUpdateChannel>().is_err());
+
+    let triple = current_target_triple();
+    assert!(!triple.is_empty());
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    assert_eq!(triple, "aarch64-linux-android");
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "macos"),
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "windows"),
+        all(target_arch = "aarch64", target_os = "windows"),
+        all(target_arch = "aarch64", target_os = "android"),
+    ))]
+    assert_ne!(triple, "unknown-target");
 }
 
 #[cfg(feature = "updater")]

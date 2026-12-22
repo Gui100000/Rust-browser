@@ -121,6 +121,10 @@ pub const fn current_target_triple() -> &'static str {
     {
         "aarch64-pc-windows-msvc"
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    {
+        "aarch64-linux-android"
+    }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_os = "linux"),
         all(target_arch = "aarch64", target_os = "linux"),
@@ -128,6 +132,7 @@ pub const fn current_target_triple() -> &'static str {
         all(target_arch = "aarch64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "windows"),
         all(target_arch = "aarch64", target_os = "windows"),
+        all(target_arch = "aarch64", target_os = "android"),
     )))]
     {
         "unknown-target"

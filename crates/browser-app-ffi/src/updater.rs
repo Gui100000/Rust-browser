@@ -5,16 +5,16 @@ use std::ffi::c_char;
 use std::ptr;
 
 #[cfg(feature = "updater")]
-use std::fs::{self, File};
+use std::fs;
 #[cfg(feature = "updater")]
-use std::io::Write;
+use std::io::{Cursor, ErrorKind};
 #[cfg(feature = "updater")]
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "updater")]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "updater")]
 use browser_app::{HttpFetcher, HttpRequest};
+#[cfg(feature = "updater")]
+use browser_core::secure_fs::write_file_atomic;
 #[cfg(feature = "updater")]
 use browser_core::{
     MAX_UPDATE_MANIFEST_BYTES, MAX_UPDATE_SIGNATURE_BYTES, UpdateChannel, UpdateCheckOutcome,
@@ -40,8 +40,8 @@ const DEFAULT_UPDATE_BASE_URL: &str =
 const DEFAULT_PRERELEASE_UPDATE_BASE_URL: &str =
     "https://github.com/Gui100000/Rust-browser/releases/download/prerelease";
 
-#[cfg(feature = "updater")]
-static STAGING_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Maximum permitted byte length for a downloaded update artifact (256 MiB).
+pub(crate) const MAX_UPDATE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Returns the Rust target triple for this compiled `browser-app-ffi` binary.
 #[cfg(feature = "updater")]
@@ -254,9 +254,51 @@ pub(crate) fn download_and_verify_apk_with_fetcher(
     if expected_size_bytes == 0 {
         return Err((
             FfiStatus::InvalidArgument,
-            "expected_size_bytes must be greater than zero".to_owned(),
+            "Update artifact size must be greater than zero bytes.".to_owned(),
         ));
     }
+    if expected_size_bytes > MAX_UPDATE_ARTIFACT_BYTES {
+        return Err((
+            FfiStatus::InvalidArgument,
+            format!(
+                "Update artifact size ({expected_size_bytes} bytes) exceeds the maximum allowed size of {MAX_UPDATE_ARTIFACT_BYTES} bytes (256 MiB)."
+            ),
+        ));
+    }
+    if dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
+        return Err((
+            FfiStatus::InvalidArgument,
+            "Destination APK path must have a parent directory.".to_owned(),
+        ));
+    }
+    match fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err((
+                    FfiStatus::InvalidArgument,
+                    "Destination APK path must not be a symbolic link.".to_owned(),
+                ));
+            }
+            if meta.is_dir() {
+                return Err((
+                    FfiStatus::InvalidArgument,
+                    "Destination APK path must not be a directory.".to_owned(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err((
+                FfiStatus::InternalError,
+                format!("Failed to inspect destination APK path: {err}"),
+            ));
+        }
+    }
+
     let validated_url = validate_https_update_url(artifact_url)
         .map_err(|err| (FfiStatus::PolicyDenied, err.to_string()))?;
 
@@ -265,7 +307,7 @@ pub(crate) fn download_and_verify_apk_with_fetcher(
         .map_err(|err| {
             (
                 FfiStatus::NavigationFailed,
-                format!("failed to download update APK: {err}"),
+                format!("Failed to download update APK: {err}"),
             )
         })?;
     validate_https_update_url(&resp.metadata.final_url)
@@ -274,69 +316,47 @@ pub(crate) fn download_and_verify_apk_with_fetcher(
         return Err((
             FfiStatus::NavigationFailed,
             format!(
-                "update APK download failed with HTTP status {}",
+                "Update APK download failed with HTTP status {}.",
                 resp.metadata.status_code
             ),
         ));
     }
 
-    let Some(parent) = dest_path.parent() else {
+    let actual_size_bytes = resp.body.len() as u64;
+    if actual_size_bytes != expected_size_bytes {
         return Err((
-            FfiStatus::InvalidArgument,
-            "destination APK path must have a parent directory".to_owned(),
+            FfiStatus::PolicyDenied,
+            format!(
+                "Downloaded update APK size ({actual_size_bytes} bytes) does not match expected size ({expected_size_bytes} bytes)."
+            ),
         ));
-    };
-    let seq = STAGING_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_path = parent.join(format!(
-        ".rust-browser-update-{}-{seq}.apk.part",
-        std::process::id()
-    ));
-
-    let write_result = (|| -> Result<u64, (FfiStatus, String)> {
-        {
-            let mut file = File::create(&staging_path).map_err(|err| {
-                (
-                    FfiStatus::InternalError,
-                    format!("failed to create staging APK file: {err}"),
-                )
-            })?;
-            file.write_all(&resp.body).map_err(|err| {
-                (
-                    FfiStatus::InternalError,
-                    format!("failed to write staged APK bytes: {err}"),
-                )
-            })?;
-            file.flush().map_err(|err| {
-                (
-                    FfiStatus::InternalError,
-                    format!("failed to flush staged APK bytes: {err}"),
-                )
-            })?;
-        }
-
-        let staged_reader = File::open(&staging_path).map_err(|err| {
-            (
-                FfiStatus::InternalError,
-                format!("failed to reopen staged APK for SHA-256 verification: {err}"),
-            )
-        })?;
-        let verified_bytes =
-            verify_reader_sha256(staged_reader, expected_sha256_hex, expected_size_bytes)
-                .map_err(|err| (FfiStatus::PolicyDenied, err.to_string()))?;
-
-        fs::rename(&staging_path, dest_path).map_err(|err| {
-            (
-                FfiStatus::InternalError,
-                format!("failed to commit verified APK to destination path: {err}"),
-            )
-        })?;
-        Ok(verified_bytes)
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&staging_path);
     }
-    write_result
+
+    // Verify SHA-256 directly in memory before creating any file on disk to eliminate
+    // close-and-reopen TOCTOU windows and avoid writing unverified bytes to storage.
+    let verified_bytes = verify_reader_sha256(
+        Cursor::new(&resp.body),
+        expected_sha256_hex,
+        expected_size_bytes,
+    )
+    .map_err(|err| (FfiStatus::PolicyDenied, err.to_string()))?;
+
+    // Stage exclusively with a randomized sibling name (`O_EXCL` + `0o600` on Unix),
+    // `sync_all()`, and atomically rename into `dest_path` (rejecting symlinks and
+    // cleaning up any temporary file on error).
+    write_file_atomic(dest_path, &resp.body).map_err(|err| {
+        let status = if err.kind() == ErrorKind::InvalidInput {
+            FfiStatus::InvalidArgument
+        } else {
+            FfiStatus::InternalError
+        };
+        (
+            status,
+            format!("Failed to write verified update APK to destination path: {err}"),
+        )
+    })?;
+
+    Ok(verified_bytes)
 }
 
 #[cfg(feature = "updater")]
@@ -487,7 +507,7 @@ pub unsafe extern "C" fn browser_app_download_verified_update_apk(
         {
             return FfiStatus::NullPointer;
         }
-        if expected_size_bytes == 0 {
+        if expected_size_bytes == 0 || expected_size_bytes > MAX_UPDATE_ARTIFACT_BYTES {
             return FfiStatus::InvalidArgument;
         }
 
@@ -542,4 +562,260 @@ pub unsafe extern "C" fn browser_app_download_verified_update_apk(
             unsafe { write_json_string(serde_json::to_string(&payload), out_result_json) }
         }
     })
+}
+
+#[cfg(all(test, feature = "updater"))]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use browser_app::{
+        HttpFetchError, HttpFetcher, HttpRequest, HttpResponse, HttpResponseMetadata,
+    };
+    use browser_core::sha256_hex;
+
+    use super::{MAX_UPDATE_ARTIFACT_BYTES, download_and_verify_apk_with_fetcher};
+    use crate::types::FfiStatus;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rust-browser-ffi-updater-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test directory");
+        dir
+    }
+
+    struct CountingFetcher {
+        calls: AtomicUsize,
+        body: Vec<u8>,
+    }
+
+    impl CountingFetcher {
+        fn new(body: Vec<u8>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                body,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HttpFetcher for CountingFetcher {
+        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, HttpFetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                metadata: HttpResponseMetadata::from_headers(
+                    request.url.clone(),
+                    200,
+                    BTreeMap::new(),
+                ),
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    const SAMPLE_APK_URL: &str =
+        "https://github.com/Gui100000/Rust-browser/releases/download/v0.2.0/rust-browser.apk";
+
+    #[test]
+    fn rejects_zero_and_oversized_expected_size_before_fetching() {
+        let dir = unique_test_dir("size-cap");
+        let dest = dir.join("update.apk");
+        let fetcher = CountingFetcher::new(b"PK\x03\x04apk".to_vec());
+        let sha = sha256_hex(b"PK\x03\x04apk");
+
+        let (zero_status, zero_msg) =
+            download_and_verify_apk_with_fetcher(&fetcher, SAMPLE_APK_URL, &sha, 0, &dest)
+                .expect_err("zero expected_size_bytes must be rejected");
+        assert_eq!(zero_status, FfiStatus::InvalidArgument);
+        assert!(zero_msg.contains("greater than zero"), "msg: {zero_msg}");
+        assert_eq!(
+            fetcher.call_count(),
+            0,
+            "fetcher must not be called for zero size"
+        );
+
+        let (over_status, over_msg) = download_and_verify_apk_with_fetcher(
+            &fetcher,
+            SAMPLE_APK_URL,
+            &sha,
+            MAX_UPDATE_ARTIFACT_BYTES + 1,
+            &dest,
+        )
+        .expect_err("oversized expected_size_bytes must be rejected");
+        assert_eq!(over_status, FfiStatus::InvalidArgument);
+        assert!(
+            over_msg.contains("exceeds the maximum allowed size"),
+            "msg: {over_msg}"
+        );
+        assert_eq!(
+            fetcher.call_count(),
+            0,
+            "fetcher must not be called for oversized artifact"
+        );
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(entries.is_empty(), "no files should be created on disk");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_body_length_mismatch_and_sha256_mismatch_with_zero_files_on_disk() {
+        let dir = unique_test_dir("mismatch");
+        let dest = dir.join("update.apk");
+        let payload = b"PK\x03\x04actual-apk-bytes";
+        let fetcher = CountingFetcher::new(payload.to_vec());
+        let valid_sha = sha256_hex(payload);
+        let wrong_sha = sha256_hex(b"different-bytes");
+
+        // Downloaded length mismatch must be rejected before disk I/O.
+        let (len_status, len_msg) = download_and_verify_apk_with_fetcher(
+            &fetcher,
+            SAMPLE_APK_URL,
+            &valid_sha,
+            (payload.len() + 4) as u64,
+            &dest,
+        )
+        .expect_err("body length mismatch must be rejected");
+        assert_eq!(len_status, FfiStatus::PolicyDenied);
+        assert!(len_msg.contains("does not match"), "msg: {len_msg}");
+
+        // SHA-256 mismatch must be rejected in memory with zero files left on disk.
+        let (sha_status, sha_msg) = download_and_verify_apk_with_fetcher(
+            &fetcher,
+            SAMPLE_APK_URL,
+            &wrong_sha,
+            payload.len() as u64,
+            &dest,
+        )
+        .expect_err("SHA-256 mismatch must be rejected");
+        assert_eq!(sha_status, FfiStatus::PolicyDenied);
+        assert!(sha_msg.contains("SHA-256"), "msg: {sha_msg}");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "zero staging or destination files may be left on disk: {entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_preexisting_symlink_at_dest_path_without_overwriting_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_test_dir("symlink-dest");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched-victim").expect("seed victim file");
+        let dest_link = dir.join("update.apk");
+        symlink(&victim, &dest_link).expect("create destination symlink");
+
+        let payload = b"PK\x03\x04verified-apk-payload";
+        let sha = sha256_hex(payload);
+        let fetcher = CountingFetcher::new(payload.to_vec());
+
+        let (status, msg) = download_and_verify_apk_with_fetcher(
+            &fetcher,
+            SAMPLE_APK_URL,
+            &sha,
+            payload.len() as u64,
+            &dest_link,
+        )
+        .expect_err("symlink destination must be rejected");
+        assert_eq!(status, FfiStatus::InvalidArgument);
+        assert!(msg.contains("symbolic link"), "msg: {msg}");
+        assert_eq!(
+            fs::read(&victim).expect("victim must remain readable"),
+            b"untouched-victim",
+            "symlink target must never be overwritten"
+        );
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "no staging temp files may be left behind: {entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_download_and_atomic_replacement_of_existing_regular_apk_succeeds() {
+        let dir = unique_test_dir("normal-replace");
+        let dest = dir.join("rust-browser-update.apk");
+
+        let first_payload = b"PK\x03\x04version-1-apk-bytes";
+        let first_sha = sha256_hex(first_payload);
+        let first_fetcher = CountingFetcher::new(first_payload.to_vec());
+
+        let first_bytes = download_and_verify_apk_with_fetcher(
+            &first_fetcher,
+            SAMPLE_APK_URL,
+            &first_sha,
+            first_payload.len() as u64,
+            &dest,
+        )
+        .expect("initial download should succeed");
+        assert_eq!(first_bytes, first_payload.len() as u64);
+        assert_eq!(fs::read(&dest).expect("read initial apk"), first_payload);
+
+        // Replace existing regular APK atomically with a newer verified payload.
+        let second_payload = b"PK\x03\x04version-2-verified-apk-payload-longer";
+        let second_sha = sha256_hex(second_payload);
+        let second_fetcher = CountingFetcher::new(second_payload.to_vec());
+
+        let second_bytes = download_and_verify_apk_with_fetcher(
+            &second_fetcher,
+            SAMPLE_APK_URL,
+            &second_sha,
+            second_payload.len() as u64,
+            &dest,
+        )
+        .expect("replacing existing regular APK should succeed");
+        assert_eq!(second_bytes, second_payload.len() as u64);
+        assert_eq!(fs::read(&dest).expect("read replaced apk"), second_payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(&dest)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "staged APK must have owner-only 0o600 mode");
+        }
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "only the final APK should remain in the destination directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

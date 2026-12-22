@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #637 (`fd9f1369`, covering PRs #284–#637, 328 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #642 (`a9152cb8`, covering PRs #284–#642, 333 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -101,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Wired one-click desktop media capture, migration drawers, and CLI bookmark flags across `browser-ui` and `browser-app` (Wave 33S; PR #633).
   - Added cross-platform Find-in-Page search (`Ctrl+F`/`Cmd+F` & Android) across `web-engine`, `browser-ui`, `browser-app`, `browser-app-ffi`, and `android/` (Wave 34A; PR #634).
   - Added desktop viewport zoom parity (`0.5..=4.0`) across `browser-ui` and `browser-app` (Wave 34B; PR #637).
+  - Added direct desktop handoff recovery (`WaitingForHuman` banner controls) and Tab Tree controls across `browser-ui` and `browser-app` (Wave 34C; PR #639).
 - **Community Health, Release Automation, SEO & Adversarial QA:**
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `SUPPORT.md`, `CHANGELOG.md`, `llms.txt`, `.github/ISSUE_TEMPLATE/config.yml`, and `.github/release.yml`.
   - Added GitHub SEO metadata automation (`.github/repo-metadata.json`, 1280x640 `.github/social-preview.png`/`.svg`, `.github/workflows/repo-metadata-sync.yml`) and crates.io/docs.rs registry discovery metadata with sync validation across all 9 workspace crates (PR #104, #105).
@@ -176,6 +177,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Consolidated hand-rolled codecs onto Pure-Rust crates: four JSON codecs onto `serde_json` (PR #617), `browser-migrator` HTML/CSV parsers onto `html5ever` and `csv` (PR #619), and `agent-mcp` Base64/HTTP/1.1/SHA-1/WebSocket codecs onto `base64`, `httparse`, and `tungstenite` (Wave 33J; PR #623).
 - Optimized viewport and shell rendering with dirty-tracked shell sync, coalesced off-thread scroll rasterization, and pooled RGBA buffers across `browser-app`, `web-engine`, and `browser-app-ffi` (Wave 33K; PR #625).
 - Added `gpu-vello` CI matrix pairs, `anyrender`/`vello` minimal-graph bans, and metadata sync for `main@cf53e9c5` (Wave 33R; PR #631, #632).
+- Refreshed governance metadata (`repo-state.json`, `CHANGELOG.md`) to `main@fd9f1369` (#637) and wrapped long lines in ADR 0004 for readability (Wave 34D; PR #638).
+- Prepared `README.md`, `PRIVACY.md`, and `SECURITY.md` for SignPath Foundation onboarding (PR #641).
 
 ### Fixed
 
@@ -228,6 +231,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Offloaded Android sheet FFI calls to `ffiExecutor` with live `AndroidChromePalette` (PR #605), preserved viewport aspect ratio and guarded unsaved URL bar drafts in `browser-ui` (PR #608), and routed background nav commits and FFI tab switches through `SharedStateOrchestrator` (PR #614).
 - Gated desktop focus sync by revision and compared Safety Prompts by identity (PR #618), and gated `tungstenite` behind the opt-in `cdp-tungstenite` feature in `agent-mcp` per ADR 0006 (Wave 33L; PR #624).
 - Resolved CodeQL alert #71 and Android Find-in-Page `topBar` layout regressions across `browser-app-ffi` and `android/` (Wave 34A hotfix; PR #636).
+- Guarded raw pointer dereferences in `browser-app-ffi` `viewport.rs` tests to resolve CodeQL alerts #69 and #70 (PR #640).
+- Wired desktop Action Log export (`Copy`, `Save to Disk`, persistent clear), diagnostics (`findings()`), severity/outcome filters, guarded `Delete Filtered`, and multi-line JSON/NDJSON import across `browser-ui` and `browser-app` (Wave 34E; PR #642).
 
 ### Security
 

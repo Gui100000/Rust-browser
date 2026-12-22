@@ -1,7 +1,6 @@
 package dev.rustbrowser
 
 import android.app.Activity
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.View
@@ -21,7 +20,8 @@ internal class ResponsiveLayoutCoordinator(
     private val activity: Activity,
     private val aiInspectorController: AiInspectorSheetController,
     private val actionLogController: ActionLogSheetController,
-    private val browsingDrawerController: BrowsingDrawerController
+    private val browsingDrawerController: BrowsingDrawerController,
+    initialPalette: AndroidChromePalette = AndroidChromePalette.LIGHT
 ) {
     enum class LayoutMode {
         MOBILE_SINGLE_COLUMN,
@@ -42,6 +42,7 @@ internal class ResponsiveLayoutCoordinator(
     internal var isTabletRailCollapsed: Boolean = false
         private set
     private var lastWidthDp: Int = DEFAULT_TABLET_MIN_WIDTH_DP
+    private var currentPalette: AndroidChromePalette = initialPalette
 
     internal lateinit var phoneToolsBar: LinearLayout
         private set
@@ -56,6 +57,7 @@ internal class ResponsiveLayoutCoordinator(
 
     internal lateinit var tabletSideRail: LinearLayout
         private set
+    private lateinit var railTabRow: LinearLayout
     internal lateinit var railAiTabButton: Button
         private set
     internal lateinit var railLogTabButton: Button
@@ -72,7 +74,7 @@ internal class ResponsiveLayoutCoordinator(
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            setBackgroundColor(currentPalette.sheetSurfaceElevated)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -116,7 +118,7 @@ internal class ResponsiveLayoutCoordinator(
     fun buildTabletSideRail(): LinearLayout {
         val rail = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            setBackgroundColor(currentPalette.sheetSurface)
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 dp(300),
@@ -128,12 +130,13 @@ internal class ResponsiveLayoutCoordinator(
         val tabRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(6), dp(6), dp(6), dp(4))
-            setBackgroundColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(currentPalette.sheetHeaderSurface)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        railTabRow = tabRow
         railAiTabButton = makeCompactButton("AI", "Show Live AI Inspector in split pane") {
             selectSidePaneTab(SidePaneTab.AI_INSPECTOR)
         }.apply {
@@ -246,6 +249,13 @@ internal class ResponsiveLayoutCoordinator(
     }
 
     fun selectSidePaneTab(tab: SidePaneTab) {
+        if (activeSidePaneTab != tab) {
+            when (activeSidePaneTab) {
+                SidePaneTab.AI_INSPECTOR -> aiInspectorController.invalidatePendingRequests()
+                SidePaneTab.ACTION_LOG -> actionLogController.invalidatePendingRequests()
+                SidePaneTab.LIBRARY -> browsingDrawerController.invalidatePendingRequests()
+            }
+        }
         activeSidePaneTab = tab
         if (!::railContentHost.isInitialized) return
         railContentHost.removeAllViews()
@@ -258,6 +268,29 @@ internal class ResponsiveLayoutCoordinator(
         updateRailTabHighlight()
     }
 
+    fun applyPalette(palette: AndroidChromePalette) {
+        currentPalette = palette
+        if (::phoneToolsBar.isInitialized) {
+            phoneToolsBar.setBackgroundColor(palette.sheetSurfaceElevated)
+            styleCompactButton(phoneAiInspectorButton, palette)
+            styleCompactButton(phoneActionLogButton, palette)
+            styleCompactButton(phoneLibraryButton, palette)
+            styleCompactButton(phoneExpandRailButton, palette)
+        }
+        if (::tabletSideRail.isInitialized) {
+            tabletSideRail.setBackgroundColor(palette.sheetSurface)
+        }
+        if (::railTabRow.isInitialized) {
+            railTabRow.setBackgroundColor(palette.sheetHeaderSurface)
+        }
+        if (::railCollapseButton.isInitialized) {
+            styleCompactButton(railCollapseButton, palette)
+        }
+        if (::railAiTabButton.isInitialized && ::railLogTabButton.isInitialized && ::railLibraryTabButton.isInitialized) {
+            updateRailTabHighlight()
+        }
+    }
+
     private fun updateRailTabHighlight() {
         val pairs = listOf(
             SidePaneTab.AI_INSPECTOR to railAiTabButton,
@@ -266,11 +299,27 @@ internal class ResponsiveLayoutCoordinator(
         )
         for ((tab, btn) in pairs) {
             val active = tab == activeSidePaneTab
-            btn.setTextColor(if (active) Color.WHITE else Color.parseColor("#0F172A"))
+            btn.setTextColor(
+                if (active) currentPalette.humanOnAccent else currentPalette.sheetButtonSecondaryText
+            )
             btn.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (active) "#2563EB" else "#FFFFFF"))
+                setColor(
+                    if (active) currentPalette.humanAccent else currentPalette.sheetButtonSecondaryBg
+                )
+                if (!active) {
+                    setStroke(dp(1), currentPalette.sheetBorder)
+                }
                 cornerRadius = dp(8).toFloat()
             }
+        }
+    }
+
+    private fun styleCompactButton(btn: Button, palette: AndroidChromePalette) {
+        btn.setTextColor(palette.sheetButtonSecondaryText)
+        btn.background = GradientDrawable().apply {
+            setColor(palette.sheetButtonSecondaryBg)
+            setStroke(dp(1), palette.sheetBorder)
+            cornerRadius = dp(8).toFloat()
         }
     }
 
@@ -281,13 +330,8 @@ internal class ResponsiveLayoutCoordinator(
             minHeight = dp(48)
             minimumHeight = dp(48)
             setPadding(dp(8), dp(4), dp(8), dp(4))
-            setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.parseColor("#CBD5E1"))
-                cornerRadius = dp(8).toFloat()
-            }
+            styleCompactButton(this, currentPalette)
             contentDescription = desc
             setOnClickListener { onClick() }
         }

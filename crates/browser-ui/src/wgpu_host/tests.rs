@@ -2817,6 +2817,8 @@ fn desktop_chrome_renders_bookmark_toggle_download_cancel_and_settings_privacy_c
         grant_id: "grant-1".to_owned(),
         origin: "https://api.example.org".to_owned(),
         action_kind: "form_submit".to_owned(),
+        actor: None,
+        human_rationale: String::new(),
         duration_label: "Session".to_owned(),
         max_risk_label: "Medium".to_owned(),
     }]);

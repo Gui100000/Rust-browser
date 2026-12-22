@@ -213,8 +213,20 @@ pub struct PreAuthRiskDetails {
     pub default_allow_times_count: u32,
 }
 
+/// Minimum allowed repeat count for `Allow N Times` pre-authorization grants.
+pub const MIN_ALLOW_TIMES_COUNT: u32 = 1;
+/// Maximum allowed repeat count for `Allow N Times` pre-authorization grants.
+pub const MAX_ALLOW_TIMES_COUNT: u32 = 100;
+
 const fn default_allow_times_count() -> u32 {
     5
+}
+
+/// Formats the visible and accessible label for the `Allow N Times` action button.
+#[must_use]
+pub fn format_allow_times_label(count: u32) -> String {
+    let normalized = count.max(MIN_ALLOW_TIMES_COUNT);
+    format!("Allow {normalized} Times")
 }
 
 /// Origin of a [`SafetyPromptModel`] confirmation dialog.
@@ -310,6 +322,9 @@ pub struct SafetyPromptModel {
     /// [`MAX_AUTH_MESSAGE_CHARS`] chars when submitted).
     #[serde(default)]
     pub human_message_draft: String,
+    /// Operator-selected repeat count for `Allow N Times` pre-authorization grants (`1..=100`).
+    #[serde(default = "default_allow_times_count")]
+    pub allow_times_count: u32,
 }
 
 impl SafetyPromptModel {
@@ -379,6 +394,7 @@ impl SafetyPromptModel {
             pre_auth_details: None,
             agent_message: None,
             human_message_draft: String::new(),
+            allow_times_count: default_allow_times_count(),
         })
     }
 
@@ -392,7 +408,7 @@ impl SafetyPromptModel {
         taint_source: Option<String>,
         allow_times_count: u32,
     ) -> Self {
-        let count = allow_times_count.max(1);
+        let count = allow_times_count.max(MIN_ALLOW_TIMES_COUNT);
         let clean_origin = sanitize_display_text(&assessment.origin, MAX_PROMPT_IDENTIFIER_CHARS);
         let clean_action_kind =
             sanitize_display_text(&assessment.action_kind, MAX_PROMPT_IDENTIFIER_CHARS);
@@ -454,7 +470,7 @@ impl SafetyPromptModel {
                 pre_auth_decision: Some(PreAuthDecisionCommand::AllowOnce),
             },
             SafetyPromptAction {
-                label: format!("Allow {count} Times"),
+                label: format_allow_times_label(count),
                 role: AccessibleRole::Button,
                 kind: SafetyPromptActionKind::Approve,
                 is_default_safe: false,
@@ -521,6 +537,7 @@ impl SafetyPromptModel {
             pre_auth_details: Some(details),
             agent_message: None,
             human_message_draft: String::new(),
+            allow_times_count: count.clamp(MIN_ALLOW_TIMES_COUNT, MAX_ALLOW_TIMES_COUNT),
         }
     }
 
@@ -634,7 +651,35 @@ impl SafetyPromptModel {
             pre_auth_details: None,
             agent_message: None,
             human_message_draft: String::new(),
+            allow_times_count: default_allow_times_count(),
         }
+    }
+
+    /// Sets the `Allow N Times` repeat count clamped to
+    /// [`MIN_ALLOW_TIMES_COUNT`]..=[`MAX_ALLOW_TIMES_COUNT`], updating the corresponding
+    /// action button label and [`PreAuthDecisionCommand::AllowTimes`] payload in place.
+    pub fn set_allow_times_count(&mut self, count: u32) {
+        let clamped = count.clamp(MIN_ALLOW_TIMES_COUNT, MAX_ALLOW_TIMES_COUNT);
+        self.allow_times_count = clamped;
+        for action in &mut self.actions {
+            if matches!(
+                action.pre_auth_decision,
+                Some(PreAuthDecisionCommand::AllowTimes(_))
+            ) {
+                action.label = format_allow_times_label(clamped);
+                action.pre_auth_decision = Some(PreAuthDecisionCommand::AllowTimes(clamped));
+            }
+        }
+    }
+
+    /// Increments the `Allow N Times` repeat count by `1`, clamped at [`MAX_ALLOW_TIMES_COUNT`].
+    pub fn increment_allow_times_count(&mut self) {
+        self.set_allow_times_count(self.allow_times_count.saturating_add(1));
+    }
+
+    /// Decrements the `Allow N Times` repeat count by `1`, clamped at [`MIN_ALLOW_TIMES_COUNT`].
+    pub fn decrement_allow_times_count(&mut self) {
+        self.set_allow_times_count(self.allow_times_count.saturating_sub(1));
     }
 
     /// Attaches a sanitized **Agent -> Human** message (up to [`MAX_AUTH_MESSAGE_CHARS`] chars)
@@ -779,16 +824,31 @@ impl SafetyPromptModel {
 
     /// Returns `true` when two prompts represent the same underlying confirmation dialog,
     /// comparing immutable origin, content, actions, and metadata while ignoring mutable local
-    /// interaction state (`focused_action_index`, `human_message_draft`), BCP 47 `lang`, and
-    /// live-region `announcement.sequence`.
+    /// interaction state (`focused_action_index`, `human_message_draft`, `allow_times_count`),
+    /// BCP 47 `lang`, and live-region `announcement.sequence`.
     #[must_use]
     pub fn same_prompt_identity(&self, other: &Self) -> bool {
+        let actions_match = self.actions.len() == other.actions.len()
+            && self.actions.iter().zip(&other.actions).all(|(a, b)| {
+                let both_allow_times = matches!(
+                    (a.pre_auth_decision, b.pre_auth_decision),
+                    (
+                        Some(PreAuthDecisionCommand::AllowTimes(_)),
+                        Some(PreAuthDecisionCommand::AllowTimes(_)),
+                    )
+                );
+                a.role == b.role
+                    && a.kind == b.kind
+                    && a.is_default_safe == b.is_default_safe
+                    && (both_allow_times
+                        || (a.label == b.label && a.pre_auth_decision == b.pre_auth_decision))
+            });
         self.role == other.role
             && self.title == other.title
             && self.description == other.description
             && self.provenance_or_reason == other.provenance_or_reason
             && self.source == other.source
-            && self.actions == other.actions
+            && actions_match
             && self.announcement.politeness == other.announcement.politeness
             && self.announcement.message == other.announcement.message
             && self.pre_auth_details == other.pre_auth_details

@@ -501,10 +501,35 @@ pub struct PreAuthGrantSummary {
     pub origin: String,
     /// Action kind permitted by this grant (exact match or `"*"`).
     pub action_kind: String,
+    /// Optional agent actor identifier scoped to this grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Human operator rationale recorded when this grant was approved.
+    #[serde(default)]
+    pub human_rationale: String,
     /// Human-readable lifetime/budget summary (e.g., `"Once"`, `"3 remaining"`, `"Session"`, `"Permanent"`).
     pub duration_label: String,
     /// Human-readable maximum risk ceiling (e.g., `"Low"`, `"Medium"`, `"High"`, `"Critical"`).
     pub max_risk_label: String,
+}
+
+impl PreAuthGrantSummary {
+    /// Returns `true` if `query` is empty/whitespace or matches `origin`, `action_kind`, `actor`,
+    /// or `human_rationale` case-insensitively.
+    #[must_use]
+    pub fn matches_search_query(&self, query: &str) -> bool {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.origin.to_ascii_lowercase().contains(&needle)
+            || self.action_kind.to_ascii_lowercase().contains(&needle)
+            || self
+                .actor
+                .as_deref()
+                .is_some_and(|actor| actor.to_ascii_lowercase().contains(&needle))
+            || self.human_rationale.to_ascii_lowercase().contains(&needle)
+    }
 }
 
 #[cfg(test)]

@@ -494,6 +494,22 @@ pub(crate) fn apply_desktop_revoke_pre_authorization(
     false
 }
 
+/// Revokes all active pre-authorization grants and wipes grant-bound cookies from the desktop
+/// Settings drawer, recording a redacted error if revocation fails.
+pub(crate) fn apply_desktop_revoke_all_pre_authorizations(
+    app: &mut BrowserApp,
+    errors: &mut Vec<String>,
+) -> bool {
+    if let Err(err) = app.revoke_all_pre_authorizations() {
+        errors.push(record_redacted_desktop_error(
+            app,
+            "desktop.revoke_all_pre_authorizations",
+            &err.to_string(),
+        ));
+    }
+    false
+}
+
 /// Routes desktop `ClearHistory` through [`BrowserApp::try_clear_browsing_data`] for history-only
 /// scope, surfacing any disk commit or backup-cleanup failure via [`record_redacted_desktop_error`].
 pub(crate) fn apply_desktop_clear_history(app: &mut BrowserApp, errors: &mut Vec<String>) -> bool {

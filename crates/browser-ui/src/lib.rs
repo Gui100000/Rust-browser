@@ -151,8 +151,9 @@ pub use metadata_inspector_ui::{
     MetadataPropertyEntry, SanitizedEmbeddedMetadataEntry,
 };
 pub use safety_prompt::{
-    PreAuthDecisionCommand, PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptAction,
-    SafetyPromptActionKind, SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource,
+    MAX_ALLOW_TIMES_COUNT, MIN_ALLOW_TIMES_COUNT, PreAuthDecisionCommand,
+    PreAuthDecisionWithMessage, PreAuthRiskDetails, SafetyPromptAction, SafetyPromptActionKind,
+    SafetyPromptLayout, SafetyPromptModel, SafetyPromptSource, format_allow_times_label,
 };
 pub use settings::{AgentAutonomyLevel, GranularSettingsModel, ThemePreference};
 pub use shell::{CompatibilityNotice, HeadlessUiShell, UiShell};

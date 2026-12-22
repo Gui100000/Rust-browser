@@ -104,6 +104,10 @@ pub struct ChromeDrawerInputState {
     pub migration_include_settings: bool,
     /// Selected browsing data categories for the Settings Clear Browsing Data controls.
     pub clear_data_scope: ClearBrowsingDataScope,
+    /// Case-insensitive search filter query for active pre-authorization grants in Settings.
+    pub pre_auth_search_query: String,
+    /// Whether the inline two-step `Revoke All` confirmation bar is currently expanded in Settings.
+    pub confirm_revoke_all_pre_auth: bool,
     /// Focus target captured before opening a host-owned right-hand drawer (Settings, Media
     /// Editor, or Metadata Inspector) so Escape dismissal restores prior focus.
     pub previous_focus: Option<ChromeFocusTarget>,
@@ -139,6 +143,11 @@ impl std::fmt::Debug for ChromeDrawerInputState {
                 &self.migration_include_settings,
             )
             .field("clear_data_scope", &self.clear_data_scope)
+            .field("pre_auth_search_query", &self.pre_auth_search_query)
+            .field(
+                "confirm_revoke_all_pre_auth",
+                &self.confirm_revoke_all_pre_auth,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -162,6 +171,8 @@ impl Default for ChromeDrawerInputState {
             migration_include_history: true,
             migration_include_settings: true,
             clear_data_scope: ClearBrowsingDataScope::session_only(),
+            pre_auth_search_query: String::new(),
+            confirm_revoke_all_pre_auth: false,
             previous_focus: None,
             first_focusable_id: None,
             last_focusable_id: None,

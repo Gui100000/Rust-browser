@@ -1,3 +1,4 @@
+use browser_core::authorization::{AuthorizedCookieMetadata, OAuthClientSummary};
 use browser_core::{
     BrowserConfig, ExecutionMode, HandoffState, TabSummary, ViewportSize, validate_bcp47_tag,
 };
@@ -122,6 +123,8 @@ impl HeadlessUiShell {
             last_synced_app_focus_revision: None,
             active_safety_prompt: None,
             pre_auth_grants: Vec::new(),
+            oauth_clients: Vec::new(),
+            authorized_cookies: Vec::new(),
             compatibility_notices: Vec::new(),
             viewport_subtree: None,
             viewport_zoom: 1.0,
@@ -148,6 +151,28 @@ impl HeadlessUiShell {
     /// without dropping open tabs, focus state, or mounted viewport metadata.
     pub fn detach_accessibility_adapter(&mut self) {
         self.accessibility_attached = false;
+    }
+
+    /// Returns display-safe summaries of registered agent OAuth clients (never contains secrets).
+    #[must_use]
+    pub fn oauth_clients(&self) -> &[OAuthClientSummary] {
+        &self.oauth_clients
+    }
+
+    /// Synchronizes display-safe registered OAuth client summaries for read-only display in Settings.
+    pub fn sync_oauth_clients(&mut self, clients: Vec<OAuthClientSummary>) {
+        self.oauth_clients = clients;
+    }
+
+    /// Returns display-safe metadata for stored grant-bound authorized cookies (never contains raw values).
+    #[must_use]
+    pub fn authorized_cookies(&self) -> &[AuthorizedCookieMetadata] {
+        &self.authorized_cookies
+    }
+
+    /// Synchronizes display-safe authorized cookie metadata for read-only display in Settings.
+    pub fn sync_authorized_cookies(&mut self, cookies: Vec<AuthorizedCookieMetadata>) {
+        self.authorized_cookies = cookies;
     }
 
     /// Returns `true` when the OS accessibility adapter is currently attached.

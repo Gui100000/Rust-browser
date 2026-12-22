@@ -166,6 +166,11 @@ fn insert_safety_prompt_fallback_bounds(
         AccessKitBridge::SAFETY_PROMPT_HUMAN_MESSAGE_NODE_ID,
         geom.dialog_rect,
     );
+    insert_non_empty(
+        map,
+        AccessKitBridge::SAFETY_PROMPT_ALLOW_TIMES_STEPPER_NODE_ID,
+        geom.dialog_rect,
+    );
     for (idx, rect) in geom.action_rects.iter().enumerate() {
         insert_non_empty(
             map,

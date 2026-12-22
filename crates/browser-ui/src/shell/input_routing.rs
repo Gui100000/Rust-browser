@@ -484,6 +484,15 @@ impl HeadlessUiShell {
                     target: self.focus_state.active_target,
                 }
             }
+            Some(ShortcutAction::FindInPage) => {
+                if self.active_safety_prompt.is_some() {
+                    return InputOutcome::Unhandled;
+                }
+                self.open_find_in_page();
+                InputOutcome::FocusChanged {
+                    target: self.focus_state.active_target,
+                }
+            }
             None => InputOutcome::Unhandled,
         }
     }
@@ -492,6 +501,12 @@ impl HeadlessUiShell {
         if self.active_safety_prompt.is_some() {
             self.dismiss_safety_prompt();
             return InputOutcome::Command(UiCommand::DismissSafetyPrompt);
+        }
+        if self.find_in_page.is_open {
+            self.close_find_in_page();
+            return InputOutcome::FocusChanged {
+                target: self.focus_state.active_target,
+            };
         }
         if self.active_drawer.is_some() {
             self.close_drawer();
@@ -602,7 +617,9 @@ impl HeadlessUiShell {
 
         let current_landmark = match self.focus_state.active_target {
             ChromeFocusTarget::TabItem(_) => ChromeFocusTarget::TabTree,
-            ChromeFocusTarget::ViewportNode(_) => ChromeFocusTarget::WebViewport,
+            ChromeFocusTarget::ViewportNode(_) | ChromeFocusTarget::FindInPageInput => {
+                ChromeFocusTarget::WebViewport
+            }
             ChromeFocusTarget::BookmarksDrawer
             | ChromeFocusTarget::HistoryDrawer
             | ChromeFocusTarget::DownloadsDrawer

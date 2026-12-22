@@ -339,6 +339,25 @@ impl HeadlessUiShell {
                 }
                 _ => InputOutcome::Unhandled,
             },
+            node_ids::FIND_IN_PAGE_INPUT => match action {
+                AccessibilityActionKind::Focus | AccessibilityActionKind::Click => {
+                    if self.find_in_page.is_open {
+                        self.focus_chrome_target(ChromeFocusTarget::FindInPageInput)
+                    } else {
+                        InputOutcome::Unhandled
+                    }
+                }
+                AccessibilityActionKind::SetValue { value } => {
+                    if self.find_in_page.is_open {
+                        let case_sensitive = self.find_in_page.case_sensitive;
+                        self.update_find_query(value, case_sensitive);
+                        self.focus_chrome_target(ChromeFocusTarget::FindInPageInput)
+                    } else {
+                        InputOutcome::Unhandled
+                    }
+                }
+                AccessibilityActionKind::ScrollIntoView => InputOutcome::Unhandled,
+            },
             _ => InputOutcome::Unhandled,
         }
     }

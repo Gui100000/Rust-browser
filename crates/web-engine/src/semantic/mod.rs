@@ -5,6 +5,7 @@
 mod aria;
 mod diff;
 mod extract;
+mod find;
 mod registry;
 
 #[cfg(test)]
@@ -26,6 +27,10 @@ pub use self::aria::{
 pub use self::diff::SemanticDiff;
 pub(crate) use self::extract::extract_semantic_graph_with_dom_map_unhashed;
 pub use self::extract::{extract_semantic_graph_from_dom, extract_semantic_graph_with_dom_map};
+pub use self::find::{
+    FindInPageMatch, FindInPageOptions, FindInPageResult, MAX_FIND_MATCHES, MAX_FIND_QUERY_CHARS,
+    sanitize_find_query,
+};
 pub use self::registry::NodeIdRegistry;
 
 #[cfg(test)]

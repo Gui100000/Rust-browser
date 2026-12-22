@@ -18,6 +18,7 @@ internal enum class HardwareBrowserShortcut {
     RELOAD_ACTIVE_TAB,
     NAVIGATE_BACK,
     NAVIGATE_FORWARD,
+    FIND_IN_PAGE,
     EMERGENCY_STOP
 }
 
@@ -48,6 +49,7 @@ internal fun resolveHardwareBrowserShortcut(
             KeyEvent.KEYCODE_T -> HardwareBrowserShortcut.OPEN_NEW_TAB
             KeyEvent.KEYCODE_W -> HardwareBrowserShortcut.CLOSE_ACTIVE_TAB
             KeyEvent.KEYCODE_R -> HardwareBrowserShortcut.RELOAD_ACTIVE_TAB
+            KeyEvent.KEYCODE_F -> HardwareBrowserShortcut.FIND_IN_PAGE
             else -> null
         }
     }

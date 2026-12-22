@@ -83,6 +83,122 @@ pub enum BrowserControlCommand {
         /// Resulting sidebar visibility (`true` when expanded, `false` when collapsed).
         visible: bool,
     },
+    /// Opens and focuses the in-page Find-in-Page search bar.
+    OpenFindInPage,
+    /// Updates the active Find-in-Page search query and case-sensitivity flag.
+    UpdateFindQuery {
+        /// Raw or sanitized search query text.
+        query: String,
+        /// Whether case-sensitive matching is enabled.
+        case_sensitive: bool,
+    },
+    /// Steps forward to the next in-page search match (with wrap-around).
+    FindNextMatch,
+    /// Steps backward to the previous in-page search match (with wrap-around).
+    FindPreviousMatch,
+    /// Closes the Find-in-Page bar and clears active search state.
+    CloseFindInPage,
+}
+
+/// Hard upper bound on Find-in-Page query length in Unicode scalar values.
+pub const MAX_FIND_QUERY_CHARS: usize = 512;
+
+/// Toolkit-agnostic view model for the cross-platform Find-in-Page search bar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FindInPageModel {
+    /// Whether the Find-in-Page bar is currently open.
+    pub is_open: bool,
+    /// Sanitized, bounded search query text.
+    #[serde(default)]
+    pub query: String,
+    /// Whether case-sensitive matching is enabled.
+    #[serde(default)]
+    pub case_sensitive: bool,
+    /// Total number of visible matches on the active page (capped at engine limit).
+    #[serde(default)]
+    pub total_matches: usize,
+    /// Zero-based index of the currently active match, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_match_index: Option<usize>,
+    /// Semantic node ID of the currently active match, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_match_node_id: Option<u64>,
+    /// Optional `[x, y, width, height]` document logical bounds of the active match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_match_bounds: Option<[f32; 4]>,
+    /// `true` when additional matches existed beyond the bounded match cap.
+    #[serde(default)]
+    pub truncated: bool,
+    /// BCP 47 language tag for assistive technologies (WCAG 2.2 SC 3.1.1).
+    #[serde(default = "browser_core::default_ui_language")]
+    pub lang: String,
+}
+
+impl Default for FindInPageModel {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            query: String::new(),
+            case_sensitive: false,
+            total_matches: 0,
+            active_match_index: None,
+            active_match_node_id: None,
+            active_match_bounds: None,
+            truncated: false,
+            lang: default_ui_language(),
+        }
+    }
+}
+
+impl FindInPageModel {
+    /// Sanitizes and bounds a raw Find-in-Page query string to at most [`MAX_FIND_QUERY_CHARS`]
+    /// Unicode scalar values, stripping ASCII control characters except spaces.
+    #[must_use]
+    pub fn sanitize_query(raw: &str) -> String {
+        raw.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(MAX_FIND_QUERY_CHARS)
+            .collect()
+    }
+
+    /// Returns the compact visual match counter string (for example `"2 / 7"`, `"0 / 0"`, or `""`).
+    #[must_use]
+    pub fn counter_label(&self) -> String {
+        if self.query.is_empty() {
+            return String::new();
+        }
+        let suffix = if self.truncated { "+" } else { "" };
+        if self.total_matches == 0 {
+            "0 / 0".to_owned()
+        } else {
+            let current = self
+                .active_match_index
+                .map_or(1, |idx| idx.min(self.total_matches.saturating_sub(1)) + 1);
+            format!("{current} / {}{suffix}", self.total_matches)
+        }
+    }
+
+    /// Returns a plain-language polite screen-reader announcement describing the current match state.
+    #[must_use]
+    pub fn polite_announcement(&self) -> String {
+        if !self.is_open {
+            return "Find in page closed".to_owned();
+        }
+        if self.query.is_empty() {
+            return "Find in page open".to_owned();
+        }
+        if self.total_matches == 0 {
+            return "No matches found".to_owned();
+        }
+        let current = self
+            .active_match_index
+            .map_or(1, |idx| idx.min(self.total_matches.saturating_sub(1)) + 1);
+        if self.truncated {
+            format!("Match {current} of {} or more", self.total_matches)
+        } else {
+            format!("Match {current} of {}", self.total_matches)
+        }
+    }
 }
 
 /// A single saved bookmark displayed inside [`BookmarksDrawerModel`].

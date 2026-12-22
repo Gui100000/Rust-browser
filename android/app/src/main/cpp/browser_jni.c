@@ -954,3 +954,4 @@ Java_dev_rustbrowser_BrowserFfiBridge_nativeDownloadVerifiedUpdateApk(
 
 #include "browser_jni_oversight.h"
 #include "browser_jni_ime.h"
+#include "browser_jni_find.h"

@@ -67,6 +67,9 @@ pub(crate) fn drain_live_shell_commands(
                         | BrowserControlCommand::ReloadPage
                         | BrowserControlCommand::NewTab
                         | BrowserControlCommand::CloseTab(_)
+                        | BrowserControlCommand::UpdateFindQuery { .. }
+                        | BrowserControlCommand::FindNextMatch
+                        | BrowserControlCommand::FindPreviousMatch
                 );
                 if let Err(err) = app.handle_browser_control_command(control_cmd) {
                     if refreshes_page && matches!(err, CoreError::NavigationFailed(_)) {

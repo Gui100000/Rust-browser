@@ -192,6 +192,8 @@ pub enum ShortcutAction {
     ToggleActionLog,
     /// Toggles the per-tab Dual/Secondary Context control panel.
     ToggleTabContextPanel,
+    /// Opens or focuses the in-page Find-in-Page search bar (`Ctrl+F` / `Cmd+F`).
+    FindInPage,
 }
 
 impl ShortcutAction {
@@ -215,6 +217,7 @@ impl ShortcutAction {
             Self::ToggleAiInspector => "toggle_ai_inspector",
             Self::ToggleActionLog => "toggle_action_log",
             Self::ToggleTabContextPanel => "toggle_tab_context_panel",
+            Self::FindInPage => "find_in_page",
         }
     }
 
@@ -238,6 +241,7 @@ impl ShortcutAction {
             "toggle_ai_inspector" => Some(Self::ToggleAiInspector),
             "toggle_action_log" => Some(Self::ToggleActionLog),
             "toggle_tab_context_panel" => Some(Self::ToggleTabContextPanel),
+            "find_in_page" => Some(Self::FindInPage),
             _ => None,
         }
     }
@@ -396,6 +400,10 @@ impl Default for ShortcutMap {
         bindings.insert(
             ShortcutAction::ToggleTabContextPanel,
             ShortcutBinding::new("C", true, false, true, false),
+        );
+        bindings.insert(
+            ShortcutAction::FindInPage,
+            ShortcutBinding::new("F", true, false, false, false),
         );
         Self { bindings }
     }

@@ -103,6 +103,9 @@ All 71 functions are declared in [`include/browser_app_ffi.h`](./include/browser
 | `browser_app_remove_download` | Removes a tracked download by numeric `download_id`. |
 | `browser_app_check_update_json` | Checks a signed update manifest for `BROWSER_APP_UPDATE_CHANNEL_*` (`STABLE = 0`, `PRERELEASE = 1`) against `UpdateKeyRing::default_pinned()` and returns outcome JSON; requires `updater` (`FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` under `--no-default-features`). |
 | `browser_app_download_verified_update_apk` | Downloads an update APK over strict HTTPS with streaming byte-length and SHA-256 verification and `.apk.part` cleanup on mismatch; requires `updater` (`FfiStatus::Unsupported` / `BROWSER_APP_FFI_ERR_UNSUPPORTED = 11` under `--no-default-features`). |
+| `browser_app_find_in_page_json` | Runs a bounded Find-in-Page search (`MAX_FIND_QUERY_CHARS = 512`, `MAX_FIND_MATCHES = 1_000`) on the active tab, scrolls the first match into view, and returns structured JSON state (`counter_label`, `announcement`, match bounds). |
+| `browser_app_find_in_page_step_json` | Steps forward (`1`) or backward (`0`) through active-tab Find-in-Page matches with wrap-around, scrolls the active match into view, and returns updated JSON state. |
+| `browser_app_find_in_page_close` | Closes the active Find-in-Page session and clears cached match state. |
 | `browser_app_string_free` | Frees any heap-allocated UTF-8 JSON C string returned by `browser_app_*` FFI functions. |
 
 ## Header Maintenance Note

@@ -360,6 +360,26 @@ pub(super) fn push_auxiliary_panel_nodes(
             section_node,
         ));
     }
+
+    if let Some(find_bar) = snapshot.find_in_page.as_ref().filter(|model| model.is_open) {
+        let mut find_node = accesskit::Node::new(accesskit::Role::SearchInput);
+        find_node.set_label("Find in page");
+        find_node.set_value(find_bar.query.clone());
+        let counter = find_bar.counter_label();
+        if !counter.is_empty() {
+            find_node.set_description(counter);
+        }
+        find_node.set_language(find_bar.lang.clone());
+        find_node.add_action(accesskit::Action::Focus);
+        find_node.add_action(accesskit::Action::SetValue);
+        apply_node_bounds(
+            &mut find_node,
+            AccessKitBridge::FIND_IN_PAGE_INPUT_NODE_ID,
+            chrome_bounds,
+            fallback_bounds,
+        );
+        nodes.push((AccessKitBridge::FIND_IN_PAGE_INPUT_NODE_ID, find_node));
+    }
 }
 
 /// Maps the shell's active [`ChromeFocusTarget`] to the corresponding AccessKit [`accesskit::NodeId`],
@@ -492,6 +512,17 @@ pub(super) fn resolve_focus_node_id(
         ChromeFocusTarget::MetadataInspectorPanel => {
             if snapshot.metadata_inspector.is_some() {
                 AccessKitBridge::METADATA_INSPECTOR_SECTION_NODE_ID
+            } else {
+                AccessKitBridge::ROOT_NODE_ID
+            }
+        }
+        ChromeFocusTarget::FindInPageInput => {
+            if snapshot
+                .find_in_page
+                .as_ref()
+                .is_some_and(|model| model.is_open)
+            {
+                AccessKitBridge::FIND_IN_PAGE_INPUT_NODE_ID
             } else {
                 AccessKitBridge::ROOT_NODE_ID
             }

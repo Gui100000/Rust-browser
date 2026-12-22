@@ -73,6 +73,8 @@ pub const MEDIA_EDITOR_STATUS: u64 = 30;
 pub const METADATA_INSPECTOR_SECTION: u64 = 31;
 /// File Metadata Inspector status/spoofing alert node (`32`).
 pub const METADATA_INSPECTOR_STATUS: u64 = 32;
+/// Floating Find-in-Page search input node (`33`).
+pub const FIND_IN_PAGE_INPUT: u64 = 33;
 
 /// Base offset for modal safety prompt action button node IDs (`1_000..1_000_000`).
 pub const SAFETY_PROMPT_ACTION_BASE: u64 = 1_000;

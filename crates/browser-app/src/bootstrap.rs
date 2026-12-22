@@ -410,6 +410,7 @@ impl BrowserApp {
             cookie_jar: Arc::new(CookieJar::new()),
             privacy_signals,
             byok_vault,
+            find_in_page_state: crate::find_in_page::FindInPageSessionState::default(),
             os_keyring_vault_active: false,
             http_fetcher: None,
             pending_pre_auth: None,

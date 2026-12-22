@@ -403,8 +403,8 @@ fn all_16_wcag_214_shortcuts_and_trap_free_tab_traversal_and_mutually_exclusive_
     let shortcuts = ShortcutMap::default();
     assert_eq!(
         shortcuts.bindings.len(),
-        16,
-        "ShortcutMap::default must define all 16 WCAG 2.2 SC 2.1.4 shortcuts"
+        17,
+        "ShortcutMap::default must define all 17 WCAG 2.2 SC 2.1.4 shortcuts"
     );
     for (action, binding) in &shortcuts.bindings {
         assert!(
@@ -415,8 +415,8 @@ fn all_16_wcag_214_shortcuts_and_trap_free_tab_traversal_and_mutually_exclusive_
 
     let (mut shell, _tabs) = build_shell_with_tabs_and_viewport();
 
-    // Exercise all 16 default shortcut combos on HeadlessUiShell.
-    let shortcut_combos: [(&str, ShortcutAction); 16] = [
+    // Exercise all 17 default shortcut combos on HeadlessUiShell.
+    let shortcut_combos: [(&str, ShortcutAction); 17] = [
         ("Ctrl+L", ShortcutAction::FocusUrlBar),
         ("Ctrl+B", ShortcutAction::ToggleTabSidebar),
         ("Alt+Left", ShortcutAction::NavigateBack),
@@ -431,6 +431,7 @@ fn all_16_wcag_214_shortcuts_and_trap_free_tab_traversal_and_mutually_exclusive_
         ("Ctrl+Shift+I", ShortcutAction::ToggleAiInspector),
         ("Ctrl+Shift+L", ShortcutAction::ToggleActionLog),
         ("Ctrl+Shift+C", ShortcutAction::ToggleTabContextPanel),
+        ("Ctrl+F", ShortcutAction::FindInPage),
         ("Escape", ShortcutAction::DismissOverlay),
         ("Ctrl+Shift+Escape", ShortcutAction::EmergencyStop),
     ];

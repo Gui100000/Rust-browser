@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::ai_inspector::MultiAgentChatAccessibilitySummary;
-use crate::browsing::{BrowserDrawerKind, TabNavigationState};
+use crate::browsing::{BrowserDrawerKind, FindInPageModel, TabNavigationState};
 use crate::handoff_ui::HandoffSwitchState;
 use crate::layout::ResponsiveLayout;
 use crate::media_editor_ui::PostCaptureMediaEditorAccessibilitySummary;
@@ -62,6 +62,9 @@ pub struct AccessibilitySnapshot {
     /// Active Universal File Metadata & Properties Inspector accessibility summary, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_inspector: Option<FileMetadataInspectorAccessibilitySummary>,
+    /// Active floating Find-in-Page search bar state, if open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find_in_page: Option<FindInPageModel>,
     /// Active responsive layout geometry used as deterministic headless fallback chrome bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<ResponsiveLayout>,

@@ -181,6 +181,7 @@ impl BrowserApp {
             Ok(final_url) => {
                 self.sync_viewport_accessibility_if_needed();
                 self.sync_compatibility_notices();
+                self.refresh_find_in_page_after_page_change();
                 Ok(final_url)
             }
             Err(agent_err) => {
@@ -192,6 +193,7 @@ impl BrowserApp {
                         .load_html("about:error", &error_html);
                     self.sync_viewport_accessibility_if_needed();
                     self.sync_compatibility_notices();
+                    self.refresh_find_in_page_after_page_change();
                 }
                 Err(core_err)
             }
@@ -397,6 +399,7 @@ impl BrowserApp {
         self.sync_active_tab_context_panel();
         self.sync_viewport_accessibility_if_needed();
         self.sync_compatibility_notices();
+        self.refresh_find_in_page_after_page_change();
         Ok(())
     }
 

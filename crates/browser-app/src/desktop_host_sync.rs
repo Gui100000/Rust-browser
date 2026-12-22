@@ -224,6 +224,10 @@ pub(crate) fn sync_shell_from_app_with_stats(
     {
         shell.open_drawer(drawer);
     }
+    let app_find = app.ui().find_in_page();
+    if shell.find_in_page() != app_find {
+        shell.set_find_in_page(app_find.clone());
+    }
     let app_focus_revision = app.ui().focus_revision();
     let app_focus_advanced = shell
         .last_synced_app_focus_revision()

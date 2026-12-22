@@ -128,6 +128,7 @@ fn accesskit_bridge_emits_multiline_range_modal_set_metrics_and_relations() {
         multi_agent_chat: None,
         media_editor: None,
         metadata_inspector: None,
+        find_in_page: None,
         layout: None,
     };
 

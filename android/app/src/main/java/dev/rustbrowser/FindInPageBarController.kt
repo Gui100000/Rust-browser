@@ -36,7 +36,11 @@ internal fun parseFindInPageJson(json: String?): FindInPageUiState? {
     if (json.isNullOrBlank()) return null
     return try {
         val obj = JSONObject(json)
-        val open = obj.optBoolean("is_open", obj.optBoolean("open", false))
+        val open = if (obj.has("is_open")) {
+            obj.optBoolean("is_open", false)
+        } else {
+            obj.optBoolean("open", false)
+        }
         val query = obj.optString("query", "")
         val caseSensitive = obj.optBoolean("case_sensitive", false)
         val activeMatchIndex = if (obj.isNull("active_match_index")) {

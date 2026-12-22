@@ -15,7 +15,10 @@ use std::path::Path;
 
 use crate::toml_parser::{TomlValue, parse_toml};
 
-use super::{ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0004_REL_PATH, REQUIRED_BANNED_CRATES};
+use super::{
+    ADR_0001_REL_PATH, ADR_0003_REL_PATH, ADR_0004_REL_PATH, ADR_0005_REL_PATH,
+    REQUIRED_BANNED_CRATES,
+};
 
 /// Collects all numbered ADR markdown files (`docs/adr/00*.md`) sorted lexicographically.
 pub fn collect_adr_files(repo_root: &Path) -> Vec<String> {
@@ -331,6 +334,100 @@ pub fn check_adr_0004_msrv_sync(repo_root: &Path) -> Vec<String> {
         Err(err) => errors.push(format!(
             "ADR 0004 MSRV drift: failed to read `{ADR_0004_REL_PATH}`: {err}"
         )),
+    }
+
+    errors
+}
+
+/// Returns `true` if `crates/browser-app/src/tls_policy.rs` disallows
+/// `TlsProviderProfile::PureRustRustCryptoExperimental` in production releases
+/// (fail-closed to `true` when the expected `false` arm is present or the body
+/// cannot be proven to allow production use).
+pub fn experimental_tls_production_disallowed(tls_policy_text: &str) -> bool {
+    let Some(fn_start) = tls_policy_text.find("fn is_production_release_allowed") else {
+        return true;
+    };
+    let tail = &tls_policy_text[fn_start..];
+    let body_end = tail
+        .find("\n    pub ")
+        .or_else(|| tail.find("\n    fn "))
+        .unwrap_or(tail.len());
+    let fn_body = &tail[..body_end];
+    for line in fn_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("PureRustRustCryptoExperimental") && trimmed.contains("=> true") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies ADR 0005 Pure-Rust TLS crypto-provider release invariants:
+/// when `TlsProviderProfile::PureRustRustCryptoExperimental.is_production_release_allowed()`
+/// is `false` in `crates/browser-app/src/tls_policy.rs`, `.github/workflows/release.yml`
+/// must keep `RUST_BROWSER_BUILD_CHANNEL: "production"`, omit `net` from stable offline
+/// desktop/FFI feature sets, and forbid both `rustls-rustcrypto` and `rustls-pq-rustcrypto`
+/// in offline/production SBOM steps; `ADR 0005` must stay synchronized.
+pub fn check_adr_0005_tls_release_policy(repo_root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let tls_policy_path = repo_root.join("crates/browser-app/src/tls_policy.rs");
+    let release_wf_path = repo_root.join(".github/workflows/release.yml");
+    let adr_0005_path = repo_root.join(ADR_0005_REL_PATH);
+
+    if let Ok(adr_text) = fs::read_to_string(&adr_0005_path) {
+        for (needle, desc) in [
+            ("is_production_release_allowed()", "runtime production guard contract"),
+            ("rustls-rustcrypto", "unaudited `rustls-rustcrypto` tracking"),
+            ("rustls-pq-rustcrypto", "unaudited `rustls-pq-rustcrypto` SBOM rejection"),
+            ("cargo-lock-queue", "serialized Cargo PR gate documentation"),
+        ] {
+            if !adr_text.contains(needle) {
+                errors.push(format!(
+                    "ADR 0005 policy drift in `{ADR_0005_REL_PATH}`: missing {desc} (`{needle}`)."
+                ));
+            }
+        }
+    }
+
+    let Ok(tls_policy_text) = fs::read_to_string(&tls_policy_path) else {
+        return errors;
+    };
+    if !experimental_tls_production_disallowed(&tls_policy_text) {
+        return errors;
+    }
+
+    let Ok(release_text) = fs::read_to_string(&release_wf_path) else {
+        return errors;
+    };
+
+    if !release_text.contains("RUST_BROWSER_BUILD_CHANNEL: \"production\"")
+        && !release_text.contains("RUST_BROWSER_BUILD_CHANNEL: production")
+    {
+        errors.push(
+            "ADR 0005 release drift in `.github/workflows/release.yml`: missing top-level `RUST_BROWSER_BUILD_CHANNEL: \"production\"` while `PureRustRustCryptoExperimental.is_production_release_allowed()` is `false`.".to_string(),
+        );
+    }
+
+    for env_key in ["DESKTOP_FEATURES", "DESKTOP_FFI_FEATURES", "MOBILE_FFI_FEATURES"] {
+        for raw_line in release_text.lines() {
+            let trimmed = raw_line.trim();
+            if let Some(rest) = trimmed.strip_prefix(&format!("{env_key}:")) {
+                let val = rest.trim().trim_matches(['"', '\'']);
+                if val.split(',').any(|f| f.trim() == "net") {
+                    errors.push(format!(
+                        "ADR 0005 release drift in `.github/workflows/release.yml`: `{env_key}` enables `net` on stable tags while `PureRustRustCryptoExperimental.is_production_release_allowed()` is `false`."
+                    ));
+                }
+            }
+        }
+    }
+
+    for banned_tls in ["rustls-rustcrypto", "rustls-pq-rustcrypto"] {
+        if !release_text.contains(banned_tls) {
+            errors.push(format!(
+                "ADR 0005 release drift in `.github/workflows/release.yml`: stable release SBOM checks must reject `{banned_tls}` while `PureRustRustCryptoExperimental.is_production_release_allowed()` is `false`."
+            ));
+        }
     }
 
     errors

@@ -376,6 +376,9 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const marker = "<!-- hot-surface-serialization-gate -->";
+            const CARGO_QUEUE_LABEL = "cargo-lock-queue";
+            const CARGO_SURFACE_LABEL = "hot-surface:cargo-manifests";
+            const CARGO_MANIFEST_RE = /(^|\/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$/;
             const STALE_BLOCKED_MINUTES = 30;
             const NON_BLOCKING_CHECKS = new Set([
               "Auto-Merge Readiness",
@@ -523,6 +526,37 @@ jobs:
               }
             };
 
+            const addLabelBestEffort = async (issueNumber, labelName) => {
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [labelName],
+                });
+                core.info(`Added label '${labelName}' to PR #${issueNumber}.`);
+              } catch (err) {
+                core.warning(`Could not add label '${labelName}' to PR #${issueNumber}: ${err.message}`);
+              }
+            };
+
+            const removeLabelIfPresent = async (issueNumber, labelName) => {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  name: labelName,
+                });
+                core.info(`Removed label '${labelName}' from PR #${issueNumber}.`);
+              } catch (err) {
+                if (err.status === 404) {
+                  return;
+                }
+                core.warning(`Could not remove label '${labelName}' from PR #${issueNumber}: ${err.message}`);
+              }
+            };
+
             let surfaces = [];
             if (fs.existsSync("hot-surfaces.json")) {
               try {
@@ -577,7 +611,19 @@ jobs:
               }
             }
 
+            const cargoMatchedFiles = prFiles.filter((file) => CARGO_MANIFEST_RE.test(file));
+            const touchesCargoManifests = cargoMatchedFiles.length > 0;
+            if (touchesCargoManifests && !touched.has(CARGO_SURFACE_LABEL)) {
+              touched.set(CARGO_SURFACE_LABEL, {
+                surface: { id: "cargo-manifests", label: CARGO_SURFACE_LABEL, lease: { status: "available" } },
+                matchedFiles: cargoMatchedFiles,
+              });
+            }
+
             if (touched.size === 0) {
+              if (prLabels.has(CARGO_QUEUE_LABEL)) {
+                await removeLabelIfPresent(pr.number, CARGO_QUEUE_LABEL);
+              }
               core.setOutput("deferred", "false");
               core.info(`PR #${pr.number} does not modify any registered hot surface.`);
               return;
@@ -653,9 +699,56 @@ jobs:
                 continue;
               }
 
+              const isCargoSurface = label === CARGO_SURFACE_LABEL;
+              const isOtherCargoPr = (other) => {
+                const otherLabels = (other.labels || []).map((l) => String(l.name || ""));
+                return (
+                  otherLabels.includes(CARGO_SURFACE_LABEL) ||
+                  otherLabels.includes(CARGO_QUEUE_LABEL) ||
+                  otherLabels.includes("dependencies")
+                );
+              };
+
+              if (isCargoSurface) {
+                // Guarantee at most one open Cargo PR holds auto-merge at a time (even if higher-numbered).
+                let activeAutoMergeHolder = null;
+                for (const other of openPrs) {
+                  if (other.number === pr.number || other.draft === true) continue;
+                  if (!isOtherCargoPr(other)) continue;
+                  let otherNode = null;
+                  try {
+                    otherNode = await fetchPrState(other.number);
+                  } catch (err) {
+                    core.warning(`Could not inspect auto-merge state for Cargo PR #${other.number}: ${err.message}`);
+                  }
+                  if (otherNode?.state === "OPEN" && !otherNode?.isDraft && Boolean(otherNode?.autoMergeRequest)) {
+                    activeAutoMergeHolder = {
+                      number: other.number,
+                      mergeState: String(otherNode.mergeStateStatus || "UNKNOWN"),
+                    };
+                    break;
+                  }
+                }
+                if (activeAutoMergeHolder) {
+                  conflicts.push({
+                    id: surface.id,
+                    label,
+                    holder: `PR #${activeAutoMergeHolder.number}`,
+                    reason: `active Cargo PR with auto-merge already enabled (\`mergeStateStatus=${activeAutoMergeHolder.mergeState}\`)`,
+                    skipped: [],
+                    matchedFiles,
+                  });
+                  continue;
+                }
+              }
+
               const lowerOverlapping = openPrs
                 .filter((other) => other.number < pr.number)
-                .filter((other) => (other.labels || []).some((l) => l.name === label))
+                .filter((other) =>
+                  isCargoSurface
+                    ? isOtherCargoPr(other)
+                    : (other.labels || []).some((l) => l.name === label)
+                )
                 .sort((a, b) => a.number - b.number);
 
               const skippedOnSurface = [];
@@ -746,6 +839,10 @@ jobs:
 
             if (conflicts.length > 0) {
               core.setOutput("deferred", "true");
+              const hasCargoConflict = conflicts.some((c) => c.label === CARGO_SURFACE_LABEL);
+              if (touchesCargoManifests && hasCargoConflict && !prLabels.has(CARGO_QUEUE_LABEL)) {
+                await addLabelBestEffort(pr.number, CARGO_QUEUE_LABEL);
+              }
               const lines = conflicts.map((c) => {
                 const paths = c.matchedFiles.length > 0
                   ? c.matchedFiles.map((p) => `\`${p}\``).join(", ")
@@ -755,6 +852,12 @@ jobs:
                   : "";
                 return `- **${c.id}** (\`${c.label}\`): active slot held by ${c.holder} (${c.reason})${skippedClause}; conflicting paths: ${paths}`;
               });
+              const cargoNotice = touchesCargoManifests && hasCargoConflict
+                ? [
+                    "",
+                    `Because this pull request edits Cargo manifest/lock files (\`Cargo.toml\`, \`Cargo.lock\`, or \`deny.toml\`), it has been queued with the \`${CARGO_QUEUE_LABEL}\` label so only one Cargo PR merges at a time and \`Cargo.lock\` stays conflict-free.`,
+                  ]
+                : [];
               const body = [
                 marker,
                 "### Auto-Merge Deferred: Hot-Surface Serialization Gate",
@@ -762,6 +865,7 @@ jobs:
                 `Auto-merge is temporarily deferred for PR #${pr.number} because another healthy pull request or active lease currently owns one or more overlapping hot surfaces:`,
                 "",
                 ...lines,
+                ...cargoNotice,
                 "",
                 "**Next steps:** Wait for the active pull request to merge or close (the re-evaluation sweep will automatically unblock this PR), rebase this branch onto `main`, or have Meta-Governance (`vZa1u10O19Q`) or Human-Centric Oversight (`7HFVeBF7sVM`) update `hot-surfaces.json`.",
               ].join("\n");
@@ -770,6 +874,9 @@ jobs:
               return;
             }
 
+            if (prLabels.has(CARGO_QUEUE_LABEL)) {
+              await removeLabelIfPresent(pr.number, CARGO_QUEUE_LABEL);
+            }
             core.setOutput("deferred", "false");
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
@@ -1299,7 +1406,9 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
           github.event.pull_request.merged == true ||
-          contains(join(github.event.pull_request.labels.*.name, ','), 'hot-surface:')
+          contains(join(github.event.pull_request.labels.*.name, ','), 'hot-surface:') ||
+          contains(join(github.event.pull_request.labels.*.name, ','), 'cargo-lock-queue') ||
+          contains(join(github.event.pull_request.labels.*.name, ','), 'dependencies')
         )
       )
     runs-on: ubuntu-latest
@@ -1328,6 +1437,9 @@ jobs:
             const repo = context.repo.repo;
             const repoFullName = `${owner}/${repo}`;
             const marker = "<!-- hot-surface-serialization-gate -->";
+            const CARGO_QUEUE_LABEL = "cargo-lock-queue";
+            const CARGO_SURFACE_LABEL = "hot-surface:cargo-manifests";
+            const CARGO_MANIFEST_RE = /(^|\/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$/;
             const OBSOLETE_PR_MARKER = "<!-- obsolete-pr-cleanup -->";
             const RESOLVED_ISSUE_MARKER = "<!-- resolved-issue-cleanup -->";
             const LINKED_PR_MARKER = "<!-- linked-pr-status -->";
@@ -1388,6 +1500,20 @@ jobs:
               [...new Set(files.filter((f) => !/(^|\/)tests\//.test(f)))].sort();
             const sameSortedArray = (a, b) =>
               a.length === b.length && a.every((v, i) => v === b[i]);
+
+            const addLabelBestEffort = async (issueNumber, labelName) => {
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [labelName],
+                });
+                core.info(`Sweep: added label '${labelName}' to PR #${issueNumber}.`);
+              } catch (err) {
+                core.warning(`Sweep: failed to add label '${labelName}' to PR #${issueNumber}: ${err.message}`);
+              }
+            };
 
             const removeLabelIfPresent = async (issueNumber, labelName) => {
               try {
@@ -1886,6 +2012,15 @@ jobs:
                 }
               }
 
+              const cargoMatchedFiles = prFiles.filter((file) => CARGO_MANIFEST_RE.test(file));
+              const touchesCargoManifests = cargoMatchedFiles.length > 0;
+              if (touchesCargoManifests && !touched.has(CARGO_SURFACE_LABEL)) {
+                touched.set(CARGO_SURFACE_LABEL, {
+                  surface: { id: "cargo-manifests", label: CARGO_SURFACE_LABEL, lease: { status: "available" } },
+                  matchedFiles: cargoMatchedFiles,
+                });
+              }
+
               const evaluatedChecks = await fetchLatestCheckRuns(prNode.headRefOid || pr.head?.sha);
               const evaluatedPrIsHealthy =
                 prNode.mergeStateStatus === "CLEAN" ||
@@ -1939,9 +2074,55 @@ jobs:
                   continue;
                 }
 
+                const isCargoSurface = label === CARGO_SURFACE_LABEL;
+                const isOtherCargoPr = (other) => {
+                  const otherLabels = (other.labels || []).map((l) => String(l.name || ""));
+                  return (
+                    otherLabels.includes(CARGO_SURFACE_LABEL) ||
+                    otherLabels.includes(CARGO_QUEUE_LABEL) ||
+                    otherLabels.includes("dependencies")
+                  );
+                };
+
+                if (isCargoSurface) {
+                  let activeAutoMergeHolder = null;
+                  for (const other of activeOpenPrs) {
+                    if (other.number === pr.number || other.draft === true) continue;
+                    if (!isOtherCargoPr(other)) continue;
+                    let otherNode = null;
+                    try {
+                      otherNode = await fetchPrState(other.number);
+                    } catch (err) {
+                      core.warning(`Sweep: could not inspect auto-merge state for Cargo PR #${other.number}: ${err.message}`);
+                    }
+                    if (otherNode?.state === "OPEN" && !otherNode?.isDraft && Boolean(otherNode?.autoMergeRequest)) {
+                      activeAutoMergeHolder = {
+                        number: other.number,
+                        mergeState: String(otherNode.mergeStateStatus || "UNKNOWN"),
+                      };
+                      break;
+                    }
+                  }
+                  if (activeAutoMergeHolder) {
+                    conflicts.push({
+                      id: surface.id,
+                      label,
+                      holder: `PR #${activeAutoMergeHolder.number}`,
+                      reason: `active Cargo PR with auto-merge already enabled (\`mergeStateStatus=${activeAutoMergeHolder.mergeState}\`)`,
+                      skipped: [],
+                      matchedFiles,
+                    });
+                    continue;
+                  }
+                }
+
                 const lowerOverlapping = activeOpenPrs
                   .filter((other) => other.number < pr.number)
-                  .filter((other) => (other.labels || []).some((l) => l.name === label))
+                  .filter((other) =>
+                    isCargoSurface
+                      ? isOtherCargoPr(other)
+                      : (other.labels || []).some((l) => l.name === label)
+                  )
                   .sort((a, b) => a.number - b.number);
 
                 const skippedOnSurface = [];
@@ -2022,9 +2203,17 @@ jobs:
               }
 
               if (conflicts.length > 0) {
+                const hasCargoConflict = conflicts.some((c) => c.label === CARGO_SURFACE_LABEL);
+                if (touchesCargoManifests && hasCargoConflict && !prLabels.has(CARGO_QUEUE_LABEL)) {
+                  await addLabelBestEffort(pr.number, CARGO_QUEUE_LABEL);
+                }
                 deferredCount += 1;
                 core.info(`Sweep: PR #${pr.number} remains deferred by ${conflicts.length} hot-surface conflict(s).`);
                 continue;
+              }
+
+              if (prLabels.has(CARGO_QUEUE_LABEL)) {
+                await removeLabelIfPresent(pr.number, CARGO_QUEUE_LABEL);
               }
 
               // Clear stale deferral comment if present (or record arbitration notes if unhealthy PRs were skipped).

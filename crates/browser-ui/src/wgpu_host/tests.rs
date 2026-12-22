@@ -3415,3 +3415,119 @@ fn narrow_viewport_clamps_bottom_sheet_drawer_right_drawer_and_safety_modal() {
         }
     }
 }
+
+#[test]
+fn wgpu_host_mixed_dpi_pre_resize_pixels_preserve_logical_viewport_and_request_scaled_size() {
+    let mut host = WgpuEguiUiHost::default();
+    let _ = host
+        .attach_surface(ViewportSize::new(1280, 800, 1.0))
+        .expect("attach should succeed");
+    let _ = host.drain_events();
+
+    let mut shell = HeadlessUiShell::new(
+        ViewportSize::new(1280, 800, 1.0),
+        HandoffState::Active {
+            mode: ControlMode::HumanGui,
+        },
+    );
+
+    // 1.0x -> 2.0x: winit reports pre-resize physical pixels (1280x800) when ScaleFactorChanged fires.
+    let (planned_2x, req_w_2x, req_h_2x) = host.plan_scale_factor_transition(1280, 800, 2.0);
+    assert_eq!(planned_2x, ViewportSize::new(1280, 800, 2.0));
+    assert_eq!((req_w_2x, req_h_2x), (2560, 1600));
+
+    let mut observed_2x = None;
+    let updated_2x = host.handle_scale_factor_changed(1280, 800, 2.0, |viewport| {
+        observed_2x = Some(viewport);
+        shell.update_viewport(viewport, crate::layout::SafeAreaInsets::default());
+    });
+    assert_eq!(updated_2x, ViewportSize::new(1280, 800, 2.0));
+    assert_eq!(observed_2x, Some(ViewportSize::new(1280, 800, 2.0)));
+    assert_eq!(
+        host.attachment_state(),
+        SurfaceAttachmentState::Attached {
+            viewport: ViewportSize::new(1280, 800, 2.0),
+            scale_factor: 2.0,
+            stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+        }
+    );
+    assert_eq!(shell.layout().viewport, ViewportSize::new(1280, 800, 2.0));
+
+    // 2.0x -> 1.0x: winit reports pre-resize physical pixels (2560x1600) when ScaleFactorChanged fires.
+    let (planned_1x, req_w_1x, req_h_1x) = host.plan_scale_factor_transition(2560, 1600, 1.0);
+    assert_eq!(planned_1x, ViewportSize::new(1280, 800, 1.0));
+    assert_eq!((req_w_1x, req_h_1x), (1280, 800));
+
+    let mut observed_1x = None;
+    let updated_1x = host.handle_scale_factor_changed(2560, 1600, 1.0, |viewport| {
+        observed_1x = Some(viewport);
+        shell.update_viewport(viewport, crate::layout::SafeAreaInsets::default());
+    });
+    assert_eq!(updated_1x, ViewportSize::new(1280, 800, 1.0));
+    assert_eq!(observed_1x, Some(ViewportSize::new(1280, 800, 1.0)));
+    assert_eq!(
+        host.attachment_state(),
+        SurfaceAttachmentState::Attached {
+            viewport: ViewportSize::new(1280, 800, 1.0),
+            scale_factor: 1.0,
+            stack: GraphicsStackProfile::UnifiedWgpu30Egui,
+        }
+    );
+    assert_eq!(shell.layout().viewport, ViewportSize::new(1280, 800, 1.0));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn desktop_window_attributes_enforce_320x240_logical_minimum_bounds() {
+    let expected_min = winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(320.0, 240.0));
+
+    let standard = super::runner::build_desktop_window_attributes(
+        "Rust Browser",
+        ViewportSize::new(1280, 800, 1.0),
+    );
+    assert_eq!(standard.title, "Rust Browser");
+    assert!(!standard.visible);
+    assert_eq!(standard.min_inner_size, Some(expected_min));
+    assert_eq!(
+        standard.inner_size,
+        Some(winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
+            1280.0, 800.0
+        )))
+    );
+
+    let clamped =
+        super::runner::build_desktop_window_attributes("Compact", ViewportSize::new(160, 120, 1.0));
+    assert_eq!(clamped.min_inner_size, Some(expected_min));
+    assert_eq!(clamped.inner_size, Some(expected_min));
+}
+
+#[test]
+fn format_egui_shortcut_combo_formats_macos_bracket_navigation_keys() {
+    let cmd_mods = egui::Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::keyboard::format_egui_shortcut_combo(egui::Key::OpenBracket, cmd_mods),
+        Some("Cmd+[".to_owned())
+    );
+    assert_eq!(
+        super::keyboard::format_egui_shortcut_combo(egui::Key::CloseBracket, cmd_mods),
+        Some("Cmd+]".to_owned())
+    );
+
+    let map = crate::ShortcutMap::default();
+    let back_combo = super::keyboard::format_egui_shortcut_combo(egui::Key::OpenBracket, cmd_mods)
+        .expect("OpenBracket must format");
+    let fwd_combo = super::keyboard::format_egui_shortcut_combo(egui::Key::CloseBracket, cmd_mods)
+        .expect("CloseBracket must format");
+    assert_eq!(
+        map.resolve_combo(&back_combo),
+        Some(crate::ShortcutAction::NavigateBack)
+    );
+    assert_eq!(
+        map.resolve_combo(&fwd_combo),
+        Some(crate::ShortcutAction::NavigateForward)
+    );
+}

@@ -431,13 +431,8 @@ impl WgpuEguiUiHost {
         }
 
         let viewport = self.config.initial_viewport;
-        let attrs = winit::window::Window::default_attributes()
-            .with_title(self.config.window_title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                f64::from(viewport.width.max(320)),
-                f64::from(viewport.height.max(240)),
-            ))
-            .with_visible(false);
+        let attrs =
+            runner::build_desktop_window_attributes(self.config.window_title.clone(), viewport);
         let window = std::sync::Arc::new(
             event_loop
                 .create_window(attrs)

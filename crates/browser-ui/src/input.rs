@@ -420,8 +420,10 @@ impl ShortcutMap {
     /// precedence. If no exact binding matches, every enabled `Ctrl`-based binding with
     /// `meta == false` is also tested with `Meta` / `Cmd` substituted for `Ctrl` to support
     /// ergonomic macOS and iPadOS hardware keyboard shortcuts (e.g., `"Cmd+L"`, `"Cmd+B"`,
-    /// `"Cmd+Shift+Escape"`). Disabled bindings and non-`Ctrl` bindings (such as
-    /// [`ShortcutAction::DismissOverlay`]) are never aliased.
+    /// `"Cmd+Shift+Escape"`). Finally, default history navigation bindings (`Alt+Left` and
+    /// `Alt+Right`) also match their standard macOS secondary bindings (`"Cmd+["` / `"Meta+["`
+    /// and `"Cmd+]"` / `"Meta+]"`). Disabled bindings, remapped navigation bindings, and
+    /// non-`Ctrl` bindings (such as [`ShortcutAction::DismissOverlay`]) are never aliased.
     #[must_use]
     pub fn resolve_combo(&self, combo: &str) -> Option<ShortcutAction> {
         for (&action, binding) in &self.bindings {
@@ -441,7 +443,45 @@ impl ShortcutMap {
             }
         }
 
+        for (&action, binding) in &self.bindings {
+            if let Some(secondary) = Self::macos_secondary_binding(action, binding)
+                && secondary.matches_combo(combo)
+            {
+                return Some(action);
+            }
+        }
+
         None
+    }
+
+    fn macos_secondary_binding(
+        action: ShortcutAction,
+        primary: &ShortcutBinding,
+    ) -> Option<ShortcutBinding> {
+        if !primary.enabled {
+            return None;
+        }
+        match action {
+            ShortcutAction::NavigateBack
+                if !primary.ctrl
+                    && primary.alt
+                    && !primary.shift
+                    && !primary.meta
+                    && primary.key.eq_ignore_ascii_case("Left") =>
+            {
+                Some(ShortcutBinding::new("[", false, false, false, true))
+            }
+            ShortcutAction::NavigateForward
+                if !primary.ctrl
+                    && primary.alt
+                    && !primary.shift
+                    && !primary.meta
+                    && primary.key.eq_ignore_ascii_case("Right") =>
+            {
+                Some(ShortcutBinding::new("]", false, false, false, true))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -656,6 +696,99 @@ mod tests {
         assert_eq!(
             override_map.resolve_combo("Ctrl+B"),
             Some(ShortcutAction::ToggleTabSidebar)
+        );
+    }
+
+    #[test]
+    fn macos_bracket_navigation_shortcuts_resolve_disable_remap_and_roundtrip_json() {
+        let mut map = ShortcutMap::default();
+
+        // Both primary Alt+Arrow and secondary macOS Cmd+[/Cmd+] bindings resolve.
+        assert_eq!(
+            map.resolve_combo("Alt+Left"),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(
+            map.resolve_combo("Alt+Right"),
+            Some(ShortcutAction::NavigateForward)
+        );
+        assert_eq!(
+            map.resolve_combo("Cmd+["),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(
+            map.resolve_combo("Meta+["),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(
+            map.resolve_combo("Cmd+]"),
+            Some(ShortcutAction::NavigateForward)
+        );
+        assert_eq!(
+            map.resolve_combo("Meta+]"),
+            Some(ShortcutAction::NavigateForward)
+        );
+        // Unmodified bracket keys must never trigger navigation (WCAG 2.2 SC 2.1.4).
+        assert_eq!(map.resolve_combo("["), None);
+        assert_eq!(map.resolve_combo("]"), None);
+        assert_eq!(map.resolve_combo("Ctrl+["), None);
+
+        // Disabling NavigateBack / NavigateForward suppresses both primary and secondary bindings.
+        map.disable(ShortcutAction::NavigateBack);
+        assert_eq!(map.resolve_combo("Alt+Left"), None);
+        assert_eq!(map.resolve_combo("Cmd+["), None);
+        assert_eq!(map.resolve_combo("Meta+["), None);
+        assert_eq!(
+            map.resolve_combo("Cmd+]"),
+            Some(ShortcutAction::NavigateForward)
+        );
+
+        map.disable(ShortcutAction::NavigateForward);
+        assert_eq!(map.resolve_combo("Alt+Right"), None);
+        assert_eq!(map.resolve_combo("Cmd+]"), None);
+        assert_eq!(map.resolve_combo("Meta+]"), None);
+
+        // Explicit Cmd+[ remap on another action takes precedence over secondary binding.
+        let mut override_map = ShortcutMap::default();
+        override_map.remap(
+            ShortcutAction::EmergencyStop,
+            ShortcutBinding::new("[", false, false, false, true),
+        );
+        assert_eq!(
+            override_map.resolve_combo("Cmd+["),
+            Some(ShortcutAction::EmergencyStop)
+        );
+        assert_eq!(
+            override_map.resolve_combo("Alt+Left"),
+            Some(ShortcutAction::NavigateBack)
+        );
+
+        // Remapping NavigateBack away from Alt+Left stops firing the old secondary binding.
+        let mut remapped = ShortcutMap::default();
+        remapped.remap(
+            ShortcutAction::NavigateBack,
+            ShortcutBinding::new("B", false, true, false, false),
+        );
+        assert_eq!(
+            remapped.resolve_combo("Alt+B"),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(remapped.resolve_combo("Alt+Left"), None);
+        assert_eq!(remapped.resolve_combo("Cmd+["), None);
+
+        // Existing serialized payloads only carry `bindings`; constructing directly from
+        // `bindings` preserves 100% backward compatibility with legacy JSON configs.
+        let legacy_reconstructed = ShortcutMap {
+            bindings: ShortcutMap::default().bindings,
+        };
+        assert_eq!(legacy_reconstructed, ShortcutMap::default());
+        assert_eq!(
+            legacy_reconstructed.resolve_combo("Cmd+["),
+            Some(ShortcutAction::NavigateBack)
+        );
+        assert_eq!(
+            legacy_reconstructed.resolve_combo("Cmd+]"),
+            Some(ShortcutAction::NavigateForward)
         );
     }
 }

@@ -10,7 +10,7 @@ This file lists all active third-party Rust crates resolved across `deny.toml` t
 
 - **Project License:** MIT ([`LICENSE`](./LICENSE))
 - **License & Supply-Chain Policy:** Enforced via [`deny.toml`](./deny.toml) and [`docs/adr/0003-pure-rust-policy-and-exception-registry.md`](./docs/adr/0003-pure-rust-policy-and-exception-registry.md)
-- **Total Third-Party Crates:** `696`
+- **Total Third-Party Crates:** `715`
 - **Generator Tool:** [`tools/repo-tool`](./tools/repo-tool/Cargo.toml) (deterministic `cargo metadata --format-version 1 --all-features --locked` filtered to active crates via `cargo tree` across `deny.toml` targets)
 
 ---
@@ -48,12 +48,12 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 
 | SPDX License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 297 |
-| `MIT` | 141 |
-| `Apache-2.0 OR MIT` | 84 |
+| `MIT OR Apache-2.0` | 305 |
+| `MIT` | 144 |
+| `Apache-2.0 OR MIT` | 88 |
 | `MIT/Apache-2.0` | 29 |
+| `Apache-2.0` | 26 |
 | `Unicode-3.0` | 25 |
-| `Apache-2.0` | 22 |
 | `MPL-2.0` | 18 |
 | `Unlicense OR MIT` | 15 |
 | `Zlib OR Apache-2.0 OR MIT` | 8 |
@@ -176,6 +176,9 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `cfg_aliases` | `0.2.2` | `MIT` | [https://github.com/katharostech/cfg_aliases](https://github.com/katharostech/cfg_aliases) |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/stream-ciphers](https://github.com/RustCrypto/stream-ciphers) |
 | `chacha20poly1305` | `0.11.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/AEADs](https://github.com/RustCrypto/AEADs) |
+| `ciborium` | `0.2.2` | `Apache-2.0` | [https://github.com/enarx/ciborium](https://github.com/enarx/ciborium) |
+| `ciborium-io` | `0.2.2` | `Apache-2.0` | [https://github.com/enarx/ciborium](https://github.com/enarx/ciborium) |
+| `ciborium-ll` | `0.2.2` | `Apache-2.0` | [https://github.com/enarx/ciborium](https://github.com/enarx/ciborium) |
 | `cipher` | `0.5.2` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `cmov` | `0.5.4` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `codespan-reporting` | `0.13.1` | `Apache-2.0` | [https://github.com/brendanzab/codespan](https://github.com/brendanzab/codespan) |
@@ -194,6 +197,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `core-graphics-types` | `0.1.3` | `MIT OR Apache-2.0` | [https://github.com/servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) |
 | `core_detect` | `1.0.0` | `MIT/Apache-2.0` | [https://github.com/thomcc/core_detect](https://github.com/thomcc/core_detect) |
 | `core_maths` | `0.1.1` | `MIT` | [https://github.com/robertbastian/core_maths](https://github.com/robertbastian/core_maths) |
+| `coset` | `0.4.2` | `Apache-2.0` | [https://github.com/google/coset](https://github.com/google/coset) |
 | `cow-utils` | `0.1.3` | `MIT` | [https://github.com/RReverser/cow-utils-rs](https://github.com/RReverser/cow-utils-rs) |
 | `cpubits` | `0.1.1` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `cpufeatures` | `0.3.2` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
@@ -223,6 +227,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `darling_macro` | `0.24.1` | `MIT` | [https://github.com/TedDriggs/darling](https://github.com/TedDriggs/darling) |
 | `dary_heap` | `0.3.9` | `MIT OR Apache-2.0` | [https://github.com/hanmertens/dary_heap](https://github.com/hanmertens/dary_heap) |
 | `dashmap` | `6.2.1` | `MIT` | [https://github.com/xacrimon/dashmap](https://github.com/xacrimon/dashmap) |
+| `data-encoding` | `2.11.1` | `MIT` | [https://github.com/ia0/data-encoding](https://github.com/ia0/data-encoding) |
 | `datasketches` | `0.5.0` | `Apache-2.0` | [https://github.com/apache/datasketches-rust](https://github.com/apache/datasketches-rust) |
 | `der` | `0.8.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | [https://github.com/jhpratt/deranged](https://github.com/jhpratt/deranged) |
@@ -375,6 +380,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `jni-sys` | `0.3.1` | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys` | `0.4.1` | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
 | `jni-sys-macros` | `0.4.1` | `MIT OR Apache-2.0` | [https://github.com/jni-rs/jni-sys](https://github.com/jni-rs/jni-sys) |
+| `keccak` | `0.2.4` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/sponges](https://github.com/RustCrypto/sponges) |
 | `keyring` | `4.2.0` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/keyring-rs](https://github.com/open-source-cooperative/keyring-rs) |
 | `keyring-core` | `1.1.0` | `MIT OR Apache-2.0` | [https://github.com/open-source-cooperative/keyring-core.git](https://github.com/open-source-cooperative/keyring-core.git) |
 | `khronos-egl` | `6.0.0` | `MIT/Apache-2.0` | [https://github.com/timothee-haudebourg/khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) |
@@ -406,6 +412,8 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `mio` | `1.2.6` | `MIT` | [https://github.com/tokio-rs/mio](https://github.com/tokio-rs/mio) |
+| `ml-dsa` | `0.1.3` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/signatures](https://github.com/RustCrypto/signatures) |
+| `module-lattice` | `0.2.7` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/KEMs](https://github.com/RustCrypto/KEMs) |
 | `monostate` | `0.1.18` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/monostate](https://github.com/dtolnay/monostate) |
 | `monostate-impl` | `0.1.18` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/monostate](https://github.com/dtolnay/monostate) |
 | `moxcms` | `0.8.2` | `BSD-3-Clause OR Apache-2.0` | [https://github.com/awxkee/moxcms.git](https://github.com/awxkee/moxcms.git) |
@@ -456,6 +464,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `ownedbytes` | `0.9.0` | `MIT` | [https://github.com/quickwit-oss/tantivy](https://github.com/quickwit-oss/tantivy) |
 | `p256` | `0.14.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
 | `p384` | `0.14.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
+| `p521` | `0.14.1` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) |
 | `parking` | `2.2.1` | `Apache-2.0 OR MIT` | [https://github.com/smol-rs/parking](https://github.com/smol-rs/parking) |
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
@@ -464,6 +473,12 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `parley_data` | `0.13.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/parley](https://github.com/linebender/parley) |
 | `parley_emoji` | `0.13.0` | `MIT` | [https://github.com/linebender/parley](https://github.com/linebender/parley) |
 | `parley_engine` | `0.13.0` | `Apache-2.0 OR MIT` | [https://github.com/linebender/parley](https://github.com/linebender/parley) |
+| `passkey` | `0.6.0` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
+| `passkey-authenticator` | `0.6.1` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
+| `passkey-client` | `0.6.1` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
+| `passkey-crypto` | `0.1.2` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
+| `passkey-transports` | `0.2.0` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
+| `passkey-types` | `0.6.1` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
 | `paste` | `1.0.15` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/paste](https://github.com/dtolnay/paste) |
 | `pastey` | `0.2.3` | `MIT OR Apache-2.0` | [https://github.com/as1100k/pastey](https://github.com/as1100k/pastey) |
 | `pbkdf2` | `0.13.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/password-hashes](https://github.com/RustCrypto/password-hashes) |
@@ -501,6 +516,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `profiling` | `1.0.18` | `MIT OR Apache-2.0` | [https://github.com/aclysma/profiling](https://github.com/aclysma/profiling) |
 | `psl` | `2.1.281` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl](https://github.com/addr-rs/psl) |
 | `psl-types` | `2.0.11` | `MIT/Apache-2.0` | [https://github.com/addr-rs/psl-types](https://github.com/addr-rs/psl-types) |
+| `public-suffix` | `0.2.0` | `MIT OR Apache-2.0` | [https://github.com/1Password/passkey-rs](https://github.com/1Password/passkey-rs) |
 | `publicsuffix` | `2.3.0` | `MIT/Apache-2.0` | [https://github.com/rushmorem/publicsuffix](https://github.com/rushmorem/publicsuffix) |
 | `pulldown-cmark` | `0.13.6` | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
 | `pulldown-cmark-escape` | `0.11.0` | `MIT` | [https://github.com/raphlinus/pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) |
@@ -581,6 +597,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `serde_repr` | `0.1.21` | `MIT OR Apache-2.0` | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | `serde_spanned` | `1.1.3` | `MIT OR Apache-2.0` | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `sha2` | `0.11.3` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
+| `shake` | `0.1.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/XOFs](https://github.com/RustCrypto/XOFs) |
 | `signal-hook-registry` | `1.4.9` | `MIT OR Apache-2.0` | [https://github.com/vorner/signal-hook](https://github.com/vorner/signal-hook) |
 | `signature` | `3.0.0` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | `simd-adler32` | `0.3.10` | `MIT` | [https://github.com/mcountryman/simd-adler32](https://github.com/mcountryman/simd-adler32) |
@@ -598,6 +615,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `spirv` | `0.4.0+sdk-1.4.341.0` | `Apache-2.0` | [https://github.com/gfx-rs/rspirv](https://github.com/gfx-rs/rspirv) |
 | `spki` | `0.8.1` | `Apache-2.0 OR MIT` | [https://github.com/RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `spm_precompiled` | `0.1.4` | `Apache-2.0` | [https://github.com/huggingface/spm_precompiled](https://github.com/huggingface/spm_precompiled) |
+| `sponge-cursor` | `0.1.0` | `MIT OR Apache-2.0` | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 | `sqlparser` | `0.64.0` | `Apache-2.0` | [https://github.com/apache/datafusion-sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs) |
 | `sse-stream` | `0.2.6` | `MIT OR Apache-2.0` | [https://github.com/4t145/sse-stream/](https://github.com/4t145/sse-stream/) |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | [https://github.com/storyyeller/stable_deref_trait](https://github.com/storyyeller/stable_deref_trait) |
@@ -605,7 +623,9 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `string_cache` | `0.11.0` | `MIT OR Apache-2.0` | [https://github.com/servo/string-cache](https://github.com/servo/string-cache) |
 | `string_cache_codegen` | `0.11.2` | `MIT OR Apache-2.0` | [https://github.com/servo/string-cache](https://github.com/servo/string-cache) |
 | `strsim` | `0.11.1` | `MIT` | [https://github.com/rapidfuzz/strsim-rs](https://github.com/rapidfuzz/strsim-rs) |
+| `strum` | `0.27.2` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
 | `strum` | `0.28.0` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
+| `strum_macros` | `0.27.2` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
 | `strum_macros` | `0.28.0` | `MIT` | [https://github.com/Peternator7/strum](https://github.com/Peternator7/strum) |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | [https://github.com/dalek-cryptography/subtle](https://github.com/dalek-cryptography/subtle) |
 | `symphonia` | `0.6.1` | `MPL-2.0` | [https://github.com/pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
@@ -731,7 +751,6 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | `0.101.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
-| `windows-sys` | `0.59.0` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-threading` | `0.2.1` | `MIT OR Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |

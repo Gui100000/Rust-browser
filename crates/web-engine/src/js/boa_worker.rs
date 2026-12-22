@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::fmt;
-#[cfg(test)]
 use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(test)]
@@ -17,6 +16,10 @@ use boa_engine::{
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source, js_string,
 };
 
+use super::webauthn_bridge::{
+    JsWebAuthnHost, build_navigator_credentials, register_public_key_credential_global,
+    set_active_webauthn_host, set_active_webauthn_origin,
+};
 use super::{JsExecutionLimits, JsPageContext, JsRuntime, validate_script};
 use crate::backend::{DomMutation, EngineError, MutationJournal};
 use crate::semantic::NodeId;
@@ -189,6 +192,7 @@ fn register_navigator_global(
     } else {
         JsValue::null()
     };
+    let credentials = build_navigator_credentials(context);
     let navigator = ObjectInitializer::new(context)
         .property(
             js_string!("globalPrivacyControl"),
@@ -196,6 +200,11 @@ fn register_navigator_global(
             readonly_prop,
         )
         .property(js_string!("doNotTrack"), dnt_value, readonly_prop)
+        .property(
+            js_string!("credentials"),
+            JsValue::from(credentials),
+            readonly_prop,
+        )
         .build();
     let desc = PropertyDescriptor::builder()
         .value(navigator)
@@ -216,6 +225,7 @@ fn init_context(limits: JsExecutionLimits) -> Result<Context, EngineError> {
     register_location_global(&mut context, "")?;
     register_document_global(&mut context, "", "")?;
     register_navigator_global(&mut context, true, false)?;
+    register_public_key_credential_global(&mut context)?;
     super::web_apis::register_web_api_globals(&mut context, limits)?;
     Ok(context)
 }
@@ -271,6 +281,7 @@ fn sync_page_globals(
     }
 
     register_navigator_global(context, page.global_privacy_control, page.send_do_not_track)?;
+    set_active_webauthn_origin(&page.url);
 
     *last_page = Some(page.clone());
     Ok(())
@@ -294,7 +305,10 @@ fn eval_in_context(
 
     let eval_result = context
         .eval(Source::from_bytes(script.as_bytes()))
-        .and_then(|value| value.to_string(context));
+        .and_then(|value| {
+            let _ = context.run_jobs();
+            value.to_string(context)
+        });
 
     match eval_result {
         Ok(js_str) => {
@@ -329,16 +343,26 @@ pub(super) struct BoaContextEngine {
     limits: JsExecutionLimits,
     context: Context,
     last_page: Option<JsPageContext>,
+    webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
 }
 
 impl BoaContextEngine {
     pub(super) fn new(limits: JsExecutionLimits) -> Result<Self, EngineError> {
+        Self::with_webauthn_host(limits, None)
+    }
+
+    pub(super) fn with_webauthn_host(
+        limits: JsExecutionLimits,
+        webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
+    ) -> Result<Self, EngineError> {
         let clamped = limits.clamped();
+        set_active_webauthn_host(webauthn_host.clone());
         let context = init_context(clamped)?;
         Ok(Self {
             limits: clamped,
             context,
             last_page: None,
+            webauthn_host,
         })
     }
 
@@ -352,6 +376,7 @@ impl BoaContextEngine {
         page: &JsPageContext,
     ) -> Result<String, EngineError> {
         validate_script(script, self.limits)?;
+        set_active_webauthn_host(self.webauthn_host.clone());
         eval_in_context(
             &mut self.context,
             self.limits,
@@ -368,6 +393,7 @@ impl BoaContextEngine {
         page: &JsPageContext,
     ) -> Result<(String, Vec<DomMutation>), EngineError> {
         validate_script(script, self.limits)?;
+        set_active_webauthn_host(self.webauthn_host.clone());
         eval_in_context(
             &mut self.context,
             self.limits,
@@ -379,6 +405,8 @@ impl BoaContextEngine {
 
     pub(super) fn reset(&mut self) -> Result<(), EngineError> {
         PENDING_MUTATIONS.with(|queue| queue.borrow_mut().clear());
+        set_active_webauthn_host(self.webauthn_host.clone());
+        set_active_webauthn_origin("");
         let fresh = init_context(self.limits)?;
         self.context = fresh;
         self.last_page = None;
@@ -425,6 +453,7 @@ struct WorkerHandle {
 
 fn spawn_worker(
     limits: JsExecutionLimits,
+    webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
     #[cfg(test)] worker_alive: Arc<AtomicBool>,
 ) -> Option<WorkerHandle> {
     let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(WORKER_CHANNEL_BOUND);
@@ -440,7 +469,7 @@ fn spawn_worker(
                 alive: worker_alive,
             };
 
-            let mut engine = match BoaContextEngine::new(limits) {
+            let mut engine = match BoaContextEngine::with_webauthn_host(limits, webauthn_host) {
                 Ok(eng) => eng,
                 Err(_) => return,
             };
@@ -493,6 +522,7 @@ fn spawn_worker(
 /// on mobile targets (`Android`/`iOS`) and environments without a subprocess worker binary.
 pub struct BoaJsRuntime {
     limits: JsExecutionLimits,
+    webauthn_host: Option<Arc<dyn JsWebAuthnHost>>,
     worker: Mutex<Option<WorkerHandle>>,
     #[cfg(test)]
     worker_alive: Arc<AtomicBool>,
@@ -535,10 +565,19 @@ impl BoaJsRuntime {
         let clamped = limits.clamped();
         Self {
             limits: clamped,
+            webauthn_host: None,
             worker: Mutex::new(None),
             #[cfg(test)]
             worker_alive: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attaches an optional host-side [`JsWebAuthnHost`] callback to service
+    /// `navigator.credentials` and `PublicKeyCredential` calls.
+    #[must_use]
+    pub fn with_webauthn_host(mut self, host: Arc<dyn JsWebAuthnHost>) -> Self {
+        self.webauthn_host = Some(host);
+        self
     }
 
     /// Returns `true` when the lazily spawned `"boa-js-worker"` thread is currently active.
@@ -572,6 +611,7 @@ impl BoaJsRuntime {
             self.worker_alive.store(true, Ordering::SeqCst);
             let handle = spawn_worker(
                 self.limits,
+                self.webauthn_host.clone(),
                 #[cfg(test)]
                 Arc::clone(&self.worker_alive),
             );

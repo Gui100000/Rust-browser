@@ -81,8 +81,22 @@ pub struct CompatibilityAnalyzer;
 impl CompatibilityAnalyzer {
     /// Inspects a parsed [`DomDocument`] (markup, inline/block CSS, and inline scripts)
     /// and returns all structured [`CompatibilityDiagnostic`] items discovered.
+    ///
+    /// Assumes WebAuthn / Passkeys are disabled (`webauthn_available = false`). Use
+    /// [`Self::analyze_document_with_webauthn`] when a live WebAuthn provider is active.
     #[must_use]
     pub fn analyze_document(doc: &DomDocument) -> Vec<CompatibilityDiagnostic> {
+        Self::analyze_document_with_webauthn(doc, false)
+    }
+
+    /// Inspects a parsed [`DomDocument`] (markup, inline/block CSS, and inline scripts)
+    /// and returns all structured [`CompatibilityDiagnostic`] items discovered, reflecting
+    /// whether a live WebAuthn / Passkeys provider is available (`webauthn_available`).
+    #[must_use]
+    pub fn analyze_document_with_webauthn(
+        doc: &DomDocument,
+        webauthn_available: bool,
+    ) -> Vec<CompatibilityDiagnostic> {
         let mut diagnostics = Vec::new();
 
         for css in &doc.stylesheets {
@@ -90,7 +104,7 @@ impl CompatibilityAnalyzer {
         }
 
         for script in &doc.scripts {
-            Self::analyze_script_into(script, &mut diagnostics);
+            Self::analyze_script_into(script, webauthn_available, &mut diagnostics);
         }
 
         for node in &doc.nodes {
@@ -134,11 +148,21 @@ impl CompatibilityAnalyzer {
     }
 
     /// Inspects a JavaScript snippet for legacy Web APIs, proprietary DRM/EME, Wasm, or
-    /// WebAuthn/Passkeys usage.
+    /// WebAuthn/Passkeys usage, assuming WebAuthn is disabled (`webauthn_available = false`).
     #[must_use]
     pub fn analyze_script(script: &str) -> Vec<CompatibilityDiagnostic> {
+        Self::analyze_script_with_webauthn(script, false)
+    }
+
+    /// Inspects a JavaScript snippet for legacy Web APIs, proprietary DRM/EME, Wasm, or
+    /// WebAuthn/Passkeys usage, reflecting whether a live WebAuthn provider is available.
+    #[must_use]
+    pub fn analyze_script_with_webauthn(
+        script: &str,
+        webauthn_available: bool,
+    ) -> Vec<CompatibilityDiagnostic> {
         let mut out = Vec::new();
-        Self::analyze_script_into(script, &mut out);
+        Self::analyze_script_into(script, webauthn_available, &mut out);
         out
     }
 
@@ -230,7 +254,11 @@ impl CompatibilityAnalyzer {
         }
     }
 
-    fn analyze_script_into(script: &str, out: &mut Vec<CompatibilityDiagnostic>) {
+    fn analyze_script_into(
+        script: &str,
+        webauthn_available: bool,
+        out: &mut Vec<CompatibilityDiagnostic>,
+    ) {
         const DRM_PATTERNS: &[(&str, &str)] = &[
             (
                 "requestMediaKeySystemAccess",
@@ -311,23 +339,34 @@ impl CompatibilityAnalyzer {
             });
         }
 
-        const WEBAUTHN_PATTERNS: &[(&str, &str)] = &[
+        const WEBAUTHN_PATTERNS: &[(&str, &str, &str)] = &[
             (
                 "navigator.credentials",
+                "Passkeys and WebAuthn sign-in (navigator.credentials) are enabled via the Pure-Rust provider and require human approval before credential access.",
                 "Passkeys and WebAuthn sign-in (navigator.credentials) are not yet enabled in this browser. Use an alternative sign-in method (such as a password or email code) or hand off sign-in to a human.",
             ),
             (
                 "PublicKeyCredential",
+                "Passkeys and WebAuthn sign-in (PublicKeyCredential) are enabled via the Pure-Rust provider and require human approval before credential access.",
                 "Passkeys and WebAuthn sign-in (PublicKeyCredential) are not yet enabled in this browser. Use an alternative sign-in method (such as a password or email code) or hand off sign-in to a human.",
             ),
         ];
-        for &(pattern, msg) in WEBAUTHN_PATTERNS {
+        let (severity, use_live_msg) = if webauthn_available {
+            (CompatibilitySeverity::Info, true)
+        } else {
+            (CompatibilitySeverity::Unsupported, false)
+        };
+        for &(pattern, live_msg, disabled_msg) in WEBAUTHN_PATTERNS {
             if script.contains(pattern) {
                 out.push(CompatibilityDiagnostic {
                     category: WebFeatureCategory::WebAuthn,
-                    severity: CompatibilitySeverity::Unsupported,
+                    severity,
                     feature: pattern.to_owned(),
-                    message: msg.to_owned(),
+                    message: if use_live_msg {
+                        live_msg.to_owned()
+                    } else {
+                        disabled_msg.to_owned()
+                    },
                 });
             }
         }
@@ -481,5 +520,50 @@ mod tests {
                 .any(|d| d.category == WebFeatureCategory::WebAuthn),
             "ordinary script must not trigger WebAuthn diagnostics, got {ordinary_diags:?}"
         );
+    }
+
+    #[test]
+    fn analyzer_reports_info_when_live_webauthn_provider_is_available() {
+        let passkey_html = r#"<html><head><script>
+            async function signIn() {
+                if (window.PublicKeyCredential) {
+                    await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } });
+                }
+            }
+        </script></head><body><button>Sign in with Passkey</button></body></html>"#;
+
+        let doc = DomDocument::parse_html(passkey_html);
+        let live_diags = CompatibilityAnalyzer::analyze_document_with_webauthn(&doc, true);
+        for expected_feature in ["navigator.credentials", "PublicKeyCredential"] {
+            assert!(
+                live_diags.iter().any(|d| {
+                    d.category == WebFeatureCategory::WebAuthn
+                        && d.severity == CompatibilitySeverity::Info
+                        && d.feature == expected_feature
+                        && d.message.contains("enabled")
+                }),
+                "expected WebAuthn Info diagnostic for {expected_feature}, got {live_diags:?}"
+            );
+        }
+
+        let disabled_diags = CompatibilityAnalyzer::analyze_script_with_webauthn(
+            "navigator.credentials.create({})",
+            false,
+        );
+        assert!(disabled_diags.iter().any(|d| {
+            d.category == WebFeatureCategory::WebAuthn
+                && d.severity == CompatibilitySeverity::Unsupported
+                && d.feature == "navigator.credentials"
+        }));
+
+        let enabled_script_diags = CompatibilityAnalyzer::analyze_script_with_webauthn(
+            "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()",
+            true,
+        );
+        assert!(enabled_script_diags.iter().any(|d| {
+            d.category == WebFeatureCategory::WebAuthn
+                && d.severity == CompatibilitySeverity::Info
+                && d.feature == "PublicKeyCredential"
+        }));
     }
 }

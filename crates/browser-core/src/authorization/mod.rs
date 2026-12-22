@@ -30,6 +30,8 @@ mod oauth_vault;
 mod risk;
 mod store;
 mod webauthn;
+#[cfg(feature = "webauthn")]
+mod webauthn_passkey;
 
 #[cfg(test)]
 mod tests;
@@ -58,3 +60,5 @@ pub use self::webauthn::{
     WebAuthnCreationResponse, WebAuthnError, WebAuthnProvider, WebAuthnUserVerification,
     enforce_webauthn_taint_policy,
 };
+#[cfg(feature = "webauthn")]
+pub use self::webauthn_passkey::{PASSKEY_STORAGE_KEY_HANDLE, PasskeyWebAuthnProvider};

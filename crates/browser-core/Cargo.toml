@@ -35,9 +35,26 @@ updater = [
     "dep:semver",
     "dep:serde_json",
 ]
+# Opt-in Pure-Rust WebAuthn / Passkeys provider (`PasskeyWebAuthnProvider`) with encrypted redb storage.
+webauthn = [
+    "dep:base64",
+    "dep:chacha20poly1305",
+    "dep:futures-lite",
+    "dep:getrandom",
+    "dep:passkey",
+    "dep:redb",
+    "dep:serde_json",
+    "dep:url",
+    "dep:zeroize",
+]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+passkey = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 serde.workspace = true
@@ -45,12 +62,13 @@ serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-futures-lite = { workspace = true, optional = true }
 oo7 = { workspace = true, optional = true }
 
 [lints]

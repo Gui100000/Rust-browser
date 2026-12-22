@@ -366,6 +366,10 @@ pub(crate) fn sync_shell_from_app_with_stats(
         let dst_log = shell.action_log_viewer_mut();
         if app_log.export_revision() != dst_log.export_revision() {
             dst_log.sync_export_from(app_log);
+        } else if dst_log.last_export_status != app_log.last_export_status {
+            dst_log
+                .last_export_status
+                .clone_from(&app_log.last_export_status);
         }
     }
 

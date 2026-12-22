@@ -3,22 +3,21 @@
 //! [`BrowserApp`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use browser_core::action_log::{
-    ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
-};
 use browser_core::{
-    BookmarkId, ControlMode, CoreError, DownloadId, ExecutionMode, HandoffState, HistoryEntryId,
-    TabManager, TabState, TrustLevel, ViewportSize, redact_sensitive_text,
+    BookmarkId, ControlMode, DownloadId, HandoffState, HistoryEntryId, TabManager, TabState,
+    TrustLevel, ViewportSize,
 };
 use browser_ui::{
-    ChromeRenderAction, DesktopLoopCallbackEvent, FrameSurfaceUpdate, GraphicsStackProfile,
-    HeadlessUiShell, InputEvent, PreAuthDecisionCommand, PreAuthDecisionWithMessage,
-    SafeAreaInsets, SafetyPromptActionKind, SafetyPromptModel, UiHost, UiHostCommand, UiHostError,
-    UiShell, WgpuEguiUiHost, WgpuHostConfig, WgpuHostProxy,
+    ChromeRenderAction, DesktopLoopCallbackEvent, GraphicsStackProfile, HeadlessUiShell,
+    InputEvent, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafeAreaInsets,
+    SafetyPromptActionKind, SafetyPromptModel, UiHostCommand, UiShell, WgpuEguiUiHost,
+    WgpuHostConfig, WgpuHostProxy,
 };
 use web_engine::WebEngineBackend;
+
+#[path = "desktop_host_raster.rs"]
+mod desktop_host_raster;
 
 pub use crate::desktop_background_nav::BackgroundNavigationCoordinator;
 use crate::desktop_background_nav::{
@@ -27,11 +26,14 @@ use crate::desktop_background_nav::{
 use crate::desktop_host_commands::{
     apply_desktop_clear_browsing_data, apply_desktop_clear_history, drain_live_shell_commands,
 };
-pub use crate::desktop_host_sync::sync_shell_from_app;
 use crate::desktop_host_sync::{
     apply_async_handoff_resolutions, async_handoff_request_for_prompt, desktop_display_status,
     format_desktop_host_startup_error, format_display_preflight_error, prepare_desktop_live_shell,
     sync_media_editor_reset_state,
+};
+pub use crate::desktop_host_sync::{drain_bridge_commands, sync_shell_from_app};
+pub(crate) use crate::desktop_host_sync::{
+    record_desktop_core_error, record_redacted_desktop_error,
 };
 use crate::desktop_host_viewport::{
     handle_desktop_viewport_click, handle_desktop_viewport_text_input,
@@ -39,117 +41,13 @@ use crate::desktop_host_viewport::{
 use crate::desktop_hotswap::{ActiveLoopbackBridge, detach_to_background, handle_host_event};
 use crate::live_session::AsyncHandoffResolutionRequest;
 use crate::{BrowserApp, BrowserAppSession};
-
-static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-fn next_viewport_frame_sequence() -> u64 {
-    NEXT_VIEWPORT_FRAME_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Rasterizes the active page in [`BrowserApp::web_engine`] to tightly packed RGBA8 pixels and
-/// presents it directly onto `host` via [`UiHost::present_frame`].
-///
-/// # Errors
-/// Returns [`UiHostError`] if `host` is detached or shut down.
-pub fn present_active_page_frame(
-    app: &BrowserApp,
-    host: &mut WgpuEguiUiHost,
-) -> Result<(), UiHostError> {
-    let viewport = app.ui().layout().viewport;
-    let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
-    let seq = next_viewport_frame_sequence();
-    let update =
-        FrameSurfaceUpdate::cpu_rgba(viewport, width, height, &rgba, Vec::new(), Some(seq));
-    host.present_frame(&update)
-}
-
-/// Rasterizes the active page in [`BrowserApp::web_engine`] to tightly packed RGBA8 pixels and
-/// forwards it through `proxy` so the main-thread desktop event loop uploads it via
-/// [`UiHost::present_frame`].
-///
-/// # Errors
-/// Returns [`UiHostError`] if `proxy` has shut down or payload sizing fails.
-pub fn send_active_page_frame(app: &BrowserApp, proxy: &WgpuHostProxy) -> Result<(), UiHostError> {
-    let viewport = app.ui().layout().viewport;
-    let (width, height, rgba) = app.web_engine().render_viewport_rgba(false);
-    let seq = next_viewport_frame_sequence();
-    proxy.present_cpu_rgba_frame(viewport, width, height, rgba, Some(seq))
-}
-
-/// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
-/// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
-pub fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) -> usize {
-    let mut applied = 0;
-    for command in app.drain_host_commands() {
-        match host.apply_command(command) {
-            Ok(Some(event)) => {
-                app.process_host_event(event);
-                applied += 1;
-            }
-            Ok(None) => {
-                applied += 1;
-            }
-            Err(err) => {
-                eprintln!("Rust-browser host bridge command skipped: {err}");
-            }
-        }
-    }
-    applied
-}
-
-const DESKTOP_NAVIGATION_FAILED_STATUS: &str =
-    "Unable to load page. Check your connection or select Reload.";
-
-/// Records a redacted desktop GUI action error in [`BrowserApp::action_log_store`] and returns
-/// the user-facing redacted status message for live-region / status-bar announcement.
-pub(crate) fn record_redacted_desktop_error(
-    app: &mut BrowserApp,
-    action_kind: &str,
-    raw_error: &str,
-) -> String {
-    let redacted = redact_sensitive_text(raw_error.trim());
-    let summary = format!("Desktop action '{action_kind}' failed: {redacted}");
-    record_desktop_error_log_entry(app, action_kind, summary.clone());
-    summary
-}
-
-fn record_desktop_error_log_entry(app: &mut BrowserApp, action_kind: &str, summary: String) {
-    let session_id = app.tabs().session_id().0.clone();
-    let active_tab_id = app.tabs().active_tab().map(|tab| tab.id.0);
-    let mut entry = BrowserActionLogEntry::new(
-        ActionActorSegment::Human,
-        action_kind,
-        summary,
-        ActionSeverity::Error,
-        ActionOutcome::Failed,
-    )
-    .with_session_id(session_id)
-    .with_trust_level(TrustLevel::UserDirect)
-    .with_error_code("DESKTOP_GUI_ACTION_FAILED")
-    .with_tag("desktop_gui");
-    if let Some(tab_id) = active_tab_id {
-        entry = entry.with_tab_id(tab_id);
-    }
-    app.record_action_log(entry);
-}
-
-pub(crate) fn record_desktop_core_error(
-    app: &mut BrowserApp,
-    action_kind: &str,
-    err: &CoreError,
-) -> String {
-    if matches!(err, CoreError::NavigationFailed(_)) {
-        let redacted = redact_sensitive_text(err.to_string().trim());
-        record_desktop_error_log_entry(
-            app,
-            action_kind,
-            format!("{DESKTOP_NAVIGATION_FAILED_STATUS} ({redacted})"),
-        );
-        DESKTOP_NAVIGATION_FAILED_STATUS.to_owned()
-    } else {
-        record_redacted_desktop_error(app, action_kind, &err.to_string())
-    }
-}
+pub use desktop_host_raster::{
+    ScrollRasterStats, ScrollRasterWorker, present_active_page_frame,
+    present_active_page_frame_with_buffer, send_active_page_frame,
+};
+use desktop_host_raster::{
+    apply_coalesced_scroll, dispatch_viewport_frame_refresh, send_sync_viewport_frame_or_log,
+};
 
 /// Processes a single rendered desktop chrome frame:
 /// 1. Drains all queued [`browser_ui::ShellActionCommand`] variants from `live_shell` into [`BrowserApp`].
@@ -187,6 +85,29 @@ pub fn process_desktop_frame_with_coordinator(
         nav_coordinator,
         None,
         None,
+        None,
+    );
+}
+
+/// Processes a single rendered desktop chrome frame using optional off-thread navigation and
+/// strictly single-slot latest-wins scroll rasterization workers.
+pub fn process_desktop_frame_with_workers(
+    app: &mut BrowserApp,
+    live_shell: &mut HeadlessUiShell,
+    actions: &[ChromeRenderAction],
+    host_proxy: Option<&WgpuHostProxy>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    scroll_worker: Option<&mut ScrollRasterWorker>,
+) {
+    process_desktop_frame_internal(
+        app,
+        live_shell,
+        actions,
+        host_proxy,
+        nav_coordinator,
+        scroll_worker,
+        None,
+        None,
     );
 }
 
@@ -197,6 +118,7 @@ fn process_desktop_frame_internal(
     actions: &[ChromeRenderAction],
     host_proxy: Option<&WgpuHostProxy>,
     mut nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    scroll_worker: Option<&mut ScrollRasterWorker>,
     mut loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     mut pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
 ) {
@@ -205,6 +127,7 @@ fn process_desktop_frame_internal(
     let mut pre_auth_resolved_via_command = false;
     let mut media_edits_reset = false;
     let mut needs_viewport_frame_refresh = false;
+    let mut needs_scroll_raster = false;
 
     drain_live_shell_commands(
         app,
@@ -218,7 +141,29 @@ fn process_desktop_frame_internal(
         &mut errors,
     );
 
+    let mut pending_scroll_dx = 0.0f32;
+    let mut pending_scroll_dy = 0.0f32;
+    let mut has_pending_scroll = false;
+
     for action in actions {
+        if let ChromeRenderAction::ScrollViewport { delta_x, delta_y } = action {
+            if delta_x.is_finite() {
+                pending_scroll_dx += *delta_x;
+            }
+            if delta_y.is_finite() {
+                pending_scroll_dy += *delta_y;
+            }
+            has_pending_scroll = true;
+            continue;
+        }
+        if has_pending_scroll {
+            if apply_coalesced_scroll(app, pending_scroll_dx, pending_scroll_dy) {
+                needs_scroll_raster = true;
+            }
+            pending_scroll_dx = 0.0;
+            pending_scroll_dy = 0.0;
+            has_pending_scroll = false;
+        }
         if pre_auth_resolved_via_command
             && let ChromeRenderAction::ResolveSafetyPrompt { action, pre_auth } = action
         {
@@ -245,6 +190,9 @@ fn process_desktop_frame_internal(
             needs_viewport_frame_refresh = true;
         }
     }
+    if has_pending_scroll && apply_coalesced_scroll(app, pending_scroll_dx, pending_scroll_dy) {
+        needs_scroll_raster = true;
+    }
 
     if let Some(proxy) = host_proxy {
         for command in app.drain_host_commands() {
@@ -256,16 +204,14 @@ fn process_desktop_frame_internal(
                 ));
             }
         }
-        if needs_viewport_frame_refresh
-            && app.status_summary().execution_mode == ExecutionMode::Gui
-            && let Err(err) = send_active_page_frame(app, proxy)
-        {
-            errors.push(record_redacted_desktop_error(
-                app,
-                "desktop.viewport_frame",
-                &err.to_string(),
-            ));
-        }
+        dispatch_viewport_frame_refresh(
+            app,
+            proxy,
+            needs_viewport_frame_refresh,
+            needs_scroll_raster,
+            scroll_worker,
+            &mut errors,
+        );
     }
 
     sync_shell_from_app(app, live_shell);
@@ -640,17 +586,7 @@ fn apply_chrome_action_internal(
             false
         }
         ChromeRenderAction::ScrollViewport { delta_x, delta_y } => {
-            let before = app.web_engine().scroll_offset();
-            let after = app
-                .orchestrator_mut()
-                .engine_mut()
-                .scroll_by(-*delta_x, -*delta_y);
-            if after != before {
-                app.sync_viewport_accessibility();
-                true
-            } else {
-                false
-            }
+            apply_coalesced_scroll(app, *delta_x, *delta_y)
         }
         ChromeRenderAction::ClickViewport { local_x, local_y } => handle_desktop_viewport_click(
             app,
@@ -702,6 +638,7 @@ pub(crate) fn handle_desktop_loop_event_with_coordinator(
         nav_coordinator,
         None,
         None,
+        None,
     );
 }
 
@@ -713,6 +650,7 @@ fn handle_desktop_loop_event_internal(
     proxy: &WgpuHostProxy,
     on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    scroll_worker: Option<&mut ScrollRasterWorker>,
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
     pending_async_resolutions: Option<&mut Vec<AsyncHandoffResolutionRequest>>,
 ) {
@@ -742,9 +680,7 @@ fn handle_desktop_loop_event_internal(
             {
                 sync_shell_from_app(app, shell);
             }
-            if let Err(err) = send_active_page_frame(app, proxy) {
-                eprintln!("Rust-browser initial viewport frame skipped: {err}");
-            }
+            send_sync_viewport_frame_or_log(app, proxy, scroll_worker.as_deref(), "initial");
         }
         DesktopLoopCallbackEvent::FirstFramePresented => {
             if let Some(callback) = on_boot_ready.take() {
@@ -758,6 +694,7 @@ fn handle_desktop_loop_event_internal(
                 actions,
                 Some(proxy),
                 nav_coordinator,
+                scroll_worker,
                 loopback_bridge,
                 pending_async_resolutions,
             );
@@ -765,9 +702,7 @@ fn handle_desktop_loop_event_internal(
         DesktopLoopCallbackEvent::ViewportResized(viewport) => {
             app.handle_viewport_resize(viewport, SafeAreaInsets::default());
             shell.update_viewport(viewport, SafeAreaInsets::default());
-            if let Err(err) = send_active_page_frame(app, proxy) {
-                eprintln!("Rust-browser resized viewport frame skipped: {err}");
-            }
+            send_sync_viewport_frame_or_log(app, proxy, scroll_worker.as_deref(), "resized");
         }
         DesktopLoopCallbackEvent::BackgroundWakeup => {
             if let Some(coordinator) = nav_coordinator {
@@ -791,19 +726,15 @@ fn handle_desktop_loop_event_internal(
                 }) {
                     eprintln!("Rust-browser handoff escalation attach skipped: {err}");
                 }
-            } else if app.surface_attachment_state().is_attached()
-                && let Err(err) = send_active_page_frame(app, proxy)
-            {
-                eprintln!("Rust-browser wakeup viewport frame skipped: {err}");
+            } else if app.surface_attachment_state().is_attached() {
+                send_sync_viewport_frame_or_log(app, proxy, scroll_worker.as_deref(), "wakeup");
             }
         }
         DesktopLoopCallbackEvent::ThemeChanged { prefers_dark } => {
             app.set_system_color_scheme(prefers_dark);
             shell.set_system_prefers_dark(Some(prefers_dark));
             sync_shell_from_app(app, shell);
-            if let Err(err) = send_active_page_frame(app, proxy) {
-                eprintln!("Rust-browser theme-changed viewport frame skipped: {err}");
-            }
+            send_sync_viewport_frame_or_log(app, proxy, scroll_worker.as_deref(), "theme-changed");
         }
         DesktopLoopCallbackEvent::HostEvent(host_event) => {
             handle_host_event(app, shell, host_event, proxy, loopback_bridge);
@@ -824,6 +755,29 @@ pub fn handle_desktop_session_loop_event(
     nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
     loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
 ) {
+    handle_desktop_session_loop_event_internal(
+        session,
+        shell,
+        event,
+        proxy,
+        on_boot_ready,
+        nav_coordinator,
+        None,
+        loopback_bridge,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_desktop_session_loop_event_internal(
+    session: &BrowserAppSession,
+    shell: &mut HeadlessUiShell,
+    event: DesktopLoopCallbackEvent<'_>,
+    proxy: &WgpuHostProxy,
+    on_boot_ready: &mut Option<Box<dyn FnOnce()>>,
+    nav_coordinator: Option<&mut BackgroundNavigationCoordinator>,
+    scroll_worker: Option<&mut ScrollRasterWorker>,
+    loopback_bridge: Option<&mut Option<ActiveLoopbackBridge>>,
+) {
     if matches!(event, DesktopLoopCallbackEvent::BackgroundWakeup) {
         let _ = session.reconcile_from_async_orchestrator();
     }
@@ -836,6 +790,7 @@ pub fn handle_desktop_session_loop_event(
             proxy,
             on_boot_ready,
             nav_coordinator,
+            scroll_worker,
             loopback_bridge,
             Some(&mut pending_async_resolutions),
         );
@@ -884,6 +839,7 @@ pub fn run_desktop_gui_session(
         }
     };
     let mut nav_coordinator = BackgroundNavigationCoordinator::new();
+    let mut scroll_worker = ScrollRasterWorker::new();
     let mut loopback_bridge: Option<ActiveLoopbackBridge> = None;
 
     let session_for_loop = Arc::clone(&session);
@@ -908,13 +864,14 @@ pub fn run_desktop_gui_session(
                     let _ = shutdown_proxy.send_command(UiHostCommand::Shutdown);
                 })));
             }
-            handle_desktop_session_loop_event(
+            handle_desktop_session_loop_event_internal(
                 &session_for_loop,
                 shell,
                 event,
                 proxy,
                 &mut on_boot_ready,
                 Some(&mut nav_coordinator),
+                Some(&mut scroll_worker),
                 Some(&mut loopback_bridge),
             );
         });
@@ -962,6 +919,7 @@ pub fn run_desktop_gui(
 
     let mut live_shell = prepare_desktop_live_shell(app);
     let mut nav_coordinator = BackgroundNavigationCoordinator::new();
+    let mut scroll_worker = ScrollRasterWorker::new();
     let mut loopback_bridge: Option<ActiveLoopbackBridge> = None;
     let _ = present_active_page_frame(app, &mut host);
     match host.run_desktop_event_loop_with_handler(&mut live_shell, |shell, event, proxy| {
@@ -972,6 +930,7 @@ pub fn run_desktop_gui(
             proxy,
             &mut on_boot_ready,
             Some(&mut nav_coordinator),
+            Some(&mut scroll_worker),
             Some(&mut loopback_bridge),
             None,
         );
@@ -985,7 +944,9 @@ pub fn run_desktop_gui(
 }
 
 #[cfg(test)]
-pub(crate) use crate::desktop_host_sync::{DesktopDisplayStatus, classify_unix_display_status};
+pub(crate) use crate::desktop_host_sync::{
+    DesktopDisplayStatus, classify_unix_display_status, sync_shell_from_app_with_stats,
+};
 
 #[cfg(test)]
 #[path = "desktop_host_tests.rs"]

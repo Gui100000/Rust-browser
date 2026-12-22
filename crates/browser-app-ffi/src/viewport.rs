@@ -1,7 +1,36 @@
 //! Viewport geometry, orientation, touch/pointer input, and overlay dismissal C-ABI entrypoints.
 
+use std::cell::RefCell;
 use std::ffi::c_char;
 use std::ptr;
+
+thread_local! {
+    static FFI_VIEWPORT_RGBA_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn prepare_viewport_for_rgba_render(
+    handle_ref: &mut BrowserAppHandle,
+    width: u32,
+    height: u32,
+) -> bool {
+    let current_metrics = handle_ref.app.web_engine().viewport_metrics();
+    if current_metrics.width != width || current_metrics.height != height {
+        handle_ref.app.web_engine_mut().set_viewport_metrics(
+            width,
+            height,
+            current_metrics.scale_factor,
+            current_metrics.font_scale,
+        );
+        handle_ref.app.sync_viewport_accessibility();
+        handle_ref.bump_accessibility_revision();
+    }
+    handle_ref.app.config().execution_mode == browser_core::ExecutionMode::Headless
+        || handle_ref
+            .app
+            .orchestrator()
+            .handoff()
+            .can_emit_agent_updates()
+}
 
 use browser_app::viewport_hit_test::{
     apply_focused_viewport_text_input, focused_viewport_node_editability,
@@ -532,25 +561,7 @@ pub unsafe extern "C" fn browser_app_render_viewport_rgba(
 
         // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
         let handle_ref = unsafe { &mut *handle };
-        let current_metrics = handle_ref.app.web_engine().viewport_metrics();
-        if current_metrics.width != width || current_metrics.height != height {
-            handle_ref.app.web_engine_mut().set_viewport_metrics(
-                width,
-                height,
-                current_metrics.scale_factor,
-                current_metrics.font_scale,
-            );
-            handle_ref.app.sync_viewport_accessibility();
-            handle_ref.bump_accessibility_revision();
-        }
-
-        let include_som = handle_ref.app.config().execution_mode
-            == browser_core::ExecutionMode::Headless
-            || handle_ref
-                .app
-                .orchestrator()
-                .handoff()
-                .can_emit_agent_updates();
+        let include_som = prepare_viewport_for_rgba_render(handle_ref, width, height);
         let (rendered_w, rendered_h, rgba) = handle_ref
             .app
             .web_engine()
@@ -567,6 +578,103 @@ pub unsafe extern "C" fn browser_app_render_viewport_rgba(
             *out_height = rendered_h;
         }
         FfiStatus::Ok
+    })
+}
+
+/// Rasterizes the active tab's rendered viewport directly into a caller-supplied RGBA8 pixel
+/// buffer (`dst_rgba_ptr`, `dst_rgba_capacity`) without per-frame heap boxing or a follow-up
+/// [`browser_app_bytes_free`] call.
+///
+/// Internally reuses a thread-local RGBA scratch buffer via
+/// `PureRustWebEngine::render_viewport_rgba_into` across steady-size renders before copying
+/// `4 * out_width * out_height` bytes into `dst_rgba_ptr`.
+///
+/// Rejects null pointers with [`FfiStatus::NullPointer`] and zero dimensions with
+/// [`FfiStatus::InvalidArgument`]. If `dst_rgba_capacity` is smaller than the rendered frame's
+/// required byte length, returns [`FfiStatus::InvalidArgument`] after writing the required byte
+/// length into `*out_rgba_len` and pixel dimensions into `*out_width` / `*out_height` so the
+/// caller can resize its buffer.
+///
+/// # Safety
+///
+/// - `handle` must be null or a valid, exclusively borrowed pointer from
+///   [`browser_app_create`](crate::browser_app_create).
+/// - `dst_rgba_ptr` must be null (rejected with [`FfiStatus::NullPointer`]) or point to at least
+///   `dst_rgba_capacity` writable bytes that do not alias internal engine memory.
+/// - `out_rgba_len`, `out_width`, and `out_height` must each be null (rejected with
+///   [`FfiStatus::NullPointer`]) or valid, properly aligned writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_app_render_viewport_rgba_into(
+    handle: *mut BrowserAppHandle,
+    width: u32,
+    height: u32,
+    dst_rgba_ptr: *mut u8,
+    dst_rgba_capacity: usize,
+    out_rgba_len: *mut usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+) -> i32 {
+    run_ffi_boundary(|| {
+        if !out_rgba_len.is_null() {
+            // SAFETY: `out_rgba_len` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_rgba_len = 0;
+            }
+        }
+        if !out_width.is_null() {
+            // SAFETY: `out_width` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_width = 0;
+            }
+        }
+        if !out_height.is_null() {
+            // SAFETY: `out_height` was verified non-null and writable per the safety contract.
+            unsafe {
+                *out_height = 0;
+            }
+        }
+        if handle.is_null()
+            || dst_rgba_ptr.is_null()
+            || out_rgba_len.is_null()
+            || out_width.is_null()
+            || out_height.is_null()
+        {
+            return FfiStatus::NullPointer;
+        }
+        if width == 0 || height == 0 {
+            return FfiStatus::InvalidArgument;
+        }
+
+        // SAFETY: `handle` is non-null and exclusively accessible per the safety contract.
+        let handle_ref = unsafe { &mut *handle };
+        let include_som = prepare_viewport_for_rgba_render(handle_ref, width, height);
+
+        FFI_VIEWPORT_RGBA_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (rendered_w, rendered_h) = handle_ref
+                .app
+                .web_engine()
+                .render_viewport_rgba_into(include_som, &mut scratch);
+            let required_len = scratch.len();
+
+            // SAFETY: Output pointers were verified non-null and writable.
+            unsafe {
+                *out_rgba_len = required_len;
+                *out_width = rendered_w;
+                *out_height = rendered_h;
+            }
+
+            if dst_rgba_capacity < required_len {
+                return FfiStatus::InvalidArgument;
+            }
+
+            // SAFETY: `dst_rgba_ptr` is non-null with at least `dst_rgba_capacity >= required_len`
+            // writable bytes and does not alias the thread-local `scratch` Vec.
+            unsafe {
+                ptr::copy_nonoverlapping(scratch.as_ptr(), dst_rgba_ptr, required_len);
+            }
+            FfiStatus::Ok
+        })
     })
 }
 
@@ -1095,6 +1203,164 @@ mod tests {
         assert_eq!(del_json["consumed"], true);
         assert_eq!(del_json["value"], "abc");
 
+        assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
+    }
+
+    #[test]
+    fn render_viewport_rgba_into_reuses_pooled_scratch_and_matches_legacy_ffi() {
+        let mut handle: *mut BrowserAppHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                browser_app_create(
+                    BROWSER_APP_HOST_ANDROID,
+                    BROWSER_APP_MODE_GUI,
+                    240,
+                    160,
+                    2.0,
+                    &mut handle,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        {
+            // SAFETY: `handle` is live and exclusively borrowed in this single-threaded test.
+            let handle_ref = unsafe { &mut *handle };
+            handle_ref.load_html_for_testing(
+                "https://example.test/pooled-ffi",
+                r#"<html><body><main style="height: 800px;"><button style="width: 100px; height: 32px;">Go</button></main></body></html>"#,
+            );
+        }
+
+        // Null pointer and zero dimension validation fail closed.
+        let mut out_len = 99usize;
+        let mut out_w = 99u32;
+        let mut out_h = 99u32;
+        let mut small_buf = vec![0u8; 16];
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba_into(
+                    ptr::null_mut(),
+                    240,
+                    160,
+                    small_buf.as_mut_ptr(),
+                    small_buf.len(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::NullPointer as i32
+        );
+        assert_eq!((out_len, out_w, out_h), (0, 0, 0));
+
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba_into(
+                    handle,
+                    0,
+                    160,
+                    small_buf.as_mut_ptr(),
+                    small_buf.len(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::InvalidArgument as i32
+        );
+
+        // Insufficient destination capacity returns InvalidArgument and reports required size.
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba_into(
+                    handle,
+                    240,
+                    160,
+                    small_buf.as_mut_ptr(),
+                    small_buf.len(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::InvalidArgument as i32
+        );
+        assert_eq!(out_w, 240);
+        assert_eq!(out_h, 160);
+        assert_eq!(out_len, 240 * 160 * 4);
+
+        // Caller-reused buffer renders cleanly across repeated steady-size frames and reuses
+        // the thread-local scratch allocation without reallocating.
+        let mut caller_buf = vec![0u8; out_len];
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba_into(
+                    handle,
+                    240,
+                    160,
+                    caller_buf.as_mut_ptr(),
+                    caller_buf.len(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let (scratch_ptr_1, scratch_cap_1) = FFI_VIEWPORT_RGBA_SCRATCH.with(|cell| {
+            let buf = cell.borrow();
+            (buf.as_ptr(), buf.capacity())
+        });
+
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba_into(
+                    handle,
+                    240,
+                    160,
+                    caller_buf.as_mut_ptr(),
+                    caller_buf.len(),
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        let (scratch_ptr_2, scratch_cap_2) = FFI_VIEWPORT_RGBA_SCRATCH.with(|cell| {
+            let buf = cell.borrow();
+            (buf.as_ptr(), buf.capacity())
+        });
+        assert_eq!(scratch_ptr_1, scratch_ptr_2);
+        assert_eq!(scratch_cap_1, scratch_cap_2);
+
+        // Legacy `browser_app_render_viewport_rgba` + `browser_app_bytes_free` remains 100%
+        // compatible and produces byte-identical pixels.
+        let mut legacy_ptr: *mut u8 = ptr::null_mut();
+        let mut legacy_len = 0usize;
+        let mut legacy_w = 0u32;
+        let mut legacy_h = 0u32;
+        assert_eq!(
+            unsafe {
+                browser_app_render_viewport_rgba(
+                    handle,
+                    240,
+                    160,
+                    &mut legacy_ptr,
+                    &mut legacy_len,
+                    &mut legacy_w,
+                    &mut legacy_h,
+                )
+            },
+            FfiStatus::Ok as i32
+        );
+        assert_eq!((legacy_w, legacy_h, legacy_len), (out_w, out_h, out_len));
+        let legacy_slice = unsafe { std::slice::from_raw_parts(legacy_ptr, legacy_len) };
+        assert_eq!(caller_buf.as_slice(), legacy_slice);
+        assert_eq!(
+            unsafe { browser_app_bytes_free(legacy_ptr, legacy_len) },
+            FfiStatus::Ok as i32
+        );
         assert_eq!(unsafe { browser_app_destroy(handle) }, FfiStatus::Ok as i32);
     }
 }

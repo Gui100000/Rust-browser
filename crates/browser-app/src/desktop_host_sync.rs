@@ -2,15 +2,95 @@
 //! preflight helpers extracted from [`crate::desktop_host`] to keep every source module strictly
 //! under 1,000 production lines.
 
-use browser_core::{ControlMode, GrantDuration, HandoffState, PreAuthorizationGrant, TabManager};
+use browser_core::action_log::{
+    ActionActorSegment, ActionOutcome, ActionSeverity, BrowserActionLogEntry,
+};
+use browser_core::{
+    ControlMode, CoreError, GrantDuration, HandoffState, PreAuthorizationGrant, TabManager,
+    TrustLevel, redact_sensitive_text,
+};
 use browser_ui::{
     BrowserDrawerKind, HeadlessUiShell, PreAuthDecisionCommand, PreAuthGrantSummary,
-    SafetyPromptActionKind, UiShell, WgpuHostError,
+    SafetyPromptActionKind, UiShell, WgpuEguiUiHost, WgpuHostError,
 };
 
-use crate::desktop_host::record_redacted_desktop_error;
 use crate::live_session::AsyncHandoffResolutionRequest;
 use crate::{BrowserApp, BrowserAppSession};
+
+const DESKTOP_NAVIGATION_FAILED_STATUS: &str =
+    "Unable to load page. Check your connection or select Reload.";
+
+/// Drains all pending [`browser_ui::UiHostCommand`] items from `app` through `host`,
+/// forwarding any emitted [`browser_ui::UiHostEvent`] back into `app`.
+pub fn drain_bridge_commands(app: &mut BrowserApp, host: &mut WgpuEguiUiHost) -> usize {
+    let mut applied = 0;
+    for command in app.drain_host_commands() {
+        match host.apply_command(command) {
+            Ok(Some(event)) => {
+                app.process_host_event(event);
+                applied += 1;
+            }
+            Ok(None) => {
+                applied += 1;
+            }
+            Err(err) => {
+                eprintln!("Rust-browser host bridge command skipped: {err}");
+            }
+        }
+    }
+    applied
+}
+
+/// Records a redacted desktop GUI action error in [`BrowserApp::action_log_store`] and returns
+/// the user-facing redacted status message for live-region / status-bar announcement.
+pub(crate) fn record_redacted_desktop_error(
+    app: &mut BrowserApp,
+    action_kind: &str,
+    raw_error: &str,
+) -> String {
+    let redacted = redact_sensitive_text(raw_error.trim());
+    let summary = format!("Desktop action '{action_kind}' failed: {redacted}");
+    record_desktop_error_log_entry(app, action_kind, summary.clone());
+    summary
+}
+
+fn record_desktop_error_log_entry(app: &mut BrowserApp, action_kind: &str, summary: String) {
+    let session_id = app.tabs().session_id().0.clone();
+    let active_tab_id = app.tabs().active_tab().map(|tab| tab.id.0);
+    let mut entry = BrowserActionLogEntry::new(
+        ActionActorSegment::Human,
+        action_kind,
+        summary,
+        ActionSeverity::Error,
+        ActionOutcome::Failed,
+    )
+    .with_session_id(session_id)
+    .with_trust_level(TrustLevel::UserDirect)
+    .with_error_code("DESKTOP_GUI_ACTION_FAILED")
+    .with_tag("desktop_gui");
+    if let Some(tab_id) = active_tab_id {
+        entry = entry.with_tab_id(tab_id);
+    }
+    app.record_action_log(entry);
+}
+
+pub(crate) fn record_desktop_core_error(
+    app: &mut BrowserApp,
+    action_kind: &str,
+    err: &CoreError,
+) -> String {
+    if matches!(err, CoreError::NavigationFailed(_)) {
+        let redacted = redact_sensitive_text(err.to_string().trim());
+        record_desktop_error_log_entry(
+            app,
+            action_kind,
+            format!("{DESKTOP_NAVIGATION_FAILED_STATUS} ({redacted})"),
+        );
+        DESKTOP_NAVIGATION_FAILED_STATUS.to_owned()
+    } else {
+        record_redacted_desktop_error(app, action_kind, &err.to_string())
+    }
+}
 
 fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
     let sw = shell.handoff_switch();
@@ -41,12 +121,62 @@ pub(crate) fn sync_media_editor_reset_state(app: &BrowserApp, shell: &mut Headle
     dst.export_format = src.export_format;
 }
 
+/// Per-call clone/update counters emitted by [`sync_shell_from_app_with_stats`] for regression
+/// testing dirty-tracked synchronization.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShellSyncStats {
+    pub(crate) compatibility_notices_cloned: usize,
+    pub(crate) bookmarks_cloned: usize,
+    pub(crate) history_cloned: usize,
+    pub(crate) downloads_cloned: usize,
+    pub(crate) pre_auth_grants_synced: usize,
+    pub(crate) tab_context_cloned: usize,
+    pub(crate) ai_inspector_cloned: usize,
+    pub(crate) translation_override_cloned: usize,
+    pub(crate) media_editor_cloned: usize,
+    pub(crate) metadata_inspector_cloned: usize,
+    pub(crate) viewport_accessibility_cloned: usize,
+}
+
+#[cfg(test)]
+impl ShellSyncStats {
+    pub(crate) const fn total_collection_clones(&self) -> usize {
+        self.compatibility_notices_cloned
+            + self.bookmarks_cloned
+            + self.history_cloned
+            + self.downloads_cloned
+            + self.pre_auth_grants_synced
+            + self.tab_context_cloned
+            + self.ai_inspector_cloned
+            + self.translation_override_cloned
+            + self.media_editor_cloned
+            + self.metadata_inspector_cloned
+            + self.viewport_accessibility_cloned
+    }
+}
+
 /// Synchronizes authoritative [`BrowserApp`] UI state onto the live [`HeadlessUiShell`]
 /// owned by the desktop event loop without replacing its attached `AccessKitBridge`.
 pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
+    let _ = sync_shell_from_app_with_stats(app, shell);
+}
+
+/// Dirty-tracked implementation of [`sync_shell_from_app`] that skips cloning unchanged drawer,
+/// inspector, compatibility, and accessibility collections while preserving active user input
+/// drafts, filter queries, selection indices, and `AccessKitBridge` attachment.
+pub(crate) fn sync_shell_from_app_with_stats(
+    app: &BrowserApp,
+    shell: &mut HeadlessUiShell,
+) -> ShellSyncStats {
+    let mut stats = ShellSyncStats::default();
+
     // 1. Tabs, URL bar, and navigation state
     shell.sync_tabs(&app.tabs().list_tabs());
-    shell.set_navigation_state(app.ui().navigation_state());
+    let app_nav = app.ui().navigation_state();
+    if shell.navigation_state() != app_nav {
+        shell.set_navigation_state(app_nav);
+    }
 
     // 2. Handoff state (only emit handoff announcement when state actually changed)
     let handoff_state = app.orchestrator().handoff().state();
@@ -55,7 +185,11 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     }
 
     // 3. Compatibility notices, settings, and OS theme preference
-    shell.sync_compatibility_notices(app.ui().compatibility_notices().to_vec());
+    let app_notices = app.ui().compatibility_notices();
+    if shell.compatibility_notices() != app_notices {
+        shell.sync_compatibility_notices(app_notices.to_vec());
+        stats.compatibility_notices_cloned += 1;
+    }
     if shell.settings() != app.settings() {
         shell.update_settings(app.settings().clone());
     }
@@ -108,55 +242,104 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
     }
 
     // 5. Browsing drawers: Bookmarks, History, Downloads (preserve active filter queries)
-    let bm_filter = shell.bookmarks().filter_query.clone();
-    shell.bookmarks_mut().entries = app.ui().bookmarks().entries.clone();
-    shell.bookmarks_mut().set_filter_query(bm_filter);
+    let app_bookmarks = &app.ui().bookmarks().entries;
+    if &shell.bookmarks().entries != app_bookmarks {
+        let bm_filter = shell.bookmarks().filter_query.clone();
+        shell.bookmarks_mut().entries = app_bookmarks.clone();
+        shell.bookmarks_mut().set_filter_query(bm_filter);
+        stats.bookmarks_cloned += 1;
+    }
 
-    let hist_filter = shell.history().filter_query.clone();
-    shell.history_mut().entries = app.ui().history().entries.clone();
-    shell.history_mut().set_filter_query(hist_filter);
+    let app_history = &app.ui().history().entries;
+    if &shell.history().entries != app_history {
+        let hist_filter = shell.history().filter_query.clone();
+        shell.history_mut().entries = app_history.clone();
+        shell.history_mut().set_filter_query(hist_filter);
+        stats.history_cloned += 1;
+    }
 
-    let dl_entries = app.ui().downloads().items.clone();
-    let dl_model = shell.downloads_mut();
-    dl_model.items = dl_entries;
-    let dl_len = dl_model.items.len();
-    dl_model.selected_index = dl_model.selected_index.filter(|&idx| idx < dl_len);
+    let app_downloads = &app.ui().downloads().items;
+    if &shell.downloads().items != app_downloads {
+        let dl_entries = app_downloads.clone();
+        let dl_model = shell.downloads_mut();
+        dl_model.items = dl_entries;
+        let dl_len = dl_model.items.len();
+        dl_model.selected_index = dl_model.selected_index.filter(|&idx| idx < dl_len);
+        stats.downloads_cloned += 1;
+    }
 
     // 5b. Active pre-authorization grants for Settings drawer
     if let Ok(grants) = app.orchestrator().pre_authorization_store().list_grants() {
-        let summaries = grants
-            .into_iter()
-            .filter(PreAuthorizationGrant::is_active)
-            .map(summarize_pre_auth_grant)
-            .collect();
-        shell.sync_pre_auth_grants(summaries);
+        let has_active = grants.iter().any(PreAuthorizationGrant::is_active);
+        if has_active || !shell.pre_auth_grants().is_empty() {
+            let summaries: Vec<PreAuthGrantSummary> = grants
+                .into_iter()
+                .filter(PreAuthorizationGrant::is_active)
+                .map(summarize_pre_auth_grant)
+                .collect();
+            if shell.pre_auth_grants() != summaries.as_slice() {
+                shell.sync_pre_auth_grants(summaries);
+                stats.pre_auth_grants_synced += 1;
+            }
+        }
     }
 
     // 6. Dual Tab Context panel (preserve user input drafts)
     let app_tab_ctx = app.ui().tab_context_panel();
-    shell
-        .tab_context_panel_mut()
-        .set_active_tab(app_tab_ctx.active_tab_id);
-    if let Some(ctx) = app_tab_ctx.active_context().cloned() {
-        shell.sync_tab_context(ctx);
+    if shell.tab_context_panel().active_tab_id != app_tab_ctx.active_tab_id {
+        shell
+            .tab_context_panel_mut()
+            .set_active_tab(app_tab_ctx.active_tab_id);
     }
-    shell.tab_context_panel_mut().last_error = app_tab_ctx.last_error.clone();
+    if let Some(app_ctx) = app_tab_ctx.active_context()
+        && shell.tab_context_panel().active_context() != Some(app_ctx)
+    {
+        shell.sync_tab_context(app_ctx.clone());
+        stats.tab_context_cloned += 1;
+    }
+    if shell.tab_context_panel().last_error != app_tab_ctx.last_error {
+        shell.tab_context_panel_mut().last_error = app_tab_ctx.last_error.clone();
+        stats.tab_context_cloned += 1;
+    }
 
     // 7. Live AI Inspector & Multi-Agent Chat Moderation (preserve user input drafts)
     let app_ai = app.ui().ai_inspector();
+    let mut ai_changed = false;
     {
         let dst = shell.ai_inspector_mut();
         dst.is_paused = app_ai.is_paused;
-        dst.active_agent_id = app_ai.active_agent_id.clone();
-        if dst.selected_bridge_channel.is_none() {
-            dst.selected_bridge_channel = app_ai.selected_bridge_channel.clone();
+        if dst.active_agent_id != app_ai.active_agent_id {
+            dst.active_agent_id = app_ai.active_agent_id.clone();
+            ai_changed = true;
         }
-        dst.activity_stream = app_ai.activity_stream.clone();
-        dst.checkpoints = app_ai.checkpoints.clone();
-        dst.silenced_participants = app_ai.silenced_participants.clone();
-        dst.last_moderation_error = app_ai.last_moderation_error.clone();
+        if dst.selected_bridge_channel.is_none() && app_ai.selected_bridge_channel.is_some() {
+            dst.selected_bridge_channel = app_ai.selected_bridge_channel.clone();
+            ai_changed = true;
+        }
+        if dst.activity_stream != app_ai.activity_stream {
+            dst.activity_stream = app_ai.activity_stream.clone();
+            ai_changed = true;
+        }
+        if dst.checkpoints != app_ai.checkpoints {
+            dst.checkpoints = app_ai.checkpoints.clone();
+            ai_changed = true;
+        }
+        if dst.silenced_participants != app_ai.silenced_participants {
+            dst.silenced_participants = app_ai.silenced_participants.clone();
+            ai_changed = true;
+        }
+        if dst.last_moderation_error != app_ai.last_moderation_error {
+            dst.last_moderation_error = app_ai.last_moderation_error.clone();
+            ai_changed = true;
+        }
     }
-    shell.sync_multi_agent_banned_participants(app_ai.banned_participants.clone());
+    if shell.ai_inspector().banned_participants != app_ai.banned_participants {
+        shell.sync_multi_agent_banned_participants(app_ai.banned_participants.clone());
+        ai_changed = true;
+    }
+    if ai_changed {
+        stats.ai_inspector_cloned += 1;
+    }
 
     // 8. Segmented Action Log viewer (preserve active filter/search/selection)
     if shell.active_drawer() == Some(BrowserDrawerKind::ActionLog) {
@@ -179,11 +362,22 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
 
     // 9. Agent Translation Override (preserve custom_language_draft)
     let app_trans = app.ui().translation_override();
-    shell.sync_agent_translation_override(app_trans.active_mode.clone());
-    shell.translation_override_mut().last_error = app_trans.last_error.clone();
+    let mut trans_changed = false;
+    if shell.translation_override().active_mode != app_trans.active_mode {
+        shell.sync_agent_translation_override(app_trans.active_mode.clone());
+        trans_changed = true;
+    }
+    if shell.translation_override().last_error != app_trans.last_error {
+        shell.translation_override_mut().last_error = app_trans.last_error.clone();
+        trans_changed = true;
+    }
+    if trans_changed {
+        stats.translation_override_cloned += 1;
+    }
 
     // 10. Post-Capture Media Editor (preserve in-progress slider/dimension edits unless capture changed)
     let app_media = app.ui().media_editor();
+    let mut media_changed = false;
     let capture_changed = shell.media_editor().loaded_capture != app_media.loaded_capture;
     if capture_changed {
         if let Some(capture) = app_media.loaded_capture.clone() {
@@ -191,25 +385,51 @@ pub fn sync_shell_from_app(app: &BrowserApp, shell: &mut HeadlessUiShell) {
         } else {
             shell.media_editor_mut().loaded_capture = None;
         }
+        media_changed = true;
     }
-    shell.media_editor_mut().validation_error = app_media.validation_error.clone();
-    shell.media_editor_mut().last_export_status = app_media.last_export_status.clone();
+    if shell.media_editor().validation_error != app_media.validation_error {
+        shell.media_editor_mut().validation_error = app_media.validation_error.clone();
+        media_changed = true;
+    }
+    if shell.media_editor().last_export_status != app_media.last_export_status {
+        shell.media_editor_mut().last_export_status = app_media.last_export_status.clone();
+        media_changed = true;
+    }
+    if media_changed {
+        stats.media_editor_cloned += 1;
+    }
 
     // 11. Universal File Metadata Inspector (preserve file_ref_draft)
     let app_meta = app.ui().metadata_inspector();
+    let mut meta_changed = false;
     {
         let dst = shell.metadata_inspector_mut();
-        dst.active_file = app_meta.active_file.clone();
-        dst.recent_files = app_meta.recent_files.clone();
-        dst.last_error = app_meta.last_error.clone();
+        if dst.active_file != app_meta.active_file {
+            dst.active_file = app_meta.active_file.clone();
+            meta_changed = true;
+        }
+        if dst.recent_files != app_meta.recent_files {
+            dst.recent_files = app_meta.recent_files.clone();
+            meta_changed = true;
+        }
+        if dst.last_error != app_meta.last_error {
+            dst.last_error = app_meta.last_error.clone();
+            meta_changed = true;
+        }
+    }
+    if meta_changed {
+        stats.metadata_inspector_cloned += 1;
     }
 
-    // 12. Projected web viewport accessibility subtree
-    if let Some(subtree) = app.ui().viewport_accessibility().cloned()
-        && shell.viewport_accessibility() != Some(&subtree)
+    // 12. Projected web viewport accessibility subtree (compare before cloning)
+    if let Some(app_subtree) = app.ui().viewport_accessibility()
+        && shell.viewport_accessibility() != Some(app_subtree)
     {
-        shell.mount_viewport_accessibility(subtree);
+        shell.mount_viewport_accessibility(app_subtree.clone());
+        stats.viewport_accessibility_cloned += 1;
     }
+
+    stats
 }
 
 fn summarize_pre_auth_grant(grant: PreAuthorizationGrant) -> PreAuthGrantSummary {

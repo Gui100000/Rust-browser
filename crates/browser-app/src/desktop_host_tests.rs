@@ -4421,3 +4421,278 @@ fn desktop_clear_history_and_clear_browsing_data_persist_erasure_purge_bak_and_s
     drop(app);
     let _ = fs::remove_dir_all(&profile_dir);
 }
+
+#[test]
+fn wave_33k_sync_shell_from_app_skips_unchanged_collection_clones_and_preserves_drafts_and_accesskit()
+ {
+    let viewport = ViewportSize::new(1280, 800, 1.0);
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        },
+        viewport,
+    );
+    app.web_engine_mut().load_html(
+        "https://example.org/dirty-sync",
+        r#"<html><body><main style="height: 600px;"><h1>Dirty Sync Test</h1><button>Click Me</button></main></body></html>"#,
+    );
+    app.sync_viewport_accessibility();
+    let _ = app.toggle_bookmark_for_active_tab("General");
+
+    let mut live_shell = prepare_desktop_live_shell(&mut app);
+    live_shell.attach_accessibility_adapter();
+    assert!(live_shell.is_accessibility_attached());
+
+    // Seed active user filter queries and input drafts that sync must never clobber.
+    live_shell
+        .bookmarks_mut()
+        .set_filter_query("rust".to_owned());
+    live_shell.history_mut().set_filter_query("docs".to_owned());
+    live_shell.translation_override_mut().custom_language_draft = "ja-JP".to_owned();
+    live_shell.metadata_inspector_mut().file_ref_draft = "/tmp/report.pdf".to_owned();
+
+    // First sync brings everything in line.
+    let _ = super::sync_shell_from_app_with_stats(&app, &mut live_shell);
+
+    let bm_ptr = live_shell.bookmarks().entries.as_ptr();
+    let hist_ptr = live_shell.history().entries.as_ptr();
+    let dl_ptr = live_shell.downloads().items.as_ptr();
+    let notices_ptr = live_shell.compatibility_notices().as_ptr();
+    let ai_stream_ptr = live_shell.ai_inspector().activity_stream.as_ptr();
+    let meta_recent_ptr = live_shell.metadata_inspector().recent_files.as_ptr();
+
+    // Clean-frame sync must perform zero collection clones and preserve all allocation pointers,
+    // user filter queries, input drafts, and AccessKitBridge attachment.
+    let clean_stats = super::sync_shell_from_app_with_stats(&app, &mut live_shell);
+    assert_eq!(
+        clean_stats.total_collection_clones(),
+        0,
+        "unchanged frame must perform zero collection clones; got {clean_stats:?}"
+    );
+    assert_eq!(live_shell.bookmarks().entries.as_ptr(), bm_ptr);
+    assert_eq!(live_shell.history().entries.as_ptr(), hist_ptr);
+    assert_eq!(live_shell.downloads().items.as_ptr(), dl_ptr);
+    assert_eq!(live_shell.compatibility_notices().as_ptr(), notices_ptr);
+    assert_eq!(
+        live_shell.ai_inspector().activity_stream.as_ptr(),
+        ai_stream_ptr
+    );
+    assert_eq!(
+        live_shell.metadata_inspector().recent_files.as_ptr(),
+        meta_recent_ptr
+    );
+    assert_eq!(live_shell.bookmarks().filter_query, "rust");
+    assert_eq!(live_shell.history().filter_query, "docs");
+    assert_eq!(
+        live_shell.translation_override().custom_language_draft,
+        "ja-JP"
+    );
+    assert_eq!(
+        live_shell.metadata_inspector().file_ref_draft,
+        "/tmp/report.pdf"
+    );
+    assert!(live_shell.is_accessibility_attached());
+
+    // Mutate only bookmarks + translation override; only those dirty sections should clone,
+    // and user filter queries/drafts/AccessKitBridge must remain intact.
+    let _ = app.toggle_bookmark_for_active_tab("General");
+    app.ui_mut()
+        .sync_agent_translation_override(AgentTranslationOverrideMode::OriginalLanguage);
+
+    let dirty_stats = super::sync_shell_from_app_with_stats(&app, &mut live_shell);
+    assert_eq!(dirty_stats.bookmarks_cloned, 1);
+    assert_eq!(dirty_stats.translation_override_cloned, 1);
+    assert_eq!(dirty_stats.history_cloned, 0);
+    assert_eq!(dirty_stats.downloads_cloned, 0);
+    assert_eq!(dirty_stats.ai_inspector_cloned, 0);
+    assert_eq!(dirty_stats.metadata_inspector_cloned, 0);
+    assert_eq!(dirty_stats.viewport_accessibility_cloned, 0);
+    assert_eq!(live_shell.bookmarks().entries, app.ui().bookmarks().entries);
+    assert_eq!(
+        live_shell.translation_override().active_mode,
+        AgentTranslationOverrideMode::OriginalLanguage
+    );
+    assert_eq!(live_shell.bookmarks().filter_query, "rust");
+    assert_eq!(
+        live_shell.translation_override().custom_language_draft,
+        "ja-JP"
+    );
+    assert!(live_shell.is_accessibility_attached());
+}
+
+#[test]
+fn wave_33k_scroll_burst_coalesces_deltas_and_dispatches_off_thread_with_monotonic_sequences() {
+    let viewport = ViewportSize::new(640, 360, 1.0);
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        },
+        viewport,
+    );
+    app.web_engine_mut().load_html(
+        "https://example.org/scroll-burst",
+        r#"<html><body><main style="height: 2400px;"><h1>Top</h1><p style="margin-top: 1800px;">Bottom</p></main></body></html>"#,
+    );
+    app.sync_viewport_accessibility();
+
+    let mut live_shell = prepare_desktop_live_shell(&mut app);
+    let proxy = WgpuHostProxy::recording();
+    let mut scroll_worker = super::ScrollRasterWorker::new();
+
+    // Burst of 5 ScrollViewport events (including one non-finite NaN that must be ignored)
+    // coalesces into a single scroll_by(+120.0) and a single off-thread raster job.
+    let burst = [
+        ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -30.0,
+        },
+        ChromeRenderAction::ScrollViewport {
+            delta_x: f32::NAN,
+            delta_y: f32::NAN,
+        },
+        ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -40.0,
+        },
+        ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -50.0,
+        },
+    ];
+    super::process_desktop_frame_with_workers(
+        &mut app,
+        &mut live_shell,
+        &burst,
+        Some(&proxy),
+        None,
+        Some(&mut scroll_worker),
+    );
+    assert!((app.web_engine().scroll_offset().1 - 120.0).abs() < 0.01);
+    assert_eq!(scroll_worker.stats().submitted, 1);
+
+    scroll_worker.flush_for_test();
+    let first_frames = proxy.drain_recorded_frames();
+    assert_eq!(first_frames.len(), 1);
+    let seq1 = first_frames[0]
+        .frame_sequence
+        .expect("off-thread scroll frame must carry sequence");
+
+    // A second scroll burst produces a strictly higher monotonic frame sequence.
+    super::process_desktop_frame_with_workers(
+        &mut app,
+        &mut live_shell,
+        &[ChromeRenderAction::ScrollViewport {
+            delta_x: 0.0,
+            delta_y: -80.0,
+        }],
+        Some(&proxy),
+        None,
+        Some(&mut scroll_worker),
+    );
+    assert!((app.web_engine().scroll_offset().1 - 200.0).abs() < 0.01);
+    scroll_worker.flush_for_test();
+    let second_frames = proxy.drain_recorded_frames();
+    assert_eq!(second_frames.len(), 1);
+    let seq2 = second_frames[0]
+        .frame_sequence
+        .expect("second off-thread scroll frame must carry sequence");
+    assert!(seq2 > seq1, "expected monotonic sequences: {seq1} < {seq2}");
+}
+
+#[test]
+fn wave_33k_scroll_raster_worker_drops_stale_frames_when_superseded_by_newer_sequence() {
+    let viewport = ViewportSize::new(640, 360, 1.0);
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        },
+        viewport,
+    );
+    app.web_engine_mut().load_html(
+        "https://example.org/stale-drop",
+        r#"<html><body><main style="height: 2400px;"><h1>Stale Drop</h1></main></body></html>"#,
+    );
+
+    let proxy = WgpuHostProxy::recording();
+    let mut scroll_worker = super::ScrollRasterWorker::new();
+
+    // Advance the worker's latest known sync sequence far ahead before submitting an older
+    // scroll job via direct submission, or submit a burst then immediately supersede with a
+    // higher sync sequence.
+    let mut submitted_seqs = Vec::new();
+    for step in 0..8 {
+        app.orchestrator_mut()
+            .engine_mut()
+            .scroll_by(0.0, 25.0 + step as f32);
+        let seq = scroll_worker
+            .submit_active_page(&app, &proxy)
+            .expect("submit scroll job");
+        submitted_seqs.push(seq);
+    }
+    let superseding_seq = submitted_seqs
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(100);
+    scroll_worker.record_sync_frame_sequence(superseding_seq);
+    scroll_worker.flush_for_test();
+
+    let stats = scroll_worker.stats();
+    assert_eq!(stats.submitted, 8);
+    assert!(
+        stats.superseded + stats.dropped_stale > 0,
+        "rapid burst superseded by newer sync sequence must drop or supersede stale jobs: {stats:?}"
+    );
+    for frame in proxy.drain_recorded_frames() {
+        let seq = frame.frame_sequence.unwrap_or(0);
+        assert!(
+            seq <= superseding_seq,
+            "worker must never invent out-of-order sequences above {superseding_seq}, got {seq}"
+        );
+    }
+}
+
+#[test]
+fn wave_33k_present_active_page_frame_with_buffer_reuses_rgba_allocation() {
+    let viewport = ViewportSize::new(320, 200, 1.0);
+    let mut app = BrowserApp::new(
+        AppHostTarget::Desktop,
+        BrowserConfig {
+            execution_mode: ExecutionMode::Gui,
+            ..BrowserConfig::default()
+        },
+        viewport,
+    );
+    app.web_engine_mut().load_html(
+        "https://example.org/desktop-pool",
+        r#"<html><body><main style="height: 900px;"><button>Pooled</button></main></body></html>"#,
+    );
+
+    let mut host = WgpuEguiUiHost::new(browser_ui::WgpuHostConfig {
+        initial_viewport: viewport,
+        ..browser_ui::WgpuHostConfig::default()
+    });
+    assert!(
+        super::drain_bridge_commands(&mut app, &mut host) >= 1,
+        "initial bridge commands should attach the desktop surface"
+    );
+    let mut rgba_pool = Vec::new();
+
+    super::present_active_page_frame_with_buffer(&app, &mut host, &mut rgba_pool)
+        .expect("first pooled desktop frame should present");
+    let ptr1 = rgba_pool.as_ptr();
+    let cap1 = rgba_pool.capacity();
+    assert_eq!(rgba_pool.len(), 320 * 200 * 4);
+
+    app.orchestrator_mut().engine_mut().scroll_by(0.0, 60.0);
+    super::present_active_page_frame_with_buffer(&app, &mut host, &mut rgba_pool)
+        .expect("second pooled desktop frame should present");
+    assert_eq!(rgba_pool.as_ptr(), ptr1);
+    assert_eq!(rgba_pool.capacity(), cap1);
+}

@@ -62,18 +62,34 @@ impl PureRustWebEngine {
     /// `(width, height, rgba_bytes)` for direct presentation to a GUI viewport surface.
     #[must_use]
     pub fn render_viewport_rgba(&self, include_som: bool) -> (u32, u32, Vec<u8>) {
+        let mut rgba = Vec::new();
+        let (width, height) = self.render_viewport_rgba_into(include_som, &mut rgba);
+        (width, height, rgba)
+    }
+
+    /// Rasterizes the active page's [`crate::SemanticGraph`] directly into the caller-supplied
+    /// `out_rgba` buffer, reusing its heap allocation whenever capacity is sufficient.
+    ///
+    /// Returns the rendered `(width, height)` pixel dimensions; on return, `out_rgba.len()`
+    /// equals `(width as usize) * (height as usize) * 4`.
+    pub fn render_viewport_rgba_into(
+        &self,
+        include_som: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> (u32, u32) {
         let viewport = self.viewport_metrics();
         let renderer = CpuSoftwareRenderer::new();
         let som = include_som.then(|| self.capture_set_of_mark(viewport.width, viewport.height));
-        let (width, height, rgba, _) = renderer.rasterize_rgba_with_scroll(
+        let (width, height, _) = renderer.rasterize_rgba_into_with_scroll(
             &self.graph,
             som.as_ref(),
             viewport,
             self.scroll_x,
             self.scroll_y,
             self.viewport_zoom,
+            out_rgba,
         );
-        (width, height, rgba)
+        (width, height)
     }
 
     /// Extracts a [`SemanticGraph`] for an alternate `viewport` without mutating engine state,
@@ -123,5 +139,48 @@ impl PureRustWebEngine {
             0.0
         };
         (graph, scroll_x, scroll_y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_viewport_rgba_into_reuses_buffer_allocation_and_matches_owned_render() {
+        let mut engine = PureRustWebEngine::new();
+        engine.set_viewport(320, 200);
+        engine.load_html(
+            "https://example.org/pool-test",
+            r#"<html><body><main style="height: 900px;"><button style="width: 120px; height: 36px;">Action</button><p>Scrollable content</p></main></body></html>"#,
+        );
+
+        let mut pooled = Vec::new();
+        let (w1, h1) = engine.render_viewport_rgba_into(false, &mut pooled);
+        assert_eq!((w1, h1), (320, 200));
+        assert_eq!(pooled.len(), 320 * 200 * 4);
+
+        let ptr_after_first = pooled.as_ptr();
+        let cap_after_first = pooled.capacity();
+
+        // Repeated render at identical dimensions (including after scroll) must reuse the exact
+        // same heap allocation pointer and capacity.
+        engine.scroll_by(0.0, 80.0);
+        let (w2, h2) = engine.render_viewport_rgba_into(false, &mut pooled);
+        assert_eq!((w2, h2), (320, 200));
+        assert_eq!(pooled.as_ptr(), ptr_after_first);
+        assert_eq!(pooled.capacity(), cap_after_first);
+
+        let (owned_w, owned_h, owned_rgba) = engine.render_viewport_rgba(false);
+        assert_eq!((owned_w, owned_h), (w2, h2));
+        assert_eq!(pooled, owned_rgba);
+
+        // Shrinking viewport reuses existing capacity without reallocating; growing expands cleanly.
+        engine.set_viewport(160, 100);
+        let (w3, h3) = engine.render_viewport_rgba_into(false, &mut pooled);
+        assert_eq!((w3, h3), (160, 100));
+        assert_eq!(pooled.len(), 160 * 100 * 4);
+        assert_eq!(pooled.as_ptr(), ptr_after_first);
+        assert_eq!(pooled.capacity(), cap_after_first);
     }
 }

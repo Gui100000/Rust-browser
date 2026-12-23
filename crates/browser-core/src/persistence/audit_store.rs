@@ -1,8 +1,8 @@
 //! Durable single-file ACID [`AuditSink`] backed by Pure-Rust `redb`.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
@@ -11,6 +11,7 @@ use crate::audit::{
     AuditSink, redact_sensitive_text,
 };
 use crate::error::CoreError;
+use crate::persistence::audit_batcher::{AuditBatcher, is_security_critical};
 use crate::persistence::{
     MAX_PERSISTED_AUDIT_ROWS, MAX_PERSISTED_JSON_BYTES, SCHEMA_VERSION_KEY,
     open_and_migrate_redb_store,
@@ -20,9 +21,11 @@ use crate::taint::TrustLevel;
 /// Current supported schema version for [`RedbAuditSink`] databases.
 pub const AUDIT_STORE_SCHEMA_VERSION: u32 = 1;
 
-const AUDIT_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("audit_sink_meta");
-const AUDIT_RECORDS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("audit_sink_records");
-const NEXT_SEQUENCE_KEY: &str = "next_sequence";
+pub(super) const AUDIT_META_TABLE: TableDefinition<&str, u64> =
+    TableDefinition::new("audit_sink_meta");
+pub(super) const AUDIT_RECORDS_TABLE: TableDefinition<u64, &str> =
+    TableDefinition::new("audit_sink_records");
+pub(super) const NEXT_SEQUENCE_KEY: &str = "next_sequence";
 const FALLBACK_SUMMARY_MAX_BYTES: usize = 1024;
 const FALLBACK_OUTCOME_MAX_BYTES: usize = 512;
 const FALLBACK_IDENTIFIER_MAX_BYTES: usize = 256;
@@ -48,8 +51,15 @@ impl AppendRecordError {
 /// durably persists redacted [`AuditRecord`] entries to a single ACID `redb` database
 /// file with a persisted monotonic `sequence` counter across process restarts.
 pub struct RedbAuditSink {
-    db: Mutex<Database>,
-    dropped_record_count: AtomicU64,
+    db: Arc<Mutex<Database>>,
+    dropped_record_count: Arc<AtomicU64>,
+    batcher: AuditBatcher,
+}
+
+impl Drop for RedbAuditSink {
+    fn drop(&mut self) {
+        self.batcher.shutdown();
+    }
 }
 
 impl std::fmt::Debug for RedbAuditSink {
@@ -214,9 +224,33 @@ impl RedbAuditSink {
             })?;
         }
 
+        let initial_next_sequence = {
+            let read_txn = db.begin_read().map_err(|err| {
+                CoreError::ConfigError(format!("failed to read initial audit sequence: {err}"))
+            })?;
+            let meta_table = read_txn.open_table(AUDIT_META_TABLE).map_err(|err| {
+                CoreError::ConfigError(format!("failed to open audit meta table: {err}"))
+            })?;
+            meta_table
+                .get(NEXT_SEQUENCE_KEY)
+                .map_err(|err| {
+                    CoreError::ConfigError(format!("failed to read audit sequence: {err}"))
+                })?
+                .map_or(1, |v| v.value())
+        };
+
+        let db = Arc::new(Mutex::new(db));
+        let dropped_record_count = Arc::new(AtomicU64::new(0));
+        let batcher = AuditBatcher::spawn(
+            Arc::clone(&db),
+            initial_next_sequence,
+            Arc::clone(&dropped_record_count),
+        )?;
+
         Ok(Self {
-            db: Mutex::new(db),
-            dropped_record_count: AtomicU64::new(0),
+            db,
+            dropped_record_count,
+            batcher,
         })
     }
 
@@ -256,6 +290,7 @@ impl RedbAuditSink {
 
     /// Returns the number of persisted audit records.
     pub fn len(&self) -> Result<usize, CoreError> {
+        self.batcher.flush();
         let db = self
             .db
             .lock()
@@ -280,6 +315,7 @@ impl RedbAuditSink {
 
     /// Returns the next monotonic sequence number that will be assigned on append.
     pub fn next_sequence(&self) -> Result<u64, CoreError> {
+        self.batcher.flush();
         let db = self
             .db
             .lock()
@@ -299,33 +335,33 @@ impl RedbAuditSink {
 
     /// Clears all persisted audit records without resetting the monotonic sequence counter.
     pub fn clear(&self) -> Result<(), CoreError> {
-        let db = self
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let write_txn = db
-            .begin_write()
-            .map_err(|err| CoreError::ConfigError(format!("failed to begin audit clear: {err}")))?;
-        {
-            let mut table = write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
-                CoreError::ConfigError(format!("failed to open audit records table: {err}"))
+        self.batcher.with_exclusive_db(|db, _next_seq| {
+            let write_txn = db.begin_write().map_err(|err| {
+                CoreError::ConfigError(format!("failed to begin audit clear: {err}"))
             })?;
-            let keys: Vec<u64> = table
-                .iter()
-                .map_err(|err| {
-                    CoreError::ConfigError(format!("failed to scan audit records: {err}"))
-                })?
-                .filter_map(|item| item.ok().map(|(k, _)| k.value()))
-                .collect();
-            for key in keys {
-                table.remove(key).map_err(|err| {
-                    CoreError::ConfigError(format!("failed to delete audit record {key}: {err}"))
+            {
+                let mut table = write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
+                    CoreError::ConfigError(format!("failed to open audit records table: {err}"))
                 })?;
+                let keys: Vec<u64> = table
+                    .iter()
+                    .map_err(|err| {
+                        CoreError::ConfigError(format!("failed to scan audit records: {err}"))
+                    })?
+                    .filter_map(|item| item.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for key in keys {
+                    table.remove(key).map_err(|err| {
+                        CoreError::ConfigError(format!(
+                            "failed to delete audit record {key}: {err}"
+                        ))
+                    })?;
+                }
             }
-        }
-        write_txn
-            .commit()
-            .map_err(|err| CoreError::ConfigError(format!("failed to commit audit clear: {err}")))
+            write_txn.commit().map_err(|err| {
+                CoreError::ConfigError(format!("failed to commit audit clear: {err}"))
+            })
+        })
     }
 
     /// Reads and validates all persisted audit records, returning an explicit [`CoreError`]
@@ -333,6 +369,7 @@ impl RedbAuditSink {
     /// oversized, corrupted, sequence-mismatched, or uses an unsupported future
     /// [`AuditRecord::schema_version`].
     pub fn try_snapshot(&self) -> Result<Vec<AuditRecord>, CoreError> {
+        self.batcher.flush();
         let db = self
             .db
             .lock()
@@ -400,108 +437,102 @@ impl RedbAuditSink {
         redacted: &mut AuditRecord,
         max_rows: usize,
     ) -> Result<(), AppendRecordError> {
-        let db = self
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let write_txn = db.begin_write().map_err(|err| {
-            AppendRecordError::Other(CoreError::ConfigError(format!(
-                "failed to begin audit write: {err}"
-            )))
-        })?;
-        {
-            let mut meta_table = write_txn.open_table(AUDIT_META_TABLE).map_err(|err| {
+        self.batcher.with_exclusive_db(|db, next_seq| {
+            let write_txn = db.begin_write().map_err(|err| {
                 AppendRecordError::Other(CoreError::ConfigError(format!(
-                    "failed to open audit meta table: {err}"
+                    "failed to begin audit write: {err}"
                 )))
             })?;
-            let seq = meta_table
-                .get(NEXT_SEQUENCE_KEY)
-                .map_err(|err| {
+            let next_sequence_after = {
+                let mut meta_table = write_txn.open_table(AUDIT_META_TABLE).map_err(|err| {
                     AppendRecordError::Other(CoreError::ConfigError(format!(
-                        "failed to read audit sequence: {err}"
-                    )))
-                })?
-                .map_or(1, |v| v.value());
-
-            redacted.schema_version = AUDIT_RECORD_SCHEMA_VERSION;
-            redacted.sequence = seq;
-            let encoded = serde_json::to_string(&redacted).map_err(|err| {
-                AppendRecordError::Other(CoreError::ConfigError(format!(
-                    "failed to encode audit record: {err}"
-                )))
-            })?;
-            if encoded.len() > MAX_PERSISTED_JSON_BYTES {
-                return Err(AppendRecordError::Oversized(CoreError::ConfigError(
-                    "persisted audit record exceeds maximum allowed size".to_owned(),
-                )));
-            }
-
-            let mut records_table = write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
-                AppendRecordError::Other(CoreError::ConfigError(format!(
-                    "failed to open audit records table: {err}"
-                )))
-            })?;
-            records_table.insert(seq, encoded.as_str()).map_err(|err| {
-                AppendRecordError::Other(CoreError::ConfigError(format!(
-                    "failed to insert audit record: {err}"
-                )))
-            })?;
-
-            // Enforce bounded FIFO ring buffer atomically within the same write transaction,
-            // also self-healing any pre-existing store seeded above `max_rows`.
-            let max_rows_u64 = u64::try_from(max_rows).unwrap_or(u64::MAX);
-            let mut row_count = records_table.len().map_err(|err| {
-                AppendRecordError::Other(CoreError::ConfigError(format!(
-                    "failed to count audit records: {err}"
-                )))
-            })?;
-            while row_count > max_rows_u64 {
-                let popped = records_table.pop_first().map_err(|err| {
-                    AppendRecordError::Other(CoreError::ConfigError(format!(
-                        "failed to evict oldest audit record: {err}"
+                        "failed to open audit meta table: {err}"
                     )))
                 })?;
-                if popped.is_none() {
-                    break;
+                let seq = meta_table
+                    .get(NEXT_SEQUENCE_KEY)
+                    .map_err(|err| {
+                        AppendRecordError::Other(CoreError::ConfigError(format!(
+                            "failed to read audit sequence: {err}"
+                        )))
+                    })?
+                    .map_or(1, |v| v.value());
+
+                redacted.schema_version = AUDIT_RECORD_SCHEMA_VERSION;
+                redacted.sequence = seq;
+                let encoded = serde_json::to_string(&redacted).map_err(|err| {
+                    AppendRecordError::Other(CoreError::ConfigError(format!(
+                        "failed to encode audit record: {err}"
+                    )))
+                })?;
+                if encoded.len() > MAX_PERSISTED_JSON_BYTES {
+                    return Err(AppendRecordError::Oversized(CoreError::ConfigError(
+                        "persisted audit record exceeds maximum allowed size".to_owned(),
+                    )));
                 }
-                row_count = row_count.saturating_sub(1);
-            }
 
-            meta_table
-                .insert(NEXT_SEQUENCE_KEY, seq.saturating_add(1))
-                .map_err(|err| {
+                let mut records_table =
+                    write_txn.open_table(AUDIT_RECORDS_TABLE).map_err(|err| {
+                        AppendRecordError::Other(CoreError::ConfigError(format!(
+                            "failed to open audit records table: {err}"
+                        )))
+                    })?;
+                records_table.insert(seq, encoded.as_str()).map_err(|err| {
                     AppendRecordError::Other(CoreError::ConfigError(format!(
-                        "failed to increment audit sequence: {err}"
+                        "failed to insert audit record: {err}"
                     )))
                 })?;
-        }
-        write_txn.commit().map_err(|err| {
-            AppendRecordError::Other(CoreError::ConfigError(format!(
-                "failed to commit audit record: {err}"
-            )))
+
+                // Enforce bounded FIFO ring buffer atomically within the same write transaction,
+                // also self-healing any pre-existing store seeded above `max_rows`.
+                let max_rows_u64 = u64::try_from(max_rows).unwrap_or(u64::MAX);
+                let mut row_count = records_table.len().map_err(|err| {
+                    AppendRecordError::Other(CoreError::ConfigError(format!(
+                        "failed to count audit records: {err}"
+                    )))
+                })?;
+                while row_count > max_rows_u64 {
+                    let popped = records_table.pop_first().map_err(|err| {
+                        AppendRecordError::Other(CoreError::ConfigError(format!(
+                            "failed to evict oldest audit record: {err}"
+                        )))
+                    })?;
+                    if popped.is_none() {
+                        break;
+                    }
+                    row_count = row_count.saturating_sub(1);
+                }
+
+                let next_val = seq.saturating_add(1);
+                meta_table
+                    .insert(NEXT_SEQUENCE_KEY, next_val)
+                    .map_err(|err| {
+                        AppendRecordError::Other(CoreError::ConfigError(format!(
+                            "failed to increment audit sequence: {err}"
+                        )))
+                    })?;
+                next_val
+            };
+            write_txn.commit().map_err(|err| {
+                AppendRecordError::Other(CoreError::ConfigError(format!(
+                    "failed to commit audit record: {err}"
+                )))
+            })?;
+            *next_seq = next_sequence_after;
+            Ok(())
         })
     }
 }
 
 impl AuditSink for RedbAuditSink {
     fn record(&self, record: AuditRecord) {
-        let mut redacted = record.redacted();
-        match self.append_redacted_record(&mut redacted) {
-            Ok(()) => {}
-            Err(AppendRecordError::Oversized(_)) => {
-                let mut fallback = build_truncated_fallback_record(&redacted);
-                if self.append_redacted_record(&mut fallback).is_err() {
-                    self.dropped_record_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(AppendRecordError::Other(_)) => {
-                self.dropped_record_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        let redacted = record.redacted();
+        let critical = is_security_critical(&redacted);
+        self.batcher.enqueue(redacted, critical);
     }
 
     fn snapshot(&self) -> Vec<AuditRecord> {
+        self.batcher.flush();
         let dropped = self.dropped_record_count();
         let db = self
             .db
@@ -619,7 +650,7 @@ fn bound_actor(actor: &ActorIdentity) -> ActorIdentity {
     }
 }
 
-fn build_truncated_fallback_record(record: &AuditRecord) -> AuditRecord {
+pub(super) fn build_truncated_fallback_record(record: &AuditRecord) -> AuditRecord {
     let summary_prefix = truncate_utf8_bytes(&record.summary, FALLBACK_SUMMARY_MAX_BYTES);
     let summary = format!("{summary_prefix}{FALLBACK_SUMMARY_SUFFIX}");
 

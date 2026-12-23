@@ -791,3 +791,282 @@ fn redb_audit_sink_and_bound_identifier_redact_all_secret_classes_across_fields(
     drop(sink);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn concurrent_multi_thread_allowed_burst_batches_transactions_preserves_monotonic_order_and_redaction()
+ {
+    use std::sync::{Arc, Barrier};
+
+    let path = temp_audit_path("concurrent-burst");
+    let _ = std::fs::remove_file(&path);
+
+    let sink = Arc::new(RedbAuditSink::open(&path).expect("open audit sink"));
+    let thread_count = 8_usize;
+    let records_per_thread = 100_usize;
+    let total_records = thread_count * records_per_thread;
+    let start_barrier = Arc::new(Barrier::new(thread_count));
+
+    let mut handles = Vec::with_capacity(thread_count);
+    for worker_idx in 0..thread_count {
+        let sink = Arc::clone(&sink);
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for item_idx in 0..records_per_thread {
+                sink.record(AuditRecord::new(
+                    ActorIdentity::AutonomousAgent {
+                        agent_id: format!("agent-{worker_idx}"),
+                    },
+                    TrustLevel::ExternalToolOutput,
+                    AuditEventKind::McpToolCall,
+                    AuditOutcome::Allowed,
+                    format!(
+                        "worker={worker_idx} item={item_idx} Bearer sk-secret-burst-{worker_idx}-{item_idx}"
+                    ),
+                ));
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread should not panic");
+    }
+
+    let snap = sink.try_snapshot().expect("try_snapshot succeeds");
+    assert_eq!(snap.len(), total_records);
+    assert_eq!(
+        sink.next_sequence().expect("next_sequence"),
+        (total_records as u64) + 1
+    );
+    assert_eq!(sink.dropped_record_count(), 0);
+
+    for (idx, record) in snap.iter().enumerate() {
+        assert_eq!(record.sequence, (idx as u64) + 1);
+        assert!(
+            !record.summary.contains("sk-secret-burst-"),
+            "redaction must hold under concurrent burst"
+        );
+        assert!(record.summary.contains("[REDACTED]"));
+    }
+
+    let batches = sink.batcher.committed_batch_count();
+    assert!(batches > 0, "at least one batch must have committed");
+    assert!(
+        batches < total_records as u64,
+        "expected fewer write transactions ({batches}) than total records ({total_records})"
+    );
+
+    drop(sink);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn concurrent_batched_burst_enforces_max_persisted_audit_rows_fifo_eviction() {
+    use std::sync::{Arc, Barrier};
+
+    let path = temp_audit_path("concurrent-fifo-cap");
+    let _ = std::fs::remove_file(&path);
+
+    let cap = MAX_PERSISTED_AUDIT_ROWS as u64;
+    let pre_seeded = cap - 20;
+    {
+        let db = Database::create(&path).expect("create seeded db");
+        let write_txn = db.begin_write().expect("begin write");
+        {
+            let mut meta = write_txn.open_table(AUDIT_META_TABLE).expect("meta");
+            meta.insert(NEXT_SEQUENCE_KEY, pre_seeded + 1).expect("seq");
+            meta.insert(SCHEMA_VERSION_KEY, u64::from(AUDIT_STORE_SCHEMA_VERSION))
+                .expect("ver");
+
+            let mut records = write_txn.open_table(AUDIT_RECORDS_TABLE).expect("records");
+            for seq in 1..=pre_seeded {
+                let row = format!(
+                    r#"{{"schema_version":1,"sequence":{seq},"timestamp_utc_ms":1700000000000,"actor":{{"kind":"human"}},"trust":"user_direct","correlation_id":null,"tab_id":null,"event":"navigation","outcome":{{"status":"allowed"}},"summary":"seed-{seq}"}}"#
+                );
+                records.insert(seq, row.as_str()).expect("insert seed row");
+            }
+        }
+        write_txn.commit().expect("commit seed");
+    }
+
+    let sink = Arc::new(RedbAuditSink::open(&path).expect("open seeded store"));
+    let thread_count = 4_usize;
+    let per_thread = 40_usize;
+    let burst_total = (thread_count * per_thread) as u64;
+    let barrier = Arc::new(Barrier::new(thread_count));
+
+    let mut handles = Vec::with_capacity(thread_count);
+    for t in 0..thread_count {
+        let sink = Arc::clone(&sink);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..per_thread {
+                sink.record(AuditRecord::new(
+                    ActorIdentity::Human,
+                    TrustLevel::UserDirect,
+                    AuditEventKind::Navigation,
+                    AuditOutcome::Allowed,
+                    format!("burst-{t}-{i}"),
+                ));
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("join worker");
+    }
+
+    assert_eq!(sink.len().expect("len capped"), MAX_PERSISTED_AUDIT_ROWS);
+    let expected_last_seq = pre_seeded + burst_total;
+    assert_eq!(
+        sink.next_sequence().expect("next_sequence"),
+        expected_last_seq + 1
+    );
+
+    let snap = sink.try_snapshot().expect("try_snapshot after fifo burst");
+    assert_eq!(snap.len(), MAX_PERSISTED_AUDIT_ROWS);
+    assert_eq!(
+        snap.first().map(|r| r.sequence),
+        Some(expected_last_seq - cap + 1)
+    );
+    assert_eq!(snap.last().map(|r| r.sequence), Some(expected_last_seq));
+    assert!(
+        sink.batcher.committed_batch_count() < burst_total,
+        "batched FIFO burst should use fewer write transactions than records"
+    );
+
+    drop(sink);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn security_critical_records_are_durably_committed_before_record_returns_without_snapshot() {
+    let path = temp_audit_path("critical-barrier");
+    let _ = std::fs::remove_file(&path);
+
+    let sink = RedbAuditSink::open(&path).expect("open audit sink");
+
+    let read_raw_committed_count = |sink: &RedbAuditSink| -> (u64, u64) {
+        let db = sink
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_txn = db.begin_read().expect("begin raw read");
+        let records = read_txn
+            .open_table(AUDIT_RECORDS_TABLE)
+            .expect("open records table");
+        let meta = read_txn
+            .open_table(AUDIT_META_TABLE)
+            .expect("open meta table");
+        let count = records.len().expect("count records");
+        let next_seq = meta
+            .get(NEXT_SEQUENCE_KEY)
+            .expect("read next_sequence")
+            .map_or(1, |v| v.value());
+        (count, next_seq)
+    };
+
+    // Enqueue routine Allowed records first, then immediately emit a Denied record.
+    for i in 0..5 {
+        sink.record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            AuditEventKind::Navigation,
+            AuditOutcome::Allowed,
+            format!("routine-{i}"),
+        ));
+    }
+
+    sink.record(AuditRecord::new(
+        ActorIdentity::AutonomousAgent {
+            agent_id: "agent-sec".to_owned(),
+        },
+        TrustLevel::ExternalToolOutput,
+        AuditEventKind::TaintDecision,
+        AuditOutcome::Denied {
+            reason: "taint firewall block".to_owned(),
+        },
+        "blocked action",
+    ));
+
+    // Without calling snapshot(), len(), or flush(), the critical record and all prior
+    // records must already be committed on disk in redb.
+    assert_eq!(sink.batcher.pending_count(), 0);
+    assert_eq!(read_raw_committed_count(&sink), (6, 7));
+
+    // Verify EmergencyStop, HumanApprovalRequired, Approved, HookBlock, and DataErased
+    // each trigger an immediate synchronous flush barrier.
+    let critical_cases = [
+        (AuditEventKind::EmergencyStop, AuditOutcome::Allowed),
+        (
+            AuditEventKind::Navigation,
+            AuditOutcome::HumanApprovalRequired,
+        ),
+        (AuditEventKind::Navigation, AuditOutcome::Approved),
+        (AuditEventKind::HookBlock, AuditOutcome::Allowed),
+        (AuditEventKind::CircuitBreakerTrip, AuditOutcome::Allowed),
+        (AuditEventKind::HandoffTriggered, AuditOutcome::Allowed),
+        (AuditEventKind::HandoffResolved, AuditOutcome::Allowed),
+        (AuditEventKind::SensitiveAction, AuditOutcome::Allowed),
+        (AuditEventKind::DataErased, AuditOutcome::Allowed),
+    ];
+
+    for (idx, (event, outcome)) in critical_cases.into_iter().enumerate() {
+        sink.record(AuditRecord::new(
+            ActorIdentity::Human,
+            TrustLevel::UserDirect,
+            event,
+            outcome,
+            format!("critical-case-{idx}"),
+        ));
+        let expected_count = 7 + idx as u64;
+        assert_eq!(sink.batcher.pending_count(), 0);
+        assert_eq!(
+            read_raw_committed_count(&sink),
+            (expected_count, expected_count + 1),
+            "critical event {event:?} must be durably on disk immediately upon return"
+        );
+    }
+
+    drop(sink);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn dropping_redb_audit_sink_flushes_pending_allowed_burst_before_reopen() {
+    let path = temp_audit_path("drop-flush");
+    let _ = std::fs::remove_file(&path);
+
+    let burst_len = 250_usize;
+    {
+        let sink = RedbAuditSink::open(&path).expect("open audit sink");
+        for i in 0..burst_len {
+            sink.record(AuditRecord::new(
+                ActorIdentity::Human,
+                TrustLevel::UserDirect,
+                AuditEventKind::Navigation,
+                AuditOutcome::Allowed,
+                format!("drop-flush-event-{i}"),
+            ));
+        }
+        // Intentionally do NOT call snapshot(), len(), or flush() before Drop.
+    }
+
+    let reopened = RedbAuditSink::open(&path).expect("reopen after drop");
+    assert_eq!(reopened.len().expect("len after reopen"), burst_len);
+    assert_eq!(
+        reopened
+            .next_sequence()
+            .expect("next_sequence after reopen"),
+        (burst_len as u64) + 1
+    );
+    let snap = reopened.try_snapshot().expect("try_snapshot after reopen");
+    assert_eq!(snap.len(), burst_len);
+    for (idx, rec) in snap.iter().enumerate() {
+        assert_eq!(rec.sequence, (idx as u64) + 1);
+        assert_eq!(rec.summary, format!("drop-flush-event-{idx}"));
+    }
+
+    drop(reopened);
+    let _ = std::fs::remove_file(&path);
+}

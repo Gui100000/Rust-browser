@@ -327,6 +327,7 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
                 "scope": { "type": "string", "enum": ["selection", "code_block", "full_page_select_all"] },
                 "source_uri": { "type": "string" },
                 "export_dir": { "type": "string" },
+                "include_marked_text": { "type": "boolean", "default": false },
                 "include_marked_artifact": { "type": "boolean" },
                 "max_inline_chars": { "type": "integer", "minimum": 1, "maximum": 10000 },
                 "preview_chars": { "type": "integer", "minimum": 0 },

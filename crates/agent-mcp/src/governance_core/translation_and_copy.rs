@@ -521,6 +521,17 @@ fn parse_exact_copy_config(
     })
 }
 
+fn parse_include_marked_text(arguments: &serde_json::Value) -> Result<bool, AgentError> {
+    match arguments.get("include_marked_text") {
+        None => Ok(false),
+        Some(val) => val.as_bool().ok_or_else(|| {
+            AgentError::Protocol(
+                "exact_copy_text argument `include_marked_text` must be a boolean".to_owned(),
+            )
+        }),
+    }
+}
+
 fn validate_and_confine_export_dir_override(
     services: &GovernanceServices,
     tab_id: TabId,
@@ -756,6 +767,16 @@ pub(crate) fn execute_exact_copy_text(
         }
     };
 
+    let include_marked_text = match parse_include_marked_text(arguments) {
+        Ok(flag) => flag,
+        Err(error) => {
+            return SansIoToolOutcome::Reject {
+                error,
+                trigger_handoff: None,
+            };
+        }
+    };
+
     let doc = if let Some(raw_val) = arguments.get("raw_text") {
         let Some(raw_text) = raw_val.as_str() else {
             return SansIoToolOutcome::Reject {
@@ -832,14 +853,33 @@ pub(crate) fn execute_exact_copy_text(
     };
 
     let response_payload = match payload {
-        AgentCopyPayload::Inline(inline_doc) => json!({
-            "tab_id": tab_id,
-            "delivery": "inline",
-            "truncated": false,
-            "max_inline_chars": config.max_inline_chars,
-            "payload": inline_doc,
-            "handoff_artifacts": handoff_artifacts,
-        }),
+        AgentCopyPayload::Inline(inline_doc) => {
+            let summary = &inline_doc.non_rendering_summary;
+            let has_hidden_or_confusable = summary.has_hidden_security_chars()
+                || summary.nbsp_count > 0
+                || summary.other_invisible_count > 0;
+            let marked_text_omitted = !include_marked_text && !has_hidden_or_confusable;
+            let inline_payload = if marked_text_omitted {
+                json!({
+                    "source_uri": inline_doc.source_uri,
+                    "scope": inline_doc.scope,
+                    "raw_text": inline_doc.raw_text,
+                    "stats": inline_doc.stats,
+                    "non_rendering_summary": inline_doc.non_rendering_summary,
+                })
+            } else {
+                json!(inline_doc)
+            };
+            json!({
+                "tab_id": tab_id,
+                "delivery": "inline",
+                "truncated": false,
+                "max_inline_chars": config.max_inline_chars,
+                "marked_text_omitted": marked_text_omitted,
+                "payload": inline_payload,
+                "handoff_artifacts": handoff_artifacts,
+            })
+        }
         AgentCopyPayload::ExportedArtifact(artifact) => json!({
             "tab_id": tab_id,
             "delivery": "exported_artifact",

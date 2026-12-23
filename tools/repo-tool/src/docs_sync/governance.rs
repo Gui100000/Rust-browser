@@ -21,13 +21,24 @@ use crate::toml_parser::{TomlValue, parse_toml};
 use super::DocsSyncOptions;
 
 pub(super) fn check_privacy_config_alignment(repo_root: &Path, errors: &mut Vec<String>) {
-    let config_rs_path = repo_root.join("crates/browser-core/src/config.rs");
+    let config_candidates = [
+        "crates/browser-core/src/config/privacy.rs",
+        "crates/browser-core/src/config/mod.rs",
+        "crates/browser-core/src/config.rs",
+    ];
+    let Some((config_rel_path, config_rs_path)) = config_candidates
+        .iter()
+        .map(|rel| (*rel, repo_root.join(rel)))
+        .find(|(_, path)| path.is_file())
+    else {
+        errors.push(
+            "Missing `crates/browser-core/src/config/privacy.rs` (or `config.rs`) for PrivacyConfig check."
+                .into(),
+        );
+        return;
+    };
     let web_engine_toml_path = repo_root.join("crates/web-engine/Cargo.toml");
 
-    if !config_rs_path.is_file() {
-        errors.push("Missing `crates/browser-core/src/config.rs` for PrivacyConfig check.".into());
-        return;
-    }
     if !web_engine_toml_path.is_file() {
         errors.push("Missing `crates/web-engine/Cargo.toml` for default feature check.".into());
         return;
@@ -55,18 +66,15 @@ pub(super) fn check_privacy_config_alignment(repo_root: &Path, errors: &mut Vec<
     let config_rs = match fs::read_to_string(&config_rs_path) {
         Ok(s) => s,
         Err(e) => {
-            errors.push(format!(
-                "Failed to read `crates/browser-core/src/config.rs`: {e}"
-            ));
+            errors.push(format!("Failed to read `{config_rel_path}`: {e}"));
             return;
         }
     };
 
     let Some(body) = extract_impl_default_body(&config_rs, "PrivacyConfig") else {
-        errors.push(
-            "Could not locate `impl Default for PrivacyConfig` in `crates/browser-core/src/config.rs`."
-                .into(),
-        );
+        errors.push(format!(
+            "Could not locate `impl Default for PrivacyConfig` in `{config_rel_path}`."
+        ));
         return;
     };
 

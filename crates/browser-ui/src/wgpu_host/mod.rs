@@ -28,6 +28,8 @@ pub mod loopback_bridge;
 pub(crate) mod media_and_metadata;
 /// Mode-aware visual differentiation for Human, AI Agent, and Headless Grounding chrome states.
 pub(crate) mod mode_chrome;
+/// Bounded ping-pong RGBA8 pixel-buffer recycler and desktop runner helpers.
+mod rgba_recycle;
 /// Thread-safe [`WgpuHostProxy`] and single-use `winit 0.30` desktop event-loop runner.
 pub mod runner;
 /// Desktop safety prompt modal and bottom status bar rendering.
@@ -79,8 +81,8 @@ pub use self::loopback_bridge::LoopbackControlBridge;
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) use self::runner::should_dispatch_frame_actions;
 pub use self::runner::{
-    CpuRgbaFramePayload, DesktopLoopCallbackEvent, WgpuHostProxy, format_desktop_window_title,
-    translate_accesskit_action_request,
+    CpuRgbaFramePayload, DesktopLoopCallbackEvent, RgbaBufferRecycler, WgpuHostProxy,
+    format_desktop_window_title, translate_accesskit_action_request,
 };
 pub use self::theme::{ChromePalette, relative_luminance, wcag_contrast_ratio};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -7,10 +7,11 @@
 //! is attached or GPU initialization/rendering returns an error.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use browser_core::ViewportSize;
 use browser_ui::{GpuViewportFramePayload, UiShell, WgpuEguiUiHost};
-use web_engine::render::wgpu;
+use web_engine::render::{RecordedGpuScene, record_gpu_scene, wgpu};
 use web_engine::{
     AutoFallbackRenderer, CpuSoftwareRenderer, GpuVelloRenderer, LayoutViewport,
     MAX_RENDER_DIMENSION, RenderMode, SemanticGraph, WebEngineBackend,
@@ -87,6 +88,39 @@ pub(crate) fn render_scene_on_live_gpu(
     })
 }
 
+/// Submits a pre-recorded [`RecordedGpuScene`] onto `target_view` using the main-thread cached
+/// [`GpuVelloRenderer`] for `surface_generation` without re-running `paint_scene_vector`.
+pub(crate) fn render_recorded_scene_on_live_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target_view: &wgpu::TextureView,
+    surface_generation: u64,
+    recorded: &RecordedGpuScene,
+) -> Result<(), String> {
+    GPU_VELLO_CACHE.with(|cell| {
+        let mut slot = cell
+            .try_borrow_mut()
+            .map_err(|_| "GPU Vello renderer is already borrowed on the main thread".to_owned())?;
+        let needs_reinit = slot
+            .as_ref()
+            .is_none_or(|cached| cached.surface_generation != surface_generation);
+        if needs_reinit {
+            let renderer = GpuVelloRenderer::new(device)?;
+            *slot = Some(CachedGpuVello {
+                surface_generation,
+                renderer,
+            });
+        }
+        let Some(cached) = slot.as_mut() else {
+            return Err("GPU Vello renderer cache unexpectedly empty".to_owned());
+        };
+        let _ = cached
+            .renderer
+            .render_recorded_scene(device, queue, target_view, recorded)?;
+        Ok(())
+    })
+}
+
 /// Attempts to render the active page in `app` directly onto `host`'s managed offscreen
 /// `wgpu::Texture` and present [`browser_ui::FramePayloadRef::GpuTexture`].
 ///
@@ -133,44 +167,41 @@ pub(crate) fn try_present_active_page_gpu(
     )
 }
 
-/// Builds a deferred [`GpuViewportFramePayload`] from a snapshotted [`SemanticGraph`] and
-/// viewport geometry, with automatic [`CpuSoftwareRenderer`] fallback if no GPU surface is
-/// attached or GPU rendering fails.
-pub(crate) fn build_gpu_viewport_frame_payload(
+/// Builds a [`GpuViewportFramePayload`] from a pre-recorded [`RecordedGpuScene`] and shared
+/// `Arc<SemanticGraph>`, executing only `vello::Renderer::render_to_texture` on the main thread
+/// while preserving automatic [`CpuSoftwareRenderer`] fallback if no GPU surface is attached or
+/// GPU rendering fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_recorded_gpu_viewport_frame_payload(
     viewport: ViewportSize,
     layout_viewport: LayoutViewport,
-    graph: SemanticGraph,
+    graph: Arc<SemanticGraph>,
+    recorded_scene: RecordedGpuScene,
     scroll_x: f32,
     scroll_y: f32,
     viewport_zoom: f32,
     frame_sequence: u64,
 ) -> GpuViewportFramePayload {
-    let (width, height) = target_texture_dimensions(layout_viewport);
-    let shared_graph = std::sync::Arc::new(graph);
-    let gpu_graph = std::sync::Arc::clone(&shared_graph);
-    let cpu_graph = shared_graph;
+    let width = recorded_scene.width();
+    let height = recorded_scene.height();
     GpuViewportFramePayload {
         viewport,
         width,
         height,
         frame_sequence: Some(frame_sequence),
         render_gpu: Box::new(move |device, queue, target_view, _w, _h, generation| {
-            render_scene_on_live_gpu(
+            render_recorded_scene_on_live_gpu(
                 device,
                 queue,
                 target_view,
                 generation,
-                &gpu_graph,
-                layout_viewport,
-                scroll_x,
-                scroll_y,
-                viewport_zoom,
+                &recorded_scene,
             )
         }),
         fallback_cpu_rgba: Box::new(move || {
             let mut rgba = Vec::new();
             let (w, h, _som) = CpuSoftwareRenderer::new().rasterize_rgba_into_with_scroll(
-                &cpu_graph,
+                &graph,
                 None,
                 layout_viewport,
                 scroll_x,
@@ -181,4 +212,37 @@ pub(crate) fn build_gpu_viewport_frame_payload(
             (w, h, rgba)
         }),
     }
+}
+
+/// Builds a [`GpuViewportFramePayload`] from a shared `Arc<SemanticGraph>` and viewport geometry,
+/// recording the vector scene up front and attaching an automatic [`CpuSoftwareRenderer`] fallback
+/// if no GPU surface is attached or GPU rendering fails.
+pub(crate) fn build_gpu_viewport_frame_payload(
+    viewport: ViewportSize,
+    layout_viewport: LayoutViewport,
+    graph: Arc<SemanticGraph>,
+    scroll_x: f32,
+    scroll_y: f32,
+    viewport_zoom: f32,
+    frame_sequence: u64,
+) -> GpuViewportFramePayload {
+    let recorded_scene = record_gpu_scene(
+        MAX_RENDER_DIMENSION,
+        &graph,
+        None,
+        layout_viewport,
+        scroll_x,
+        scroll_y,
+        viewport_zoom,
+    );
+    build_recorded_gpu_viewport_frame_payload(
+        viewport,
+        layout_viewport,
+        graph,
+        recorded_scene,
+        scroll_x,
+        scroll_y,
+        viewport_zoom,
+        frame_sequence,
+    )
 }

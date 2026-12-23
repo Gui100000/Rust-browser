@@ -32,6 +32,7 @@ jobs:
       run_devcontainer_ci: ${{ steps.changes.outputs.run_devcontainer_ci }}
       run_wiki_sync: ${{ steps.changes.outputs.run_wiki_sync }}
       run_labels_and_milestones: ${{ steps.changes.outputs.run_labels_and_milestones }}
+      run_prerelease_windows_android: ${{ steps.changes.outputs.run_prerelease_windows_android }}
     steps:
       - name: Classify changed files on merge commit
         id: changes
@@ -111,17 +112,27 @@ jobs:
                 /^\.github\/ISSUE_TEMPLATE\/[^/]+\.yml$/.test(p)
             );
 
+            const runPrereleaseWindowsAndroid = paths.some(
+              (p) =>
+                p === ".github/prerelease-manifest.json" ||
+                p === ".github/workflows/prerelease-windows-android.yml" ||
+                p.startsWith(".github/actions/smoke-test-desktop/") ||
+                p.startsWith(".github/actions/generate-compliance-bundle/")
+            );
+
             core.setOutput("merge_sha", mergeSha);
             core.setOutput("run_repo_metadata_sync", String(runRepoMetadataSync));
             core.setOutput("run_devcontainer_ci", String(runDevcontainerCi));
             core.setOutput("run_wiki_sync", String(runWikiSync));
             core.setOutput("run_labels_and_milestones", String(runLabelsAndMilestones));
+            core.setOutput("run_prerelease_windows_android", String(runPrereleaseWindowsAndroid));
 
             core.info(
               `PR #${pr.number} auto-merged by ${pr.merged_by?.login} at ${mergeSha} ` +
                 `(${paths.length} files; repo-metadata-sync=${runRepoMetadataSync}, ` +
                 `devcontainer-ci=${runDevcontainerCi}, wiki-sync=${runWikiSync}, ` +
-                `labels-and-milestones=${runLabelsAndMilestones}).`
+                `labels-and-milestones=${runLabelsAndMilestones}, ` +
+                `prerelease-windows-android=${runPrereleaseWindowsAndroid}).`
             );
 
   alignment-audit:
@@ -211,3 +222,16 @@ jobs:
     uses: ./.github/workflows/labels-and-milestones.yml
     with:
       ref: ${{ needs.detect-changes.outputs.merge_sha }}
+
+  prerelease-windows-android:
+    name: Post-Merge Publish Windows & Android Prereleases
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.merge_sha != '' &&
+      needs.detect-changes.outputs.run_prerelease_windows_android == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/prerelease-windows-android.yml
+    with:
+      ref: ${{ needs.detect-changes.outputs.merge_sha }}
+    secrets: inherit

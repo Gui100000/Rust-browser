@@ -341,6 +341,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 terminal_snapshot,
             )
         };
+        self.bump_reconciliation_epoch();
 
         if !self.any_tab_waiting_for_human() {
             self.read_core().hook_bus.set_paused(false);

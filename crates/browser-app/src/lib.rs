@@ -91,6 +91,7 @@ mod find_in_page;
 mod handoff_ui;
 mod handoff_workspace;
 mod live_session;
+mod live_session_reconcile;
 mod live_transports;
 mod mcp_stdio;
 mod media_and_metadata;

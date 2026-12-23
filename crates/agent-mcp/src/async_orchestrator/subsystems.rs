@@ -634,6 +634,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             .tab_context_registry
             .ensure_tab_context(tab_id);
         self.services.notify_subscription_waiters();
+        self.bump_reconciliation_epoch();
         Ok(())
     }
 
@@ -674,6 +675,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         // Wake parked waiters strictly outside any registry or core lock.
         removed.handoff_gate.notify_closed();
+        self.bump_reconciliation_epoch();
         Ok(())
     }
 
@@ -687,6 +689,8 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             return Err(AgentError::Core(CoreError::TabNotFound(tab_id)));
         }
         reg.active_tab_id = Some(tab_id);
+        drop(reg);
+        self.bump_reconciliation_epoch();
         Ok(())
     }
 

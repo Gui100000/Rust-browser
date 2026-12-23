@@ -226,6 +226,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         if sessions.is_empty() {
             self.read_core().hook_bus.set_paused(true);
             self.services.clear_subscription_events();
+            self.bump_reconciliation_epoch();
             self.services.record_audit(
                 ActorIdentity::Human,
                 TrustLevel::UserDirect,
@@ -297,6 +298,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
 
         self.read_core().hook_bus.set_paused(true);
         self.services.clear_subscription_events();
+        self.bump_reconciliation_epoch();
 
         for (tab_id, _) in &sessions {
             self.services.record_audit(
@@ -370,6 +372,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             );
             previous_state
         };
+        self.bump_reconciliation_epoch();
         let plan = GovernanceCore::plan_handoff_entry(
             previous_state,
             Some(tab_id),
@@ -536,6 +539,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             );
             (ticket, mode_for_log, previous_state)
         };
+        self.bump_reconciliation_epoch();
         let plan = GovernanceCore::plan_handoff_entry(
             previous_state,
             Some(tab_id),

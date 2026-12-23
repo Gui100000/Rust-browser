@@ -9,10 +9,10 @@
 //! dispatch for metadata and UI reconciliation and never across blocking socket I/O, `.await`,
 //! or GUI wake-up callbacks.
 
-use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
 #[cfg(feature = "js")]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_mcp::async_orchestrator::RuntimeSettingsSync;
@@ -24,14 +24,12 @@ use agent_mcp::{
 };
 use browser_core::{
     ActorIdentity, AuditEventKind, AuditOutcome, AuditRecord, ByokCredentialVerifier, ControlMode,
-    DefaultTaintFirewall, HandoffReason, HandoffResolution, HandoffState,
-    HumanAuthorizationDecision, HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry,
-    StoragePartitionId, TabId, TabManager, TabState, TrustLevel, ViewportSize,
-    redact_sensitive_text, register_builtin_modern_web_guidance,
+    DefaultTaintFirewall, HandoffResolution, HandoffState, HumanAuthorizationDecision,
+    HumanAuthorizationResponse, InMemoryHookBus, InMemorySkillRegistry, StoragePartitionId, TabId,
+    TabManager, TrustLevel, ViewportSize, redact_sensitive_text,
+    register_builtin_modern_web_guidance,
 };
-use browser_ui::{
-    HeadlessUiShell, PreAuthDecisionCommand, PreAuthDecisionWithMessage, SafetyPromptModel, UiShell,
-};
+use browser_ui::{PreAuthDecisionCommand, PreAuthDecisionWithMessage, UiShell};
 use file_normalizer::UniversalNormalizer;
 use web_engine::{
     AsyncPureRustWebEngineFactory, PreferredContrast, PreferredReducedMotion, WebEngineBackend,
@@ -100,6 +98,7 @@ pub struct BrowserAppSession {
     app: Arc<Mutex<BrowserApp>>,
     async_orchestrator: Arc<AsyncSharedStateOrchestrator<AsyncPureRustWebEngineFactory>>,
     async_host: AsyncOrchestratorHost<AsyncPureRustWebEngineFactory>,
+    last_reconciled_epoch: Arc<AtomicU64>,
     wakeup_callback: Arc<Mutex<Option<WakeupCallback>>>,
     attach_callback: Arc<Mutex<Option<AttachCallback>>>,
     shutdown_callback: Arc<Mutex<Option<ShutdownCallback>>>,
@@ -271,11 +270,13 @@ impl BrowserAppSession {
     #[must_use]
     pub fn new(app: BrowserApp) -> Self {
         let async_orchestrator = build_async_orchestrator_from_app(&app);
+        let initial_epoch = async_orchestrator.reconciliation_epoch();
         let async_host = AsyncOrchestratorHost::new(Arc::clone(&async_orchestrator));
         Self {
             app: Arc::new(Mutex::new(app)),
             async_orchestrator,
             async_host,
+            last_reconciled_epoch: Arc::new(AtomicU64::new(initial_epoch)),
             wakeup_callback: Arc::new(Mutex::new(None)),
             attach_callback: Arc::new(Mutex::new(None)),
             shutdown_callback: Arc::new(Mutex::new(None)),
@@ -294,11 +295,13 @@ impl BrowserAppSession {
                     AsyncPureRustWebEngineFactory::new(),
                 ))
             });
+        let initial_epoch = async_orchestrator.reconciliation_epoch();
         let async_host = AsyncOrchestratorHost::new(Arc::clone(&async_orchestrator));
         Self {
             app,
             async_orchestrator,
             async_host,
+            last_reconciled_epoch: Arc::new(AtomicU64::new(initial_epoch)),
             wakeup_callback: Arc::new(Mutex::new(None)),
             attach_callback: Arc::new(Mutex::new(None)),
             shutdown_callback: Arc::new(Mutex::new(None)),
@@ -342,6 +345,22 @@ impl BrowserAppSession {
             })
     }
 
+    fn reconcile_from_async_orchestrator_with_state(&self) -> (bool, HandoffState) {
+        let observed_epoch = self.async_orchestrator.reconciliation_epoch();
+        let snapshots = self.async_orchestrator.tab_targets_snapshot();
+        let handoff_state = self.active_async_handoff_state();
+        let state_changed = if let Ok(mut app) = self.app.lock() {
+            let changed = app.reconcile_from_snapshots(&snapshots, handoff_state);
+            drop(app);
+            self.last_reconciled_epoch
+                .fetch_max(observed_epoch, Ordering::AcqRel);
+            changed
+        } else {
+            false
+        };
+        (state_changed, handoff_state)
+    }
+
     /// Snapshots tab targets and the active tab's [`HandoffState`] from
     /// [`Self::async_orchestrator`] and reconciles them into [`BrowserApp`] (including mirroring
     /// `WaitingForHuman` / `Active` transitions into `app.orchestrator`) without holding the
@@ -349,20 +368,17 @@ impl BrowserAppSession {
     ///
     /// Returns `true` if tab, handoff, or viewport accessibility state changed.
     pub fn reconcile_from_async_orchestrator(&self) -> bool {
-        let snapshots = self.async_orchestrator.tab_targets_snapshot();
-        let handoff_state = self.active_async_handoff_state();
-        self.app
-            .lock()
-            .map(|mut app| app.reconcile_from_snapshots(&snapshots, handoff_state))
-            .unwrap_or(false)
+        let (state_changed, _) = self.reconcile_from_async_orchestrator_with_state();
+        state_changed
     }
 
     fn reconcile_after_async_dispatch(&self) {
-        let state_changed = self.reconcile_from_async_orchestrator();
-        let waiting_for_human = matches!(
-            self.active_async_handoff_state(),
-            HandoffState::WaitingForHuman { .. }
-        );
+        let current_epoch = self.async_orchestrator.reconciliation_epoch();
+        if current_epoch <= self.last_reconciled_epoch.load(Ordering::Acquire) {
+            return;
+        }
+        let (state_changed, handoff_state) = self.reconcile_from_async_orchestrator_with_state();
+        let waiting_for_human = matches!(handoff_state, HandoffState::WaitingForHuman { .. });
         if state_changed || waiting_for_human {
             self.notify_wakeup(waiting_for_human);
         }
@@ -751,9 +767,12 @@ impl OrchestratorHost for BrowserAppSession {
                     (json_payload, waiting)
                 }
                 Err(_) if async_handoff_resolved => {
+                    let observed_epoch = self.async_orchestrator.reconciliation_epoch();
                     let snapshots = self.async_orchestrator.tab_targets_snapshot();
                     let handoff_state = self.active_async_handoff_state();
                     app.reconcile_from_snapshots(&snapshots, handoff_state);
+                    self.last_reconciled_epoch
+                        .fetch_max(observed_epoch, Ordering::AcqRel);
                     let waiting = matches!(handoff_state, HandoffState::WaitingForHuman { .. });
                     let json_payload = format!(
                         "{{\"approved\":{approve},\"decision\":\"{decision:?}\",\"handoff_resolved\":true,\"grant_minted\":false}}"
@@ -768,23 +787,6 @@ impl OrchestratorHost for BrowserAppSession {
     }
 }
 
-fn handoff_switch_matches_state(shell: &HeadlessUiShell, state: HandoffState) -> bool {
-    let sw = shell.handoff_switch();
-    match state {
-        HandoffState::Active { mode } => !sw.waiting_for_human && sw.active_mode == mode,
-        HandoffState::WaitingForHuman {
-            reason,
-            previous_mode,
-            token_emissions_suspended,
-        } => {
-            sw.waiting_for_human
-                && sw.waiting_reason == Some(reason)
-                && sw.active_mode == previous_mode
-                && sw.zero_token_sleep_active == token_emissions_suspended
-        }
-    }
-}
-
 impl BrowserApp {
     /// Consumes this [`BrowserApp`] and wraps it in an `Arc<BrowserAppSession>` suitable for
     /// sharing across live loopback MCP HTTP, CDP, MCP stdio, and desktop GUI without dropping
@@ -792,184 +794,6 @@ impl BrowserApp {
     #[must_use]
     pub fn into_live_session(self) -> Arc<BrowserAppSession> {
         Arc::new(BrowserAppSession::new(self))
-    }
-
-    /// Reconciles tab, URL, active-tab, and handoff mutations performed on
-    /// [`agent_mcp::SharedStateOrchestrator`] back into [`crate::BrowserTabManager`] (committing
-    /// directly to `RedbTabManager` when attached) and [`browser_ui::HeadlessUiShell`].
-    ///
-    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
-    pub(crate) fn reconcile_from_orchestrator(&mut self) -> bool {
-        let snapshots = self.orchestrator.tab_targets_snapshot();
-        let handoff_state = self.orchestrator.handoff().state();
-        self.reconcile_from_snapshots(&snapshots, handoff_state)
-    }
-
-    /// Reconciles a point-in-time slice of [`TabTargetSnapshot`] entries and active
-    /// [`HandoffState`] (from either the sync or async orchestrator) back into
-    /// [`crate::BrowserTabManager`] and [`browser_ui::HeadlessUiShell`].
-    ///
-    /// Reads `self.tabs.list_tabs()` at most once on steady-state no-op requests and skips
-    /// redundant UI panel, handoff, and accessibility rebuilds when nothing changed.
-    ///
-    /// Returns `true` if tab, handoff, or viewport accessibility state changed.
-    pub(crate) fn reconcile_from_snapshots(
-        &mut self,
-        snapshots: &[TabTargetSnapshot],
-        handoff_state: HandoffState,
-    ) -> bool {
-        let current_tabs = self.tabs.list_tabs();
-        let mut active_orch_tab: Option<TabId> = None;
-        let mut orch_ids = BTreeSet::new();
-        let mut tabs_changed = false;
-
-        for snap in snapshots {
-            orch_ids.insert(snap.tab_id);
-            if snap.active {
-                active_orch_tab = Some(snap.tab_id);
-            }
-            if let Some(existing) = current_tabs.iter().find(|tab| tab.id == snap.tab_id) {
-                if !snap.url.is_empty() && existing.url != snap.url {
-                    if self.tabs.navigate_tab(snap.tab_id, &snap.url).is_err() {
-                        let _ = self.tabs.update_tab_url(snap.tab_id, &snap.url);
-                    }
-                    tabs_changed = true;
-                }
-            } else {
-                let initial_url = if snap.url.is_empty() {
-                    "about:blank"
-                } else {
-                    snap.url.as_str()
-                };
-                if let Ok(new_id) = self.tabs.create_tab(initial_url) {
-                    if new_id != snap.tab_id {
-                        self.orchestrator.register_tab(new_id);
-                    }
-                    tabs_changed = true;
-                }
-            }
-        }
-
-        for tab in &current_tabs {
-            if !orch_ids.contains(&tab.id) && self.tabs.close_tab(tab.id).is_ok() {
-                tabs_changed = true;
-            }
-        }
-
-        if let Some(active_id) = active_orch_tab
-            && self.tabs.active_tab().map(|t| t.id) != Some(active_id)
-            && self.tabs.get_tab(active_id).is_some()
-            && self.tabs.activate_tab(active_id).is_ok()
-        {
-            let _ = self.orchestrator.set_active_tab(active_id);
-            tabs_changed = true;
-        }
-
-        let mut handoff_changed = false;
-        let current_orch_state = self.orchestrator.handoff().state();
-        if current_orch_state != handoff_state {
-            match handoff_state {
-                HandoffState::WaitingForHuman {
-                    reason,
-                    previous_mode,
-                    ..
-                } => {
-                    let active_tab_id = self.tabs.active_tab().map_or(TabId(1), |tab| tab.id);
-                    match current_orch_state {
-                        HandoffState::Active { mode } => {
-                            if mode != previous_mode {
-                                self.orchestrator.switch_control_mode(previous_mode);
-                            }
-                            if reason == HandoffReason::ManualEmergencyStop {
-                                self.orchestrator.emergency_stop();
-                            } else {
-                                self.orchestrator.trigger_human_handoff(
-                                    active_tab_id,
-                                    reason,
-                                    "Human intervention required for async MCP session",
-                                );
-                            }
-                            handoff_changed = true;
-                        }
-                        HandoffState::WaitingForHuman {
-                            reason: cur_reason, ..
-                        } => {
-                            if cur_reason != reason {
-                                if reason == HandoffReason::ManualEmergencyStop {
-                                    self.orchestrator.emergency_stop();
-                                } else {
-                                    self.orchestrator.trigger_human_handoff(
-                                        active_tab_id,
-                                        reason,
-                                        "Human intervention required for async MCP session",
-                                    );
-                                }
-                                handoff_changed = true;
-                            }
-                        }
-                    }
-                }
-                HandoffState::Active { mode } => {
-                    if matches!(current_orch_state, HandoffState::WaitingForHuman { .. }) {
-                        let _ = self.orchestrator.resume_from_human(Some(mode));
-                        if self.pending_pre_auth.is_none()
-                            && self.ui.active_safety_prompt().is_some()
-                        {
-                            self.ui.dismiss_safety_prompt();
-                        }
-                    } else {
-                        self.orchestrator.switch_control_mode(mode);
-                    }
-                    handoff_changed = true;
-                }
-            }
-        }
-        if !handoff_switch_matches_state(&self.ui, handoff_state) {
-            self.ui.sync_handoff(handoff_state);
-            handoff_changed = true;
-        }
-        match handoff_state {
-            HandoffState::WaitingForHuman { reason, .. } => {
-                if let Some(active_tab) = self.tabs.active_tab()
-                    && active_tab.state != TabState::WaitingForHuman
-                {
-                    let active_id = active_tab.id;
-                    if self
-                        .tabs
-                        .set_tab_state(active_id, TabState::WaitingForHuman)
-                        .is_ok()
-                    {
-                        tabs_changed = true;
-                    }
-                }
-                if self.ui.active_safety_prompt().is_none() {
-                    self.ui
-                        .open_safety_prompt(SafetyPromptModel::from_handoff_reason(reason));
-                    handoff_changed = true;
-                }
-            }
-            HandoffState::Active { .. } => {
-                if let Some(active_tab) = self.tabs.active_tab()
-                    && active_tab.state == TabState::WaitingForHuman
-                {
-                    let active_id = active_tab.id;
-                    if self.tabs.set_tab_state(active_id, TabState::Ready).is_ok() {
-                        tabs_changed = true;
-                    }
-                }
-            }
-        }
-
-        if tabs_changed {
-            let updated_tabs = self.tabs.list_tabs();
-            self.ui.sync_tabs(&updated_tabs);
-            self.sync_active_tab_navigation_state();
-            self.sync_active_tab_context_panel();
-            self.sync_compatibility_notices();
-        }
-
-        let accessibility_changed = self.sync_viewport_accessibility_if_needed();
-        tabs_changed || handoff_changed || accessibility_changed
     }
 }
 
@@ -1150,5 +974,79 @@ mod tests {
             waiting_wakeups.load(Ordering::SeqCst) >= 1,
             "WaitingForHuman must trigger GUI wakeup"
         );
+    }
+
+    #[test]
+    fn read_only_mcp_and_cdp_dispatches_never_block_when_app_mutex_is_held() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use agent_mcp::{JsonRpcId, JsonRpcRequest};
+
+        let config = BrowserConfig {
+            execution_mode: ExecutionMode::Headless,
+            ..BrowserConfig::default()
+        };
+        let app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            config,
+            ViewportSize::new(1280, 800, 1.0),
+        );
+        let session = app.into_live_session();
+
+        // Hold `session.app().lock()` on the main thread for the entire duration of the
+        // read-only RPC dispatches on a background worker thread. If any read-only dispatch
+        // attempts to acquire `session.app().lock()`, it would deadlock until timeout.
+        let _app_guard = session.app().lock().expect("lock app");
+
+        let worker_session = Arc::clone(&session);
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let dispatcher = McpJsonRpcDispatcher::new();
+
+            // 1. Read-only dispatch_mcp_json_sync (ping)
+            let ping_resp = worker_session
+                .dispatch_mcp_json_sync(
+                    &dispatcher,
+                    r#"{"jsonrpc":"2.0","id":101,"method":"ping","params":{}}"#,
+                )
+                .expect("dispatch_mcp_json_sync should return Some");
+            assert!(ping_resp.is_some());
+
+            // 2. Read-only dispatch_mcp_request_sync (tools/list)
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_owned(),
+                id: Some(JsonRpcId::Number(102)),
+                method: "tools/list".to_owned(),
+                params: None,
+            };
+            let list_resp = worker_session
+                .dispatch_mcp_request_sync(&dispatcher, req)
+                .expect("dispatch_mcp_request_sync should return Some");
+            assert!(list_resp.is_some());
+
+            // 3. Read-only dispatch_cdp (DOM.getDocument)
+            let cdp_resp = worker_session
+                .dispatch_cdp(CdpCommand {
+                    id: 103,
+                    method: "DOM.getDocument".to_owned(),
+                    params: Default::default(),
+                    trust: TrustLevel::UserDirect,
+                    tab_id: None,
+                    actor: None,
+                    correlation_id: None,
+                })
+                .expect("dispatch_cdp should return Some");
+            assert!(cdp_resp.is_ok(), "DOM.getDocument should succeed");
+
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(5)).expect(
+            "read-only MCP/CDP calls must complete without blocking on session.app().lock()",
+        );
+        drop(_app_guard);
+        worker.join().expect("worker thread must not panic");
     }
 }

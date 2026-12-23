@@ -18,6 +18,7 @@ use crate::config_store::{
 use crate::error::CoreError;
 use crate::secure_fs;
 
+mod audit_batcher;
 mod audit_store;
 mod profile_store;
 mod tab_store;

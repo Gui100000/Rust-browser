@@ -27,7 +27,7 @@
       "globs": [
         "crates/browser-core/src/persistence/tab_store/**",
         "crates/browser-core/src/persistence/profile_store/**",
-        "crates/browser-core/src/persistence/audit_store.rs",
+        "crates/browser-core/src/persistence/audit_store/**",
         "crates/browser-core/src/persistence/mod.rs"
       ],
       "lease": {

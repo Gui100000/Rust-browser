@@ -1121,32 +1121,63 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check optional update manifest signing secrets
+        id: signing-keys
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            echo "::warning::Rolling signed prerelease update manifest publication was skipped because optional repository secrets UPDATE_SIGNING_KEY_HEX and/or UPDATE_SIGNING_KEY_ID are not configured yet. Provision both secrets to enable signed rolling prerelease manifest updates."
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+            fi
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## Rolling Prerelease Update Manifest — Skipped (Signing Secrets Not Configured)"
+                echo ""
+                echo "- **Status:** Skipped cleanly (exit 0)"
+                echo "- **Reason:** Optional repository secrets \`UPDATE_SIGNING_KEY_HEX\` and/or \`UPDATE_SIGNING_KEY_ID\` are unset or empty."
+                echo "- **Next Step:** Provision both secrets to enable signed \`update-manifest.json\` + \`update-manifest.json.sig\` publication on the floating \`prerelease\` release."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.signing-keys.outputs.configured == 'true'
         uses: actions/checkout@v7
         with:
           ref: refs/heads/main
           persist-credentials: false
 
       - name: Setup pinned Rust toolchain
+        if: steps.signing-keys.outputs.configured == 'true'
         uses: ./.github/actions/setup-rust
         with:
           cache: "false"
 
       - name: Download Windows prerelease artifact
-        if: needs.publish-windows.result == 'success'
+        if: steps.signing-keys.outputs.configured == 'true' && needs.publish-windows.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: prerelease-windows-x86_64
           path: release-assets/windows
 
       - name: Download Android prerelease artifact
-        if: needs.publish-android.result == 'success'
+        if: steps.signing-keys.outputs.configured == 'true' && needs.publish-android.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: prerelease-android-arm64
           path: release-assets/android
 
       - name: Verify checksums and generate signed prerelease update-manifest.json
+        if: steps.signing-keys.outputs.configured == 'true'
         id: manifest
         shell: bash
         env:
@@ -1322,7 +1353,6 @@ jobs:
           print(f"Generated prerelease update-manifest.json for targets: {targets_csv}")
           if gh_output:
               with open(gh_output, "a", encoding="utf-8") as fh:
-                  fh.write("manifest_ready=true\n")
                   fh.write(f"targets={targets_csv}\n")
           PY
 
@@ -1331,8 +1361,11 @@ jobs:
           fi
 
           if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
-            echo "ERROR: Prerelease manifest signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
-            exit 1
+            echo "::warning::Rolling signed prerelease update manifest publication was skipped because optional repository secrets UPDATE_SIGNING_KEY_HEX and/or UPDATE_SIGNING_KEY_ID are not configured yet. Provision both secrets to enable signed rolling prerelease manifest updates."
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then
+              echo "manifest_ready=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
           fi
 
           cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
@@ -1340,9 +1373,12 @@ jobs:
             --output release-assets/update-manifest.json.sig
 
           ls -lh release-assets/update-manifest.json release-assets/update-manifest.json.sig
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "manifest_ready=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish rolling prerelease manifest tag
-        if: steps.manifest.outputs.manifest_ready == 'true'
+        if: steps.signing-keys.outputs.configured == 'true' && steps.manifest.outputs.manifest_ready == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

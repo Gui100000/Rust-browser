@@ -31,6 +31,10 @@ on:
       - '.github/actions/smoke-test-desktop/**'
       - '.github/actions/generate-compliance-bundle/**'
       - '.github/actions/prerelease-cleanup-renumber/**'
+  schedule:
+    # Reconcile every 30 minutes (staggered from PR Automation at :07/:37) to catch
+    # GITHUB_TOKEN auto-merges of .github/prerelease-manifest.json that suppress push events.
+    - cron: "23,53 * * * *"
   workflow_run:
     workflows:
       - "CI"
@@ -54,42 +58,15 @@ env:
   MOBILE_FFI_FEATURES: "net,updater,vector-render,layout,js,persistence,adblock,wasmi,webauthn"
 
 jobs:
-  ensure-prerelease-cleanup:
-    name: Ensure Prerelease Cleanup & Renumbering Complete
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Run idempotent prerelease cleanup and pre.3 -> pre.1 migration
-        uses: ./.github/actions/prerelease-cleanup-renumber
-        with:
-          dry-run: "false"
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
-
   validate-manifest:
     name: Validate Prerelease Manifest
-    needs:
-      - ensure-prerelease-cleanup
     if: >-
-      always() &&
-      (needs.ensure-prerelease-cleanup.result == 'success' ||
-       needs.ensure-prerelease-cleanup.result == 'skipped') &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+      github.event_name != 'workflow_run' ||
+      ((github.event.workflow_run.event == 'push' ||
+        github.event.workflow_run.event == 'schedule') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -105,6 +82,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Validate .github/prerelease-manifest.json and resolve publish flags
         id: validate
@@ -128,7 +108,7 @@ jobs:
           event_name = os.environ.get("EVENT_NAME", "").strip()
           manifest_path = pathlib.Path(".github/prerelease-manifest.json")
 
-          if event_name == "workflow_run":
+          if event_name in ("workflow_run", "schedule"):
               target_sha = subprocess.check_output(
                   ["git", "rev-parse", "HEAD"],
                   text=True,
@@ -212,7 +192,7 @@ jobs:
                   f"ERROR: windows.tag and android.tag must be distinct (both are {resolved['windows']['tag']!r})"
               )
 
-          allow_publish = event_name in ("push", "workflow_dispatch", "workflow_run")
+          allow_publish = event_name in ("push", "workflow_dispatch", "workflow_run", "schedule")
 
           if not target_sha:
               raise SystemExit("ERROR: Failed to resolve target_sha")
@@ -280,17 +260,57 @@ jobs:
           print("Prerelease manifest validation PASSED:")
           for key, value in outputs.items():
               print(f"  {key}={value}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_path and allow_publish and not publish_windows and not publish_android:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"## Prerelease Reconciliation — Already Published (`{version}`)\n\n"
+                      f"All enabled prerelease tags for `{version}` (`{resolved['windows']['tag']}`, "
+                      f"`{resolved['android']['tag']}`) already exist on GitHub Releases. "
+                      f"No builds or release mutations were triggered (event: `{event_name}`).\n"
+                  )
           PY
+
+  ensure-prerelease-cleanup:
+    name: Ensure Prerelease Cleanup & Renumbering Complete
+    needs:
+      - validate-manifest
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.validate-manifest.outputs.publish_windows == 'true' ||
+       needs.validate-manifest.outputs.publish_android == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
+
+      - name: Run idempotent prerelease cleanup and pre.3 -> pre.1 migration
+        uses: ./.github/actions/prerelease-cleanup-renumber
+        with:
+          dry-run: "false"
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
   build-windows:
     name: Build Windows x86_64 Prerelease
-    needs: validate-manifest
+    needs:
+      - validate-manifest
+      - ensure-prerelease-cleanup
     if: needs.validate-manifest.outputs.publish_windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -573,13 +593,18 @@ jobs:
 
   build-android-ffi:
     name: Build Android ARM64 FFI
-    needs: validate-manifest
+    needs:
+      - validate-manifest
+      - ensure-prerelease-cleanup
     if: needs.validate-manifest.outputs.publish_android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Setup pinned Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -669,6 +694,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Download Android FFI staging artifact
         uses: actions/download-artifact@v8
@@ -1113,23 +1141,71 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check optional update-manifest signing secrets
+        id: signing-secrets
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY_HEX: ${{ secrets.UPDATE_SIGNING_KEY_HEX }}
+          UPDATE_SIGNING_KEY_ID: ${{ secrets.UPDATE_SIGNING_KEY_ID }}
+          VERSION: ${{ needs.validate-manifest.outputs.version }}
+          WINDOWS_TAG: ${{ needs.validate-manifest.outputs.windows_tag }}
+          ANDROID_TAG: ${{ needs.validate-manifest.outputs.android_tag }}
+        run: |
+          set -euo pipefail
+          missing=()
+          if [ -z "${UPDATE_SIGNING_KEY_HEX}" ]; then
+            missing+=("UPDATE_SIGNING_KEY_HEX")
+          fi
+          if [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
+            missing+=("UPDATE_SIGNING_KEY_ID")
+          fi
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            missing_list="$(IFS=', '; echo "${missing[*]}")"
+            echo "::warning::Skipping rolling prerelease update-manifest signing for ${VERSION}: missing optional repository secret(s) (${missing_list}). Versioned prereleases remain published; configure both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID to enable automatic signed rolling manifest updates."
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## Rolling Prerelease Update Manifest — Signing Skipped"
+                echo ""
+                echo "Rolling \`update-manifest.json\` signing and publishing were skipped for \`${VERSION}\` because the following optional repository secret(s) are not yet provisioned:"
+                echo ""
+                for secret_name in "${missing[@]}"; do
+                  echo "- \`${secret_name}\`"
+                done
+                echo ""
+                echo "- **Versioned Prereleases Unaffected:** \`${WINDOWS_TAG}\` / \`${ANDROID_TAG}\`"
+                echo "- **Automatic Activation:** Configure both \`UPDATE_SIGNING_KEY_HEX\` and \`UPDATE_SIGNING_KEY_ID\` under **Settings -> Secrets and variables -> Actions** and future prereleases will sign and publish the rolling \`prerelease\` manifest automatically."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "signing_configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID are configured; proceeding with signed rolling prerelease manifest."
+          echo "signing_configured=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
+        if: steps.signing-secrets.outputs.signing_configured == 'true'
         uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
+          persist-credentials: false
 
       - name: Setup pinned Rust toolchain
+        if: steps.signing-secrets.outputs.signing_configured == 'true'
         uses: ./.github/actions/setup-rust
         with:
           cache: "false"
 
       - name: Download Windows prerelease artifact
-        if: needs.publish-windows.result == 'success'
+        if: steps.signing-secrets.outputs.signing_configured == 'true' && needs.publish-windows.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: prerelease-windows-x86_64
           path: release-assets/windows
 
       - name: Download Android prerelease artifact
-        if: needs.publish-android.result == 'success'
+        if: steps.signing-secrets.outputs.signing_configured == 'true' && needs.publish-android.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: prerelease-android-arm64
@@ -1137,6 +1213,7 @@ jobs:
 
       - name: Verify checksums and generate signed prerelease update-manifest.json
         id: manifest
+        if: steps.signing-secrets.outputs.signing_configured == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1311,7 +1388,6 @@ jobs:
           print(f"Generated prerelease update-manifest.json for targets: {targets_csv}")
           if gh_output:
               with open(gh_output, "a", encoding="utf-8") as fh:
-                  fh.write("manifest_ready=true\n")
                   fh.write(f"targets={targets_csv}\n")
           PY
 
@@ -1320,18 +1396,20 @@ jobs:
           fi
 
           if [ -z "${UPDATE_SIGNING_KEY_HEX}" ] || [ -z "${UPDATE_SIGNING_KEY_ID}" ]; then
-            echo "ERROR: Prerelease manifest signing requires both UPDATE_SIGNING_KEY_HEX and UPDATE_SIGNING_KEY_ID repository secrets." >&2
-            exit 1
+            echo "::warning::Skipping rolling prerelease update-manifest signing: UPDATE_SIGNING_KEY_HEX and/or UPDATE_SIGNING_KEY_ID repository secrets are unset."
+            echo "manifest_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           cargo run --locked -p browser-core --features updater --bin sign-update-manifest -- \
             --manifest release-assets/update-manifest.json \
             --output release-assets/update-manifest.json.sig
 
+          echo "manifest_ready=true" >> "$GITHUB_OUTPUT"
           ls -lh release-assets/update-manifest.json release-assets/update-manifest.json.sig
 
       - name: Publish rolling prerelease manifest tag
-        if: steps.manifest.outputs.manifest_ready == 'true'
+        if: steps.signing-secrets.outputs.signing_configured == 'true' && steps.manifest.outputs.manifest_ready == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

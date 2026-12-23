@@ -109,7 +109,7 @@ Global workspace licensing is strictly permissive (`MIT`, `Apache-2.0`, `Unicode
 | `alloc-no-stdlib` | `3.0.0` | `BSD-3-Clause` | [https://github.com/dropbox/rust-alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) |
 | `alloc-stdlib` | `0.3.0` | `BSD-3-Clause` | [https://github.com/dropbox/rust-alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) |
 | `allocator-api2` | `0.2.22` | `MIT OR Apache-2.0` | [https://github.com/zakarumych/allocator-api2](https://github.com/zakarumych/allocator-api2) |
-| `ammonia` | `4.2.6` | `MIT OR Apache-2.0` | [https://github.com/rust-ammonia/ammonia](https://github.com/rust-ammonia/ammonia) |
+| `ammonia` | `4.2.7` | `MIT OR Apache-2.0` | [https://github.com/rust-ammonia/ammonia](https://github.com/rust-ammonia/ammonia) |
 | `android_system_properties` | `0.1.7` | `MIT OR Apache-2.0` | [https://github.com/nical/android_system_properties](https://github.com/nical/android_system_properties) |
 | `anyrender` | `0.15.1` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |
 | `anyrender_vello` | `0.16.1` | `MIT OR Apache-2.0` | [https://github.com/dioxuslabs/anyrender](https://github.com/dioxuslabs/anyrender) |

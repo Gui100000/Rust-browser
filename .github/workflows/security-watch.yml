@@ -65,6 +65,8 @@ jobs:
               "priority:high",
               "priority:medium",
               "priority:low",
+              "in-progress",
+              "needs-info",
               "duplicate",
               "invalid",
               "wontfix",

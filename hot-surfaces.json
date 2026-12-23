@@ -92,7 +92,7 @@
       "description": "Desktop GUI host event loop, command dispatch, and browser state sync.",
       "globs": [
         "crates/browser-app/src/desktop_host.rs",
-        "crates/browser-app/src/desktop_host_commands.rs",
+        "crates/browser-app/src/desktop_host_commands/**",
         "crates/browser-app/src/desktop_host_sync.rs"
       ],
       "lease": {

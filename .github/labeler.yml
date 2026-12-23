@@ -155,7 +155,7 @@ hot-surface:desktop-host:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/browser-app/src/desktop_host.rs"
-          - "crates/browser-app/src/desktop_host_commands.rs"
+          - "crates/browser-app/src/desktop_host_commands/**"
           - "crates/browser-app/src/desktop_host_sync.rs"
 
 hot-surface:web-engine:

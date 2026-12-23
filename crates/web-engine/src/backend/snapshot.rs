@@ -257,7 +257,7 @@ impl PureRustWebEngine {
             .map(|jar| jar.snapshot_bounded(MAX_ENGINE_SNAPSHOT_COOKIES));
         EngineStateSnapshot::bounded(
             self.url.clone(),
-            self.graph.clone(),
+            (*self.graph).clone(),
             (!dom_html.is_empty()).then_some(dom_html),
             (self.scroll_x, self.scroll_y, self.viewport_zoom),
             cookies,
@@ -277,7 +277,7 @@ impl PureRustWebEngine {
             self.load_html(target_url, html);
         } else {
             self.url = target_url.to_owned();
-            self.graph = snapshot.semantic_graph.clone();
+            self.graph = std::sync::Arc::new(snapshot.semantic_graph.clone());
             let _ = self.mutation_journal.drain();
         }
         self.scroll_x = if snapshot.scroll_x.is_finite() {

@@ -18,7 +18,10 @@ use crate::js::{
     JsWebAuthnCreationRequest, JsWebAuthnCreationResponse, JsWebAuthnError, JsWebAuthnHost,
 };
 use crate::layout::{LayoutBoundsMap, compute_layout_with_scale};
-use crate::net::{FetchCancellation, FetchedPageMetadata, HttpFetcher, redact_url_for_error};
+use crate::net::{
+    FetchCancellation, FetchedPageMetadata, HttpFetchLimits, HttpFetcher, HttpRequest,
+    origin_robots_txt_url, redact_url_for_error,
+};
 use crate::semantic::{NodeIdRegistry, extract_semantic_graph_with_dom_map_unhashed};
 
 use super::subresources::{
@@ -26,7 +29,8 @@ use super::subresources::{
     filter_subresource_bundle_for_commit, validate_post_redirect_target,
 };
 use super::{
-    EngineError, EngineNavigationPolicy, MutationJournal, PureRustWebEngine, push_diagnostic_dedup,
+    EngineError, EngineNavigationPolicy, LoadedDocumentSnapshot, MutationJournal,
+    PureRustWebEngine, push_diagnostic_dedup,
 };
 
 /// Pre-parsed remote HTML document, response metadata, and fetched subresource bundle produced
@@ -460,6 +464,95 @@ impl PureRustWebEngine {
 
         self.dom = dom;
         self.dom_revision = self.dom_revision.wrapping_add(1);
-        self.graph = graph;
+        self.graph = Arc::new(graph);
+    }
+
+    /// Executes a live network navigation attaching `Agent-Disclosure`, skipping redundant
+    /// post-fetch `/robots.txt` requests, and recording a bounded [`LoadedDocumentSnapshot`].
+    pub(super) fn fetch_and_load_url_for_navigate(
+        &mut self,
+        url: &str,
+    ) -> Result<FetchedPageMetadata, EngineError> {
+        let validated_url = self.check_remote_document_url(url)?;
+        let fetcher =
+            self.http_fetcher
+                .as_deref()
+                .ok_or_else(|| EngineError::NavigationFailed {
+                    url: redact_url_for_error(&validated_url),
+                    reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
+                })?;
+        let cancellation = FetchCancellation::new();
+        let hdr = self
+            .outbound_disclosure_header
+            .as_deref()
+            .filter(|h| !h.is_empty());
+        let mut req = HttpRequest::get(&validated_url);
+        if let Some(hdr) = hdr {
+            req = req.with_header("Agent-Disclosure", hdr);
+        }
+        if let Some(partition) = self.cookie_partition.clone() {
+            req = req.with_cookie_partition(partition);
+        }
+        let resp = fetcher
+            .fetch_cancellable(&req, &cancellation)
+            .map_err(|err| EngineError::NavigationFailed {
+                url: redact_url_for_error(&validated_url),
+                reason: err.to_string(),
+            })?;
+        let _ = validate_post_redirect_target(
+            &self.navigation_policy,
+            &validated_url,
+            &resp.metadata.final_url,
+        )?;
+        let robots_txt = hdr
+            .is_none()
+            .then(|| {
+                let robots_url = origin_robots_txt_url(&resp.metadata.final_url)?;
+                self.robots_txt_cache.get(&robots_url).unwrap_or_else(|| {
+                    let val = fetcher
+                        .get_cancellable(&robots_url, &cancellation)
+                        .ok()
+                        .and_then(|r| {
+                            (r.metadata.status_code == 200).then(|| r.decode_body_text())
+                        });
+                    self.robots_txt_cache.insert(robots_url, val.clone());
+                    val
+                })
+            })
+            .flatten();
+        let html = resp.decode_body_text();
+        let page_metadata = FetchedPageMetadata {
+            response: resp.metadata,
+            robots_txt,
+        };
+        let dom = DomDocument::parse_html_uncomputed(&html);
+        let blocker = self
+            .adblock_enabled
+            .then_some(self.content_blocker.as_ref());
+        let subresources = fetch_subresources_for_resources_cancellable(
+            fetcher,
+            &self.navigation_policy,
+            blocker,
+            &page_metadata.response.final_url,
+            &dom.resources,
+            &cancellation,
+            self.subresource_budget,
+        )?;
+        let committed = self.commit_prepared_document(
+            &validated_url,
+            PreparedDocument {
+                dom,
+                page_metadata,
+                subresources,
+            },
+        )?;
+        self.last_loaded_document = Some(LoadedDocumentSnapshot::bounded(
+            committed.response.final_url.clone(),
+            committed.response.content_type.clone(),
+            committed.response.headers.clone(),
+            &html,
+            HttpFetchLimits::default().max_body_bytes,
+        ));
+        Ok(committed)
     }
 }

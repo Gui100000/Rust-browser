@@ -9,11 +9,12 @@ use thiserror::Error;
 use crate::host::UiHostCommand;
 use crate::host::{GraphicsStackProfile, UiHostError};
 
+use super::rgba_recycle::RgbaBufferRecycler;
+
 /// Owned CPU RGBA8 frame payload forwarded through [`super::WgpuHostProxy`] to
 /// [`crate::host::UiHost::present_frame`].
 ///
 /// Its [`fmt::Debug`] implementation is bounded and never dumps raw pixel bytes.
-#[derive(Clone, PartialEq)]
 pub struct CpuRgbaFramePayload {
     /// Logical viewport dimensions for this frame.
     pub viewport: ViewportSize,
@@ -25,6 +26,58 @@ pub struct CpuRgbaFramePayload {
     pub rgba_bytes: Vec<u8>,
     /// Optional monotonically increasing frame sequence number.
     pub frame_sequence: Option<u64>,
+    recycler: Option<RgbaBufferRecycler>,
+}
+
+impl CpuRgbaFramePayload {
+    pub(super) const fn new(
+        viewport: ViewportSize,
+        width: u32,
+        height: u32,
+        rgba_bytes: Vec<u8>,
+        frame_sequence: Option<u64>,
+        recycler: Option<RgbaBufferRecycler>,
+    ) -> Self {
+        Self {
+            viewport,
+            width,
+            height,
+            rgba_bytes,
+            frame_sequence,
+            recycler,
+        }
+    }
+
+    /// Returns the owned `rgba_bytes` buffer to its originating [`RgbaBufferRecycler`] (if
+    /// attached) after presentation completes, enabling zero-clone ping-pong buffer reuse.
+    pub fn recycle_buffer(self) {
+        if let Some(recycler) = self.recycler {
+            recycler.recycle(self.rgba_bytes);
+        }
+    }
+}
+
+impl Clone for CpuRgbaFramePayload {
+    fn clone(&self) -> Self {
+        Self {
+            viewport: self.viewport,
+            width: self.width,
+            height: self.height,
+            rgba_bytes: self.rgba_bytes.clone(),
+            frame_sequence: self.frame_sequence,
+            recycler: None,
+        }
+    }
+}
+
+impl PartialEq for CpuRgbaFramePayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.viewport == other.viewport
+            && self.width == other.width
+            && self.height == other.height
+            && self.rgba_bytes == other.rgba_bytes
+            && self.frame_sequence == other.frame_sequence
+    }
 }
 
 impl fmt::Debug for CpuRgbaFramePayload {

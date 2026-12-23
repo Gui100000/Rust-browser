@@ -160,6 +160,15 @@ jobs:
             ];
 
             const subsystemOptionRules = [
+              // Plain-language options from .github/ISSUE_TEMPLATE/platform_compatibility.yml
+              { match: "web page structure and html", labels: ["web-engine"] },
+              { match: "page layout, styling, and responsive design (css)", labels: ["web-engine"] },
+              { match: "text, fonts, colors, or visual rendering", labels: ["web-engine"] },
+              { match: "interactive scripts or webassembly (javascript / wasm)", labels: ["web-engine"] },
+              { match: "loading pages, https/tls, or character encoding", labels: ["web-engine"] },
+              { match: "desktop window, controls, or accessibility", labels: ["browser-ui"] },
+              { match: "mobile app, touch controls, or screen safe areas", labels: ["browser-app-ffi", "mobile"] },
+              // Legacy options preserved for pre-PR-#550 edited/reopened issues
               { match: "html parsing / dom (html5ever)", labels: ["web-engine"] },
               { match: "css layout / media queries (taffy / stylo)", labels: ["web-engine"] },
               { match: "painting / text / fonts (vello_cpu / parley)", labels: ["web-engine"] },
@@ -197,6 +206,7 @@ jobs:
               "primary crate / area",
               "platform & form factor",
               "affected platform",
+              "affected area",
               "affected compatibility subsystem",
               "regression / hardening category",
             ];
@@ -232,9 +242,11 @@ jobs:
                 }
               }
 
-              if (sections.has("affected compatibility subsystem")) {
-                desired.add("compatibility");
-                applyOptionRules(sections.get("affected compatibility subsystem"), subsystemOptionRules);
+              for (const subsystemHeading of ["affected area", "affected compatibility subsystem"]) {
+                if (sections.has(subsystemHeading)) {
+                  desired.add("compatibility");
+                  applyOptionRules(sections.get(subsystemHeading), subsystemOptionRules);
+                }
               }
 
               if (sections.has("regression / hardening category")) {

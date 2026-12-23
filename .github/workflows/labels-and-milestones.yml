@@ -378,6 +378,10 @@ jobs:
                           if isinstance(label_name, str):
                               referenced.setdefault(label_name, []).append(str(dependabot_path))
 
+          def normalize_key(raw: str) -> str:
+              return re.sub(r"\s+", " ", str(raw or "").strip()).lower()
+
+          form_dropdowns = []
           for tmpl in sorted(Path(".github/ISSUE_TEMPLATE").glob("*.yml")):
               if tmpl.name == "config.yml":
                   continue
@@ -389,6 +393,20 @@ jobs:
                   for label_name in raw_labels or []:
                       if isinstance(label_name, str):
                           referenced.setdefault(label_name, []).append(str(tmpl))
+
+                  for field in tmpl_data.get("body", []) or []:
+                      if isinstance(field, dict) and field.get("type") == "dropdown":
+                          attrs = field.get("attributes") if isinstance(field.get("attributes"), dict) else {}
+                          dropdown_label = attrs.get("label")
+                          dropdown_options = attrs.get("options") or []
+                          if not isinstance(dropdown_label, str) or not dropdown_label.strip():
+                              errors.append(
+                                  f"Issue form {tmpl} has a dropdown (id={field.get('id')!r}) with an empty or non-string label."
+                              )
+                              continue
+                          form_dropdowns.append(
+                              (str(tmpl), str(field.get("id") or ""), dropdown_label, dropdown_options)
+                          )
 
           def add_referenced_label(label_name: str, source: str) -> None:
               sources = referenced.setdefault(label_name, [])
@@ -418,6 +436,83 @@ jobs:
               else:
                   for label_name in triage_labels:
                       add_referenced_label(label_name.strip(), str(issue_triage_path))
+
+              # Cross-check issue form dropdown headings and options against issue-triage.yml rules.
+              headings_match = re.search(
+                  r'\bconst\s+recognizedHeadings\s*=\s*\[(.*?)\]\s*;',
+                  triage_text,
+                  re.DOTALL,
+              )
+              recognized_headings = (
+                  {normalize_key(h) for h in re.findall(r'["\']([^"\']+)["\']', headings_match.group(1))}
+                  if headings_match
+                  else set()
+              )
+              if not recognized_headings:
+                  errors.append(
+                      f"Failed to extract recognizedHeadings from {issue_triage_path}; "
+                      "update the validator parser if workflow syntax changed."
+                  )
+
+              triage_option_matches = set()
+              for rule_array_name in (
+                  "crateOptionRules",
+                  "platformOptionRules",
+                  "subsystemOptionRules",
+                  "regressionCategoryRules",
+              ):
+                  rule_match = re.search(
+                      rf'\bconst\s+{rule_array_name}\s*=\s*\[(.*?)\]\s*;',
+                      triage_text,
+                      re.DOTALL,
+                  )
+                  rule_values = (
+                      [normalize_key(m) for m in re.findall(r'\bmatch\s*:\s*["\']([^"\']+)["\']', rule_match.group(1))]
+                      if rule_match
+                      else []
+                  )
+                  if not rule_values:
+                      errors.append(
+                          f"Failed to extract {rule_array_name} match strings from {issue_triage_path}; "
+                          "update the validator parser if workflow syntax changed."
+                      )
+                  else:
+                      triage_option_matches.update(rule_values)
+
+              unmapped_option_allowlist = {
+                  "unsure",
+                  "other",
+                  "multiple / unknown",
+                  "new crate / cross-cutting",
+                  "all platforms / workspace-wide",
+                  "cross-platform / multiple",
+              }
+
+              if not form_dropdowns:
+                  errors.append(
+                      "Failed to discover any dropdown fields across .github/ISSUE_TEMPLATE/*.yml."
+                  )
+              elif recognized_headings and triage_option_matches:
+                  for tmpl_str, field_id, dropdown_label, dropdown_options in form_dropdowns:
+                      norm_heading = normalize_key(dropdown_label)
+                      if norm_heading not in recognized_headings:
+                          errors.append(
+                              f"Issue form {tmpl_str} dropdown heading {dropdown_label!r} (id={field_id!r}) "
+                              f"is missing from recognizedHeadings in {issue_triage_path}."
+                          )
+                      for opt in dropdown_options:
+                          if not isinstance(opt, str) or not opt.strip():
+                              continue
+                          norm_opt = normalize_key(opt)
+                          if (
+                              norm_opt not in triage_option_matches
+                              and norm_opt not in unmapped_option_allowlist
+                          ):
+                              errors.append(
+                                  f"Issue form {tmpl_str} dropdown {dropdown_label!r} option {opt!r} "
+                                  f"is neither matched by a triage rule in {issue_triage_path} "
+                                  "nor listed in the unmapped-option allowlist."
+                              )
 
           pr_automation_path = Path(".github/workflows/pr-automation.yml")
           if not pr_automation_path.is_file():

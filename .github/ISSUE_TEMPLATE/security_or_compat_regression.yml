@@ -63,7 +63,7 @@ body:
     attributes:
       label: Last Known Good Commit or Release Tag
       description: Commit SHA, PR number, or release tag where this last worked cleanly (if known).
-      placeholder: "e.g., v0.1.0-pre.2 or commit SHA"
+      placeholder: "e.g., v0.1.0-pre.3 or commit SHA"
     validations:
       required: false
 

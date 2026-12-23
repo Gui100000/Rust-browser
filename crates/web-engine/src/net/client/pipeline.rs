@@ -62,7 +62,7 @@ impl PureRustHttpFetcher {
         // Always validate URL policy, resolve DNS, and validate EVERY resolved IP against
         // `EngineNavigationPolicy` on every hop BEFORE checking out any pooled socket.
         self.validate_url_policy(parsed)?;
-        let addrs = self.resolve_and_validate_addrs(parsed, cancellation)?;
+        let resolved = self.resolve_and_validate_addrs(parsed, cancellation)?;
 
         #[cfg(feature = "net")]
         {
@@ -71,29 +71,57 @@ impl PureRustHttpFetcher {
             } else {
                 None
             };
-            self.block_on_net(
+            match self.block_on_net(
                 &redacted,
                 execute_hyper_hop(
                     &self.hyper_pool,
                     method,
                     parsed,
-                    &addrs,
+                    &resolved.addrs,
                     &self.user_agent,
                     headers,
                     body,
                     &self.limits,
-                    tls_config,
+                    tls_config.clone(),
                     cancellation,
                 ),
-            )
+            ) {
+                Ok(resp) => Ok(resp),
+                Err(err) if resolved.from_cache && is_fresh_tcp_dial_failure(&err) => {
+                    self.dns_cache.invalidate_if_matching(
+                        &parsed.host,
+                        parsed.port,
+                        &resolved.addrs,
+                    );
+                    let fresh = self.resolve_and_validate_addrs(parsed, cancellation)?;
+                    self.block_on_net(
+                        &redacted,
+                        execute_hyper_hop(
+                            &self.hyper_pool,
+                            method,
+                            parsed,
+                            &fresh.addrs,
+                            &self.user_agent,
+                            headers,
+                            body,
+                            &self.limits,
+                            tls_config,
+                            cancellation,
+                        ),
+                    )
+                }
+                Err(err) => Err(err),
+            }
         }
 
         #[cfg(not(feature = "net"))]
         {
-            if let Some((pooled_transport, resolved_ip)) =
-                self.connection_pool
-                    .checkout(parsed.scheme, &parsed.host, parsed.port, &addrs)
-            {
+            if let Some((pooled_transport, resolved_ip)) = self.connection_pool.checkout(
+                parsed.scheme,
+                &parsed.host,
+                parsed.port,
+                &resolved.addrs,
+            ) {
                 match self.execute_transport_attempt(
                     pooled_transport,
                     resolved_ip,
@@ -119,7 +147,19 @@ impl PureRustHttpFetcher {
             }
 
             let (fresh_transport, resolved_ip) =
-                self.open_fresh_transport(parsed, &addrs, &redacted, cancellation)?;
+                match self.open_fresh_transport(parsed, &resolved.addrs, &redacted, cancellation) {
+                    Ok(pair) => pair,
+                    Err(err) if resolved.from_cache && is_fresh_tcp_dial_failure(&err) => {
+                        self.dns_cache.invalidate_if_matching(
+                            &parsed.host,
+                            parsed.port,
+                            &resolved.addrs,
+                        );
+                        let fresh = self.resolve_and_validate_addrs(parsed, cancellation)?;
+                        self.open_fresh_transport(parsed, &fresh.addrs, &redacted, cancellation)?
+                    }
+                    Err(err) => return Err(err),
+                };
             match self.execute_transport_attempt(
                 fresh_transport,
                 resolved_ip,
@@ -481,6 +521,15 @@ impl PureRustHttpFetcher {
 
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn is_fresh_tcp_dial_failure(err: &HttpFetchError) -> bool {
+    matches!(
+        err,
+        HttpFetchError::Io { reason, .. }
+            if reason.starts_with("TCP connect failed:")
+                || reason == "no validated addresses available"
+    )
 }
 
 fn fingerprint_cookie_header(cookie_header: &str) -> u64 {

@@ -3,7 +3,9 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(test)]
-use std::net::IpAddr;
+use std::io;
+#[cfg(test)]
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 #[cfg(feature = "net")]
 use std::sync::OnceLock;
@@ -32,9 +34,14 @@ use super::{
     HttpRequest, HttpResponse,
 };
 
+mod dns_cache;
 mod pipeline;
 mod stream;
 mod transport;
+
+use self::dns_cache::DnsCache;
+#[cfg(test)]
+type TestDnsResolver = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 #[cfg(feature = "net")]
 pub(super) use pipeline::RawHopResponse;
@@ -69,10 +76,13 @@ pub struct PureRustHttpFetcher {
     tls_config_override: Option<Arc<ClientConfig>>,
     #[cfg(feature = "net")]
     tls_config_cache: OnceLock<Arc<ClientConfig>>,
+    dns_cache: DnsCache,
     #[cfg(test)]
     allow_loopback_for_tests: bool,
     #[cfg(test)]
     test_dns_overrides: BTreeMap<String, IpAddr>,
+    #[cfg(test)]
+    test_dns_resolver: Option<TestDnsResolver>,
 }
 
 impl std::fmt::Debug for PureRustHttpFetcher {
@@ -125,10 +135,13 @@ impl PureRustHttpFetcher {
             tls_config_override: None,
             #[cfg(feature = "net")]
             tls_config_cache: OnceLock::new(),
+            dns_cache: DnsCache::new(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
             #[cfg(test)]
             test_dns_overrides: BTreeMap::new(),
+            #[cfg(test)]
+            test_dns_resolver: None,
         }
     }
 
@@ -267,6 +280,25 @@ impl PureRustHttpFetcher {
         self.test_dns_overrides
             .insert(host.into().to_ascii_lowercase(), ip);
         self
+    }
+
+    /// Test-only helper injecting a custom cold-cache DNS resolver closure that flows through the
+    /// production [`DnsCache`] coalescing, TTL, SSRF validation, and dial-retry pipeline.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_dns_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    {
+        self.test_dns_resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Test-only helper returning the number of unexpired entries currently held in the DNS cache.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn dns_cache_len(&self) -> usize {
+        self.dns_cache.len()
     }
 
     /// Test-only helper configuring custom connection pool limits and idle timeout.

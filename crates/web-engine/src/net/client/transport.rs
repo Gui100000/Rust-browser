@@ -11,6 +11,7 @@ use crate::net::url_util::{HttpScheme, ParsedHttpUrl};
 use crate::net::{FetchCancellation, HttpFetchError};
 
 use super::PureRustHttpFetcher;
+use super::dns_cache::ResolvedAddrs;
 use super::stream::check_cancelled;
 
 impl PureRustHttpFetcher {
@@ -142,47 +143,134 @@ impl PureRustHttpFetcher {
         &self,
         parsed: &ParsedHttpUrl,
         cancellation: Option<&FetchCancellation>,
-    ) -> Result<Vec<SocketAddr>, HttpFetchError> {
+    ) -> Result<ResolvedAddrs, HttpFetchError> {
         let redacted = parsed.redacted();
         check_cancelled(cancellation, &redacted)?;
 
-        // Fast path for IP literals: avoid unnecessary DNS queries.
+        // Fast path for IP literals: avoid unnecessary DNS queries and do not mutate DNS cache.
         if let Ok(ip) = parsed.host.parse::<IpAddr>() {
             self.validate_ip_policy(ip, &redacted)?;
-            return Ok(vec![SocketAddr::new(ip, parsed.port)]);
+            return Ok(ResolvedAddrs {
+                addrs: vec![SocketAddr::new(ip, parsed.port)],
+                from_cache: false,
+            });
         }
 
+        // Fast path for test DNS overrides: keep existing offline redirect tests off the DNS cache.
         #[cfg(test)]
         if let Some(&ip) = self
             .test_dns_overrides
             .get(&parsed.host.to_ascii_lowercase())
         {
             self.validate_ip_policy(ip, &redacted)?;
-            return Ok(vec![SocketAddr::new(ip, parsed.port)]);
-        }
-
-        let resolved: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
-            .to_socket_addrs()
-            .map_err(|err| HttpFetchError::DnsResolutionFailed {
-                redacted_url: redacted.clone(),
-                reason: format!("DNS lookup failed: {err}"),
-            })?
-            .collect();
-        check_cancelled(cancellation, &redacted)?;
-
-        if resolved.is_empty() {
-            return Err(HttpFetchError::DnsResolutionFailed {
-                redacted_url: redacted,
-                reason: "DNS lookup returned no socket addresses".to_owned(),
+            return Ok(ResolvedAddrs {
+                addrs: vec![SocketAddr::new(ip, parsed.port)],
+                from_cache: false,
             });
         }
 
-        // Fail-closed: validate EVERY resolved IP address before connecting to ANY of them,
-        // preventing dual-record / DNS-rebinding bypasses.
-        for addr in &resolved {
-            self.validate_ip_policy(addr.ip(), &redacted)?;
+        self.dns_cache.resolve_or_coalesce(
+            &parsed.host,
+            parsed.port,
+            &redacted,
+            cancellation,
+            || self.resolve_os_addrs(&parsed.host, parsed.port, &redacted, cancellation),
+            |ip| self.validate_ip_policy(ip, &redacted),
+        )
+    }
+
+    #[cfg(feature = "net")]
+    fn resolve_os_addrs(
+        &self,
+        host: &str,
+        port: u16,
+        redacted: &str,
+        cancellation: Option<&FetchCancellation>,
+    ) -> Result<Vec<SocketAddr>, HttpFetchError> {
+        let host_owned = host.to_owned();
+        let redacted_owned = redacted.to_owned();
+        let connect_timeout = self.limits.connect_timeout;
+        #[cfg(test)]
+        let test_resolver = self.test_dns_resolver.clone();
+
+        self.block_on_net(redacted, async move {
+            let mut lookup_handle = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(resolver) = test_resolver {
+                    return resolver(&host_owned, port);
+                }
+                (host_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<_>>)
+            });
+
+            let cancel_fut = async {
+                match cancellation {
+                    Some(cancel) => cancel.cancelled_async().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                () = cancel_fut => {
+                    lookup_handle.abort();
+                    Err(HttpFetchError::Cancelled {
+                        redacted_url: redacted_owned,
+                    })
+                }
+                res = tokio::time::timeout(connect_timeout, &mut lookup_handle) => {
+                    match res {
+                        Ok(Ok(Ok(addrs))) => Ok(addrs),
+                        Ok(Ok(Err(err))) => Err(HttpFetchError::DnsResolutionFailed {
+                            redacted_url: redacted_owned,
+                            reason: format!("DNS lookup failed: {err}"),
+                        }),
+                        Ok(Err(join_err)) => Err(HttpFetchError::DnsResolutionFailed {
+                            redacted_url: redacted_owned,
+                            reason: format!("DNS lookup worker failed: {join_err}"),
+                        }),
+                        Err(_) => {
+                            lookup_handle.abort();
+                            check_cancelled(cancellation, &redacted_owned)?;
+                            Err(HttpFetchError::DnsResolutionFailed {
+                                redacted_url: redacted_owned,
+                                reason: "DNS lookup timed out".to_owned(),
+                            })
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[cfg(not(feature = "net"))]
+    fn resolve_os_addrs(
+        &self,
+        host: &str,
+        port: u16,
+        redacted: &str,
+        cancellation: Option<&FetchCancellation>,
+    ) -> Result<Vec<SocketAddr>, HttpFetchError> {
+        #[cfg(test)]
+        if let Some(ref resolver) = self.test_dns_resolver {
+            let resolved =
+                resolver(host, port).map_err(|err| HttpFetchError::DnsResolutionFailed {
+                    redacted_url: redacted.to_owned(),
+                    reason: format!("DNS lookup failed: {err}"),
+                })?;
+            check_cancelled(cancellation, redacted)?;
+            return Ok(resolved);
         }
 
+        let resolved: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|err| HttpFetchError::DnsResolutionFailed {
+                redacted_url: redacted.to_owned(),
+                reason: format!("DNS lookup failed: {err}"),
+            })?
+            .collect();
+        check_cancelled(cancellation, redacted)?;
         Ok(resolved)
     }
 

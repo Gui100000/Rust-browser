@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #666 (`7344ac1e`, covering PRs #284–#667, 354 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #688 (`1b122fdf`, covering PRs #284–#691, 377 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -189,6 +189,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Modularized large modules into cohesive submodules across `agent-mcp` (`orchestrator/tools/`; PR #658), `web-engine` (`net/`, `semantic/extract/`; PR #659, #667), `browser-app` (`bootstrap/`; Wave 38E, PR #663), and `browser-app-ffi` (`viewport/`; PR #664).
 - Added background group-commit batching for `RedbAuditSink` in `browser-core` (PR #660) and compacted inline MCP exact-copy payloads with zero-alloc `Cow` markers across `file-normalizer` and `agent-mcp` (PR #661).
 - Optimized scroll and network paths by sharing `Arc<SemanticGraph>`, recycling CPU RGBA buffers, and recording GPU scenes off-thread across `web-engine`, `browser-ui`, and `browser-app` (Wave 38D; PR #665), and adding a bounded validated DNS cache with single-flight coalescing in `web-engine/net` (PR #666).
+- Refreshed governance metadata (`repo-state.json`, `CHANGELOG.md`) to `main@7344ac1e` (#666) (PR #657), and gated live RPC reconciliation on an atomic epoch with `O(T)` tab diffing across `agent-mcp` and `browser-app` (PR #662).
+- Modularized large modules into cohesive submodules across `browser-app` (`pre_auth`, `desktop_background_nav`, `accessibility_bridge`; PR #668, #681, #688), `agent-mcp` (`governance_core/{parsing,dispatch,pipeline}`, `rollback`, `http_transport/http_codec`; PR #670, #680, #684, #685, #687), and `file-normalizer` (`html`; PR #669).
+- Modularized large modules into cohesive submodules across `web-engine` (`net/hyper_transport`, `semantic/aria`, `dom/{values,media}`, `js/{web_apis,webauthn_bridge}`, `translation/providers`; PR #671, #673, #675–#679), `browser-ui` (`wgpu_host/runner`, `shell/{drawers,input_routing}`; PR #672, #674, #682), `browser-core` (`authorization/oauth_vault`; PR #686), and `browser-migrator` (`formats`; PR #691).
 
 ### Fixed
 

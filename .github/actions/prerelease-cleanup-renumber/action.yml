@@ -291,18 +291,26 @@ runs:
           echo "=== Completed platform: ${platform} (${src_tag} -> ${dst_tag}) ==="
         }
 
+        has_win_pre1="false"
+        has_and_pre1="false"
+        if release_exists "$WIN_DST_TAG"; then
+          has_win_pre1="true"
+        fi
+        if release_exists "$AND_DST_TAG"; then
+          has_and_pre1="true"
+        fi
+
         has_win_pre3="false"
         has_and_pre3="false"
-        if release_exists "$WIN_SRC_TAG"; then
+        if [ "$has_win_pre1" = "false" ] && release_exists "$WIN_SRC_TAG"; then
           has_win_pre3="true"
         fi
-        if release_exists "$AND_SRC_TAG"; then
+        if [ "$has_and_pre1" = "false" ] && release_exists "$AND_SRC_TAG"; then
           has_and_pre3="true"
         fi
 
         if [ "$has_win_pre3" = "false" ] && [ "$has_and_pre3" = "false" ]; then
-          echo "Idempotency guard: neither ${WIN_SRC_TAG} nor ${AND_SRC_TAG} exists on ${REPO}."
-          echo "Migration already completed; skipping cleanup and renumbering without modifying existing releases."
+          echo "Idempotency guard: historical ${OLD_VERSION} -> ${NEW_VERSION} migration already completed (${WIN_DST_TAG}=${has_win_pre1}, ${AND_DST_TAG}=${has_and_pre1}); skipping without modifying existing releases."
           exit 0
         fi
 

@@ -17,6 +17,9 @@ on:
       - ".github/social-preview.png"
       - ".github/social-preview.svg"
       - ".github/workflows/repo-metadata-sync.yml"
+  schedule:
+    # Periodic reconciliation sweep to catch GITHUB_TOKEN auto-merges that suppress push events
+    - cron: "43 */6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -35,7 +38,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_call' && 'refs/heads/main' || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'workflow_call' || github.event_name == 'schedule') && 'refs/heads/main' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -49,7 +52,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && 'refs/heads/main' || '' }}
+          ref: ${{ (github.event_name == 'workflow_call' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
           persist-credentials: false
 
       - name: Validate .github/repo-metadata.json and social preview assets
@@ -64,6 +67,7 @@ jobs:
           from pathlib import Path
 
           errors = []
+          notices = []
 
           metadata_path = Path(".github/repo-metadata.json")
           png_path = Path(".github/social-preview.png")
@@ -81,23 +85,27 @@ jobs:
                   metadata = None
 
           if isinstance(metadata, dict):
-              allowed_keys = {"description", "homepage", "topics"}
+              allowed_keys = {"description", "homepage", "topics", "settings"}
               extra_keys = sorted(set(metadata.keys()) - allowed_keys)
               if extra_keys:
                   errors.append(f"Unexpected keys in {metadata_path}: {extra_keys}")
 
-              # Description: 50-160 chars, single-line, clean punctuation, no raw symbol chains
+              # Description: empty string (clears About description) or single-line <= 350 chars
               desc = metadata.get("description")
               if not isinstance(desc, str):
-                  errors.append("`description` must be a string.")
+                  errors.append("`description` must be a string (use \"\" to clear).")
               else:
                   if desc != desc.strip():
                       errors.append("`description` must not have leading or trailing whitespace.")
                   if "\n" in desc or "\r" in desc:
                       errors.append("`description` must be a single line.")
-                  if not (50 <= len(desc) <= 160):
+                  if len(desc) > 350:
                       errors.append(
-                          f"`description` length must be between 50 and 160 characters (got {len(desc)})."
+                          f"`description` length must be <= 350 characters (got {len(desc)})."
+                      )
+                  elif desc and not (50 <= len(desc) <= 160):
+                      notices.append(
+                          f"`description` length is {len(desc)} chars (recommended SEO range: 50-160 chars)."
                       )
                   raw_chain = re.search(r"(\|\||::|-->|<--|===|---|___|\*\*\*|###|///)", desc)
                   if raw_chain:
@@ -105,11 +113,11 @@ jobs:
                           f"`description` contains disallowed raw symbol chain: {raw_chain.group(0)!r}."
                       )
 
-              # Homepage: optional string, valid http/https URL when non-empty
+              # Homepage: optional string, empty "" (clears homepage) or valid http/https URL
               homepage = metadata.get("homepage", "")
               if homepage is not None:
                   if not isinstance(homepage, str):
-                      errors.append("`homepage` must be a string when present.")
+                      errors.append("`homepage` must be a string when present (use \"\" to clear).")
                   elif homepage:
                       if homepage != homepage.strip() or any(ch.isspace() for ch in homepage):
                           errors.append("`homepage` must not contain whitespace.")
@@ -119,15 +127,15 @@ jobs:
                               f"`homepage` must be a valid http(s) URL (got {homepage!r})."
                           )
 
-              # Topics: 5 to 12 unique lowercase alphanumeric + hyphen slugs, 1-50 chars each
+              # Topics: 0 to 20 unique lowercase alphanumeric + hyphen slugs, 1-50 chars each
               topics = metadata.get("topics")
               topic_re = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
               if not isinstance(topics, list):
-                  errors.append("`topics` must be a list of strings.")
+                  errors.append("`topics` must be a list of strings (use [] to clear all topics).")
               else:
-                  if not (5 <= len(topics) <= 12):
+                  if len(topics) > 20:
                       errors.append(
-                          f"`topics` must contain between 5 and 12 entries (got {len(topics)})."
+                          f"`topics` must contain at most 20 entries (GitHub API limit; got {len(topics)})."
                       )
                   seen = set()
                   for topic in topics:
@@ -141,6 +149,31 @@ jobs:
                       if topic in seen:
                           errors.append(f"Duplicate topic slug: {topic!r}")
                       seen.add(topic)
+
+              # Settings: optional object of boolean repository feature flags
+              settings = metadata.get("settings")
+              allowed_settings = {
+                  "has_issues",
+                  "has_projects",
+                  "has_wiki",
+                  "has_discussions",
+                  "has_pages",
+              }
+              if settings is not None:
+                  if not isinstance(settings, dict):
+                      errors.append("`settings` must be a JSON object when present.")
+                  else:
+                      extra_settings = sorted(set(settings.keys()) - allowed_settings)
+                      if extra_settings:
+                          errors.append(
+                              f"Unexpected keys in `settings`: {extra_settings} "
+                              f"(allowed: {sorted(allowed_settings)})."
+                          )
+                      for flag_name, flag_val in settings.items():
+                          if not isinstance(flag_val, bool):
+                              errors.append(
+                                  f"`settings.{flag_name}` must be a boolean (got {flag_val!r})."
+                              )
           elif metadata is not None:
               errors.append(f"{metadata_path} root value must be a JSON object.")
 
@@ -186,17 +219,26 @@ jobs:
                   print(f"  - {err}", file=sys.stderr)
               sys.exit(1)
 
+          for notice in notices:
+              print(f"::notice::{notice}")
+
+          settings_summary = metadata.get("settings") or {}
           print(
               f"Validation PASSED: {len(metadata['description'])}-char description, "
               f"{len(metadata['topics'])} topics, homepage={metadata.get('homepage', '')!r}, "
+              f"settings={settings_summary}, "
               f"{png_path} is 1280x640 ({png_path.stat().st_size} bytes)."
           )
           PY
 
   sync:
-    name: Sync GitHub Repository Metadata
+    name: Sync GitHub Repository Metadata & Settings
     needs: validate
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_call' ||
+      github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -205,11 +247,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && 'refs/heads/main' || '' }}
+          ref: ${{ (github.event_name == 'workflow_call' || github.event_name == 'schedule') && 'refs/heads/main' || '' }}
           persist-credentials: false
 
-      - name: Sync description, homepage, and topics via GitHub API
+      - name: Sync About metadata, topics, and repository settings via GitHub API
         env:
+          SETTINGS_TOKEN: ${{ secrets.REPO_SETTINGS_TOKEN }}
           ADMIN_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
           DEFAULT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -226,15 +269,36 @@ jobs:
           from pathlib import Path
 
           repo = os.environ.get("REPO", "").strip()
+          settings_token = os.environ.get("SETTINGS_TOKEN", "").strip()
           admin_token = os.environ.get("ADMIN_TOKEN", "").strip()
           default_token = os.environ.get("DEFAULT_TOKEN", "").strip()
           dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
 
+          if settings_token:
+              write_token = settings_token
+              token_source = "REPO_SETTINGS_TOKEN"
+          elif admin_token:
+              write_token = admin_token
+              token_source = "REPO_ADMIN_TOKEN"
+          else:
+              write_token = default_token
+              token_source = "GITHUB_TOKEN"
+
           meta = json.loads(Path(".github/repo-metadata.json").read_text(encoding="utf-8"))
           manifest_desc = str(meta["description"]).strip()
           manifest_homepage = str(meta.get("homepage") or "").strip()
           manifest_topics = [str(t) for t in meta["topics"]]
+          manifest_settings: dict[str, bool] = {
+              str(k): bool(v)
+              for k, v in (meta.get("settings") or {}).items()
+          }
+          patchable_setting_keys = (
+              "has_issues",
+              "has_projects",
+              "has_wiki",
+              "has_discussions",
+          )
 
           def probe_homepage(url: str) -> tuple[bool, str]:
               headers = {"User-Agent": "rust-browser-repo-metadata-sync"}
@@ -257,7 +321,7 @@ jobs:
                       return False, f"unreachable ({reason})"
               return False, "unreachable"
 
-          patch_payload: dict[str, str] = {"description": manifest_desc}
+          patch_payload: dict[str, object] = {"description": manifest_desc}
           homepage_omitted = False
           if manifest_homepage:
               homepage_reachable, homepage_probe_status = probe_homepage(manifest_homepage)
@@ -268,13 +332,17 @@ jobs:
                   print(
                       f"::warning::Configured homepage URL '{manifest_homepage}' is not reachable "
                       f"({homepage_probe_status}); omitting homepage from PATCH repos/{repo} while "
-                      "still syncing description and topics. Enable GitHub Pages "
+                      "still syncing description, settings, and topics. Enable GitHub Pages "
                       "(Settings -> Pages -> Source: GitHub Actions) before publishing homepage."
                   )
           else:
               homepage_reachable = False
-              homepage_probe_status = "empty (cleared until GitHub Pages is enabled)"
+              homepage_probe_status = "empty (cleared)"
               patch_payload["homepage"] = ""
+
+          for flag_key in patchable_setting_keys:
+              if flag_key in manifest_settings:
+                  patch_payload[flag_key] = manifest_settings[flag_key]
 
           topics_payload = {"names": manifest_topics}
 
@@ -294,7 +362,7 @@ jobs:
               )
 
           def fetch_live_repo() -> dict | None:
-              read_token = default_token or admin_token
+              read_token = default_token or settings_token or admin_token
               res = run_gh(["api", f"repos/{repo}"], read_token)
               if res.returncode != 0:
                   return None
@@ -315,8 +383,40 @@ jobs:
                       if not content.endswith("\n"):
                           fh.write("\n")
 
+          def compute_drift(live: dict | None) -> tuple[dict[str, object], bool, bool]:
+              """Return (needed_patch_fields, topics_drift, pages_drift)."""
+              if live is None:
+                  return dict(patch_payload), True, False
+
+              needed_patch: dict[str, object] = {}
+              live_desc = str(live.get("description") or "").strip()
+              if live_desc != manifest_desc:
+                  needed_patch["description"] = manifest_desc
+
+              if "homepage" in patch_payload:
+                  live_home = str(live.get("homepage") or "").strip()
+                  if live_home != str(patch_payload["homepage"]):
+                      needed_patch["homepage"] = patch_payload["homepage"]
+
+              for flag_key in patchable_setting_keys:
+                  if flag_key in manifest_settings and live.get(flag_key) != manifest_settings[flag_key]:
+                      needed_patch[flag_key] = manifest_settings[flag_key]
+
+              live_topics = [str(t) for t in (live.get("topics") or [])]
+              topics_drift = sorted(live_topics) != sorted(manifest_topics)
+
+              pages_drift = (
+                  "has_pages" in manifest_settings
+                  and live.get("has_pages") is not None
+                  and bool(live.get("has_pages")) != manifest_settings["has_pages"]
+              )
+              return needed_patch, topics_drift, pages_drift
+
           def build_drift_report(heading: str, reason: str, live: dict | None) -> str:
-              lines = [f"## Repo Metadata Sync — {heading}", "", reason, ""]
+              lines = [f"## Repo Metadata & Settings Sync — {heading}", "", reason, ""]
+              lines.append(f"- **Token source:** `{token_source}`")
+              lines.append(f"- **Homepage probe:** {homepage_probe_status}")
+              lines.append("")
               lines.append("### Live vs. Manifest Drift")
               lines.append("")
               lines.append("| Field | Live on GitHub | Manifest (`.github/repo-metadata.json`) | Status |")
@@ -332,12 +432,15 @@ jobs:
                   lines.append(
                       f"| `topics` | _(unavailable)_ | {md_cell(', '.join(manifest_topics))} | unknown |"
                   )
-                  lines.append("| `has_pages` | _(unavailable)_ | `true` (owner UI) | unknown |")
+                  for flag_key in (*patchable_setting_keys, "has_pages"):
+                      if flag_key in manifest_settings:
+                          lines.append(
+                              f"| `settings.{flag_key}` | _(unavailable)_ | `{str(manifest_settings[flag_key]).lower()}` | unknown |"
+                          )
               else:
                   live_desc = str(live.get("description") or "").strip()
                   live_home = str(live.get("homepage") or "").strip()
                   live_topics = [str(t) for t in (live.get("topics") or [])]
-                  live_pages = live.get("has_pages")
 
                   desc_status = "in sync" if live_desc == manifest_desc else "drift"
                   if homepage_omitted:
@@ -349,7 +452,6 @@ jobs:
                   topics_status = (
                       "in sync" if sorted(live_topics) == sorted(manifest_topics) else "drift"
                   )
-                  pages_status = "enabled" if live_pages is True else "disabled (owner UI required)"
 
                   lines.append(
                       f"| `description` | {md_cell(live_desc)} | {md_cell(manifest_desc)} | {desc_status} |"
@@ -360,17 +462,28 @@ jobs:
                   lines.append(
                       f"| `topics` | {md_cell(', '.join(live_topics))} | {md_cell(', '.join(manifest_topics))} | {topics_status} |"
                   )
-                  lines.append(
-                      f"| `has_pages` | `{str(live_pages).lower()}` | `true` (enable Pages) | {pages_status} |"
-                  )
+                  for flag_key in patchable_setting_keys:
+                      if flag_key in manifest_settings:
+                          live_val = live.get(flag_key)
+                          desired_val = manifest_settings[flag_key]
+                          flag_status = "in sync" if live_val == desired_val else "drift"
+                          live_str = f"`{str(live_val).lower()}`" if live_val is not None else "_(unavailable)_"
+                          lines.append(
+                              f"| `settings.{flag_key}` | {live_str} | `{str(desired_val).lower()}` | {flag_status} |"
+                          )
+                  if "has_pages" in manifest_settings:
+                      live_pages = live.get("has_pages")
+                      desired_pages = manifest_settings["has_pages"]
+                      if live_pages == desired_pages:
+                          pages_status = "in sync"
+                      else:
+                          pages_status = "drift (owner UI / Pages API required)"
+                      live_str = f"`{str(live_pages).lower()}`" if live_pages is not None else "_(unavailable)_"
+                      lines.append(
+                          f"| `settings.has_pages` | {live_str} | `{str(desired_pages).lower()}` | {pages_status} |"
+                      )
 
-              patch_cmd_parts = [
-                  "gh", "api", "--method", "PATCH", f"repos/{repo}",
-                  "-f", f"description={manifest_desc}",
-              ]
-              if "homepage" in patch_payload:
-                  patch_cmd_parts.extend(["-f", f"homepage={patch_payload['homepage']}"])
-              patch_cmd = " ".join(shlex.quote(part) for part in patch_cmd_parts)
+              patch_json = json.dumps(patch_payload, indent=2)
               topics_json = json.dumps(topics_payload, indent=2)
 
               lines.extend([
@@ -378,100 +491,128 @@ jobs:
                   "### Manual `gh api` Fallback Commands",
                   "",
                   "```bash",
-                  patch_cmd,
+                  f"gh api --method PATCH {shlex.quote(f'repos/{repo}')} --input - <<'JSON'",
+                  patch_json,
+                  "JSON",
                   "",
                   f"gh api --method PUT {shlex.quote(f'repos/{repo}/topics')} --input - <<'JSON'",
                   topics_json,
                   "JSON",
                   "```",
                   "",
-                  "### Remaining One-Time Owner UI Steps",
+                  "### Token & One-Time Owner UI Notes",
                   "",
-                  "1. **Enable GitHub Pages:** **Settings -> Pages -> Build and deployment -> Source: GitHub Actions**. "
-                  "Once `https://gui100000.github.io/Rust-browser/` returns HTTP 200, restore `\"homepage\": \"https://gui100000.github.io/Rust-browser/\"` in `.github/repo-metadata.json`.",
-                  "2. **Upload Social Preview Image:** **Settings -> General -> Social preview -> Edit -> Upload an image...** "
-                  "and upload `.github/social-preview.png` (`1280x640` px, < 1 MB).",
-                  "3. **Optional Automation Secret:** Configure `REPO_ADMIN_TOKEN` (fine-grained PAT with **Administration: Read and write**) "
-                  "under **Settings -> Secrets and variables -> Actions** so merges to `main` sync automatically.",
+                  "1. **Automated Sync Secret (`REPO_SETTINGS_TOKEN` or `REPO_ADMIN_TOKEN`):** Configure a fine-grained PAT or GitHub App token with **Repository permissions -> Administration: Read and write** under **Settings -> Secrets and variables -> Actions** so merges to `main` sync About metadata, topics, and feature flags automatically.",
+                  "2. **GitHub Pages (`settings.has_pages`):** GitHub does not allow toggling Pages via `PATCH repos/{owner}/{repo}`. Enable or disable Pages under **Settings -> Pages -> Build and deployment -> Source: GitHub Actions** (and once `https://gui100000.github.io/Rust-browser/` returns HTTP 200, update `homepage` and `settings.has_pages` in `.github/repo-metadata.json`).",
+                  "3. **Social Preview Image:** Upload `.github/social-preview.png` (`1280x640` px, < 1 MB) under **Settings -> General -> Social preview -> Edit -> Upload an image...**.",
                   "",
               ])
               return "\n".join(lines)
 
-          if dry_run or not admin_token:
-              live_repo = fetch_live_repo()
-              if dry_run:
-                  print(
-                      f"::warning::Repo Metadata Sync is running in dry_run mode for {repo}; "
-                      "no GitHub repository settings were modified. Review the drift report and manual gh api commands in the workflow summary."
-                  )
-                  report = build_drift_report(
-                      "Dry Run",
-                      "Dry-run mode is enabled (`dry_run=true`). No write API calls were sent.",
-                      live_repo,
-                  )
-              else:
-                  print(
-                      f"::warning::REPO_ADMIN_TOKEN secret is not configured; skipping GitHub repository metadata sync for {repo}. "
-                      "Review the live-vs-manifest drift report and manual gh api commands in the workflow summary, "
-                      "or configure a fine-grained PAT with Administration (Read and write) permission (see docs/github-automation.md)."
-                  )
-                  report = build_drift_report(
-                      "Skipped (`REPO_ADMIN_TOKEN` Unset)",
-                      "`REPO_ADMIN_TOKEN` is not configured. Live repository state was compared with `.github/repo-metadata.json` using `GITHUB_TOKEN`.",
-                      live_repo,
-                  )
+          live_repo = fetch_live_repo()
+          needed_patch, topics_drift, pages_drift = compute_drift(live_repo)
+
+          if dry_run:
+              print(
+                  f"::warning::Repo Metadata Sync is running in dry_run mode for {repo}; "
+                  "no GitHub repository settings were modified. Review the drift report and manual gh api commands in the workflow summary."
+              )
+              report = build_drift_report(
+                  "Dry Run",
+                  "Dry-run mode is enabled (`dry_run=true`). No write API calls were sent.",
+                  live_repo,
+              )
               write_summary(report)
               print(report)
               sys.exit(0)
 
-          patch_res = run_gh(
-              ["api", "--method", "PATCH", f"repos/{repo}", "--input", "-"],
-              admin_token,
-              stdin_text=json.dumps(patch_payload),
-          )
-          if patch_res.returncode != 0:
-              combined = (patch_res.stdout + "\n" + patch_res.stderr).strip()
-              if combined:
-                  print(combined)
+          if not needed_patch and not topics_drift and not pages_drift:
+              msg = (
+                  f"GitHub About metadata, topics, and repository settings for {repo} already match "
+                  ".github/repo-metadata.json (zero API writes needed)."
+              )
+              print(msg)
+              report = build_drift_report("In Sync (No Changes Needed)", msg, live_repo)
+              write_summary(report)
+              sys.exit(0)
+
+          applied_items: list[str] = []
+          failed_items: list[str] = []
+
+          if needed_patch:
+              patch_res = run_gh(
+                  ["api", "--method", "PATCH", f"repos/{repo}", "--input", "-"],
+                  write_token,
+                  stdin_text=json.dumps(needed_patch),
+              )
+              if patch_res.returncode == 0:
+                  applied_items.extend(sorted(needed_patch.keys()))
+              else:
+                  # Fallback: apply individual fields so a permission-gated or org-restricted flag
+                  # does not block other fields the token is permitted to update.
+                  combined = (patch_res.stdout + "\n" + patch_res.stderr).strip()
+                  if combined:
+                      print(combined)
+                  if len(needed_patch) > 1:
+                      for field_key, field_val in needed_patch.items():
+                          single_res = run_gh(
+                              ["api", "--method", "PATCH", f"repos/{repo}", "--input", "-"],
+                              write_token,
+                              stdin_text=json.dumps({field_key: field_val}),
+                          )
+                          if single_res.returncode == 0:
+                              applied_items.append(field_key)
+                          else:
+                              failed_items.append(field_key)
+                  else:
+                      failed_items.extend(sorted(needed_patch.keys()))
+
+          if topics_drift:
+              topics_res = run_gh(
+                  ["api", "--method", "PUT", f"repos/{repo}/topics", "--input", "-"],
+                  write_token,
+                  stdin_text=json.dumps(topics_payload),
+              )
+              if topics_res.returncode == 0:
+                  applied_items.append("topics")
+              else:
+                  combined = (topics_res.stdout + "\n" + topics_res.stderr).strip()
+                  if combined:
+                      print(combined)
+                  failed_items.append("topics")
+
+          if pages_drift:
               print(
-                  f"::warning::Could not update repository metadata on {repo} via PATCH repos/{repo}; "
-                  "verify REPO_ADMIN_TOKEN has Administration (Read and write) permission (see docs/github-automation.md). "
-                  "Exiting cleanly without failing main."
+                  f"::warning::`settings.has_pages` differs from live GitHub state on {repo} "
+                  f"(live={live_repo.get('has_pages')}, manifest={manifest_settings['has_pages']}). "
+                  "GitHub Pages cannot be toggled via PATCH repos/{owner}/{repo}; update Settings -> Pages -> Build and deployment -> Source: GitHub Actions."
+              )
+
+          if failed_items:
+              token_hint = (
+                  "Configure a fine-grained PAT or GitHub App secret `REPO_SETTINGS_TOKEN` (or `REPO_ADMIN_TOKEN`) "
+                  "with Repository Administration (Read and write) permission because default `GITHUB_TOKEN` cannot mutate repository settings."
+                  if token_source == "GITHUB_TOKEN"
+                  else f"Verify `{token_source}` has Repository Administration (Read and write) permission for {repo}."
+              )
+              applied_note = f" Applied: {', '.join(applied_items)}." if applied_items else ""
+              print(
+                  f"::warning::Could not update {', '.join(failed_items)} on {repo} using `{token_source}`.{applied_note} "
+                  f"{token_hint} Review the drift table and manual gh api commands in the workflow summary. Exiting cleanly without failing main."
               )
               write_summary(
                   build_drift_report(
-                      "PATCH Warning (Non-Blocking)",
-                      f"`PATCH repos/{repo}` returned exit code {patch_res.returncode}. Use the fallback commands below if needed.",
+                      "Partial Sync / Permission Warning (Non-Blocking)",
+                      f"Applied: `{', '.join(applied_items) if applied_items else 'none'}`; "
+                      f"Requires elevated token (`REPO_SETTINGS_TOKEN` / `REPO_ADMIN_TOKEN`): `{', '.join(failed_items)}`.",
                       fetch_live_repo(),
                   )
               )
               sys.exit(0)
 
-          topics_res = run_gh(
-              ["api", "--method", "PUT", f"repos/{repo}/topics", "--input", "-"],
-              admin_token,
-              stdin_text=json.dumps(topics_payload),
-          )
-          if topics_res.returncode != 0:
-              combined = (topics_res.stdout + "\n" + topics_res.stderr).strip()
-              if combined:
-                  print(combined)
-              print(
-                  f"::warning::Could not update repository topics on {repo} via PUT repos/{repo}/topics; "
-                  "verify REPO_ADMIN_TOKEN has Administration (Read and write) permission (see docs/github-automation.md). "
-                  "Exiting cleanly without failing main."
-              )
-              write_summary(
-                  build_drift_report(
-                      "Topics PUT Warning (Non-Blocking)",
-                      f"`PUT repos/{repo}/topics` returned exit code {topics_res.returncode}. Use the fallback commands below if needed.",
-                      fetch_live_repo(),
-                  )
-              )
-              sys.exit(0)
-
-          synced_fields = "description, homepage, and topics" if "homepage" in patch_payload else "description and topics (homepage omitted due to reachability check)"
-          msg = f"Successfully synced GitHub About {synced_fields} for {repo} from .github/repo-metadata.json."
+          synced_list = ", ".join(applied_items) if applied_items else "no mutable fields"
+          msg = f"Successfully synced {synced_list} for {repo} from .github/repo-metadata.json using `{token_source}`."
           print(msg)
-          write_summary(f"## Repo Metadata Sync — Applied\n\n{msg}\n\n- **Homepage probe:** {homepage_probe_status}\n")
+          report = build_drift_report("Applied", msg, fetch_live_repo())
+          write_summary(report)
           PY

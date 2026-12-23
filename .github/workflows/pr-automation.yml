@@ -921,7 +921,7 @@ jobs:
       - name: Enable GitHub auto-merge or directly squash-merge CLEAN PR
         if: steps.hot_surface_gate.outputs.deferred != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.PR_AUTOMATION_TOKEN || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -1431,6 +1431,7 @@ jobs:
       - name: Re-evaluate PRs, cleanup obsolete bot PRs, assist Dependabot & reconcile issues
         uses: actions/github-script@v9
         with:
+          github-token: ${{ secrets.PR_AUTOMATION_TOKEN || secrets.GITHUB_TOKEN }}
           script: |
             const fs = require("fs");
             const owner = context.repo.owner;

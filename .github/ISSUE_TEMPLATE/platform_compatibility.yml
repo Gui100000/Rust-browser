@@ -65,8 +65,8 @@ body:
     id: build_info
     attributes:
       label: Build / Release Version & Cargo Features
-      description: Release tag (e.g., v0.1.0-pre.2-windows, v0.1.0-pre.2-android) or commit SHA and Cargo features enabled.
-      placeholder: "v0.1.0-pre.2 / --features gui-wgpu,net,vector-render"
+      description: Release tag (e.g., v0.1.0-pre.3-windows, v0.1.0-pre.3-android) or commit SHA and Cargo features enabled.
+      placeholder: "v0.1.0-pre.3 / --features gui-wgpu,net,vector-render"
     validations:
       required: true
 

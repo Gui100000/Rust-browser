@@ -566,6 +566,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 };
                 match commit_res {
                     GateOutcome::Proceed((resp, subscription_event)) => {
+                        self.bump_reconciliation_epoch();
                         if let Some(event) = subscription_event {
                             self.services.enqueue_subscription_event(event);
                         }
@@ -576,6 +577,9 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                         trigger_handoff,
                     } => {
                         evict_async_session_if_rights_blocked(&session, &error).await;
+                        if matches!(error, AgentError::RightsOptOutBlocked { .. }) {
+                            self.bump_reconciliation_epoch();
+                        }
                         if let Some(trigger) = trigger_handoff {
                             self.apply_handoff_trigger(&session, trigger);
                         }

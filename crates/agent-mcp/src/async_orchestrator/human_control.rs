@@ -111,6 +111,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                     .gov
                     .commit_navigation(current_url.clone(), new_origin, current, None);
             }
+            self.bump_reconciliation_epoch();
             let summary = format!("human navigated to {current_url}");
             self.record_human_navigation_outcome(Some(target_tab), &current_url, summary, None);
             Ok(current_url)
@@ -157,12 +158,17 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
     ) -> Result<(), AgentError> {
         let session = self.tab_session(tab_id)?;
         let mut state = session.lock_state();
-        if state.handoff.switch_mode(target).is_ok() {
+        let switched = state.handoff.switch_mode(target).is_ok();
+        if switched {
             state.pending_elicitation = None;
         }
         let paused = !state.handoff.can_emit_agent_updates();
         for sub in &mut state.subscriptions {
             sub.paused_for_human = paused;
+        }
+        drop(state);
+        if switched {
+            self.bump_reconciliation_epoch();
         }
         Ok(())
     }
@@ -267,6 +273,7 @@ where
                 .gov
                 .commit_navigation(current_url.clone(), new_origin, current, None);
         }
+        self.bump_reconciliation_epoch();
         let summary = format!("human navigated to {current_url}");
         self.record_human_navigation_outcome(Some(target_tab), &current_url, summary, None);
         Ok(current_url)

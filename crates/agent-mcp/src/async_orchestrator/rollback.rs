@@ -257,6 +257,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             state.gov.apply_rollback_receipt(&receipt);
             receipt
         };
+        self.bump_reconciliation_epoch();
 
         self.services.record_audit(
             actor,

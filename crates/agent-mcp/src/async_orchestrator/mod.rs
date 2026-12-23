@@ -39,7 +39,7 @@ pub use accessors::{RuntimeSettingsSync, RuntimeSettingsSyncHook};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use browser_core::{
@@ -269,6 +269,7 @@ pub struct AsyncSharedStateOrchestrator<F: WebEngineFactory> {
     initial_mode: ControlMode,
     registry: RwLock<TabRegistry<F::Engine>>,
     next_subscription_id: AtomicU64,
+    reconciliation_epoch: AtomicU64,
     rollback_capacity_per_tab: usize,
 }
 
@@ -343,8 +344,24 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                 active_tab_id: None,
             }),
             next_subscription_id: AtomicU64::new(1),
+            reconciliation_epoch: AtomicU64::new(0),
             rollback_capacity_per_tab: DEFAULT_CHECKPOINT_CAPACITY_PER_TAB,
         }
+    }
+
+    /// Returns the monotonically increasing state reconciliation epoch for this orchestrator.
+    ///
+    /// Incremented with `Ordering::Release` on every mutation that changes tab membership,
+    /// active tab selection, tab URL or title, rollback state, or handoff/control mode state.
+    /// Callers can compare this value against a previously reconciled epoch to skip redundant
+    /// snapshots and synchronization on read-only RPC calls.
+    #[must_use]
+    pub fn reconciliation_epoch(&self) -> u64 {
+        self.reconciliation_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_reconciliation_epoch(&self) {
+        self.reconciliation_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[allow(clippy::too_many_arguments)]

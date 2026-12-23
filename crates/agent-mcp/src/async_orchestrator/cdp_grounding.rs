@@ -396,14 +396,18 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
                             correlation_id,
                         ) {
                             evict_async_session_if_rights_blocked(&new_session, &err).await;
+                            self.bump_reconciliation_epoch();
                             return Err(err);
                         }
                         let graph = engine.extract_semantic_graph().await;
                         let origin = extract_origin(&loaded_url);
                         let mut st = new_session.lock_state();
                         let _ = st.gov.commit_navigation(loaded_url, origin, graph, None);
+                        drop(st);
+                        self.bump_reconciliation_epoch();
                     } else {
                         new_session.lock_state().gov.last_url = Some("about:blank".to_owned());
+                        self.bump_reconciliation_epoch();
                     }
                 }
                 self.services.record_audit(
@@ -516,6 +520,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             correlation_id,
         ) {
             evict_async_session_if_rights_blocked(session, &err).await;
+            self.bump_reconciliation_epoch();
             return Err(err);
         }
         let commit_res = {
@@ -547,6 +552,7 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
         };
         match commit_res {
             GateOutcome::Proceed((resp, sub_event)) => {
+                self.bump_reconciliation_epoch();
                 if let Some(event) = sub_event {
                     self.services.enqueue_subscription_event(event);
                 }
@@ -651,12 +657,18 @@ impl<F: WebEngineFactory> AsyncSharedStateOrchestrator<F> {
             )
         };
         let committed = match committed {
-            GateOutcome::Proceed(c) => c,
+            GateOutcome::Proceed(c) => {
+                self.bump_reconciliation_epoch();
+                c
+            }
             GateOutcome::Reject {
                 error,
                 trigger_handoff,
             } => {
                 evict_async_session_if_rights_blocked(&session, &error).await;
+                if matches!(error, AgentError::RightsOptOutBlocked { .. }) {
+                    self.bump_reconciliation_epoch();
+                }
                 if let Some(trigger) = trigger_handoff {
                     self.apply_handoff_trigger(&session, trigger);
                 }

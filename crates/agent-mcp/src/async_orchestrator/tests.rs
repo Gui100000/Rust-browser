@@ -1375,3 +1375,146 @@ fn circuit_breaker_status_sync_async_parity_across_default_tripped_and_reset_sta
         expected_closed
     );
 }
+
+#[test]
+fn reconciliation_epoch_tracks_mutations_and_skips_read_only_calls() {
+    use crate::{AsyncOrchestratorHost, McpJsonRpcDispatcher, OrchestratorHost};
+
+    let orch = Arc::new(AsyncSharedStateOrchestrator::new(
+        AsyncMockWebEngineFactory::new(),
+    ));
+    assert_eq!(orch.reconciliation_epoch(), 0);
+
+    // 1. Tab registration increments epoch.
+    orch.register_tab(TabId(1), StoragePartitionId("epoch:tab-1".to_owned()))
+        .expect("tab 1 should register");
+    let e_after_reg1 = orch.reconciliation_epoch();
+    assert!(e_after_reg1 > 0, "register_tab must increment epoch");
+
+    orch.register_tab(TabId(2), StoragePartitionId("epoch:tab-2".to_owned()))
+        .expect("tab 2 should register");
+    let e_after_reg2 = orch.reconciliation_epoch();
+    assert!(e_after_reg2 > e_after_reg1);
+
+    // 2. Read-only MCP JSON-RPC (ping, tools/list) and CDP (DOM.getDocument) must leave epoch unchanged.
+    let host = AsyncOrchestratorHost::new(Arc::clone(&orch));
+    let dispatcher = McpJsonRpcDispatcher::new();
+    let ping = host
+        .dispatch_mcp_json_sync(
+            &dispatcher,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#,
+        )
+        .expect("host should dispatch ping");
+    assert!(ping.is_some());
+    assert_eq!(
+        orch.reconciliation_epoch(),
+        e_after_reg2,
+        "read-only MCP ping must not increment reconciliation_epoch"
+    );
+
+    let tools_list = host
+        .dispatch_mcp_json_sync(
+            &dispatcher,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        )
+        .expect("host should dispatch tools/list");
+    assert!(tools_list.is_some());
+    assert_eq!(
+        orch.reconciliation_epoch(),
+        e_after_reg2,
+        "read-only MCP tools/list must not increment reconciliation_epoch"
+    );
+
+    let dom_doc = poll_ready(orch.send_command(CdpCommand {
+        id: 3,
+        method: "DOM.getDocument".to_owned(),
+        params: json!({}),
+        trust: TrustLevel::UserDirect,
+        tab_id: Some(TabId(1)),
+        actor: None,
+        correlation_id: None,
+    }))
+    .expect("DOM.getDocument should succeed");
+    assert_eq!(dom_doc.id, 3);
+    assert_eq!(
+        orch.reconciliation_epoch(),
+        e_after_reg2,
+        "read-only CDP DOM.getDocument must not increment reconciliation_epoch"
+    );
+
+    // 3. set_active_tab increments epoch.
+    orch.set_active_tab(TabId(2))
+        .expect("set_active_tab should succeed");
+    let e_after_active = orch.reconciliation_epoch();
+    assert!(
+        e_after_active > e_after_reg2,
+        "set_active_tab must increment reconciliation_epoch"
+    );
+
+    // 4. Navigation increments epoch (twice so rollback has history).
+    poll_ready(
+        orch.handle_tool_call(
+            McpToolCall::navigate("https://epoch-1.example.org/a", TrustLevel::UserDirect)
+                .with_tab_id(TabId(2)),
+        ),
+    )
+    .expect("first navigation should succeed");
+    let e_after_nav1 = orch.reconciliation_epoch();
+    assert!(
+        e_after_nav1 > e_after_active,
+        "navigate must increment reconciliation_epoch"
+    );
+
+    poll_ready(
+        orch.handle_tool_call(
+            McpToolCall::navigate("https://epoch-2.example.org/b", TrustLevel::UserDirect)
+                .with_tab_id(TabId(2)),
+        ),
+    )
+    .expect("second navigation should succeed");
+    let e_after_nav2 = orch.reconciliation_epoch();
+    assert!(e_after_nav2 > e_after_nav1);
+
+    // 5. Rollback increments epoch.
+    orch.rollback_agent_steps(TabId(2), 1, "undo second navigation")
+        .expect("rollback should succeed");
+    let e_after_rollback = orch.reconciliation_epoch();
+    assert!(
+        e_after_rollback > e_after_nav2,
+        "rollback must increment reconciliation_epoch"
+    );
+
+    // 6. Control mode switch increments epoch.
+    orch.switch_control_mode(TabId(2), ControlMode::Collaborative)
+        .expect("switch_control_mode should succeed");
+    let e_after_mode = orch.reconciliation_epoch();
+    assert!(
+        e_after_mode > e_after_rollback,
+        "switch_control_mode must increment reconciliation_epoch"
+    );
+
+    // 7. Handoff trigger and resolution increment epoch.
+    orch.trigger_human_handoff(TabId(2), HandoffReason::UserRequested, "check form")
+        .expect("trigger_human_handoff should succeed");
+    let e_after_handoff = orch.reconciliation_epoch();
+    assert!(
+        e_after_handoff > e_after_mode,
+        "trigger_human_handoff must increment reconciliation_epoch"
+    );
+
+    orch.resolve_handoff(TabId(2), HandoffResolution::Approved, None)
+        .expect("resolve_handoff should succeed");
+    let e_after_resolve = orch.reconciliation_epoch();
+    assert!(
+        e_after_resolve > e_after_handoff,
+        "resolve_handoff must increment reconciliation_epoch"
+    );
+
+    // 8. close_tab increments epoch.
+    orch.close_tab(TabId(2)).expect("close_tab should succeed");
+    let e_after_close = orch.reconciliation_epoch();
+    assert!(
+        e_after_close > e_after_resolve,
+        "close_tab must increment reconciliation_epoch"
+    );
+}

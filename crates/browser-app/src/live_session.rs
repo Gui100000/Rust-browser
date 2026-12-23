@@ -350,11 +350,14 @@ impl BrowserAppSession {
         let snapshots = self.async_orchestrator.tab_targets_snapshot();
         let handoff_state = self.active_async_handoff_state();
         let state_changed = if let Ok(mut app) = self.app.lock() {
-            let changed = app.reconcile_from_snapshots(&snapshots, handoff_state);
-            drop(app);
-            self.last_reconciled_epoch
-                .fetch_max(observed_epoch, Ordering::AcqRel);
-            changed
+            if observed_epoch < self.last_reconciled_epoch.load(Ordering::Acquire) {
+                false
+            } else {
+                let changed = app.reconcile_from_snapshots(&snapshots, handoff_state);
+                self.last_reconciled_epoch
+                    .fetch_max(observed_epoch, Ordering::AcqRel);
+                changed
+            }
         } else {
             false
         };

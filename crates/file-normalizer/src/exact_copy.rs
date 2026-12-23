@@ -2,6 +2,7 @@
 //! deterministic non-rendering/invisible character markers, and automatic lossless
 //! artifact export for AI agents when content exceeds [`MAX_INLINE_AGENT_COPY_CHARS`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -206,77 +207,86 @@ pub enum AgentCopyPayload {
 }
 
 /// Classifies a character if it is a non-rendering, control, or invisible character, returning
-/// its [`NonRenderingCharKind`] and deterministic explicit marker string.
-#[must_use]
-pub fn classify_non_rendering_char(ch: char) -> Option<(NonRenderingCharKind, String)> {
+/// its [`NonRenderingCharKind`] and a borrowed static marker when possible to avoid per-character
+/// heap allocations.
+fn classify_non_rendering_char_cow(ch: char) -> Option<(NonRenderingCharKind, Cow<'static, str>)> {
     match ch {
-        '\t' => Some((NonRenderingCharKind::Tab, "[TAB]".to_owned())),
-        '\r' => Some((NonRenderingCharKind::CarriageReturn, "[CR]".to_owned())),
-        '\n' => Some((NonRenderingCharKind::LineFeed, "[LF]".to_owned())),
-        '\u{00A0}' => Some((NonRenderingCharKind::NonBreakingSpace, "[NBSP]".to_owned())),
-        '\u{200B}' => Some((NonRenderingCharKind::ZeroWidthSpace, "[ZWSP]".to_owned())),
+        '\t' => Some((NonRenderingCharKind::Tab, Cow::Borrowed("[TAB]"))),
+        '\r' => Some((NonRenderingCharKind::CarriageReturn, Cow::Borrowed("[CR]"))),
+        '\n' => Some((NonRenderingCharKind::LineFeed, Cow::Borrowed("[LF]"))),
+        '\u{00A0}' => Some((
+            NonRenderingCharKind::NonBreakingSpace,
+            Cow::Borrowed("[NBSP]"),
+        )),
+        '\u{200B}' => Some((
+            NonRenderingCharKind::ZeroWidthSpace,
+            Cow::Borrowed("[ZWSP]"),
+        )),
         '\u{200C}' => Some((
             NonRenderingCharKind::ZeroWidthNonJoiner,
-            "[ZWNJ]".to_owned(),
+            Cow::Borrowed("[ZWNJ]"),
         )),
-        '\u{200D}' => Some((NonRenderingCharKind::ZeroWidthJoiner, "[ZWJ]".to_owned())),
-        '\u{2060}' => Some((NonRenderingCharKind::WordJoiner, "[WJ]".to_owned())),
-        '\u{FEFF}' => Some((NonRenderingCharKind::ByteOrderMark, "[BOM]".to_owned())),
-        '\u{00AD}' => Some((NonRenderingCharKind::SoftHyphen, "[SHY]".to_owned())),
+        '\u{200D}' => Some((
+            NonRenderingCharKind::ZeroWidthJoiner,
+            Cow::Borrowed("[ZWJ]"),
+        )),
+        '\u{2060}' => Some((NonRenderingCharKind::WordJoiner, Cow::Borrowed("[WJ]"))),
+        '\u{FEFF}' => Some((NonRenderingCharKind::ByteOrderMark, Cow::Borrowed("[BOM]"))),
+        '\u{00AD}' => Some((NonRenderingCharKind::SoftHyphen, Cow::Borrowed("[SHY]"))),
         '\u{061C}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:ALM:U+061C]".to_owned(),
+            Cow::Borrowed("[BIDI:ALM:U+061C]"),
         )),
         '\u{200E}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:LRM:U+200E]".to_owned(),
+            Cow::Borrowed("[BIDI:LRM:U+200E]"),
         )),
         '\u{200F}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:RLM:U+200F]".to_owned(),
+            Cow::Borrowed("[BIDI:RLM:U+200F]"),
         )),
         '\u{202A}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:LRE:U+202A]".to_owned(),
+            Cow::Borrowed("[BIDI:LRE:U+202A]"),
         )),
         '\u{202B}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:RLE:U+202B]".to_owned(),
+            Cow::Borrowed("[BIDI:RLE:U+202B]"),
         )),
         '\u{202C}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:PDF:U+202C]".to_owned(),
+            Cow::Borrowed("[BIDI:PDF:U+202C]"),
         )),
         '\u{202D}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:LRO:U+202D]".to_owned(),
+            Cow::Borrowed("[BIDI:LRO:U+202D]"),
         )),
         '\u{202E}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:RLO:U+202E]".to_owned(),
+            Cow::Borrowed("[BIDI:RLO:U+202E]"),
         )),
         '\u{2066}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:LRI:U+2066]".to_owned(),
+            Cow::Borrowed("[BIDI:LRI:U+2066]"),
         )),
         '\u{2067}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:RLI:U+2067]".to_owned(),
+            Cow::Borrowed("[BIDI:RLI:U+2067]"),
         )),
         '\u{2068}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:FSI:U+2068]".to_owned(),
+            Cow::Borrowed("[BIDI:FSI:U+2068]"),
         )),
         '\u{2069}' => Some((
             NonRenderingCharKind::BidiControl,
-            "[BIDI:PDI:U+2069]".to_owned(),
+            Cow::Borrowed("[BIDI:PDI:U+2069]"),
         )),
         '\u{0000}'..='\u{001F}' | '\u{007F}' => {
             let code = ch as u32;
             let name = ascii_control_name(code);
             Some((
                 NonRenderingCharKind::AsciiControl,
-                format!("[CTRL:{name}:U+{code:04X}]"),
+                Cow::Owned(format!("[CTRL:{name}:U+{code:04X}]")),
             ))
         }
         '\u{2000}'..='\u{200A}'
@@ -288,11 +298,18 @@ pub fn classify_non_rendering_char(ch: char) -> Option<(NonRenderingCharKind, St
             let code = ch as u32;
             Some((
                 NonRenderingCharKind::UnicodeInvisibleSpace,
-                format!("[INVIS:U+{code:04X}]"),
+                Cow::Owned(format!("[INVIS:U+{code:04X}]")),
             ))
         }
         _ => None,
     }
+}
+
+/// Classifies a character if it is a non-rendering, control, or invisible character, returning
+/// its [`NonRenderingCharKind`] and deterministic explicit marker string.
+#[must_use]
+pub fn classify_non_rendering_char(ch: char) -> Option<(NonRenderingCharKind, String)> {
+    classify_non_rendering_char_cow(ch).map(|(kind, token)| (kind, token.into_owned()))
 }
 
 /// Encodes all non-rendering and invisible characters in `input` as explicit markers while
@@ -316,7 +333,7 @@ pub fn annotate_non_rendering_chars_with_options(
     let mut summary = NonRenderingCharSummary::default();
 
     for ch in input.chars() {
-        if let Some((kind, token)) = classify_non_rendering_char(ch) {
+        if let Some((kind, token)) = classify_non_rendering_char_cow(ch) {
             summary.total_count = summary.total_count.saturating_add(1);
             match kind {
                 NonRenderingCharKind::Tab => summary.tab_count += 1,
@@ -334,11 +351,15 @@ pub fn annotate_non_rendering_chars_with_options(
                     summary.other_invisible_count += 1;
                 }
             }
-            marked.push_str(&token);
+            marked.push_str(token.as_ref());
             if kind == NonRenderingCharKind::LineFeed && keep_actual_newlines {
                 marked.push('\n');
             }
-            *summary.counts_by_marker.entry(token).or_insert(0) += 1;
+            if let Some(count) = summary.counts_by_marker.get_mut(token.as_ref()) {
+                *count += 1;
+            } else {
+                summary.counts_by_marker.insert(token.into_owned(), 1);
+            }
         } else {
             marked.push(ch);
         }
@@ -746,5 +767,53 @@ mod tests {
     fn artifact_prefix_sanitizes_path_traversal() {
         assert_eq!(sanitize_artifact_prefix("../../etc/passwd"), "etcpasswd");
         assert_eq!(sanitize_artifact_prefix("///..."), "exact_copy");
+    }
+
+    #[test]
+    fn cow_classifier_borrows_static_markers_and_matches_public_api() {
+        let static_chars = [
+            '\t', '\r', '\n', '\u{00A0}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}',
+            '\u{FEFF}', '\u{00AD}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+            '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for ch in static_chars {
+            let (kind, cow) = classify_non_rendering_char_cow(ch).expect("static marker");
+            assert!(
+                matches!(cow, Cow::Borrowed(_)),
+                "expected Cow::Borrowed for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                classify_non_rendering_char(ch),
+                Some((kind, cow.into_owned()))
+            );
+        }
+
+        for ch in ['\u{0000}', '\u{001B}', '\u{007F}', '\u{2003}', '\u{3000}'] {
+            let (kind, cow) = classify_non_rendering_char_cow(ch).expect("dynamic marker");
+            assert!(
+                matches!(cow, Cow::Owned(_)),
+                "expected Cow::Owned for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                classify_non_rendering_char(ch),
+                Some((kind, cow.into_owned()))
+            );
+        }
+
+        assert!(classify_non_rendering_char_cow('a').is_none());
+        assert!(classify_non_rendering_char('a').is_none());
+    }
+
+    #[test]
+    fn repeated_markers_increment_existing_counts_without_duplicating_keys() {
+        let sample = "\tline1\r\n\tline2\r\n\tline3\n";
+        let (marked, summary) = annotate_non_rendering_chars_with_options(sample, false);
+        assert_eq!(marked, "[TAB]line1[CR][LF][TAB]line2[CR][LF][TAB]line3[LF]");
+        assert_eq!(summary.counts_by_marker.len(), 3);
+        assert_eq!(summary.counts_by_marker.get("[TAB]"), Some(&3));
+        assert_eq!(summary.counts_by_marker.get("[CR]"), Some(&2));
+        assert_eq!(summary.counts_by_marker.get("[LF]"), Some(&3));
     }
 }

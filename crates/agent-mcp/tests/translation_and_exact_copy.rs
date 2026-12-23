@@ -828,3 +828,147 @@ fn exact_copy_text_blocks_external_export_dir_confines_user_direct_and_gates_dis
     let _ = fs::remove_dir_all(&async_root);
     let _ = fs::remove_dir_all(&outside_target);
 }
+
+#[test]
+fn exact_copy_text_compact_inline_payload_opt_in_and_security_regression() {
+    let catalog = mcp_tool_catalog();
+    let exact_copy_def = catalog
+        .iter()
+        .find(|t| t.name == "exact_copy_text")
+        .expect("exact_copy_text in catalog");
+    assert_eq!(
+        exact_copy_def.input_schema["properties"]["include_marked_text"],
+        json!({ "type": "boolean", "default": false })
+    );
+
+    let mut sync_orch =
+        SharedStateOrchestrator::new(MockWebEngine::new(), ControlMode::AutonomousAgent);
+    let async_orch = AsyncSharedStateOrchestrator::new(AsyncMockWebEngineFactory::new());
+    async_orch
+        .register_tab(TabId(1), StoragePartitionId("session:tab-1".to_owned()))
+        .expect("register tab 1");
+
+    let run_both = |sync_orch: &mut SharedStateOrchestrator<MockWebEngine>,
+                    async_orch: &AsyncSharedStateOrchestrator<AsyncMockWebEngineFactory>,
+                    args: Value| {
+        let call = McpToolCall {
+            tool_name: "exact_copy_text".to_owned(),
+            arguments: args,
+            trust: TrustLevel::UserDirect,
+            tab_id: Some(TabId(1)),
+            actor: Some(ActorIdentity::Human),
+            correlation_id: None,
+        };
+        let s = sync_orch.handle_tool_call(call.clone());
+        let a = poll_ready(async_orch.handle_tool_call(call));
+        (s, a)
+    };
+
+    // 1. Clean code snippet omits marked_text by default on both sync and async.
+    let clean_code = "fn main() {\r\n\tlet x = 1;\n    let y = 2;\n}\n";
+    let (sync_clean, async_clean) = run_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({ "raw_text": clean_code, "scope": "code_block" }),
+    );
+    let sync_clean = sync_clean.expect("sync clean inline");
+    let async_clean = async_clean.expect("async clean inline");
+    assert_eq!(sync_clean.payload, async_clean.payload);
+    assert_eq!(sync_clean.payload["delivery"], json!("inline"));
+    assert_eq!(sync_clean.payload["marked_text_omitted"], json!(true));
+    assert_eq!(sync_clean.payload["payload"]["raw_text"], json!(clean_code));
+    assert!(sync_clean.payload["payload"].get("marked_text").is_none());
+    assert_eq!(
+        sync_clean.payload["payload"]["non_rendering_summary"]["tab_count"],
+        json!(1)
+    );
+
+    // 2. Explicit include_marked_text: true includes full marked_text.
+    let (sync_opt_in, async_opt_in) = run_both(
+        &mut sync_orch,
+        &async_orch,
+        json!({ "raw_text": clean_code, "scope": "code_block", "include_marked_text": true }),
+    );
+    let sync_opt_in = sync_opt_in.expect("sync opt-in inline");
+    let async_opt_in = async_opt_in.expect("async opt-in inline");
+    assert_eq!(sync_opt_in.payload, async_opt_in.payload);
+    assert_eq!(sync_opt_in.payload["marked_text_omitted"], json!(false));
+    let marked = sync_opt_in.payload["payload"]["marked_text"]
+        .as_str()
+        .expect("marked_text string present");
+    assert!(marked.contains("[TAB]") && marked.contains("[CR][LF]\n"));
+
+    // 3. Non-boolean include_marked_text is rejected with AgentError::Protocol.
+    for invalid in [json!("true"), json!(1), json!(null)] {
+        let (s_err, a_err) = run_both(
+            &mut sync_orch,
+            &async_orch,
+            json!({ "raw_text": "ok", "include_marked_text": invalid }),
+        );
+        assert!(matches!(s_err, Err(AgentError::Protocol(_))));
+        assert!(matches!(a_err, Err(AgentError::Protocol(_))));
+    }
+
+    // 4. Security regression: hidden/confusable chars ALWAYS emit marked_text even when false.
+    let security_cases = [
+        ("bidi", "let a = \"x\u{202E}y\";\n", "[BIDI:RLO:U+202E]"),
+        ("zwsp", "let a = \"x\u{200B}y\";\n", "[ZWSP]"),
+        ("bom", "\u{FEFF}fn main() {}\n", "[BOM]"),
+        ("ascii_ctrl", "esc\u{001B}[31mred\n", "[CTRL:ESC:U+001B]"),
+        ("nbsp", "let\u{00A0}x = 1;\n", "[NBSP]"),
+        ("soft_hyphen", "soft\u{00AD}wrap\n", "[SHY]"),
+        ("invis_space", "wide\u{2003}space\n", "[INVIS:U+2003]"),
+    ];
+    for (label, text, expected_marker) in security_cases {
+        for args in [
+            json!({ "raw_text": text }),
+            json!({ "raw_text": text, "include_marked_text": false }),
+        ] {
+            let (s_res, a_res) = run_both(&mut sync_orch, &async_orch, args);
+            let s_res = s_res.expect("sync security case");
+            let a_res = a_res.expect("async security case");
+            assert_eq!(s_res.payload, a_res.payload, "{label}: sync/async parity");
+            assert_eq!(
+                s_res.payload["marked_text_omitted"],
+                json!(false),
+                "{label}: must not omit marked_text"
+            );
+            let marked = s_res.payload["payload"]["marked_text"]
+                .as_str()
+                .expect("marked_text must be included");
+            assert!(
+                marked.contains(expected_marker),
+                "{label}: expected marker {expected_marker} in {marked}"
+            );
+        }
+    }
+
+    // 5. 8 KB clean space-indented and tab-indented Rust snippets stay <= 1.15x raw bytes.
+    let mut space_8k = String::with_capacity(9_000);
+    let mut tab_8k = String::with_capacity(8_400);
+    for i in 0..205 {
+        space_8k.push_str(&format!(
+            "    let value_{i:03} = compute_step({i:03}, 42);\n"
+        ));
+        tab_8k.push_str(&format!("\tlet value_{i:03} = compute_step({i:03}, 42);\n"));
+    }
+    for (label, snippet) in [("space_8k", &space_8k), ("tab_8k", &tab_8k)] {
+        assert!(snippet.len() >= 8_000 && snippet.chars().count() <= MAX_INLINE_AGENT_COPY_CHARS);
+        let (s_res, _) = run_both(
+            &mut sync_orch,
+            &async_orch,
+            json!({ "raw_text": snippet, "scope": "code_block" }),
+        );
+        let s_res = s_res.expect("8k inline copy");
+        assert_eq!(s_res.payload["marked_text_omitted"], json!(true));
+        let json_bytes = serde_json::to_string(&s_res.payload)
+            .expect("serialize inline payload")
+            .len();
+        let ratio = json_bytes as f64 / snippet.len() as f64;
+        assert!(
+            ratio <= 1.15,
+            "{label}: expected inline JSON ratio <= 1.15x, got {ratio:.3}x ({json_bytes} / {})",
+            snippet.len()
+        );
+    }
+}

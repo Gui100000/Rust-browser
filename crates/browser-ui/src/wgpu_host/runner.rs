@@ -13,14 +13,21 @@ use std::sync::{Arc, Mutex};
 use browser_core::ViewportSize;
 
 use crate::host::{
-    FrameSurfaceUpdate, MAX_CPU_RGBA_DIMENSION, SurfaceAttachmentState, UiHost, UiHostCommand,
-    UiHostError, UiHostEvent,
+    FrameSurfaceUpdate, SurfaceAttachmentState, UiHost, UiHostCommand, UiHostError, UiHostEvent,
 };
 use crate::input::{AccessibilityActionKind, InputEvent, InputOutcome, ShellActionCommand};
 use crate::shell::HeadlessUiShell;
 
 pub use super::adapter_config::CpuRgbaFramePayload;
-use super::chrome::{ChromeRenderAction, ChromeRenderResult};
+use super::chrome::ChromeRenderAction;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use super::chrome::ChromeRenderResult;
+pub use super::rgba_recycle::RgbaBufferRecycler;
+use super::rgba_recycle::validate_cpu_rgba_dimensions;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) use super::rgba_recycle::{
+    build_desktop_window_attributes, should_dispatch_frame_actions,
+};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use super::{GpuViewportFramePayload, WgpuHostError, WgpuHostEvent};
 use super::{WgpuEguiUiHost, sanitize_scale_factor};
@@ -152,7 +159,7 @@ impl WgpuHostProxy {
     ///
     /// # Errors
     /// Returns [`UiHostError::FrameDimensionsExceedLimit`] if `width` or `height` exceeds
-    /// [`MAX_CPU_RGBA_DIMENSION`], [`UiHostError::InvalidFramePayloadLength`] if
+    /// [`crate::host::MAX_CPU_RGBA_DIMENSION`], [`UiHostError::InvalidFramePayloadLength`] if
     /// `rgba_bytes.len()` does not equal `width * height * 4`, or [`UiHostError::HostShutDown`] if
     /// the event loop has exited.
     pub fn present_cpu_rgba_frame(
@@ -163,37 +170,64 @@ impl WgpuHostProxy {
         rgba_bytes: Vec<u8>,
         frame_sequence: Option<u64>,
     ) -> Result<(), UiHostError> {
-        let expected = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-            .and_then(|px| px.checked_mul(4));
-        if expected != Some(rgba_bytes.len()) {
-            return Err(UiHostError::InvalidFramePayloadLength {
-                expected: expected.unwrap_or(usize::MAX),
-                actual: rgba_bytes.len(),
-            });
-        }
-        if width > MAX_CPU_RGBA_DIMENSION || height > MAX_CPU_RGBA_DIMENSION {
-            return Err(UiHostError::FrameDimensionsExceedLimit {
-                width,
-                height,
-                max_dimension: MAX_CPU_RGBA_DIMENSION,
-            });
-        }
-        let payload = CpuRgbaFramePayload {
+        self.present_cpu_rgba_frame_with_recycler(
             viewport,
             width,
             height,
             rgba_bytes,
             frame_sequence,
-        };
+            None,
+        )
+    }
+
+    /// Forwards an owned CPU RGBA8 viewport frame together with an optional ping-pong
+    /// [`RgbaBufferRecycler`] so the main-thread desktop event loop returns `rgba_bytes` to the
+    /// worker immediately after [`UiHost::present_frame`] completes.
+    ///
+    /// If dimension validation or event delivery fails, `rgba_bytes` is immediately returned to
+    /// `recycler` before returning the error.
+    ///
+    /// # Errors
+    /// Returns [`UiHostError::FrameDimensionsExceedLimit`],
+    /// [`UiHostError::InvalidFramePayloadLength`], or [`UiHostError::HostShutDown`].
+    pub fn present_cpu_rgba_frame_with_recycler(
+        &self,
+        viewport: ViewportSize,
+        width: u32,
+        height: u32,
+        rgba_bytes: Vec<u8>,
+        frame_sequence: Option<u64>,
+        recycler: Option<RgbaBufferRecycler>,
+    ) -> Result<(), UiHostError> {
+        if let Err(err) = validate_cpu_rgba_dimensions(width, height, rgba_bytes.len()) {
+            if let Some(pool) = recycler {
+                pool.recycle(rgba_bytes);
+            }
+            return Err(err);
+        }
+        let payload = CpuRgbaFramePayload::new(
+            viewport,
+            width,
+            height,
+            rgba_bytes,
+            frame_sequence,
+            recycler,
+        );
         match &self.inner {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             WgpuHostProxyInner::EventLoop(proxy) => proxy
                 .send_event(WgpuHostEvent::PresentCpuRgbaFrame(payload))
-                .map_err(|_| UiHostError::HostShutDown),
+                .map_err(|err| {
+                    if let WgpuHostEvent::PresentCpuRgbaFrame(rejected) = err.0 {
+                        rejected.recycle_buffer();
+                    }
+                    UiHostError::HostShutDown
+                }),
             WgpuHostProxyInner::Recording { frames, .. } => {
-                let mut guard = frames.lock().map_err(|_| UiHostError::HostShutDown)?;
+                let Ok(mut guard) = frames.lock() else {
+                    payload.recycle_buffer();
+                    return Err(UiHostError::HostShutDown);
+                };
                 guard.push(payload);
                 Ok(())
             }
@@ -733,6 +767,7 @@ where
                     frame.frame_sequence,
                 );
                 let _ = self.host.present_frame(&update);
+                frame.recycle_buffer();
                 self.flush_host_events();
             }
             WgpuHostEvent::PresentGpuViewportFrame(frame) => {
@@ -936,45 +971,4 @@ where
             _ => {}
         }
     }
-}
-
-/// Minimum logical window width enforced by the desktop window manager.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) const MIN_DESKTOP_WINDOW_WIDTH: u32 = 320;
-/// Minimum logical window height enforced by the desktop window manager.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) const MIN_DESKTOP_WINDOW_HEIGHT: u32 = 240;
-
-/// Builds the `winit 0.30` desktop [`winit::window::WindowAttributes`] for [`WgpuEguiUiHost`],
-/// clamping the initial inner size and enforcing the `320x240` logical minimum window bounds so
-/// OS window managers cannot crush browser chrome controls.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[must_use]
-pub(crate) fn build_desktop_window_attributes(
-    title: impl Into<String>,
-    initial_viewport: ViewportSize,
-) -> winit::window::WindowAttributes {
-    winit::window::Window::default_attributes()
-        .with_title(title)
-        .with_inner_size(winit::dpi::LogicalSize::new(
-            f64::from(initial_viewport.width.max(MIN_DESKTOP_WINDOW_WIDTH)),
-            f64::from(initial_viewport.height.max(MIN_DESKTOP_WINDOW_HEIGHT)),
-        ))
-        .with_min_inner_size(winit::dpi::LogicalSize::new(
-            f64::from(MIN_DESKTOP_WINDOW_WIDTH),
-            f64::from(MIN_DESKTOP_WINDOW_HEIGHT),
-        ))
-        .with_visible(false)
-}
-
-/// Returns `true` when the desktop event loop should invoke the application coordinator callback
-/// for a rendered frame: either high-level [`ChromeRenderAction`] items were emitted or the live
-/// [`HeadlessUiShell`] queued one or more [`crate::ShellActionCommand`] items.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[must_use]
-pub(crate) fn should_dispatch_frame_actions(
-    frame_result: &ChromeRenderResult,
-    shell: &HeadlessUiShell,
-) -> bool {
-    !frame_result.actions.is_empty() || !shell.pending_shell_commands().is_empty()
 }

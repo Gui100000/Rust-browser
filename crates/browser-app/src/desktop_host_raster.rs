@@ -6,12 +6,24 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use browser_core::ViewportSize;
+use browser_ui::wgpu_host::RgbaBufferRecycler;
 use browser_ui::{FrameSurfaceUpdate, UiHost, UiHostError, UiShell, WgpuEguiUiHost, WgpuHostProxy};
 use web_engine::{CpuSoftwareRenderer, LayoutViewport, SemanticGraph, WebEngineBackend};
 
 use crate::BrowserApp;
 
 static NEXT_VIEWPORT_FRAME_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn snapshot_semantic_graph_arc(engine: &dyn WebEngineBackend) -> Arc<SemanticGraph> {
+    engine.semantic_graph_arc().unwrap_or_else(|| {
+        Arc::new(
+            engine
+                .semantic_graph_ref()
+                .cloned()
+                .unwrap_or_else(|| engine.extract_semantic_graph()),
+        )
+    })
+}
 
 /// Allocates a strictly monotonically increasing desktop viewport frame sequence number.
 pub(crate) fn next_viewport_frame_sequence() -> u64 {
@@ -87,10 +99,7 @@ pub(crate) fn send_active_page_frame_returning_sequence(
         let layout_viewport = engine.viewport_metrics();
         let (scroll_x, scroll_y) = engine.scroll_offset();
         let viewport_zoom = engine.viewport_zoom();
-        let graph = engine
-            .semantic_graph_ref()
-            .cloned()
-            .unwrap_or_else(|| engine.extract_semantic_graph());
+        let graph = snapshot_semantic_graph_arc(engine);
         let payload = crate::desktop_host_gpu::build_gpu_viewport_frame_payload(
             viewport,
             layout_viewport,
@@ -211,7 +220,7 @@ pub struct ScrollRasterStats {
 struct ScrollRasterJob {
     viewport: ViewportSize,
     layout_viewport: LayoutViewport,
-    graph: SemanticGraph,
+    graph: Arc<SemanticGraph>,
     scroll_x: f32,
     scroll_y: f32,
     viewport_zoom: f32,
@@ -231,6 +240,7 @@ struct SharedRasterSlot {
     work_cv: Condvar,
     idle_cv: Condvar,
     latest_sequence: AtomicU64,
+    rgba_recycler: RgbaBufferRecycler,
 }
 
 impl SharedRasterSlot {
@@ -245,6 +255,7 @@ impl SharedRasterSlot {
             work_cv: Condvar::new(),
             idle_cv: Condvar::new(),
             latest_sequence: AtomicU64::new(0),
+            rgba_recycler: RgbaBufferRecycler::new(),
         }
     }
 
@@ -280,7 +291,6 @@ impl SharedRasterSlot {
 
     fn run_worker_loop(self: Arc<Self>) {
         let renderer = CpuSoftwareRenderer::new();
-        let mut rgba_pool: Vec<u8> = Vec::new();
 
         loop {
             let job = {
@@ -316,21 +326,35 @@ impl SharedRasterSlot {
                     not(any(target_os = "android", target_os = "ios"))
                 ))]
                 {
-                    let _ = (&renderer, &mut rgba_pool);
-                    let payload = crate::desktop_host_gpu::build_gpu_viewport_frame_payload(
-                        job.viewport,
+                    let _ = (&renderer, &self.rgba_recycler);
+                    let recorded_scene = web_engine::render::record_gpu_scene(
+                        web_engine::MAX_RENDER_DIMENSION,
+                        &job.graph,
+                        None,
                         job.layout_viewport,
-                        job.graph,
                         job.scroll_x,
                         job.scroll_y,
                         job.viewport_zoom,
-                        job.frame_sequence,
                     );
                     let latest_after = self.latest_sequence.load(Ordering::Acquire);
                     if job.frame_sequence < latest_after {
+                        drop(recorded_scene);
                         dropped_stale = true;
-                    } else if job.proxy.present_gpu_viewport_frame(payload).is_ok() {
-                        presented = true;
+                    } else {
+                        let payload =
+                            crate::desktop_host_gpu::build_recorded_gpu_viewport_frame_payload(
+                                job.viewport,
+                                job.layout_viewport,
+                                job.graph,
+                                recorded_scene,
+                                job.scroll_x,
+                                job.scroll_y,
+                                job.viewport_zoom,
+                                job.frame_sequence,
+                            );
+                        if job.proxy.present_gpu_viewport_frame(payload).is_ok() {
+                            presented = true;
+                        }
                     }
                 }
                 #[cfg(not(all(
@@ -338,6 +362,7 @@ impl SharedRasterSlot {
                     not(any(target_os = "android", target_os = "ios"))
                 )))]
                 {
+                    let mut rgba_buf = self.rgba_recycler.take();
                     let (width, height, _) = renderer.rasterize_rgba_into_with_scroll(
                         &job.graph,
                         None,
@@ -345,26 +370,25 @@ impl SharedRasterSlot {
                         job.scroll_x,
                         job.scroll_y,
                         job.viewport_zoom,
-                        &mut rgba_pool,
+                        &mut rgba_buf,
                     );
                     let latest_after = self.latest_sequence.load(Ordering::Acquire);
                     if job.frame_sequence < latest_after {
+                        self.rgba_recycler.recycle(rgba_buf);
                         dropped_stale = true;
-                    } else {
-                        let frame_bytes = rgba_pool.clone();
-                        if job
-                            .proxy
-                            .present_cpu_rgba_frame(
-                                job.viewport,
-                                width,
-                                height,
-                                frame_bytes,
-                                Some(job.frame_sequence),
-                            )
-                            .is_ok()
-                        {
-                            presented = true;
-                        }
+                    } else if job
+                        .proxy
+                        .present_cpu_rgba_frame_with_recycler(
+                            job.viewport,
+                            width,
+                            height,
+                            rgba_buf,
+                            Some(job.frame_sequence),
+                            Some(self.rgba_recycler.clone()),
+                        )
+                        .is_ok()
+                    {
+                        presented = true;
                     }
                 }
             }
@@ -448,10 +472,7 @@ impl ScrollRasterWorker {
         let layout_viewport = engine.viewport_metrics();
         let (scroll_x, scroll_y) = engine.scroll_offset();
         let viewport_zoom = engine.viewport_zoom();
-        let graph = engine
-            .semantic_graph_ref()
-            .cloned()
-            .unwrap_or_else(|| engine.extract_semantic_graph());
+        let graph = snapshot_semantic_graph_arc(engine);
         let frame_sequence = next_viewport_frame_sequence();
 
         self.slot.submit(ScrollRasterJob {
@@ -517,5 +538,157 @@ impl Drop for ScrollRasterWorker {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use browser_core::{BrowserConfig, ExecutionMode, ViewportSize};
+    use browser_ui::WgpuHostProxy;
+
+    use super::*;
+    use crate::AppHostTarget;
+
+    #[cfg(not(all(
+        feature = "gpu-vello",
+        not(any(target_os = "android", target_os = "ios"))
+    )))]
+    #[test]
+    fn scroll_raster_worker_recycles_cpu_rgba_buffers_without_cloning() {
+        let viewport = ViewportSize::new(320, 200, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        app.web_engine_mut().load_html(
+            "https://example.org/rgba-recycle",
+            r#"<html><body><main style="height: 2400px;"><h1>Recycle</h1><p style="margin-top: 1200px;">Footer</p></main></body></html>"#,
+        );
+
+        let proxy = WgpuHostProxy::recording();
+        let mut worker = ScrollRasterWorker::new();
+
+        // Frame 1: allocates the initial RGBA buffer and moves ownership into the payload.
+        let _ = worker
+            .submit_active_page(&app, &proxy)
+            .expect("submit frame 1");
+        worker.flush_for_test();
+        let mut frames1 = proxy.drain_recorded_frames();
+        assert_eq!(frames1.len(), 1);
+        let frame1 = frames1.pop().expect("frame 1");
+        let ptr1 = frame1.rgba_bytes.as_ptr();
+        let cap1 = frame1.rgba_bytes.capacity();
+        assert!(cap1 >= (frame1.width as usize) * (frame1.height as usize) * 4);
+        frame1.recycle_buffer();
+        assert_eq!(worker.slot.rgba_recycler.available_count(), 1);
+
+        // Frame 2: reuses the exact same heap allocation without calling rgba_pool.clone().
+        app.orchestrator_mut().engine_mut().scroll_by(0.0, 140.0);
+        let _ = worker
+            .submit_active_page(&app, &proxy)
+            .expect("submit frame 2");
+        worker.flush_for_test();
+        let mut frames2 = proxy.drain_recorded_frames();
+        assert_eq!(frames2.len(), 1);
+        let frame2 = frames2.pop().expect("frame 2");
+        assert_eq!(
+            frame2.rgba_bytes.as_ptr(),
+            ptr1,
+            "second CPU scroll frame must reuse the recycled RGBA heap buffer"
+        );
+        assert_eq!(frame2.rgba_bytes.capacity(), cap1);
+        frame2.recycle_buffer();
+
+        // Frame 3: continues reusing the recycled buffer on steady-size scrolling.
+        app.orchestrator_mut().engine_mut().scroll_by(0.0, 140.0);
+        let _ = worker
+            .submit_active_page(&app, &proxy)
+            .expect("submit frame 3");
+        worker.flush_for_test();
+        let mut frames3 = proxy.drain_recorded_frames();
+        assert_eq!(frames3.len(), 1);
+        let frame3 = frames3.pop().expect("frame 3");
+        assert_eq!(
+            frame3.rgba_bytes.as_ptr(),
+            ptr1,
+            "third CPU scroll frame must continue reusing the recycled RGBA heap buffer"
+        );
+        frame3.recycle_buffer();
+        assert_eq!(worker.stats().completed, 3);
+    }
+
+    #[cfg(all(
+        feature = "gpu-vello",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn gpu_vello_scroll_worker_records_off_thread_and_drops_stale_scenes_before_forwarding() {
+        let viewport = ViewportSize::new(320, 200, 1.0);
+        let mut app = BrowserApp::new(
+            AppHostTarget::Desktop,
+            BrowserConfig {
+                execution_mode: ExecutionMode::Gui,
+                ..BrowserConfig::default()
+            },
+            viewport,
+        );
+        app.web_engine_mut().load_html(
+            "https://example.org/gpu-stale-drop",
+            r#"<html><body><main style="height: 2400px;"><button style="width: 120px; height: 32px;">Go</button></main></body></html>"#,
+        );
+
+        let graph = snapshot_semantic_graph_arc(app.web_engine());
+        let som = app.web_engine().capture_set_of_mark(320, 200);
+        let expected_som = som.items.len();
+        let layout_vp = app.web_engine().viewport_metrics();
+        let recorded = std::thread::spawn(move || {
+            web_engine::render::record_gpu_scene(
+                web_engine::MAX_RENDER_DIMENSION,
+                &graph,
+                Some(&som),
+                layout_vp,
+                0.0,
+                0.0,
+                1.0,
+            )
+        })
+        .join()
+        .expect("off-thread record_gpu_scene must complete");
+        assert_eq!(recorded.width(), layout_vp.width);
+        assert_eq!(recorded.height(), layout_vp.height);
+        assert_eq!(recorded.som_marker_count(), expected_som);
+
+        let proxy = WgpuHostProxy::recording();
+        let mut worker = ScrollRasterWorker::new();
+        assert!(worker.ensure_worker_started());
+
+        // Supersede the worker with a higher sequence before submitting an older job directly
+        // so the worker deterministically drops the stale recorded scene without forwarding.
+        let high_seq = next_viewport_frame_sequence().saturating_add(500);
+        worker.record_sync_frame_sequence(high_seq);
+        let stale_seq = high_seq.saturating_sub(1);
+        worker.slot.submit(ScrollRasterJob {
+            viewport,
+            layout_viewport: layout_vp,
+            graph: snapshot_semantic_graph_arc(app.web_engine()),
+            scroll_x: 0.0,
+            scroll_y: 40.0,
+            viewport_zoom: 1.0,
+            proxy: proxy.clone(),
+            frame_sequence: stale_seq,
+        });
+        worker.flush_for_test();
+
+        let stats = worker.stats();
+        assert_eq!(stats.dropped_stale, 1);
+        assert_eq!(stats.completed, 0);
+        assert!(
+            proxy.drain_recorded_frames().is_empty(),
+            "stale GPU scene must be dropped on the worker thread before forwarding to WgpuHostProxy"
+        );
     }
 }

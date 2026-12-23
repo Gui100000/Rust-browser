@@ -16,8 +16,8 @@ use crate::dom::{
 use crate::js::{JsPageContext, JsRuntime};
 use crate::layout::{LayoutViewport, compute_layout_with_scale};
 use crate::net::{
-    CookiePartitionKey, FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetchLimits,
-    HttpFetcher, HttpRequest, SharedPrivacySignals, origin_robots_txt_url, redact_url_for_error,
+    CookiePartitionKey, FetchCancellation, FetchedPageMetadata, HttpFetchError, HttpFetcher,
+    SharedPrivacySignals, origin_robots_txt_url, redact_url_for_error,
 };
 use crate::recorder::ViewportRecorder;
 use crate::render::{MAX_RENDER_DIMENSION, RenderedFrame};
@@ -40,14 +40,13 @@ use super::pure_rust_capture::GranularCaptureCacheKey;
 use super::robots_cache::{RobotsTxtCache, shared_robots_txt_cache};
 use super::subresources::{
     FetchedImageAsset, FetchedSubresourceBundle, SubresourceBudget, cancelled_navigation_error,
-    fetch_subresources_for_resources_cancellable, validate_network_target,
-    validate_post_redirect_target,
+    validate_network_target, validate_post_redirect_target,
 };
 use super::{
     DomMutation, EngineError, EngineNavigationPolicy, InMemoryMutationJournal,
-    LoadedDocumentSnapshot, MutationJournal, PreparedDocument, SetOfMarkOverlay,
-    WasmExecutionResult, WebEngineBackend, build_set_of_mark_overlay_with_scroll,
-    fold_viewport_frame_hash, push_diagnostic_dedup,
+    LoadedDocumentSnapshot, MutationJournal, SetOfMarkOverlay, WasmExecutionResult,
+    WebEngineBackend, build_set_of_mark_overlay_with_scroll, fold_viewport_frame_hash,
+    push_diagnostic_dedup,
 };
 
 /// Concrete 100% Pure-Rust [`WebEngineBackend`] combining `html5ever`, `taffy`, `boa_engine`,
@@ -64,8 +63,8 @@ pub struct PureRustWebEngine {
     pub(super) media_query_context: MediaQueryContext,
     pub(super) dom: DomDocument,
     pub(super) dom_revision: u64,
-    pub(super) graph: SemanticGraph,
-    pub(super) last_snapshot: Option<SemanticGraph>,
+    pub(super) graph: Arc<SemanticGraph>,
+    pub(super) last_snapshot: Option<Arc<SemanticGraph>>,
     pub(super) node_id_registry: NodeIdRegistry,
     pub(super) mutation_journal: InMemoryMutationJournal,
     pub(super) diagnostics: Vec<CompatibilityDiagnostic>,
@@ -83,8 +82,8 @@ pub struct PureRustWebEngine {
     pub(super) robots_txt_cache: RobotsTxtCache,
     pub(super) last_page_metadata: Option<FetchedPageMetadata>,
     pub(super) last_loaded_document: Option<LoadedDocumentSnapshot>,
-    outbound_disclosure_header: Option<String>,
-    cookie_partition: Option<CookiePartitionKey>,
+    pub(super) outbound_disclosure_header: Option<String>,
+    pub(super) cookie_partition: Option<CookiePartitionKey>,
     pub(super) viewport_recorder: ViewportRecorder,
     pub(super) active_granular_video: Option<GranularVideoRequest>,
     pub(super) last_granular_capture: Option<GranularCaptureCacheKey>,
@@ -136,7 +135,7 @@ impl PureRustWebEngine {
             media_query_context,
             dom,
             dom_revision: 0,
-            graph,
+            graph: Arc::new(graph),
             last_snapshot: None,
             node_id_registry,
             mutation_journal: InMemoryMutationJournal::new(),
@@ -372,95 +371,6 @@ impl PureRustWebEngine {
         ))
     }
 
-    /// Executes a live network navigation attaching `Agent-Disclosure`, skipping redundant
-    /// post-fetch `/robots.txt` requests, and recording a bounded [`LoadedDocumentSnapshot`].
-    fn fetch_and_load_url_for_navigate(
-        &mut self,
-        url: &str,
-    ) -> Result<FetchedPageMetadata, EngineError> {
-        let validated_url = self.check_remote_document_url(url)?;
-        let fetcher =
-            self.http_fetcher
-                .as_deref()
-                .ok_or_else(|| EngineError::NavigationFailed {
-                    url: redact_url_for_error(&validated_url),
-                    reason: "no HttpFetcher configured on PureRustWebEngine".to_owned(),
-                })?;
-        let cancellation = FetchCancellation::new();
-        let hdr = self
-            .outbound_disclosure_header
-            .as_deref()
-            .filter(|h| !h.is_empty());
-        let mut req = HttpRequest::get(&validated_url);
-        if let Some(hdr) = hdr {
-            req = req.with_header("Agent-Disclosure", hdr);
-        }
-        if let Some(partition) = self.cookie_partition.clone() {
-            req = req.with_cookie_partition(partition);
-        }
-        let resp = fetcher
-            .fetch_cancellable(&req, &cancellation)
-            .map_err(|err| EngineError::NavigationFailed {
-                url: redact_url_for_error(&validated_url),
-                reason: err.to_string(),
-            })?;
-        let _ = validate_post_redirect_target(
-            &self.navigation_policy,
-            &validated_url,
-            &resp.metadata.final_url,
-        )?;
-        let robots_txt = hdr
-            .is_none()
-            .then(|| {
-                let robots_url = origin_robots_txt_url(&resp.metadata.final_url)?;
-                self.robots_txt_cache.get(&robots_url).unwrap_or_else(|| {
-                    let val = fetcher
-                        .get_cancellable(&robots_url, &cancellation)
-                        .ok()
-                        .and_then(|r| {
-                            (r.metadata.status_code == 200).then(|| r.decode_body_text())
-                        });
-                    self.robots_txt_cache.insert(robots_url, val.clone());
-                    val
-                })
-            })
-            .flatten();
-        let html = resp.decode_body_text();
-        let page_metadata = FetchedPageMetadata {
-            response: resp.metadata,
-            robots_txt,
-        };
-        let dom = DomDocument::parse_html_uncomputed(&html);
-        let blocker = self
-            .adblock_enabled
-            .then_some(self.content_blocker.as_ref());
-        let subresources = fetch_subresources_for_resources_cancellable(
-            fetcher,
-            &self.navigation_policy,
-            blocker,
-            &page_metadata.response.final_url,
-            &dom.resources,
-            &cancellation,
-            self.subresource_budget,
-        )?;
-        let committed = self.commit_prepared_document(
-            &validated_url,
-            PreparedDocument {
-                dom,
-                page_metadata,
-                subresources,
-            },
-        )?;
-        self.last_loaded_document = Some(LoadedDocumentSnapshot::bounded(
-            committed.response.final_url.clone(),
-            committed.response.content_type.clone(),
-            committed.response.headers.clone(),
-            &html,
-            HttpFetchLimits::default().max_body_bytes,
-        ));
-        Ok(committed)
-    }
-
     /// Commits a previously fetched HTML document and [`FetchedPageMetadata`] onto this engine.
     pub fn commit_fetched_page(
         &mut self,
@@ -635,9 +545,10 @@ impl PureRustWebEngine {
         let bounds = compute_layout_with_scale(&self.dom, self.viewport_metrics());
         let (extracted, dom_map) =
             extract_semantic_graph_with_dom_map_unhashed(&self.url, &self.dom, &bounds);
-        self.graph = self
-            .node_id_registry
-            .reconcile_graph_with_dom_map_owned(extracted, &dom_map);
+        self.graph = Arc::new(
+            self.node_id_registry
+                .reconcile_graph_with_dom_map_owned(extracted, &dom_map),
+        );
         let (max_x, max_y) = self.max_scroll_offset();
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
@@ -716,7 +627,7 @@ impl PureRustWebEngine {
 
     /// Computes an incremental [`SemanticDiff`] relative to the previous snapshot.
     pub fn take_semantic_diff(&mut self) -> Option<SemanticDiff> {
-        let prev = self.last_snapshot.replace(self.graph.clone())?;
+        let prev = self.last_snapshot.replace(Arc::clone(&self.graph))?;
         Some(prev.diff(&self.graph))
     }
 
@@ -814,11 +725,15 @@ impl WebEngineBackend for PureRustWebEngine {
     }
 
     fn extract_semantic_graph(&self) -> SemanticGraph {
-        self.graph.clone()
+        (*self.graph).clone()
     }
 
     fn semantic_graph_ref(&self) -> Option<&SemanticGraph> {
         Some(&self.graph)
+    }
+
+    fn semantic_graph_arc(&self) -> Option<Arc<SemanticGraph>> {
+        Some(Arc::clone(&self.graph))
     }
 
     fn evaluate_script(&mut self, script: &str) -> Result<String, EngineError> {
@@ -871,8 +786,8 @@ impl WebEngineBackend for PureRustWebEngine {
         let _ = self.flush_mutations();
         let prev = self
             .last_snapshot
-            .replace(self.graph.clone())
-            .unwrap_or_else(|| SemanticGraph::new(&self.url, &self.graph.title));
+            .replace(Arc::clone(&self.graph))
+            .unwrap_or_else(|| Arc::new(SemanticGraph::new(&self.url, &self.graph.title)));
         prev.diff(&self.graph)
     }
 
@@ -1030,6 +945,71 @@ mod offline_notice_tests {
         assert!(
             !graph.nodes.values().any(|n| n.role == AriaRole::Link),
             "escaped URL payload must not inject interactive link nodes into the semantic graph"
+        );
+    }
+
+    #[test]
+    fn semantic_graph_arc_shares_pointer_across_scrolls_and_rotates_on_dom_mutation() {
+        let mut engine = PureRustWebEngine::new();
+        engine.load_html(
+            "https://example.org/arc-scroll",
+            r#"<html><body><main style="height: 2400px;"><h1>Header</h1><p id="status">Initial</p></main></body></html>"#,
+        );
+
+        let initial_arc = engine
+            .semantic_graph_arc()
+            .expect("PureRustWebEngine must expose Arc<SemanticGraph>");
+
+        let _ = engine.scroll_by(0.0, 120.0);
+        let after_scroll_1 = engine
+            .semantic_graph_arc()
+            .expect("Arc<SemanticGraph> remains available after first scroll");
+        assert!(
+            Arc::ptr_eq(&initial_arc, &after_scroll_1),
+            "consecutive scroll without DOM mutation must share the same Arc<SemanticGraph> pointer"
+        );
+
+        let _ = engine.scroll_by(0.0, 240.0);
+        let after_scroll_2 = engine
+            .semantic_graph_arc()
+            .expect("Arc<SemanticGraph> remains available after second scroll");
+        assert!(
+            Arc::ptr_eq(&initial_arc, &after_scroll_2),
+            "further scrolling without DOM mutation must continue sharing the same Arc pointer"
+        );
+
+        let status_node_id = initial_arc
+            .nodes
+            .values()
+            .find(|node| node.text.contains("Initial"))
+            .map(|node| node.id)
+            .expect("initial paragraph node must exist");
+        engine.record_mutation(DomMutation::SetText {
+            node_id: status_node_id,
+            text: "Mutated".to_owned(),
+        });
+        assert!(engine.flush_mutations() > 0);
+
+        let after_mutation = engine
+            .semantic_graph_arc()
+            .expect("Arc<SemanticGraph> must remain available after DOM mutation");
+        assert!(
+            !Arc::ptr_eq(&initial_arc, &after_mutation),
+            "DOM mutation must publish a new Arc<SemanticGraph> pointer"
+        );
+        assert!(
+            initial_arc
+                .nodes
+                .values()
+                .any(|node| node.text.contains("Initial")),
+            "previously shared Arc snapshot must remain immutable"
+        );
+        assert!(
+            after_mutation
+                .nodes
+                .values()
+                .any(|node| node.text.contains("Mutated")),
+            "new Arc snapshot must reflect the flushed DOM mutation"
         );
     }
 }

@@ -30,7 +30,7 @@ mod vector_paint;
 mod wireframe;
 
 #[cfg(feature = "gpu-vello")]
-pub use gpu_vello::GpuVelloRenderer;
+pub use gpu_vello::{GpuVelloRenderer, RecordedGpuScene, record_gpu_scene};
 #[cfg(feature = "vector-render")]
 pub use vector::paint_scene_vector;
 #[cfg(feature = "gpu-vello")]

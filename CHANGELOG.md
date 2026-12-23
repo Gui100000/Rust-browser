@@ -4,7 +4,7 @@ All notable changes to **Rust-browser** (`Gui100000/Rust-browser`) will be docum
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #656 (`ad12a451`, covering PRs #284–#656, 345 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
+> **Pre-Release Notice:** Rust-browser has not yet published a tagged release (`v0.1.0` is upcoming; prereleases are published via `.github/prerelease-manifest.json`). Entries under `[Unreleased]` summarize verified milestones implemented on `main` through PR #666 (`7344ac1e`, covering PRs #284–#667, 354 PRs merged); `blitz-dom` integration, iOS host shell wrapper, and Phase 6 local ML backends remain planned per [`docs/roadmap.md`](./docs/roadmap.md).
 
 ---
 
@@ -186,6 +186,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added staggered schedule sweeps, `workflow_run` parity, and missing PR automation labels across `wiki-sync.yml`, `labels-and-milestones.yml`, and `.github/labels.yml` (PR #651), and bumped `.github/prerelease-manifest.json` to `v0.1.0-pre.3` with milestone, README, and governance sync (PR #652).
 - Restored compatibility issue triage labels across issue forms, `issue-triage.yml`, and `security-watch.yml` with a CI form-triage parity guard in `labels-and-milestones.yml` (PR #653).
 - Added declarative repo settings sync (`repo-metadata-sync.yml`), automated bot-merged prerelease triggering (`post-merge-orchestrator.yml`, `prerelease-windows-android.yml`), and graceful optional manifest signing skip when signing secrets are unset (PR #656).
+- Modularized large modules into cohesive submodules across `agent-mcp` (`orchestrator/tools/`; PR #658), `web-engine` (`net/`, `semantic/extract/`; PR #659, #667), `browser-app` (`bootstrap/`; Wave 38E, PR #663), and `browser-app-ffi` (`viewport/`; PR #664).
+- Added background group-commit batching for `RedbAuditSink` in `browser-core` (PR #660) and compacted inline MCP exact-copy payloads with zero-alloc `Cow` markers across `file-normalizer` and `agent-mcp` (PR #661).
+- Optimized scroll and network paths by sharing `Arc<SemanticGraph>`, recycling CPU RGBA buffers, and recording GPU scenes off-thread across `web-engine`, `browser-ui`, and `browser-app` (Wave 38D; PR #665), and adding a bounded validated DNS cache with single-flight coalescing in `web-engine/net` (PR #666).
 
 ### Fixed
 

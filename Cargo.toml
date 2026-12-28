@@ -38,7 +38,7 @@ muskitty-css-parser = { version = "0.3", default-features = false }
 color = { version = "0.3.3", default-features = false, features = ["std"] }
 whatlang = { version = "0.18", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
-vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 anyrender = { version = "0.15.1", default-features = false }
 anyrender_vello_cpu = { version = "0.19.0", default-features = false }
 anyrender_vello = { version = "0.16.1", default-features = false }
